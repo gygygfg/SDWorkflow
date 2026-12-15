@@ -30,7 +30,10 @@ note() { echo "  - $*"; }
 [ -f android/app/src/main/java/com/sdworkflow/app/MainActivity.kt ] || fail "缺 MainActivity.kt"
 [ -f third_party/webview2/WebView2Loader.dll ] || fail "缺 WebView2Loader.dll"
 
-grep -q 'SDWorkflow.exe' scripts/windows/installer.nsi || fail "NSIS 没安装 SDWorkflow.exe"
+grep -q 'File "${SRCDIR}\\SDWorkflow.exe"' scripts/windows/installer.nsi \
+  || fail "NSIS 没安装原生默认入口 SDWorkflow.exe"
+grep -q 'File "${SRCDIR}\\sdwd.exe"' scripts/windows/installer.nsi \
+  || fail "NSIS 没安装后台服务/回退 sdwd.exe"
 grep -q 'File /r "${SRCDIR}\\ui"' scripts/windows/installer.nsi || fail "NSIS 没带 ui/dist"
 grep -q 'File /r "${SRCDIR}\\config"' scripts/windows/installer.nsi || fail "NSIS 没带 config"
 grep -q 'usesCleartextTraffic="true"' android/app/src/main/AndroidManifest.xml \
@@ -101,8 +104,25 @@ grep -q 'ui_no_store' crates/sdwd/src/http/middleware.rs \
 grep -q 'Call CloseRunningApp' scripts/windows/installer.nsi \
   && grep -q 'Call un.CloseRunningApp' scripts/windows/installer.nsi \
   || fail "安装/卸载没有都关闭运行中的实例"
-grep -q 'APP_EXE}" --desktop' scripts/windows/installer.nsi \
-  || fail "安装完成页没有用 --desktop 启动（会只起后台服务、不弹窗口）"
+grep -q 'CreateShortcut .*"$INSTDIR\\${APP_EXE}" "" ' scripts/windows/installer.nsi \
+  || fail "默认快捷方式没有直接指向 SDWorkflow.exe（不应带 --desktop）"
+grep -q 'ExecShell "open" '\''"$INSTDIR\\${APP_EXE}"'\'' "" SW_SHOWNORMAL' scripts/windows/installer.nsi \
+  || fail "安装完成页没有用默认原生入口 SDWorkflow.exe 启动"
+if grep -q '${APP_EXE}" --desktop' scripts/windows/installer.nsi; then
+  fail "默认入口仍带 --desktop（会启动 WebView2 回退壳）"
+fi
+grep -q 'cargo build -p sdw-desktop --release --target x86_64-pc-windows-gnu' scripts/windows/build-windows.sh \
+  || fail "打包脚本没有编译 Rune 原生桌面端"
+grep -q 'cp -f "$NATIVE" "$STAGE/SDWorkflow.exe"' scripts/windows/build-windows.sh \
+  || fail "打包脚本没把原生端复制为 SDWorkflow.exe"
+grep -q 'cp -f "$EXE" "$STAGE/sdwd.exe"' scripts/windows/build-windows.sh \
+  || fail "打包脚本没把 sdwd 复制为 sdwd.exe"
+grep -q 'Join-Path $InstallDir "sdwd.exe"' scripts/windows/acceptance.ps1 \
+  || fail "Windows 验收脚本没区分 sdwd.exe 回退入口"
+grep -q '原生默认入口验收' scripts/windows/acceptance.ps1 \
+  || fail "Windows 验收没测快捷方式/原生默认入口"
+grep -q 'windows-native-default.png' scripts/windows/acceptance.ps1 \
+  || fail "Windows 验收没截原生默认入口窗口"
 grep -q '卸载没有关闭运行中的实例' scripts/windows/acceptance.ps1 \
   || fail "Windows 验收没测运行中卸载"
 
@@ -185,7 +205,7 @@ SETUP="$(ls -1t dist/windows/*-setup.exe 2>/dev/null | head -1 || true)"
 if [ -n "$SETUP" ]; then
   if command -v 7z >/dev/null; then
     listing="$(7z l -ba "$SETUP" | awk '{print $NF}')"
-    for member in SDWorkflow.exe WebView2Loader.dll ui/dist/index.html \
+    for member in SDWorkflow.exe sdwd.exe WebView2Loader.dll ui/dist/index.html \
       config/defaults.yaml config/pricing.yaml config/budget.yaml; do
       grep -qx "$member" <<<"$listing" || fail "安装包缺 $member"
     done
@@ -196,9 +216,11 @@ if [ -n "$SETUP" ]; then
     fi
 
     7z x -y -o"$TMPDIR_SMOKE/win" "$SETUP" >/dev/null || fail "7z 解不开安装包"
-    if grep -a -q -E 'SDW_REHEARSAL|SDW_STUB_RENDER' "$TMPDIR_SMOKE/win/SDWorkflow.exe"; then
-      fail "安装包里的 SDWorkflow.exe 含演练/占位开关字符串"
-    fi
+    for bin in SDWorkflow.exe sdwd.exe; do
+      if grep -a -q -E 'SDW_REHEARSAL|SDW_STUB_RENDER' "$TMPDIR_SMOKE/win/$bin"; then
+        fail "安装包里的 $bin 含演练/占位开关字符串"
+      fi
+    done
     if grep -R -a -l -E 'SDW_REHEARSAL|SDW_STUB_RENDER' \
       "$TMPDIR_SMOKE/win/config" "$TMPDIR_SMOKE/win/ui" >/dev/null 2>&1; then
       fail "安装包里的 config/ui 含演练/占位开关字符串"
@@ -206,11 +228,15 @@ if [ -n "$SETUP" ]; then
 
     if command -v objdump >/dev/null; then
       # 先收完整输出再 grep：`objdump | grep -q` 在 pipefail 下会因 SIGPIPE 假失败。
-      imports="$(objdump -p "$TMPDIR_SMOKE/win/SDWorkflow.exe" 2>/dev/null || true)"
-      if ! grep -qi 'DLL Name: WebView2Loader.dll' <<<"$imports"; then
-        fail "SDWorkflow.exe 没有依赖 WebView2Loader.dll"
+      imports_legacy="$(objdump -p "$TMPDIR_SMOKE/win/sdwd.exe" 2>/dev/null || true)"
+      if ! grep -qi 'DLL Name: WebView2Loader.dll' <<<"$imports_legacy"; then
+        fail "sdwd.exe 没有依赖 WebView2Loader.dll（WebView2 回退不可用）"
       fi
-      note "SDWorkflow.exe 依赖 WebView2Loader.dll"
+      imports_native="$(objdump -p "$TMPDIR_SMOKE/win/SDWorkflow.exe" 2>/dev/null || true)"
+      if grep -qi 'DLL Name: WebView2Loader.dll' <<<"$imports_native"; then
+        fail "原生默认入口 SDWorkflow.exe 不应依赖 WebView2Loader.dll"
+      fi
+      note "sdwd.exe 依赖 WebView2Loader.dll；SDWorkflow.exe 为原生入口不依赖它"
     else
       note "跳过 PE 依赖检查（没有 objdump）"
     fi

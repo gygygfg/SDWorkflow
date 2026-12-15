@@ -120,6 +120,7 @@
 ### M6 收口切换
 
 - [x] Windows WebView2 壳 + NSIS 安装包
+- [x] Windows 安装包默认入口切换为 Rune 原生 `SDWorkflow.exe`（`sdwd.exe` 保留服务/CLI/WebView2 回退）
 - [x] Android 局域网 WebView 客户端 + debug APK
 - [x] Android 模拟器自动验收（安装/启动/React 挂载/截图，已跑通）
 - [x] Windows WebView2 验收（ebk Win10 + Win11 VM：安装/启动/CDP/同源 API/窗口截图）

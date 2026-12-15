@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-Windows 真机验收：装安装包 -> 启动 --desktop -> 验证 HTTP、WebView2 CDP 页面与 React 挂载 -> 截图 -> 清理。
+Windows 真机验收：装安装包 -> 验证快捷方式/原生 SDWorkflow.exe 默认入口 -> 启动 legacy sdwd.exe --desktop -> 验证 HTTP、WebView2 CDP 页面与 React 挂载 -> 截图 -> 清理。
 
 .DESCRIPTION
 只用于验收，不改变产品行为：
@@ -43,7 +43,9 @@ try { $Repo = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path } catch { }
 if ($InstallDir -eq "") {
     $InstallDir = Join-Path $env:LOCALAPPDATA "Programs\SDWorkflow"
 }
-$Exe = Join-Path $InstallDir "SDWorkflow.exe"
+# 默认入口：Rune 原生桌面端 SDWorkflow.exe；$Exe 是后台服务 / CLI / WebView2 回退 sdwd.exe。
+$DefaultExe = Join-Path $InstallDir "SDWorkflow.exe"
+$Exe = Join-Path $InstallDir "sdwd.exe"
 if ($Artifacts -eq "") {
     if ($Repo -ne "") { $Artifacts = Join-Path $Repo "dist\acceptance" }
     else { $Artifacts = Join-Path $env:TEMP "sdw-acceptance" }
@@ -125,6 +127,49 @@ function Save-Result([bool]$Passed, [string]$Message) {
     }
 }
 
+
+# 本机回环偶发 .NET keep-alive 连接被服务端关闭（请求未到服务端）；对临时连接错误重试。
+function Invoke-SdwHttp {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$Uri,
+        [string]$Method,
+        [string]$ContentType,
+        $Body,
+        [string]$InFile,
+        [string]$OutFile,
+        [switch]$UseBasicParsing,
+        $WebSession,
+        [int]$TimeoutSec,
+        [switch]$Rest
+    )
+    $params = @{ Uri = $Uri }
+    if ($PSBoundParameters.ContainsKey("Method")) { $params["Method"] = $Method }
+    if ($PSBoundParameters.ContainsKey("ContentType")) { $params["ContentType"] = $ContentType }
+    if ($PSBoundParameters.ContainsKey("Body")) { $params["Body"] = $Body }
+    if ($PSBoundParameters.ContainsKey("InFile")) { $params["InFile"] = $InFile }
+    if ($OutFile -and $OutFile -ne "") { $params["OutFile"] = $OutFile }
+    if ($UseBasicParsing) { $params["UseBasicParsing"] = $true }
+    if ($null -ne $WebSession) { $params["WebSession"] = $WebSession }
+    if ($PSBoundParameters.ContainsKey("TimeoutSec")) { $params["TimeoutSec"] = $TimeoutSec }
+    $cmdName = "Invoke-WebRequest"
+    if ($Rest) { $cmdName = "Invoke-RestMethod" }
+    $cmd = Get-Command -Name $cmdName -CommandType Cmdlet
+    for ($attempt = 0; $attempt -lt 4; $attempt++) {
+        try {
+            return (& $cmd @params)
+        }
+        catch {
+            $msg = [string]$_.Exception.Message
+            if ($attempt -lt 3 -and $msg -match '基础连接已经关闭|服务器关闭了|underlying connection was closed|connection was closed|unexpectedly closed') {
+                Start-Sleep -Milliseconds (200 * ($attempt + 1))
+                continue
+            }
+            throw
+        }
+    }
+}
+
 $script:StartedProcess = $null
 $script:SavedEnv = @{}
 foreach ($name in @("SDW_HOME", "SDW_ADDR", "SDW_WEBVIEW_DEBUG_PORT", "SDW_TOKEN", "SDW_NO_DIALOG", "SDW_LOG_REQUESTS")) {
@@ -183,7 +228,7 @@ function Wait-HttpOk([string]$Url, [int]$Seconds) {
     $deadline = (Get-Date).AddSeconds($Seconds)
     while ((Get-Date) -lt $deadline) {
         try {
-            $response = Invoke-WebRequest -Uri $Url -UseBasicParsing -TimeoutSec 3
+            $response = Invoke-SdwHttp -Uri $Url -UseBasicParsing -TimeoutSec 3
             if ($response.StatusCode -eq 200) { return $response }
         }
         catch { }
@@ -214,7 +259,7 @@ function Wait-CdpPage([int]$Seconds) {
     $fallback = $null
     while ((Get-Date) -lt $deadline) {
         try {
-            $raw = (Invoke-WebRequest -Uri $jsonUrl -UseBasicParsing -TimeoutSec 3).Content
+            $raw = (Invoke-SdwHttp -Uri $jsonUrl -UseBasicParsing -TimeoutSec 3).Content
             $targets = $raw | ConvertFrom-Json
             foreach ($target in $targets) {
                 if ($target.type -ne "page" -or -not $target.webSocketDebuggerUrl) { continue }
@@ -296,13 +341,15 @@ function Save-Desktop([string]$Name) {
 }
 
 function Get-SdwProcessInfo {
-    @(Get-CimInstance Win32_Process -Filter "Name='SDWorkflow.exe'" -ErrorAction SilentlyContinue |
-            ForEach-Object { [pscustomobject]@{ Id = $_.ProcessId; CommandLine = [string]$_.CommandLine } })
+    @(Get-CimInstance Win32_Process -Filter "Name='SDWorkflow.exe' OR Name='sdwd.exe'" -ErrorAction SilentlyContinue |
+            ForEach-Object { [pscustomobject]@{ Id = $_.ProcessId; Name = [string]$_.Name; CommandLine = [string]$_.CommandLine } })
 }
 
 function Stop-AcceptanceProcess {
     if ($script:StartedProcess -and -not $script:StartedProcess.HasExited) {
-        Write-Step "停止 SDWorkflow.exe (PID $($script:StartedProcess.Id))"
+        $procName = "process"
+        try { $procName = [IO.Path]::GetFileName($script:StartedProcess.Path) } catch { }
+        Write-Step "停止 $procName (PID $($script:StartedProcess.Id))"
         try { Stop-Process -Id $script:StartedProcess.Id -Force -ErrorAction Stop } catch { }
     }
     # 前后端分离后，后台服务不会随界面进程一起消失：先通过控制窗口让它退出，
@@ -313,11 +360,15 @@ function Stop-AcceptanceProcess {
     }
     $deadline = (Get-Date).AddSeconds(5)
     while ((Get-Date) -lt $deadline) {
-        if (@(Get-Process SDWorkflow -ErrorAction SilentlyContinue).Count -eq 0) { return }
+        if (@(Get-SdwProcessInfo).Count -eq 0) { return }
         Start-Sleep -Milliseconds 200
     }
-    foreach ($proc in @(Get-Process SDWorkflow -ErrorAction SilentlyContinue)) {
+    foreach ($proc in @(Get-Process -Name SDWorkflow, sdwd -ErrorAction SilentlyContinue)) {
         try { Stop-Process -Id $proc.Id -Force -ErrorAction Stop } catch { }
+    }
+    for ($i = 0; $i -lt 25; $i++) {
+        if (@(Get-SdwProcessInfo).Count -eq 0) { break }
+        Start-Sleep -Milliseconds 200
     }
 }
 
@@ -360,7 +411,8 @@ Write-Step ("whoami={0} user={1} session={2} scriptSession={3}" -f (whoami), $en
 # 1. 安装
 if ($SkipInstall) {
     if (-not (Test-Path $Exe)) { Fail "SkipInstall 但没找到 $Exe" }
-    Write-Ok "复用已安装的 $Exe"
+    if (-not (Test-Path $DefaultExe)) { Fail "SkipInstall 但没找到 $DefaultExe" }
+    Write-Ok "复用已安装的 $DefaultExe + $Exe"
 }
 else {
     # 优先用共享目录里的同一份安装包：golden 镜像里的 C:\OEM 可能是旧快照，
@@ -423,11 +475,16 @@ public class SdwCertDlg {
     Write-Step "静默安装: $Setup"
     $setupProc = Start-Process -FilePath $Setup -ArgumentList "/S" -Wait -PassThru
     if ($setupProc.ExitCode -ne 0) { Fail "安装退出码 $($setupProc.ExitCode)" }
+    if (-not (Test-Path $DefaultExe)) { Fail "安装结束但没找到 $DefaultExe" }
     if (-not (Test-Path $Exe)) { Fail "安装结束但没找到 $Exe" }
     if ($verifySignatures) {
-        $exeSig = Get-AuthenticodeSignature -FilePath $Exe
-        if ($exeSig.Status -ne "Valid") { Fail "安装后 exe 签名无效: $($exeSig.Status)" }
-        Write-Ok "安装后 exe 签名有效"
+        foreach ($bin in @($DefaultExe, $Exe)) {
+            $exeSig = Get-AuthenticodeSignature -FilePath $bin
+            if ($exeSig.Status -ne "Valid") {
+                Fail "安装后 $([IO.Path]::GetFileName($bin)) 签名无效: $($exeSig.Status)"
+            }
+        }
+        Write-Ok "安装后两个 exe 签名有效"
     }
     Write-Ok "安装完成"
 
@@ -451,15 +508,35 @@ public class SdwCertDlg {
     # 图标：安装包和 exe 都应带 app.ico；导出 PNG 供人工核对。
     try {
         Add-Type -AssemblyName System.Drawing
-        $iconExe = [System.Drawing.Icon]::ExtractAssociatedIcon($Exe)
+        $iconExe = [System.Drawing.Icon]::ExtractAssociatedIcon($DefaultExe)
         if ($iconExe) { $iconExe.ToBitmap().Save((Join-Path $Artifacts "app-icon.png")) }
+        $iconLegacy = [System.Drawing.Icon]::ExtractAssociatedIcon($Exe)
+        if ($iconLegacy) { $iconLegacy.ToBitmap().Save((Join-Path $Artifacts "sdwd-icon.png")) }
         $iconSetup = [System.Drawing.Icon]::ExtractAssociatedIcon($Setup)
         if ($iconSetup) { $iconSetup.ToBitmap().Save((Join-Path $Artifacts "setup-icon.png")) }
-        Write-Ok "图标: app/setup 图标已导出到 $Artifacts"
+        Write-Ok "图标: 原生入口/回退/安装包图标已导出到 $Artifacts"
     } catch {
         Write-Step "图标导出失败: $($_.Exception.Message)"
     }
 }
+
+# 1.5 原生默认入口验收：快捷方式不能带 --desktop，SDWorkflow.exe 无参数启动并拉起 sdwd --service。
+Write-Step "原生默认入口验收"
+if (-not (Test-Path $DefaultExe)) { Fail "缺少默认入口 $DefaultExe" }
+if (-not (Test-Path $Exe)) { Fail "缺少回退入口 $Exe" }
+$wsh = New-Object -ComObject WScript.Shell
+$desktopLnk = Join-Path ([Environment]::GetFolderPath("Desktop")) "SDWorkflow.lnk"
+$startLnk = Join-Path ([Environment]::GetFolderPath("Programs")) "SDWorkflow\SDWorkflow.lnk"
+foreach ($lnk in @($desktopLnk, $startLnk)) {
+    if (-not (Test-Path $lnk)) { Fail "缺少快捷方式 $lnk" }
+    $sc = $wsh.CreateShortcut($lnk)
+    if ($sc.TargetPath -ne $DefaultExe) {
+        Fail "快捷方式 $lnk 指向 $($sc.TargetPath)（期望 $DefaultExe）"
+    }
+    if ($sc.Arguments -match "--desktop") { Fail "快捷方式 $lnk 仍带 --desktop" }
+    if ($sc.Arguments.Trim() -ne "") { Fail "快捷方式 $lnk 参数应为空，实际 '$($sc.Arguments)'" }
+}
+Write-Ok "快捷方式默认指向 SDWorkflow.exe（无 --desktop）"
 
 # 2. 准备隔离数据目录和验收环境变量
 if ($DataHome -ne "") {
@@ -475,10 +552,41 @@ $env:SDW_WEBVIEW_DEBUG_PORT = "$DebugPort"
 $env:SDW_LOG_REQUESTS = "1"
 Write-Step "SDW_HOME=$HomeDir  SDW_ADDR=$($env:SDW_ADDR)  CDP=$DebugPort"
 
+# 2.5 原生默认入口启动冒烟：无参数启动 SDWorkflow.exe，自动拉起同目录 sdwd.exe --service。
+$nativeStdout = Join-Path $env:TEMP "sdw-native-acceptance-stdout.log"
+$nativeStderr = Join-Path $env:TEMP "sdw-native-acceptance-stderr.log"
+$script:StartedProcess = Start-Process -FilePath $DefaultExe -PassThru `
+    -RedirectStandardOutput $nativeStdout -RedirectStandardError $nativeStderr
+Write-Step "启动原生默认入口 SDWorkflow.exe (PID $($script:StartedProcess.Id))"
+if (-not (Wait-Until {
+            $script:StartedProcess.Refresh()
+            return (-not $script:StartedProcess.HasExited -and
+                $script:StartedProcess.MainWindowHandle -ne [IntPtr]::Zero -and
+                $script:StartedProcess.MainWindowTitle -eq "SDWorkflow")
+        } 25 "原生默认入口窗口")) {
+    $script:StartedProcess.Refresh()
+    Fail "原生默认入口窗口未就绪（alive=$(-not $script:StartedProcess.HasExited) title='$($script:StartedProcess.MainWindowTitle)'）"
+}
+$nativeHealth = Wait-HttpOk "http://127.0.0.1:$Port/api/v1/health" $TimeoutSec
+if (-not $nativeHealth) { Fail "原生默认入口没有拉起后台服务（$TimeoutSec 秒内 /api/v1/health 未就绪）" }
+$nativeSvc = @(Get-SdwProcessInfo | Where-Object {
+        $_.Name -eq "sdwd.exe" -and $_.CommandLine -match "--service"
+    })
+if ($nativeSvc.Count -ne 1) {
+    Fail "原生默认入口没有拉起 1 个 sdwd.exe --service（实际 $($nativeSvc.Count)）"
+}
+Write-Ok "原生默认入口：窗口 + 后台服务正常（service PID $($nativeSvc[0].Id)）"
+Save-Desktop "windows-native-default.png"
+Stop-AcceptanceProcess
+if (-not (Wait-Until { @(Get-SdwProcessInfo).Count -eq 0 } 15 "原生入口退出")) {
+    Fail "原生默认入口冒烟后仍有进程残留"
+}
+$script:StartedProcess = $null
+
 # 3. 启动桌面壳（stdout/stderr 先写本机临时文件，结束后再复制到 Artifacts）
 $script:StartedProcess = Start-Process -FilePath $Exe -ArgumentList "--desktop" -PassThru `
     -RedirectStandardOutput $script:StdoutLog -RedirectStandardError $script:StderrLog
-Write-Step "启动 SDWorkflow.exe --desktop (PID $($script:StartedProcess.Id))"
+Write-Step "启动 sdwd.exe --desktop（WebView2 回退，PID $($script:StartedProcess.Id)）"
 Start-Sleep -Milliseconds 1500
 $appProcess = Get-Process -Id $script:StartedProcess.Id -ErrorAction SilentlyContinue
 if ($appProcess) {
@@ -500,7 +608,7 @@ $logFile = Join-Path $HomeDir "logs\sdwd.log"
 if (-not (Wait-Until { Test-Path $logFile } 10 "结构化日志")) {
     Fail "没有生成 $logFile"
 }
-$diag = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/api/v1/diagnostics"
+$diag = Invoke-SdwHttp -Rest -Uri "http://127.0.0.1:$Port/api/v1/diagnostics"
 # 打包版本带 +sdworkflow.<打包时间哈希>；这里同时守住基础版本和格式。
 if ($diag.data.version -notmatch '^2\.0\.0-alpha\.1(\+sdworkflow\.[0-9a-f]{8})?$') {
     Fail "诊断版本不对: $($diag.data.version)"
@@ -512,10 +620,10 @@ if (-not $dbCheck -or -not $dbCheck.ok) { Fail "诊断数据库检查失败" }
 Write-Ok "诊断接口：counts/checks 正常（$($diag.data.counts.projects) 工程）"
 
 # 同步快照：事件位置 + 版本 + 计数
-$snapshot = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/api/v1/sync/snapshot"
+$snapshot = Invoke-SdwHttp -Rest -Uri "http://127.0.0.1:$Port/api/v1/sync/snapshot"
 if (-not $snapshot.data.epoch) { Fail "同步快照缺 epoch" }
 # schema 版本以 /health 为准（不写死，避免每次迁移都要改验收脚本）
-$healthNow = (Invoke-RestMethod -Uri "http://127.0.0.1:$Port/health").data.schema_version
+$healthNow = (Invoke-SdwHttp -Rest -Uri "http://127.0.0.1:$Port/health").data.schema_version
 if ($snapshot.data.server.schema_version -ne $healthNow) {
     Fail "同步快照 schema=$($snapshot.data.server.schema_version) 与 health=$healthNow 不一致"
 }
@@ -525,7 +633,7 @@ if ($null -eq $snapshot.data.counts.assets) { Fail "同步快照缺 assets" }
 Write-Ok "同步快照: epoch/seq=$($snapshot.data.seq) · jobs=$($snapshot.data.counts.jobs.total) · assets=$($snapshot.data.counts.assets)"
 
 # 供应商状态：六个角色 + key 不回显
-$providers = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/api/v1/providers/status"
+$providers = Invoke-SdwHttp -Rest -Uri "http://127.0.0.1:$Port/api/v1/providers/status"
 if (@($providers.data.providers).Count -ne 6) { Fail "供应商状态只有 $(@($providers.data.providers).Count) 条" }
 $textProvider = @($providers.data.providers | Where-Object { $_.role -eq "text" })[0]
 if ($textProvider.key_env -ne "SDW_TEXT_KEY") { Fail "text 供应商 key_env=$($textProvider.key_env)" }
@@ -550,8 +658,14 @@ if ($uiRoles.Count -ne 1) { Fail "前台界面进程 $($uiRoles.Count) 个（单
 if ($svcRoles.Count -ne 1) {
     Fail ("后台服务进程 $($svcRoles.Count) 个（分离失败）；进程: " + (($roles | ForEach-Object { "$($_.Id):$($_.CommandLine)" }) -join " | "))
 }
-$windowed = @(Get-Process SDWorkflow -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -eq "SDWorkflow" })
-if ($windowed.Count -ne 1) { Fail "SDWorkflow 主窗口数 $($windowed.Count)（单实例失效）" }
+if (-not (Wait-Until {
+            $script:StartedProcess.Refresh()
+            $win = @(Get-Process sdwd -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -eq "SDWorkflow" })
+            return ($win.Count -eq 1 -and $script:StartedProcess.MainWindowHandle -ne [IntPtr]::Zero)
+        } 20 "WebView2 回退主窗口")) {
+    $win = @(Get-Process sdwd -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -eq "SDWorkflow" })
+    Fail "SDWorkflow 主窗口数 $($win.Count)（单实例失效）"
+}
 Write-Ok "单实例 + 前后端分离：界面 1 个、后台服务 1 个（service PID $($svcRoles[0].Id)）"
 
 # 托盘：隐藏窗口存在；最小化后发“显示”命令应恢复窗口。
@@ -606,7 +720,7 @@ Write-Ok "关窗后台运行：再次打开只恢复窗口，进程仍 1 个界�
 
 # 5. 静态前端
 $ui = $null
-try { $ui = Invoke-WebRequest -Uri "http://127.0.0.1:$Port/ui/" -UseBasicParsing -TimeoutSec 10 } catch { }
+try { $ui = Invoke-SdwHttp -Uri "http://127.0.0.1:$Port/ui/" -UseBasicParsing -TimeoutSec 10 } catch { }
 if (-not $ui -or $ui.StatusCode -ne 200) { Fail "/ui/ 没返回 200" }
 if ($ui.Content -notmatch 'id="root"') { Fail "/ui/ 内容不像前端 index.html" }
 Write-Ok "/ui/ 返回 index.html"
@@ -726,43 +840,43 @@ if (-not $SkipUiTest) {
         name      = ("Acceptance " + (Get-Date -Format "HHmmss"))
         root_path = "C:\sdw-acceptance"
     } | ConvertTo-Json
-    $created = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$Port/api/v1/projects" `
+    $created = Invoke-SdwHttp -Rest -Method Post -Uri "http://127.0.0.1:$Port/api/v1/projects" `
         -ContentType "application/json" -Body $projectBody
     $projectId = $created.data.id
     Write-Ok "创建验收工程 $projectId"
 
     # 分支：新工程自动有 main；新建分支不自动切换；切 current 后列表一致。
-    $branches = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/api/v1/projects/$projectId/branches"
+    $branches = Invoke-SdwHttp -Rest -Uri "http://127.0.0.1:$Port/api/v1/projects/$projectId/branches"
     if (@($branches.data).Count -ne 1 -or $branches.data[0].name -ne "main") {
         Fail "新工程分支不是单 main: $($branches.data | ConvertTo-Json -Compress)"
     }
-    $alt = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$Port/api/v1/projects/$projectId/branches" `
+    $alt = Invoke-SdwHttp -Rest -Method Post -Uri "http://127.0.0.1:$Port/api/v1/projects/$projectId/branches" `
         -ContentType "application/json" -Body (@{ name = "alt" } | ConvertTo-Json)
-    $branches = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/api/v1/projects/$projectId/branches"
+    $branches = Invoke-SdwHttp -Rest -Uri "http://127.0.0.1:$Port/api/v1/projects/$projectId/branches"
     $current = @($branches.data | Where-Object { $_.is_current })[0]
     if ($current.name -ne "main") { Fail "新建分支后 current=$($current.name)" }
-    $altTimeline = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/api/v1/projects/$projectId/timeline?branch_id=$($alt.data.id)"
+    $altTimeline = Invoke-SdwHttp -Rest -Uri "http://127.0.0.1:$Port/api/v1/projects/$projectId/timeline?branch_id=$($alt.data.id)"
     if ($altTimeline.data.revision -ne 0) { Fail "新分支时间轴 revision=$($altTimeline.data.revision)" }
-    Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$Port/api/v1/projects/$projectId/current-branch" `
+    Invoke-SdwHttp -Rest -Method Post -Uri "http://127.0.0.1:$Port/api/v1/projects/$projectId/current-branch" `
         -ContentType "application/json" -Body (@{ branch_id = $alt.data.id } | ConvertTo-Json) | Out-Null
-    $branches = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/api/v1/projects/$projectId/branches"
+    $branches = Invoke-SdwHttp -Rest -Uri "http://127.0.0.1:$Port/api/v1/projects/$projectId/branches"
     $current = @($branches.data | Where-Object { $_.is_current })[0]
     if ($current.name -ne "alt") { Fail "切分支后 current=$($current.name)" }
     Write-Ok "分支: main 自动创建 · alt 新建 · 切换 current 正常"
 
     # 内置 ComfyUI 工作流 + 风格参考包状态（不触发下载）
-    $comfy = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/api/v1/comfy/workflows"
+    $comfy = Invoke-SdwHttp -Rest -Uri "http://127.0.0.1:$Port/api/v1/comfy/workflows"
     if (@($comfy.data.workflows).Count -lt 15) { Fail "内置 ComfyUI 工作流只有 $(@($comfy.data.workflows).Count) 个" }
-    $sd15 = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/api/v1/comfy/workflows/sd15_t2i"
+    $sd15 = Invoke-SdwHttp -Rest -Uri "http://127.0.0.1:$Port/api/v1/comfy/workflows/sd15_t2i"
     if (-not $sd15.data.workflow.PSObject.Properties.Name) { Fail "sd15_t2i 工作流为空" }
-    $styleAssets = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/api/v1/style-assets"
+    $styleAssets = Invoke-SdwHttp -Rest -Uri "http://127.0.0.1:$Port/api/v1/style-assets"
     if (-not $styleAssets.data.enabled) { Fail "风格参考包未启用" }
     $firstPack = @($styleAssets.data.packs)[0]
     if ($firstPack.sha256.Length -ne 64) { Fail "参考包 sha256 不对: $($firstPack.sha256)" }
     Write-Ok "内置资源: ComfyUI 工作流 $(@($comfy.data.workflows).Count) 个 · 参考包 $($firstPack.id)（未安装=$(-not $firstPack.installed)）"
 
     # 本地模型清单（只读；不触发下载）
-    $models = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/api/v1/models"
+    $models = Invoke-SdwHttp -Rest -Uri "http://127.0.0.1:$Port/api/v1/models"
     if (@($models.data.items).Count -lt 30) { Fail "模型清单只有 $(@($models.data.items).Count) 项" }
     $h3 = @($models.data.items | Where-Object { $_.id -eq "h3-fl2va-int8" })[0]
     if (-not $h3 -or [int64]$h3.size_bytes -lt 1000000000) { Fail "h3-fl2va-int8 清单缺失/大小不对" }
@@ -1015,7 +1129,7 @@ if (-not $SkipUiTest) {
     if ($emptyCount -ne 3) { Fail "0 字节文件被入库（$emptyCount 条）" }
     Write-Ok "边界：0 字节文件被拒绝（仍 3 条）"
 
-    $assetList = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/api/v1/projects/$projectId/assets"
+    $assetList = Invoke-SdwHttp -Rest -Uri "http://127.0.0.1:$Port/api/v1/projects/$projectId/assets"
     $assetCount = @($assetList.data).Count
     if ($assetCount -lt 3) { Fail "素材接口只有 $assetCount 条" }
     Write-Ok "素材接口确认: $assetCount 条"
@@ -1097,31 +1211,31 @@ if (-not $SkipUiTest) {
     Invoke-JsValue "[...document.querySelectorAll('.view-tab')].find(x => x.textContent.trim() === '剪辑').click(); 'ok'" | Out-Null
 
     # .sdwpack 全链路：打包 → 下载 → 逐项校验 → 导入成新工程 → 再校验
-    $packCreated = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$Port/api/v1/projects/$projectId/packs" `
+    $packCreated = Invoke-SdwHttp -Rest -Method Post -Uri "http://127.0.0.1:$Port/api/v1/projects/$projectId/packs" `
         -ContentType "application/json" -Body "{}"
     $packId = $packCreated.data.id
     $packPath = Join-Path $env:TEMP ("accept-" + $packId + ".sdwpack")
-    Invoke-WebRequest -Uri "http://127.0.0.1:$Port/api/v1/packs/$packId/file" -UseBasicParsing -OutFile $packPath
-    $verify = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/api/v1/packs/$packId/verify"
+    Invoke-SdwHttp -Uri "http://127.0.0.1:$Port/api/v1/packs/$packId/file" -UseBasicParsing -OutFile $packPath
+    $verify = Invoke-SdwHttp -Rest -Uri "http://127.0.0.1:$Port/api/v1/packs/$packId/verify"
     if (-not $verify.data.ok) { Fail ("打包校验失败: " + ($verify.data | ConvertTo-Json -Compress)) }
-    $before = @((Invoke-RestMethod -Uri "http://127.0.0.1:$Port/api/v1/projects?limit=100").data).Count
+    $before = @((Invoke-SdwHttp -Rest -Uri "http://127.0.0.1:$Port/api/v1/projects?limit=100").data).Count
     $importName = "Imported " + (Get-Date -Format "HHmmss")
-    $imported = Invoke-RestMethod -Method Post `
+    $imported = Invoke-SdwHttp -Rest -Method Post `
         -Uri ("http://127.0.0.1:$Port/api/v1/packs/import?name=" + [uri]::EscapeDataString($importName)) `
         -ContentType "application/octet-stream" -InFile $packPath
     if ($imported.data.project.name -ne $importName) { Fail "导入工程名不对: $($imported.data.project.name)" }
     if ([int]$imported.data.assets_imported -lt 1) { Fail "导入素材数 $($imported.data.assets_imported)" }
-    $after = @((Invoke-RestMethod -Uri "http://127.0.0.1:$Port/api/v1/projects?limit=100").data).Count
+    $after = @((Invoke-SdwHttp -Rest -Uri "http://127.0.0.1:$Port/api/v1/projects?limit=100").data).Count
     if ($after -ne $before + 1) { Fail "导入后工程数 $after（导入前 $before）" }
-    $verify2 = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/api/v1/packs/$($imported.data.pack.id)/verify"
+    $verify2 = Invoke-SdwHttp -Rest -Uri "http://127.0.0.1:$Port/api/v1/packs/$($imported.data.pack.id)/verify"
     if (-not $verify2.data.ok) { Fail ("导入包校验失败: " + ($verify2.data | ConvertTo-Json -Compress)) }
     Remove-Item $packPath -ErrorAction SilentlyContinue
     Write-Ok "打包/导入/校验: 素材 $($imported.data.assets_imported) · 时间轴 $($imported.data.timeline_imported)"
 
     # 素材搜索/筛选：按文件名、类型
-    $searchByName = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/api/v1/projects/$projectId/assets/search?q=sdw-drop"
+    $searchByName = Invoke-SdwHttp -Rest -Uri "http://127.0.0.1:$Port/api/v1/projects/$projectId/assets/search?q=sdw-drop"
     if (@($searchByName.data).Count -ne 1) { Fail "素材搜索 q=sdw-drop 返回 $(@($searchByName.data).Count) 条" }
-    $searchByKind = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/api/v1/projects/$projectId/assets/search?kind=image"
+    $searchByKind = Invoke-SdwHttp -Rest -Uri "http://127.0.0.1:$Port/api/v1/projects/$projectId/assets/search?kind=image"
     if (@($searchByKind.data).Count -lt 3) { Fail "素材筛选 kind=image 返回 $(@($searchByKind.data).Count) 条" }
     Write-Ok "素材搜索: 名称 1 条 · 类型 image $(@($searchByKind.data).Count) 条"
 
@@ -1132,29 +1246,29 @@ if (-not $SkipUiTest) {
         action     = "approve"
         project_id = $projectId
     } | ConvertTo-Json
-    $reviewed = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$Port/api/v1/assets/review" `
+    $reviewed = Invoke-SdwHttp -Rest -Method Post -Uri "http://127.0.0.1:$Port/api/v1/assets/review" `
         -ContentType "application/json" -Body $reviewBody
     if ([int]$reviewed.data.ok_count -lt 1) { Fail "批量审阅 ok_count=$($reviewed.data.ok_count)" }
-    $summary = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/api/v1/projects/$projectId/review-summary"
+    $summary = Invoke-SdwHttp -Rest -Uri "http://127.0.0.1:$Port/api/v1/projects/$projectId/review-summary"
     if ([int]$summary.data.approved -lt 1) { Fail "审阅汇总 approved=$($summary.data.approved)" }
     Write-Ok "批量审阅: 更新 $($reviewed.data.ok_count) · 汇总通过 $($summary.data.approved)/$($summary.data.total)"
 
     # 回收站：删除 → 恢复 → 再删除 → 彻底删除
     $trashId = $assetList.data[2].id
-    $beforeTrash = @((Invoke-RestMethod -Uri "http://127.0.0.1:$Port/api/v1/projects/$projectId/assets").data).Count
-    Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$Port/api/v1/assets/$trashId/trash" `
+    $beforeTrash = @((Invoke-SdwHttp -Rest -Uri "http://127.0.0.1:$Port/api/v1/projects/$projectId/assets").data).Count
+    Invoke-SdwHttp -Rest -Method Post -Uri "http://127.0.0.1:$Port/api/v1/assets/$trashId/trash" `
         -ContentType "application/json" -Body "{}" | Out-Null
-    $trashList = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/api/v1/projects/$projectId/assets/search?trashed=true"
+    $trashList = Invoke-SdwHttp -Rest -Uri "http://127.0.0.1:$Port/api/v1/projects/$projectId/assets/search?trashed=true"
     if (@($trashList.data).Count -ne 1) { Fail "回收站列表 $(@($trashList.data).Count) 条" }
-    Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$Port/api/v1/assets/$trashId/restore" `
+    Invoke-SdwHttp -Rest -Method Post -Uri "http://127.0.0.1:$Port/api/v1/assets/$trashId/restore" `
         -ContentType "application/json" -Body "{}" | Out-Null
-    $restored = @((Invoke-RestMethod -Uri "http://127.0.0.1:$Port/api/v1/projects/$projectId/assets").data).Count
+    $restored = @((Invoke-SdwHttp -Rest -Uri "http://127.0.0.1:$Port/api/v1/projects/$projectId/assets").data).Count
     if ($restored -ne $beforeTrash) { Fail "恢复后素材数 $restored（删除前 $beforeTrash）" }
-    Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$Port/api/v1/assets/$trashId/trash" `
+    Invoke-SdwHttp -Rest -Method Post -Uri "http://127.0.0.1:$Port/api/v1/assets/$trashId/trash" `
         -ContentType "application/json" -Body "{}" | Out-Null
-    Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$Port/api/v1/assets/$trashId/purge" `
+    Invoke-SdwHttp -Rest -Method Post -Uri "http://127.0.0.1:$Port/api/v1/assets/$trashId/purge" `
         -ContentType "application/json" -Body (@{ confirm = $true } | ConvertTo-Json) | Out-Null
-    $afterPurge = @((Invoke-RestMethod -Uri "http://127.0.0.1:$Port/api/v1/projects/$projectId/assets").data).Count
+    $afterPurge = @((Invoke-SdwHttp -Rest -Uri "http://127.0.0.1:$Port/api/v1/projects/$projectId/assets").data).Count
     if ($afterPurge -ne $beforeTrash - 1) { Fail "彻底删除后素材数 $afterPurge（删除前 $beforeTrash）" }
     Write-Ok "回收站: 删除/恢复/彻底删除（$beforeTrash → $afterPurge）"
 
@@ -1163,17 +1277,17 @@ if (-not $SkipUiTest) {
         name = "Acceptance WF"
         doc  = @{ nodes = @(@{ id = "n1"; kind = "text"; prompt = "写 {{input.topic}}" }) }
     } | ConvertTo-Json -Depth 6
-    $wfCreated = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$Port/api/v1/projects/$projectId/workflows" `
+    $wfCreated = Invoke-SdwHttp -Rest -Method Post -Uri "http://127.0.0.1:$Port/api/v1/projects/$projectId/workflows" `
         -ContentType "application/json" -Body $wfBody
     $wfId = $wfCreated.data.id
-    $bundle = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/api/v1/workflows/$wfId/export"
+    $bundle = Invoke-SdwHttp -Rest -Uri "http://127.0.0.1:$Port/api/v1/workflows/$wfId/export"
     if ($bundle.schema_version -ne 1) { Fail "工作流导出 schema_version=$($bundle.schema_version)" }
     $bundle.name = "Acceptance WF Imported"
     $importBody = $bundle | ConvertTo-Json -Depth 8
-    $wfImported = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$Port/api/v1/projects/$projectId/workflows/import" `
+    $wfImported = Invoke-SdwHttp -Rest -Method Post -Uri "http://127.0.0.1:$Port/api/v1/projects/$projectId/workflows/import" `
         -ContentType "application/json" -Body $importBody
     if (@($wfImported.data.imported).Count -ne 1) { Fail "工作流导入 $(@($wfImported.data.imported).Count) 个" }
-    $wfAgain = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$Port/api/v1/projects/$projectId/workflows/import" `
+    $wfAgain = Invoke-SdwHttp -Rest -Method Post -Uri "http://127.0.0.1:$Port/api/v1/projects/$projectId/workflows/import" `
         -ContentType "application/json" -Body $importBody
     if (@($wfAgain.data.skipped).Count -ne 1) { Fail "工作流重复导入没有跳过" }
     Write-Ok "工作流导出/导入: 1 个 · 重复导入跳过 1 个"
@@ -1189,7 +1303,7 @@ if ($trayHwnd -eq [IntPtr]::Zero) { Fail "退出前找不到托盘窗口" }
 if (-not $script:StartedProcess.WaitForExit(10000)) {
     Fail "托盘“退出”没有结束进程"
 }
-if (-not (Wait-Until { @(Get-Process SDWorkflow -ErrorAction SilentlyContinue).Count -eq 0 } 10 "后台服务退出")) {
+if (-not (Wait-Until { @(Get-SdwProcessInfo).Count -eq 0 } 10 "后台服务退出")) {
     Fail "托盘退出后仍有后台服务进程"
 }
 Write-Ok "托盘退出：前台与后台进程都已结束"
@@ -1232,15 +1346,15 @@ try {
 
     # Cookie 只发给回环 UI；带 Cookie 的会话能调业务接口，未带仍然 401。
     $session = New-Object Microsoft.PowerShell.Commands.WebRequestSession
-    $uiResp = Invoke-WebRequest -Uri "http://127.0.0.1:$Port/ui/" -UseBasicParsing -WebSession $session
+    $uiResp = Invoke-SdwHttp -Uri "http://127.0.0.1:$Port/ui/" -UseBasicParsing -WebSession $session
     if ([string]($uiResp.Headers["Set-Cookie"]) -notmatch "sdw_token=") {
         Fail "回环 /ui/ 没有下发 sdw_token Cookie"
     }
-    $cookieProjects = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/api/v1/projects" -WebSession $session
+    $cookieProjects = Invoke-SdwHttp -Rest -Uri "http://127.0.0.1:$Port/api/v1/projects" -WebSession $session
     if (@($cookieProjects.data).Count -lt 1) { Fail "带 Cookie 会话列工程为空" }
     $unauthorized = $false
     try {
-        Invoke-WebRequest -Uri "http://127.0.0.1:$Port/api/v1/projects" -UseBasicParsing | Out-Null
+        Invoke-SdwHttp -Uri "http://127.0.0.1:$Port/api/v1/projects" -UseBasicParsing | Out-Null
     }
     catch {
         $unauthorized = ($_.Exception.Response.StatusCode.value__ -eq 401)
@@ -1248,7 +1362,7 @@ try {
     if (-not $unauthorized) { Fail "没有 Cookie 时业务接口没有返回 401" }
     Write-Ok "token Cookie：带 Cookie 200，不带 401"
 
-    # curl.exe 直接发原始字节；Windows PowerShell 的 Invoke-RestMethod 对 byte[]
+    # curl.exe 直接发原始字节；Windows PowerShell 的 Invoke-SdwHttp -Rest 对 byte[]
     # 的 -Body 处理不可靠（会被当成文本），所以统一用 curl。
     $winCurl = Get-Command curl.exe -ErrorAction SilentlyContinue
     if (-not $winCurl) { Fail "Windows 没有 curl.exe，无法测原始字节边界" }
@@ -1498,8 +1612,8 @@ if ((Test-Path $updateManifest) -and (Test-Path $updatePubkey)) {
             if (-not (Wait-Until {
                         -not (Test-ProbeByte $Exe)
                     } 90 "update apply 安装完成")) {
-                $procs = (Get-Process SDWorkflow -ErrorAction SilentlyContinue |
-                        ForEach-Object { "$($_.Id):$($_.Path)" }) -join " | "
+                $procs = ((Get-Process -Name SDWorkflow, sdwd -ErrorAction SilentlyContinue |
+                        ForEach-Object { "$($_.Id):$($_.Path)" }) -join " | ")
                 $pkgs = (Get-ChildItem (Join-Path $updateHome "updates") -Filter "*.exe" -ErrorAction SilentlyContinue |
                         ForEach-Object { "$($_.Name):$($_.Length)" }) -join " | "
                 $files = (Get-ChildItem $InstallDir -ErrorAction SilentlyContinue |
@@ -1521,8 +1635,8 @@ if ((Test-Path $updateManifest) -and (Test-Path $updatePubkey)) {
             if (-not (Wait-Until {
                         -not (Test-ProbeByte $Exe)
                     } 90 "update apply 安装完成")) {
-                $procs = (Get-Process SDWorkflow -ErrorAction SilentlyContinue |
-                        ForEach-Object { "$($_.Id):$($_.Path)" }) -join " | "
+                $procs = ((Get-Process -Name SDWorkflow, sdwd -ErrorAction SilentlyContinue |
+                        ForEach-Object { "$($_.Id):$($_.Path)" }) -join " | ")
                 # 诊断：手动同步跑一次下载下来的安装包，区分「没启动」和「启动了没装」。
                 $pkg = Get-ChildItem (Join-Path $updateHome "updates") -Filter "*.exe" -ErrorAction SilentlyContinue |
                     Sort-Object LastWriteTime -Descending | Select-Object -First 1
@@ -1722,7 +1836,7 @@ if ($curlSelf) {
         -RedirectStandardError (Join-Path $env:TEMP "sdw-self-stderr.log")
     try {
         if (-not (Wait-HttpOk "http://127.0.0.1:8805/health" 30)) { Fail "自签实例 HTTP 没起来" }
-        $info = Invoke-RestMethod -Uri "http://127.0.0.1:8805/lan/info"
+        $info = Invoke-SdwHttp -Rest -Uri "http://127.0.0.1:8805/lan/info"
         if ($info.data.trust -ne "pin") { Fail "自签 /lan/info trust=$($info.data.trust)" }
         if (-not $info.data.fingerprint -or $info.data.fingerprint.Length -ne 64) {
             Fail "自签指纹不对: $($info.data.fingerprint)"
@@ -1760,10 +1874,15 @@ if (-not $SkipInstall -and $Setup -ne "" -and (Test-Path $Setup)) {
     # 在 exe 末尾加 1 字节做“升级探针”：安装成功后哈希必须回到原值。
     # 这样能区分“真的替换了”和“文件被占用所以静默跳过”。
     $exeHashBefore = (Get-FileHash $Exe -Algorithm SHA256).Hash
+    $defaultHashBefore = (Get-FileHash $DefaultExe -Algorithm SHA256).Hash
     $probe = [IO.File]::Open($Exe, [IO.FileMode]::Append)
     $probe.WriteByte(0x5A)
     $probe.Close()
-    if ((Get-FileHash $Exe -Algorithm SHA256).Hash -eq $exeHashBefore) {
+    $probeDefault = [IO.File]::Open($DefaultExe, [IO.FileMode]::Append)
+    $probeDefault.WriteByte(0x5A)
+    $probeDefault.Close()
+    if (((Get-FileHash $Exe -Algorithm SHA256).Hash -eq $exeHashBefore) -or
+        ((Get-FileHash $DefaultExe -Algorithm SHA256).Hash -eq $defaultHashBefore)) {
         Fail "升级探针没有写进去"
     }
     $script:StartedProcess = Start-Process -FilePath $Exe -ArgumentList "--desktop" -PassThru `
@@ -1783,7 +1902,7 @@ if (-not $SkipInstall -and $Setup -ne "" -and (Test-Path $Setup)) {
         Fail "覆盖安装后旧进程仍在运行"
     }
     # 探针字节是最可靠的信号：换包/换构建时哈希会变，但 0x5A 必须消失。
-    if (Test-ProbeByte $Exe) {
+    if ((Test-ProbeByte $Exe) -or (Test-ProbeByte $DefaultExe)) {
         $olds = (Get-ChildItem $InstallDir -Filter "*.old" -ErrorAction SilentlyContinue |
                 ForEach-Object { "$($_.Name):$($_.Length)" }) -join ","
         Fail "覆盖安装没有替换正在运行的 exe（探针字节仍在，文件被跳过）；old: $olds"
@@ -1825,10 +1944,10 @@ if (-not $SkipUninstall -and -not $SkipInstall) {
             Fail "卸载没有关闭运行中的实例"
         }
         for ($i = 0; $i -lt 20; $i++) {
-            if (-not (Test-Path $Exe)) { break }
+            if (-not (Test-Path $Exe) -and -not (Test-Path $DefaultExe)) { break }
             Start-Sleep -Milliseconds 500
         }
-        if (Test-Path $Exe) { Fail "卸载后 exe 仍在（文件被占用）" }
+        if ((Test-Path $Exe) -or (Test-Path $DefaultExe)) { Fail "卸载后 exe 仍在（文件被占用）" }
         Write-Ok "卸载完成（运行中的实例已被关闭）"
     }
 }

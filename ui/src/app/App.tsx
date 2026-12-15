@@ -344,10 +344,42 @@ export function App() {
             setMobileAgent(false);
           }}
         >
-          ☰
+          <svg className="ui-icon" viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
+            <rect x="1.5" y="2" width="13" height="12" rx="2.5" fill="none" stroke="currentColor" strokeWidth="1.2" />
+            <path d="M5.6 2.2v11.6" stroke="currentColor" strokeWidth="1.2" />
+            <path d="M8.4 5.6h4M8.4 8h4M8.4 10.4h4" stroke="currentColor" strokeWidth="1.1" strokeLinecap="round" opacity="0.65" />
+          </svg>
         </button>
-        <div className="logo">
-          SD<span>Workflow</span>
+        <div className="logo" aria-label="SDWorkflow">
+          <svg className="brand-mark" viewBox="0 0 32 32" width="28" height="28" aria-hidden="true">
+            <defs>
+              <linearGradient id="sdw-brand-grad" x1="5" y1="5" x2="27" y2="27" gradientUnits="userSpaceOnUse">
+                <stop offset="0" stopColor="#7aa2f7" />
+                <stop offset="1" stopColor="#bb9af7" />
+              </linearGradient>
+            </defs>
+            <rect x="1" y="1" width="30" height="30" rx="8" fill="#11141c" stroke="#2c3342" />
+            <rect x="3.4" y="3.4" width="25.2" height="25.2" rx="5.8" fill="none" stroke="url(#sdw-brand-grad)" strokeOpacity="0.28" strokeWidth="0.9" />
+            <text
+              x="15.7"
+              y="22.1"
+              textAnchor="middle"
+              fontFamily="SimHei, '黑体', 'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', sans-serif"
+              fontSize="16.5"
+              fontWeight="600"
+              letterSpacing="0.2"
+            >
+              <tspan fill="#7aa2f7">S</tspan>
+              <tspan fill="#bb9af7">D</tspan>
+            </text>
+          </svg>
+          <span className="logo-word">
+            <span className="logo-sd">
+              <span className="logo-s">S</span>
+              <span className="logo-d">D</span>
+            </span>
+            <em>Workflow</em>
+          </span>
         </div>
         <select
           className="proj-select"
@@ -389,7 +421,6 @@ export function App() {
         <span className={`badge stage ${healthy ? 'ok' : ''}`} data-testid="stage-badge">
           {health.isLoading ? '检查服务…' : healthy ? '服务在线' : '服务离线'}
         </span>
-        <span className="badge">{version ? `v${version}` : '…'}</span>
 
         <nav className="views" aria-label="主视图">
           {TABS.map((tab) => (
@@ -498,6 +529,9 @@ export function App() {
           当前 <b>{selected ? selected.name : '未打开'}</b>
         </span>
         <div className="spacer" />
+        <span data-testid="app-version" title="服务端版本">
+          版本 <b>{version ? `v${version}` : '…'}</b>
+        </span>
         <span>schema <b>{schema ?? '…'}</b></span>
         <span data-testid="ui-build" title="界面构建时间；刷新后没变说明用了缓存">
           UI <b>{__UI_BUILD__}</b>

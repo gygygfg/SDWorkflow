@@ -30,7 +30,15 @@ Windows 单机 AI 短剧生产工具的 **v2 全量重写分支**。
 - Agent 工具面：工程/素材/作业/时间轴/配置/提示词（只读 + 安全创建；删除/归档/审阅/花费确认不暴露）+ `agent_subtask` 子 Agent（深度上限 2）+ 可配置工具调用审批（`agent/approval`）
 - 花费确认网关：`config/pricing.yaml` 程序估价、阈值/保守价、挂起排队、SSE + 前端弹窗、确认/改用本地/取消；`config/budget.yaml` 月度/单次预算与 `cost_usage` 记账；真实 token/秒/字符回写 + `/cost/usage` 对账面板 + 供应商账单导入/差额对账
 - Windows 桌面壳：`sdwd --desktop`（WebView2/wry）+ `sdwd --service` 独立后台服务，
-  `--lan`、单实例、系统托盘（默认关窗继续后台运行，可在配置切换为退出进程），NSIS 安装包
+  `--lan`、单实例、系统托盘（默认关窗继续后台运行，可在配置切换为退出进程）；NSIS 安装包中
+  `sdwd.exe` 保留为服务/CLI/WebView2 回退入口
+- Rune 原生桌面端（`crates/sdw-desktop`）：Windows 安装包默认入口 `SDWorkflow.exe`；
+  原生 GPU 渲染九个工作台、V1 色板 + 紫色副强调、品牌徽标/字标 S 蓝 D 紫、右侧 Agent 栏、
+  状态栏版本号；直接连接 `sdwd --service` 的 `/api/v1`；原生 P 图画布（画笔/橡皮/矩形/文字/
+  裁剪/调色/导出 PNG 与分层 PSD）、时间轴拖拽/修剪/分割/字幕/保存、原生 3D 白模投影视口、
+  工作流 DAG 画布、提示词编译表单、平台发布表单、Adobe 导入/导出对话框；使用 Rune headless
+  `Runtime` 与真实服务测试（`cargo test -p sdw-desktop`），见
+  [docs/v2/rune-desktop.md](docs/v2/rune-desktop.md)
 - Android WebView 客户端：局域网地址配置（http/https）、加载 `/ui/`、非 http(s) scheme 拒绝、debug/release APK
 - 手机配对：自签 CA 指纹二维码 + 一次性 6 位配对码（10 分钟、一次性、只留最近 5 个）、设备 token 只存 SHA-256、列表打码前缀、撤销立即 401；没有 CA 指纹时拒绝出码；P2P 仅如实返回未启用
 - 真机验收：Windows WebView2（ebk Win10/Win11 VM：前后端分离/单实例/托盘/关窗后台+再次打开恢复/窗口图标/CDP/同源 API/真实点击上传/CDP 拖放/Explorer 真拖拽/重复与空文件边界/签名校验/`SDW_TOKEN` 回环 Cookie/启动失败诊断/运行中覆盖安装/65MB 413/自动更新真实静默安装）、Android 模拟器/真机脚本（非法地址 + `ui_ready` + 截图）

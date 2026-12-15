@@ -11,8 +11,9 @@ dist/windows/SDWorkflow-<version>-setup.exe
 安装包内容：
 
 ```text
-SDWorkflow.exe          # sdwd + WebView2 桌面壳（wry/tao），嵌入 app.ico
-WebView2Loader.dll
+SDWorkflow.exe          # Rune 原生桌面端（默认入口），嵌入 app.ico
+sdwd.exe                # 后台服务 / CLI / WebView2 回退壳（wry/tao），嵌入 app.ico
+WebView2Loader.dll      # sdwd.exe 的 WebView2 回退所需；原生入口不依赖
 app.ico                 # 安装包/欢迎页/完成页/托盘/快捷方式图标
 install-deps.ps1        # 安装期依赖引导（装完自删）
 ui/dist/                # 前端静态文件
@@ -25,23 +26,32 @@ Uninstall.exe
 ```
 
 安装到 `%LOCALAPPDATA%\Programs\SDWorkflow`，创建开始菜单和桌面快捷方式，
-快捷方式参数为 `--desktop`。
+快捷方式直接启动 `SDWorkflow.exe`（无参数，Rune 原生默认入口）。
+安装完成页的「立即启动」同样启动 `SDWorkflow.exe`。
 
 ### 启动模式
 
 ```text
-SDWorkflow.exe                  # 只启动 HTTP 服务（控制台）
-SDWorkflow.exe --desktop        # 服务 + WebView2 窗口（默认只监听 127.0.0.1）
-SDWorkflow.exe --desktop --lan  # 服务监听 0.0.0.0:18765，手机可访问
+SDWorkflow.exe                  # Rune 原生桌面端（自动拉起同目录 sdwd.exe --service）
+sdwd.exe --desktop              # 服务 + WebView2 回退窗口（默认只监听 127.0.0.1）
+sdwd.exe --desktop --lan        # 服务监听 0.0.0.0:18765，手机可访问
+sdwd.exe --service              # 只启动 HTTP 服务（后台服务/控制台）
+sdwd.exe                        # 只启动 HTTP 服务（兼容旧命令）
 ```
 
-- 启动不弹黑框：release 按 Windows GUI 子系统链接（`windows_subsystem = "windows"`），
-  双击/快捷方式不分配控制台；`models`/`update`/`sources`/`style-assets` 等 CLI
+- 默认入口 `SDWorkflow.exe` 是 `crates/sdw-desktop` 的 Rune 原生 GPU 界面，连接
+  `/api/v1`；连不上服务时自动拉起同目录的 `sdwd.exe --service`。`sdwd.exe --desktop`
+  保留 WebView2/React 完整回退（同时提供托盘、单实例、WinRT 通知等旧壳能力；
+  原生端目前尚未接管这些系统集成）。
+- 启动不弹黑框：两个 exe 的 release 都按 Windows GUI 子系统链接（`windows_subsystem = "windows"`），
+  双击/快捷方式不分配控制台；`sdwd.exe models`/`update`/`sources`/`style-assets` 等 CLI
   子命令启动时 `AttachConsole(ATTACH_PARENT_PROCESS)` 挂到调用方终端，输出照常可见。
 - 默认端口：`127.0.0.1:18765`（`--lan` 为 `0.0.0.0:18765`），避开常用的
   8801/8080/3000；`SDW_ADDR` 指定时仍以它为准。TLS 默认仍是 `0.0.0.0:8443`。
-- 窗口外观：启动时套 DWM 深色标题栏 / Mica 背景 / 圆角（Win11 原生应用同一套合成属性），
-  Win10 自动退化为深色标题栏；先隐藏窗口再套属性，避免启动闪白。
+- 窗口外观：`sdwd.exe --desktop` 启动时套 DWM 深色标题栏 / Mica 背景 / 圆角（Win11 原生应用
+  同一套合成属性），Win10 自动退化为深色标题栏；先隐藏窗口再套属性，避免启动闪白。
+  原生 `SDWorkflow.exe` 使用 Rune 原生 GPU 窗口（V1 深色色板 + 紫色副强调），
+  通过 `build.rs` 嵌入 `app.ico` 并调用 `rune::set_app_icon_resource(1)` 设置窗口/任务栏图标。
 - 工作台：顶栏为「文件 / 剪辑 / 审阅 / 任务 / 3D / 素材源 / 平台 / 导出 / 配置」，
   切换标签会换一整套左侧栏与主区；`Alt+1…9` 快捷切换。
 - 剪辑：左栏素材库（导入、搜索、类型/审阅/体检筛选、回收站、分支范围、批量审阅），
@@ -62,17 +72,17 @@ SDWorkflow.exe --desktop --lan  # 服务监听 0.0.0.0:18765，手机可访问
   「高级」折叠区，ComfyUI 工作流用 `.json` 文件导入。
 - 界面右侧常驻 322px Agent 聊天栏（所有工作台）：会话下拉 + 新对话 + 消息滚动 + 输入框，
   可收起成 36px 窄轨；窄屏隐藏。
-- 系统集成（WinRT/Win32）：作业完成/失败弹 Windows 通知并闪烁任务栏；有运行中作业时
-  任务栏图标显示进度。未打包程序通过开始菜单快捷方式写 AUMID（安装器建的快捷方式会被
-  补上，参数仍是 `--desktop`）；点通知把窗口拉到前台并跳到任务页。
+- 系统集成（WinRT/Win32，`sdwd.exe --desktop` 回退壳）：作业完成/失败弹 Windows 通知并
+  闪烁任务栏；有运行中作业时任务栏图标显示进度；点通知把窗口拉到前台并跳到任务页。
+  原生默认入口尚未接管这些系统集成；安装器默认快捷方式直接启动 `SDWorkflow.exe`（无参数）。
 - 界面主色跟随系统强调色：桌面壳读 `HKCU\...\DWM\ColorizationColor`，把强调色注入
   `window.sdwNative.accent`，DOM 就绪后写 CSS 变量 `--accent`（系统换色 2.5s 内更新）；
   浏览器里没有 `sdwNative` 时保持内置蓝 `#7aa2f7`。验收用 CDP 断言
   `window.sdwNative` 存在且 `--accent` 为 `#rrggbb`。
-- 图标：`build.rs` 把 `scripts/windows/app.ico` 嵌进 exe；NSIS 用 `MUI_ICON`/
-  `MUI_UNICON`，安装包、欢迎页、完成页、卸载器、桌面快捷方式和托盘都用同一张图标。
-  窗口标题栏/任务栏图标单独由 `tao::window::Icon` 设置（资源是 `crates/sdwd/assets/app.png`），
-  只嵌 exe 资源不够——tao 窗口类默认没有图标，左上角会是空白。
+- 图标：`sdwd` 与 `sdw-desktop` 的 `build.rs` 都把 `scripts/windows/app.ico` 嵌进 exe；
+  NSIS 用 `MUI_ICON`/`MUI_UNICON`，安装包、欢迎页、完成页、卸载器、桌面快捷方式和托盘都用同一张图标。
+  原生入口通过 `rune::set_app_icon_resource(1)` 使用 exe 图标资源；`sdwd --desktop` 回退壳的
+  窗口标题栏/任务栏图标单独由 `tao::window::Icon` 设置（资源是 `crates/sdwd/assets/app.png`）。
 - Windows 11 自带 WebView2；缺失时安装器用微软官方 Evergreen 引导器联网静默补装
   （约 2MB，失败不阻塞，应用会回退浏览器）。
 - ffmpeg/ffprobe：安装器下载到 `<安装目录>\bin`（npmmirror `ffmpeg-static b6.0`
@@ -85,26 +95,27 @@ SDWorkflow.exe --desktop --lan  # 服务监听 0.0.0.0:18765，手机可访问
 - 安装包细节：`setup.exe` 写入四段文件版本与产品名（属性页可查）；升级前先删旧
   `ui/`，避免带 hash 的前端资源越装越多；WebView2/ffmpeg 步骤都加 `nsExec` 超时兜底，
   网络卡死不会让安装程序停在进度页；“应用和功能”里的 EstimatedSize 按实际量级写。
-- 前后端分离：`sdwd --service` 是独立的后台服务进程，`--desktop` 只负责前台窗口。
-  前台启动先探测本地 `/health`；连不上就自动拉起 `--service`，已经有服务就直接复用。
-  托盘/任务栏在界面进程里，关进托盘后服务照常跑。
-- 单实例：同一用户下第二次 `--desktop` 会把已有窗口（包括收进托盘的隐藏窗口）拉到前台
-  并立刻退出，不会起第二个窗口，也不会重复起服务。
-- 安装完成页的「立即启动」必须用 `--desktop`：不带参数会走无界面的后台服务模式，
-  已有后台进程时更会被端口/单实例挡住，用户看不到窗口。`scripts/check-packaging.sh`
-  会静态检查这一行。
+- 前后端分离：`sdwd --service` 是独立的后台服务进程；原生 `SDWorkflow.exe` 与
+  `sdwd --desktop` 都只负责前台窗口。前台启动先探测本地 `/health`；连不上就自动拉起
+  `--service`，已经有服务就直接复用。`--desktop` 回退壳的托盘/任务栏在界面进程里，
+  关进托盘后服务照常跑。
+- 单实例（`sdwd --desktop` 回退壳）：同一用户下第二次 `--desktop` 会把已有窗口
+  （包括收进托盘的隐藏窗口）拉到前台并立刻退出，不会起第二个窗口，也不会重复起服务。
+- 默认入口与安装完成页：安装器创建的快捷方式和完成页「立即启动」都直接运行
+  `SDWorkflow.exe`（无 `--desktop`）；`sdwd.exe --desktop` 仅作回退命令。
+  `scripts/check-packaging.sh` 会静态检查这两行，并检查两个 exe 都被安装、
+  `SDWorkflow.exe` 不依赖 `WebView2Loader.dll` 而 `sdwd.exe` 依赖它。
 - 系统托盘：右键/左键图标有“显示 SDWorkflow / 退出”。**默认关窗收进托盘继续后台运行**
   （`desktop/default.close_behavior=tray`）；配置 → 桌面可改为“退出进程”，
   此时前台与后台服务一起结束；托盘“退出”始终强制结束两者。
 - 运行数据默认在 `%LOCALAPPDATA%\SDWorkflow`（`SDW_HOME` 可覆盖）。
-- 覆盖安装/升级：安装器会先让正在运行的旧实例退出（托盘“退出”命令，
-  失败时 `taskkill` 兜底），再强制覆盖文件（`SetOverwrite on`）。否则 NSIS 在
-  `/S` 下会静默跳过被占用的 `SDWorkflow.exe`，退出码仍是 0，装完还是旧版本。
-  验收脚本会给旧 exe 末尾写 1 字节做探针，升级后哈希必须回到原值才算通过。
+- 覆盖安装/升级：安装器会先关闭正在运行的旧实例（托盘窗口“退出”命令、原生窗口
+  `WM_CLOSE`，失败时对 `SDWorkflow.exe` / `sdwd.exe` `taskkill` 兜底），再强制覆盖文件
+  （`SetOverwrite on`）。否则 NSIS 在 `/S` 下会静默跳过被占用的 exe，退出码仍是 0，
+  装完还是旧版本。验收脚本会给两个 exe 末尾各写 1 字节做探针，升级后必须都被替换。
 - 旧实例杀不掉时（例如进程在别的登录会话）：安装器先重试 5 秒，仍被占用就把旧 exe
-  改名成 `SDWorkflow.exe.old` 让位（Windows 允许重命名运行中的 exe），再写新文件；
-  只有改名也失败才在静默模式以退出码 **2** 失败。生产机实测：锁定时 `/S` 返回 0 且
-  `.old` 出现、新 exe 生效；连改名都失败时返回 2，不会静默装旧版本。
+  改名成 `SDWorkflow.exe.old` / `sdwd.exe.old` 让位（Windows 允许重命名运行中的 exe），
+  再写新文件；只有改名也失败才在静默模式以退出码 **2** 失败。
 - `--lan` 会把 HTTP 服务暴露到局域网；非回环监听默认**拒绝启动**，除非设置了
   `SDW_TOKEN` 或显式加 `--insecure-lan`。`--insecure-lan` 是明文且无鉴权的本地测试开关，
   禁止用于生产；没有 TLS 时还会打印明文警告。
@@ -203,11 +214,11 @@ H3 需要的权重（`Comfy-Org/MiniMax-H3`）：`minimax_h3_fl2va_pruned_w6a8`�
 都是相对该根目录的路径。
 
 ```powershell
-SDWorkflow.exe models list --preset h3
-SDWorkflow.exe models plan --preset h3      # 只算还缺多少，不写盘
-SDWorkflow.exe models install --preset h3   # ModelScope 优先，hf-mirror 回落
-SDWorkflow.exe models verify                # 校验已安装文件（大小 + sha256）
-SDWorkflow.exe models status                # JSON：每项安装/校验状态 + 根目录
+sdwd.exe models list --preset h3
+sdwd.exe models plan --preset h3      # 只算还缺多少，不写盘
+sdwd.exe models install --preset h3   # ModelScope 优先，hf-mirror 回落
+sdwd.exe models verify                # 校验已安装文件（大小 + sha256）
+sdwd.exe models status                # JSON：每项安装/校验状态 + 根目录
 ```
 
 - 默认按 `https://modelscope.cn/models/<repo>/resolve/<revision>/<path>` 下载；
@@ -216,7 +227,7 @@ SDWorkflow.exe models status                # JSON：每项安装/校验状态 +
 - 下载先写 `<target>.part`，校验体积 + sha256（清单 `sha256` 为空时至少校验体积并打印实测
   sha256）后才改名到目标；失败保留 `.part` 以便续传，**不会覆盖已有文件**。
 - 内网/离线部署：在别的机器上下好同名文件，用
-  `SDWorkflow.exe models install --id <id> --file D:\weights\xxx.safetensors` 导入。
+  `sdwd.exe models install --id <id> --file D:\weights\xxx.safetensors` 导入。
   文件大小/哈希必须和清单一致，否则不落盘。
 - 清单只记录官方公布的 sha256；为空时 `verify`/`install` 会打印实测值，
   建议第一次下载后人工回填到 `config/models.lock.yaml`。
@@ -250,7 +261,7 @@ tls/fingerprint.txt   CA DER 的 SHA-256（64 位小写 hex）
 $env:SDW_TLS_CERT = "C:\path\fullchain.pem"
 $env:SDW_TLS_KEY  = "C:\path\privkey.pem"
 $env:SDW_TLS_ADDR = "0.0.0.0:8443"
-SDWorkflow.exe --lan --insecure-lan   # 仅本地测试：明文、无鉴权
+sdwd.exe --lan --insecure-lan   # 仅本地测试：明文、无鉴权
 ```
 
 Linux/源码运行同理：
@@ -293,8 +304,8 @@ SDW_CODESIGN_CERT=/path/to/codesign.crt SDW_CODESIGN_KEY=/path/to/codesign.key \
   scripts/windows/build-windows.sh --skip-ui
 ```
 
-- `scripts/windows/sign-pe.sh` 先签 `SDWorkflow.exe` 再打 NSIS，最后签安装包；
-  每个文件都用 `osslsigncode verify` 校验。
+- `scripts/windows/sign-pe.sh` 先签 `SDWorkflow.exe` 和 `sdwd.exe` 再打 NSIS，
+  最后签安装包；每个文件都用 `osslsigncode verify` 校验。
 - 只接受带 Code Signing EKU 的证书。**TLS/Web 服务器证书（例如 Let's Encrypt
   的 `*.example.com`）会被拒绝，退出码 4**，因为 Windows Authenticode 不认这种用途。
 - 私有/自签名测试证书验证时加 `SDW_CODESIGN_VERIFY_CA=<root.crt>`。
@@ -377,10 +388,13 @@ powershell -ExecutionPolicy Bypass -File scripts\windows\acceptance.ps1
 
 脚本流程：
 
-1. 静默安装 `dist\windows\*-setup.exe`（`/S`）；
-2. 用临时 `SDW_HOME` 启动 `SDWorkflow.exe --desktop`；
-3. 等 `/health`、`/api/v1/health`，确认界面/后台服务各 1 个进程；再启动第二个
-   `--desktop` 确认它很快退出、窗口仍只有 1 个（单实例 + 前后端分离）；
+1. 静默安装 `dist\windows\*-setup.exe`（`/S`），检查两个 exe 都存在（有测试证书时逐个验签）；
+2. 检查桌面/开始菜单快捷方式指向 `SDWorkflow.exe` 且不带参数；
+   用临时 `SDW_HOME` 启动原生 `SDWorkflow.exe`，确认窗口标题 `SDWorkflow`、
+   `/api/v1/health` 正常、自动拉起 1 个 `sdwd.exe --service`，截图后清理；
+3. 启动回退 `sdwd.exe --desktop`，等 `/health`、`/api/v1/health`，确认界面/后台服务
+   各 1 个进程；再启动第二个 `--desktop` 确认它很快退出、窗口仍只有 1 个
+   （单实例 + 前后端分离）；
 4. 托盘：找 `SDWorkflowTray` 隐藏窗口，最小化主窗口后发“显示”命令，窗口应恢复；
    检查 `WM_GETICON`/窗口类图标非空；关窗应隐藏到托盘且进程不退出，再次
    `--desktop` 只恢复窗口；配置 → 桌面能看到“最小化托盘 / 退出进程”；
@@ -451,6 +465,7 @@ artifacts/.../page@*.webm               # noVNC 录制
 
 | 系统 | 结果 |
 |---|---|
+| 安装包默认入口切换为 Rune 原生 `SDWorkflow.exe`（`4ec0192f…`） | Win11 golden VM 全量 PASS：静默安装两个 exe；快捷方式指向 `SDWorkflow.exe`（无 `--desktop`）；原生入口窗口/自动拉起 `sdwd.exe --service`/`/api/v1/health`/截图；`sdwd.exe --desktop` 回退单实例/托盘/关窗恢复/CDP `ui_ready text=286`/同源 fetch/真实点击上传/CDP 拖放/Explorer 真拖拽/重复与 0 字节边界/P 图/审阅/桌面设置/`.sdwpack`/搜索/审阅/回收站/工作流导出导入/托盘退出/`SDW_TOKEN` 回环 Cookie/65MB 413/自签 CA/覆盖安装两个 exe 探针替换/卸载全绿 |
 | Windows 10 22H2 中文版 + WebView2 158.0.4370.61（6G/4CPU/64G） | PASS：安装 → 单实例（第二次启动退出）→ 托盘显示/退出 → `--desktop` → CDP `ui_ready text=142` → 同源 `fetch` 200 → 真实点击系统文件框上传 1 条 → CDP 文件拖放 1 条 → Explorer 真拖拽 1 条 → 重复/0 字节边界 → 接口确认 3 条 → `.sdwpack` 打包/下载/校验/导入（新工程 3 素材）→ 素材搜索/筛选 → 批量审阅 + 汇总 → 回收站删除/恢复/彻底删除 → 工作流导出/导入 → 分支（main/alt/切换）→ 同步快照 → 供应商状态 → 参考包状态 → 本地模型清单 → 自动化自签 CA HTTPS → 卸载 |
 | Windows 10 + 真实 Let's Encrypt 证书（`*.example.com`） | 测试签名包：安装包/exe `Get-AuthenticodeSignature = Valid`；TLS 实例 HTTPS `/health` 200、`/ui/` 200 |
 | Windows 10 22H2 日志/诊断（同一镜像） | `SDW_LOG_REQUESTS=1`：`logs/sdwd.log` 有 `startup`/`http_request`；`/api/v1/diagnostics` 计数与 checks 正常；配置页诊断面板（E2E） |

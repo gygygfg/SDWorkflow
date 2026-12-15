@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
-# 打 Windows 安装包：sdwd.exe（WebView2 桌面壳）+ ui/dist + config。
+# 打 Windows 安装包：
+#   SDWorkflow.exe = Rune 原生桌面端（默认入口）
+#   sdwd.exe       = 后台服务 / CLI / WebView2 回退（--desktop）
+#   + ui/dist + config。
 #
 #   scripts/windows/build-windows.sh
 #   scripts/windows/build-windows.sh --skip-ui
@@ -72,15 +75,20 @@ else
   [ -f ui/dist/index.html ] || { echo "ui/dist 不存在，去掉 --skip-ui"; exit 1; }
 fi
 
-echo "==> 2/4 交叉编译 sdwd.exe"
+echo "==> 2/4 交叉编译 sdwd.exe + SDWorkflow.exe（Rune 原生桌面端）"
 cargo build -p sdwd --release --target x86_64-pc-windows-gnu
 EXE="$REPO/target/x86_64-pc-windows-gnu/release/sdwd.exe"
 [ -f "$EXE" ] || { echo "没找到 $EXE"; exit 1; }
-cp -f "$EXE" "$STAGE/SDWorkflow.exe"
+cargo build -p sdw-desktop --release --target x86_64-pc-windows-gnu
+NATIVE="$REPO/target/x86_64-pc-windows-gnu/release/sdw-desktop.exe"
+[ -f "$NATIVE" ] || { echo "没找到 $NATIVE"; exit 1; }
+cp -f "$EXE" "$STAGE/sdwd.exe"
+cp -f "$NATIVE" "$STAGE/SDWorkflow.exe"
 
 if [ -n "${SDW_CODESIGN_PFX:-}${SDW_CODESIGN_CERT:-}" ]; then
   echo "==> 2.5/4 Authenticode 签名 exe"
   "$REPO/scripts/windows/sign-pe.sh" "$STAGE/SDWorkflow.exe"
+  "$REPO/scripts/windows/sign-pe.sh" "$STAGE/sdwd.exe"
 fi
 
 echo "==> 3/4 安装资源"

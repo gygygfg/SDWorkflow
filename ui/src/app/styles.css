@@ -4777,3 +4777,1774 @@ body.col-resizing * {
   font-size: 12px;
   line-height: 1.6;
 }
+
+/* ================================================================
+   V1 配色 + 平涂层级科技感：不改变 V1 调色板，只做区域与层级强调
+   ================================================================ */
+body {
+  background: var(--bg);
+}
+
+.app {
+  background:
+    linear-gradient(rgba(122, 162, 247, 0.035) 1px, transparent 1px) 0 0 / 48px 48px,
+    linear-gradient(90deg, rgba(122, 162, 247, 0.035) 1px, transparent 1px) 0 0 / 48px 48px,
+    var(--bg);
+}
+
+/* 顶栏 / 导航 */
+.topbar {
+  position: relative;
+  z-index: 20;
+  background: var(--panel);
+  border-bottom: 1px solid var(--line);
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.02), 0 8px 22px rgba(0, 0, 0, 0.28);
+}
+
+.topbar::before,
+.topbar::after {
+  content: "";
+  position: absolute;
+  bottom: -1px;
+  height: 2px;
+  pointer-events: none;
+}
+
+.topbar::before {
+  left: 0;
+  width: 96px;
+  background: var(--accent);
+}
+
+.topbar::after {
+  right: 0;
+  width: 64px;
+  background: rgba(122, 162, 247, 0.45);
+}
+
+.logo {
+  border-left: 3px solid var(--accent);
+  padding-left: 8px;
+  line-height: 1.1;
+  color: var(--text);
+}
+
+.logo span {
+  color: var(--accent);
+}
+
+.proj-select {
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  color: var(--text);
+}
+
+.proj-select:hover,
+.proj-select:focus {
+  border-color: var(--accent);
+  outline: none;
+}
+
+option {
+  background: var(--panel);
+  color: var(--text);
+}
+
+.views {
+  background: #151922;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 3px;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.025);
+}
+
+.view-tab {
+  border-radius: 3px;
+  color: var(--muted);
+  font-weight: 500;
+}
+
+.view-tab:hover {
+  color: var(--text);
+  background: var(--panel-2);
+}
+
+.view-tab.on {
+  color: var(--text);
+  background: #232a38;
+  box-shadow: inset 0 0 0 1px rgba(122, 162, 247, 0.35), inset 0 -2px 0 var(--accent);
+}
+
+/* 按钮 / 输入控件：沿用 V1 配色，收成直边科技风 */
+button,
+input,
+select,
+textarea {
+  border-radius: 4px;
+}
+
+button:focus-visible,
+.view-tab:focus-visible,
+.project:focus-visible,
+.agent-rail:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px rgba(122, 162, 247, 0.35);
+}
+
+button.primary {
+  background: #223052;
+  border-color: #3d5a8a;
+  color: #dce6ff;
+  font-weight: 600;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+button.primary:hover {
+  background: #28395f;
+  border-color: var(--accent);
+  color: #ffffff;
+}
+
+button.ghost {
+  background: var(--bg);
+  border-color: var(--line);
+  color: var(--muted);
+}
+
+button.ghost:hover {
+  color: var(--text);
+  border-color: #3b4870;
+}
+
+input:focus,
+select:focus,
+textarea:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px rgba(122, 162, 247, 0.14);
+}
+
+input[type="checkbox"],
+input[type="radio"] {
+  accent-color: var(--accent);
+}
+
+.badge,
+.quality-badge,
+.state,
+.chip {
+  border-radius: 3px;
+}
+
+/* 左栏 / 右侧 Agent：相同 V1 底色，靠边线和头部定位线区分位置 */
+.sidebar {
+  background: var(--panel);
+  border-right: 1px solid var(--line);
+  box-shadow: inset -1px 0 0 rgba(122, 162, 247, 0.06);
+}
+
+.agent-dock {
+  background: var(--panel);
+  border-left: 1px solid var(--line);
+  box-shadow: inset 1px 0 0 rgba(122, 162, 247, 0.1);
+}
+
+.agent-dock-head {
+  border-left: 2px solid var(--accent);
+  padding-left: 8px;
+}
+
+.agent-rail {
+  background: var(--panel-2);
+  border-color: var(--line);
+  color: var(--muted);
+}
+
+.agent-rail:hover {
+  color: var(--text);
+  border-color: var(--accent);
+}
+
+/* 面板 / 卡片：平涂 V1 底色 + HUD 转角线 */
+.panel,
+.create-project,
+.source-card,
+.platform-card,
+.model-card,
+.choice-card,
+.workflow-node,
+.platform-login-box,
+.pairing-grant,
+.pairing-status,
+.blockout-editor,
+.blockout-viewer,
+.review-detail,
+.job-create,
+.prompt-positive,
+.workflow-output,
+.tool-args,
+.blockout-json,
+.workflow-advanced,
+.generate-modal,
+.cost-dialog,
+.adobe-modal {
+  border-radius: 4px;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.025), 0 6px 18px rgba(0, 0, 0, 0.18);
+}
+
+.panel,
+.source-card,
+.platform-card,
+.model-card,
+.choice-card {
+  position: relative;
+}
+
+.panel::before,
+.source-card::before,
+.platform-card::before,
+.model-card::before,
+.choice-card::before {
+  content: "";
+  position: absolute;
+  top: -1px;
+  left: -1px;
+  width: 12px;
+  height: 12px;
+  border-top: 1px solid rgba(122, 162, 247, 0.55);
+  border-left: 1px solid rgba(122, 162, 247, 0.55);
+  pointer-events: none;
+}
+
+.panel::after,
+.source-card::after,
+.platform-card::after,
+.model-card::after,
+.choice-card::after {
+  content: "";
+  position: absolute;
+  right: -1px;
+  bottom: -1px;
+  width: 12px;
+  height: 12px;
+  border-bottom: 1px solid rgba(122, 162, 247, 0.28);
+  border-right: 1px solid rgba(122, 162, 247, 0.28);
+  pointer-events: none;
+}
+
+.source-card:hover::before,
+.platform-card:hover::before,
+.model-card:hover::before,
+.choice-card:hover::before,
+.source-card:hover::after,
+.platform-card:hover::after,
+.model-card:hover::after,
+.choice-card:hover::after {
+  border-color: var(--accent);
+}
+
+.section-title,
+.section-subtitle {
+  color: var(--muted);
+  letter-spacing: 0.08em;
+}
+
+.section-title {
+  border-left: 2px solid var(--accent);
+  padding-left: 8px;
+}
+
+.project {
+  border-radius: 4px;
+}
+
+.project.active,
+.nav-button.active,
+.job-tabs button.on {
+  background: #1c2433;
+  border-color: #33405e;
+  color: var(--text);
+}
+
+.project.active {
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+/* 列表条目定位线 */
+.asset-list li,
+.job-list li,
+.pack-list li,
+.version-list li {
+  border-left: 2px solid var(--line);
+}
+
+.asset-list li:hover,
+.job-list li:hover,
+.pack-list li:hover,
+.version-list li:hover {
+  border-left-color: var(--accent);
+}
+
+.asset-list li,
+.job-list li,
+.pack-list li,
+.review-history li,
+.cost-items li,
+.agent-message,
+.asset-batch {
+  box-shadow: none;
+}
+
+/* 时间轴平涂，去掉组件渐变 */
+.timeline-clip {
+  background: rgba(122, 162, 247, 0.10);
+  border-color: rgba(122, 162, 247, 0.28);
+  box-shadow: none;
+}
+
+.timeline-clip.video {
+  background: rgba(122, 162, 247, 0.14);
+  border-color: rgba(122, 162, 247, 0.38);
+}
+
+.timeline-clip.audio {
+  background: rgba(123, 216, 143, 0.10);
+  border-color: rgba(123, 216, 143, 0.32);
+}
+
+.timeline-clip.text {
+  background: rgba(224, 175, 104, 0.10);
+  border-color: rgba(224, 175, 104, 0.32);
+}
+
+.timeline-clip.on {
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 1px rgba(122, 162, 247, 0.25);
+}
+
+/* 预览屏取景框 + 细网格 */
+.preview-screen {
+  background:
+    linear-gradient(rgba(122, 162, 247, 0.04) 1px, transparent 1px) 0 0 / 36px 36px,
+    linear-gradient(90deg, rgba(122, 162, 247, 0.04) 1px, transparent 1px) 0 0 / 36px 36px,
+    #0e1116;
+}
+
+.preview-screen::before,
+.preview-screen::after {
+  content: "";
+  position: absolute;
+  width: 18px;
+  height: 18px;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.preview-screen::before {
+  top: 10px;
+  left: 10px;
+  border-top: 1px solid rgba(122, 162, 247, 0.55);
+  border-left: 1px solid rgba(122, 162, 247, 0.55);
+}
+
+.preview-screen::after {
+  right: 10px;
+  bottom: 10px;
+  border-right: 1px solid rgba(122, 162, 247, 0.35);
+  border-bottom: 1px solid rgba(122, 162, 247, 0.35);
+}
+
+/* 弹窗 / 状态栏 / 滚动条 */
+.modal-backdrop,
+.cost-overlay {
+  backdrop-filter: blur(4px);
+}
+
+.statusbar {
+  position: relative;
+  font-family: "Cascadia Mono", "Consolas", "SFMono-Regular", monospace;
+  letter-spacing: 0.02em;
+}
+
+.statusbar::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: -1px;
+  width: 120px;
+  height: 1px;
+  background: var(--accent);
+  pointer-events: none;
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #2a2f3a transparent;
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+::-webkit-scrollbar-track {
+  background: var(--bg);
+}
+
+::-webkit-scrollbar-thumb {
+  border: 2px solid var(--bg);
+  border-radius: 999px;
+  background: #2a2f3a;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #3b4870;
+}
+
+/* 分隔条中段刻度 */
+.splitter::before {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 3px;
+  height: 22px;
+  margin: -11px 0 0 -1.5px;
+  background: var(--line);
+  border-radius: 1px;
+  pointer-events: none;
+}
+
+.splitter:hover::before,
+.splitter:focus-visible::before {
+  background: var(--accent);
+}
+
+@media (max-width: 800px) {
+  .logo {
+    font-size: 13px;
+  }
+}
+
+/* ================================================================
+   V1 卡片 / 按钮层次感：边缘受光、内嵌阴影、抬起与按下态
+   ================================================================ */
+/* 卡片 / 面板：上亮下暗的实体边缘 + 多层投影 */
+.panel,
+.create-project,
+.source-card,
+.platform-card,
+.model-card,
+.choice-card,
+.workflow-node,
+.platform-login-box,
+.pairing-grant,
+.pairing-status,
+.blockout-editor,
+.blockout-viewer,
+.review-detail,
+.job-create,
+.prompt-positive,
+.workflow-output,
+.tool-args,
+.blockout-json,
+.workflow-advanced,
+.generate-modal,
+.cost-dialog,
+.adobe-modal {
+  border: 1px solid #2a2f3a;
+  border-top-color: #3a4252;
+  border-left-color: #333a48;
+  border-right-color: #242831;
+  border-bottom-color: #1a1d24;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.065),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.02),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.42),
+    0 1px 0 rgba(0, 0, 0, 0.4),
+    0 6px 14px rgba(0, 0, 0, 0.28),
+    0 14px 30px rgba(0, 0, 0, 0.14);
+}
+
+.source-card,
+.platform-card,
+.model-card,
+.choice-card,
+.workflow-node {
+  transition: border-color 0.16s ease, box-shadow 0.16s ease, transform 0.12s ease;
+}
+
+.source-card:hover,
+.platform-card:hover,
+.model-card:hover,
+.choice-card:hover,
+.workflow-node:hover {
+  border-color: #3b4870;
+  border-top-color: #4d5d88;
+  border-bottom-color: #20242e;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.08),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.42),
+    0 2px 0 rgba(0, 0, 0, 0.38),
+    0 10px 22px rgba(0, 0, 0, 0.34),
+    0 18px 36px rgba(0, 0, 0, 0.16);
+  transform: translateY(-1px);
+}
+
+.choice-card.on,
+.model-card.on {
+  border-color: #3d5a8a;
+  border-top-color: #7aa2f7;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.08),
+    inset 0 0 0 1px rgba(122, 162, 247, 0.16),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.4),
+    0 1px 0 rgba(0, 0, 0, 0.4),
+    0 8px 20px rgba(0, 0, 0, 0.32);
+}
+
+/* 列表条目：轻量浮起 */
+.asset-list li,
+.job-list li,
+.pack-list li,
+.version-list li,
+.diagnostics-list li,
+.diagnostics-checks li,
+.review-history li,
+.cost-items li,
+.agent-message,
+.asset-batch {
+  border: 1px solid #2a2f3a;
+  border-left: 2px solid #2a2f3a;
+  border-top-color: #333a47;
+  border-bottom-color: #1c2027;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.04),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.32),
+    0 2px 6px rgba(0, 0, 0, 0.22);
+  transition: border-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.asset-list li:hover,
+.job-list li:hover,
+.pack-list li:hover,
+.version-list li:hover,
+.diagnostics-list li:hover,
+.diagnostics-checks li:hover,
+.review-history li:hover {
+  border-color: #3b4870;
+  border-left-color: var(--accent);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.055),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.32),
+    0 4px 12px rgba(0, 0, 0, 0.3);
+}
+
+/* 输入控件内嵌深度 */
+input:not(:focus),
+select:not(:focus),
+textarea:not(:focus) {
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.32);
+}
+
+/* 按钮：立体倒角 + 抬起 / 按下态 */
+button {
+  border: 1px solid #2a2f3a;
+  border-top-color: #3b4353;
+  border-left-color: #343b49;
+  border-right-color: #252a33;
+  border-bottom-color: #1a1d24;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.075),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.38),
+    0 1px 0 rgba(0, 0, 0, 0.35),
+    0 2px 5px rgba(0, 0, 0, 0.28);
+  transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease, box-shadow 0.15s ease, transform 0.1s ease;
+}
+
+button:hover:not(:disabled) {
+  border-color: #3b4870;
+  border-top-color: #52618a;
+  border-bottom-color: #20242d;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.095),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.38),
+    0 2px 0 rgba(0, 0, 0, 0.32),
+    0 4px 10px rgba(0, 0, 0, 0.34);
+  transform: translateY(-1px);
+}
+
+button:active:not(:disabled) {
+  transform: translateY(1px);
+  box-shadow:
+    inset 0 2px 4px rgba(0, 0, 0, 0.46),
+    inset 0 1px 0 rgba(0, 0, 0, 0.22),
+    0 1px 2px rgba(0, 0, 0, 0.28);
+}
+
+button.ghost {
+  background: #151922;
+  border-color: #2a2f3a;
+  border-top-color: #343b49;
+  border-bottom-color: #1b1f27;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.05),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.3),
+    0 1px 3px rgba(0, 0, 0, 0.24);
+}
+
+button.ghost:hover:not(:disabled) {
+  background: #1f232d;
+  border-color: #3b4870;
+  border-top-color: #4d5d88;
+  color: var(--text);
+}
+
+button.primary {
+  background: #223052;
+  border-color: #3d5a8a;
+  border-top-color: #5677b2;
+  border-left-color: #4a679d;
+  border-right-color: #2b436d;
+  border-bottom-color: #182440;
+  color: #dce6ff;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.14),
+    inset 0 -2px 0 rgba(0, 0, 0, 0.28),
+    0 1px 0 rgba(0, 0, 0, 0.4),
+    0 3px 8px rgba(0, 0, 0, 0.32);
+}
+
+button.primary:hover:not(:disabled) {
+  background: #28395f;
+  border-color: #7aa2f7;
+  border-top-color: #a7c0ff;
+  border-bottom-color: #22365e;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.18),
+    inset 0 -2px 0 rgba(0, 0, 0, 0.28),
+    0 2px 0 rgba(0, 0, 0, 0.36),
+    0 6px 14px rgba(0, 0, 0, 0.36);
+}
+
+button.primary:active:not(:disabled) {
+  box-shadow:
+    inset 0 2px 5px rgba(0, 0, 0, 0.45),
+    inset 0 1px 0 rgba(0, 0, 0, 0.2),
+    0 1px 2px rgba(0, 0, 0, 0.3);
+}
+
+button.danger {
+  background: #1c141a;
+  border-color: #5a2f38;
+  border-top-color: #743b46;
+  border-bottom-color: #3b1f25;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.045),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.34),
+    0 2px 5px rgba(0, 0, 0, 0.26);
+}
+
+button.danger:hover:not(:disabled) {
+  background: #281920;
+  border-color: #8a4655;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.055),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.34),
+    0 4px 10px rgba(0, 0, 0, 0.32);
+}
+
+/* 标签栏 / 列表型按钮保持轻量，不套立体按键 */
+.view-tab,
+.nav-button,
+.project,
+.agent-session,
+.review-filter,
+.config-cat,
+.asset-kind-tab,
+.preview-mode-switch button,
+.chip-x {
+  box-shadow: none;
+  transform: none;
+}
+
+.view-tab:hover,
+.nav-button:hover,
+.project:hover,
+.agent-session:hover,
+.review-filter:hover,
+.config-cat:hover,
+.asset-kind-tab:hover,
+.preview-mode-switch button:hover,
+.chip-x:hover {
+  box-shadow: none;
+  transform: none;
+}
+
+.view-tab.on {
+  box-shadow: inset 0 0 0 1px rgba(122, 162, 247, 0.35), inset 0 -2px 0 var(--accent), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+}
+
+/* 分段切换控件保持平面 */
+.preview-mode-switch button.on {
+  background: #223052;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+/* 层次感强化：卡片上浮一层，按钮倒角与投影更明确 */
+.source-card,
+.platform-card,
+.model-card,
+.choice-card,
+.workflow-node,
+.blockout-editor,
+.blockout-viewer {
+  background: var(--panel-2);
+}
+
+.panel,
+.create-project,
+.source-card,
+.platform-card,
+.model-card,
+.choice-card,
+.workflow-node,
+.platform-login-box,
+.pairing-grant,
+.pairing-status,
+.blockout-editor,
+.blockout-viewer,
+.review-detail,
+.job-create,
+.prompt-positive,
+.workflow-output,
+.tool-args,
+.blockout-json,
+.workflow-advanced,
+.generate-modal,
+.cost-dialog,
+.adobe-modal {
+  border-top-color: #414a5c;
+  border-left-color: #373f4e;
+  border-right-color: #242932;
+  border-bottom-color: #15171c;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.085),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.025),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.5),
+    0 2px 0 rgba(0, 0, 0, 0.48),
+    0 9px 20px rgba(0, 0, 0, 0.36),
+    0 20px 42px rgba(0, 0, 0, 0.2);
+}
+
+.source-card:hover,
+.platform-card:hover,
+.model-card:hover,
+.choice-card:hover,
+.workflow-node:hover {
+  border-top-color: #5a6c99;
+  border-left-color: #465678;
+  border-bottom-color: #1a1d24;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.1),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.5),
+    0 3px 0 rgba(0, 0, 0, 0.46),
+    0 14px 28px rgba(0, 0, 0, 0.42),
+    0 26px 50px rgba(0, 0, 0, 0.22);
+  transform: translateY(-2px);
+}
+
+.choice-card.on,
+.model-card.on {
+  border-top-color: #8ab0ff;
+  border-bottom-color: #1d2942;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.1),
+    inset 0 0 0 1px rgba(122, 162, 247, 0.2),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.46),
+    0 2px 0 rgba(0, 0, 0, 0.46),
+    0 10px 24px rgba(0, 0, 0, 0.4);
+}
+
+button {
+  border-top-color: #454e60;
+  border-left-color: #3b4353;
+  border-right-color: #252a33;
+  border-bottom-color: #15171c;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.11),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.5),
+    0 2px 0 rgba(0, 0, 0, 0.42),
+    0 4px 10px rgba(0, 0, 0, 0.36);
+}
+
+button:hover:not(:disabled) {
+  border-top-color: #64769f;
+  border-left-color: #4d5d85;
+  border-bottom-color: #1b1f27;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.13),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.5),
+    0 3px 0 rgba(0, 0, 0, 0.4),
+    0 8px 16px rgba(0, 0, 0, 0.42);
+  transform: translateY(-1px);
+}
+
+button:active:not(:disabled) {
+  transform: translateY(1px);
+  box-shadow:
+    inset 0 3px 6px rgba(0, 0, 0, 0.52),
+    inset 0 1px 0 rgba(0, 0, 0, 0.28),
+    0 1px 2px rgba(0, 0, 0, 0.32);
+}
+
+button.primary {
+  border-top-color: #6f92d4;
+  border-left-color: #5576b0;
+  border-right-color: #2b436d;
+  border-bottom-color: #141e35;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.2),
+    inset 0 -2px 0 rgba(0, 0, 0, 0.36),
+    0 2px 0 rgba(0, 0, 0, 0.46),
+    0 6px 14px rgba(0, 0, 0, 0.38);
+}
+
+button.primary:hover:not(:disabled) {
+  border-color: #7aa2f7;
+  border-top-color: #b7cbff;
+  border-bottom-color: #1c3058;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.24),
+    inset 0 -2px 0 rgba(0, 0, 0, 0.34),
+    0 3px 0 rgba(0, 0, 0, 0.44),
+    0 10px 20px rgba(0, 0, 0, 0.42);
+}
+
+.view-tab,
+.nav-button,
+.project,
+.agent-session,
+.review-filter,
+.config-cat,
+.asset-kind-tab,
+.preview-mode-switch button,
+.chip-x {
+  box-shadow: none;
+}
+
+.view-tab.on {
+  box-shadow: inset 0 0 0 1px rgba(122, 162, 247, 0.35), inset 0 -2px 0 var(--accent), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+}
+
+/* ================================================================
+   收尾：V1 配色圆角矩形 + 轻量阴影（层次阴影使用紫色副强调）
+   ================================================================ */
+:root {
+  --accent-alt: #9d7cd8;
+}
+
+/* 去掉面板/卡片四角折线，统一为圆角矩形 */
+.panel::before,
+.panel::after,
+.source-card::before,
+.source-card::after,
+.platform-card::before,
+.platform-card::after,
+.model-card::before,
+.model-card::after,
+.choice-card::before,
+.choice-card::after {
+  content: none;
+}
+
+.panel,
+.create-project,
+.source-card,
+.platform-card,
+.model-card,
+.choice-card,
+.workflow-node,
+.platform-login-box,
+.pairing-grant,
+.pairing-status,
+.blockout-editor,
+.blockout-viewer,
+.review-detail,
+.job-create,
+.prompt-positive,
+.workflow-output,
+.tool-args,
+.blockout-json,
+.workflow-advanced,
+.generate-modal,
+.cost-dialog,
+.adobe-modal {
+  border: 1px solid #2a2f3a;
+  border-radius: 10px;
+  box-shadow:
+    0 1px 3px rgba(0, 0, 0, 0.4),
+    0 6px 18px rgba(157, 124, 216, 0.18);
+}
+
+.generate-modal,
+.cost-dialog,
+.adobe-modal {
+  border-radius: 12px;
+}
+
+.source-card,
+.platform-card,
+.model-card,
+.choice-card,
+.workflow-node,
+.blockout-editor,
+.blockout-viewer {
+  background: var(--panel-2);
+}
+
+.source-card:hover,
+.platform-card:hover,
+.model-card:hover,
+.choice-card:hover,
+.workflow-node:hover {
+  border-color: #3b4870;
+  box-shadow:
+    0 2px 4px rgba(0, 0, 0, 0.4),
+    0 10px 24px rgba(157, 124, 216, 0.28);
+  transform: translateY(-1px);
+}
+
+.choice-card.on,
+.model-card.on {
+  border-color: #7aa2f7;
+  box-shadow:
+    0 1px 3px rgba(0, 0, 0, 0.4),
+    0 8px 20px rgba(157, 124, 216, 0.26);
+}
+
+/* 列表条目：轻圆角 + 同色系阴影，不再叠加重边线 */
+.asset-list li,
+.job-list li,
+.pack-list li,
+.version-list li,
+.diagnostics-list li,
+.diagnostics-checks li,
+.review-history li,
+.cost-items li,
+.agent-message,
+.asset-batch {
+  border: 1px solid #2a2f3a;
+  border-radius: 8px;
+  box-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.32),
+    0 3px 10px rgba(157, 124, 216, 0.16);
+}
+
+.asset-list li:hover,
+.job-list li:hover,
+.pack-list li:hover,
+.version-list li:hover,
+.diagnostics-list li:hover,
+.diagnostics-checks li:hover,
+.review-history li:hover {
+  border-color: #3b4870;
+  box-shadow:
+    0 1px 3px rgba(0, 0, 0, 0.34),
+    0 5px 14px rgba(157, 124, 216, 0.2);
+}
+
+/* 输入框 / 标签 / 导航统一圆角矩形 */
+input,
+select,
+textarea,
+.proj-select,
+.views,
+.project,
+.agent-session,
+.agent-rail,
+.asset-thumb,
+.review-detail-shot,
+.source-thumb,
+.style-frame,
+.platform-work-cover {
+  border-radius: 8px;
+}
+
+.badge,
+.quality-badge,
+.state,
+.chip,
+.platform-state {
+  border-radius: 6px;
+}
+
+/* 按钮：干净圆角 + 紫色层次阴影，去掉过重的倒角与内嵌高光 */
+button {
+  border: 1px solid #2a2f3a;
+  border-radius: 8px;
+  box-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.38),
+    0 3px 10px rgba(157, 124, 216, 0.16);
+  transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease, box-shadow 0.15s ease, transform 0.1s ease;
+}
+
+button:hover:not(:disabled) {
+  border-color: #3b4870;
+  box-shadow:
+    0 2px 4px rgba(0, 0, 0, 0.38),
+    0 6px 14px rgba(157, 124, 216, 0.26);
+  transform: translateY(-1px);
+}
+
+button:active:not(:disabled) {
+  transform: translateY(0);
+  box-shadow:
+    inset 0 1px 2px rgba(0, 0, 0, 0.32),
+    0 1px 3px rgba(157, 124, 216, 0.16);
+}
+
+button.ghost {
+  background: #151922;
+  border-color: #2a2f3a;
+  color: var(--muted);
+  box-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.3),
+    0 2px 8px rgba(157, 124, 216, 0.1);
+}
+
+button.ghost:hover:not(:disabled) {
+  background: #1f232d;
+  border-color: #3b4870;
+  color: var(--text);
+  box-shadow:
+    0 2px 4px rgba(0, 0, 0, 0.32),
+    0 5px 12px rgba(157, 124, 216, 0.18);
+}
+
+button.primary {
+  background: #223052;
+  border-color: #3d5a8a;
+  color: #dce6ff;
+  font-weight: 600;
+  box-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.4),
+    0 4px 14px rgba(157, 124, 216, 0.28);
+}
+
+button.primary:hover:not(:disabled) {
+  background: #28395f;
+  border-color: #7aa2f7;
+  color: #ffffff;
+  box-shadow:
+    0 2px 4px rgba(0, 0, 0, 0.4),
+    0 8px 20px rgba(157, 124, 216, 0.38);
+}
+
+button.primary:active:not(:disabled) {
+  box-shadow:
+    inset 0 1px 3px rgba(0, 0, 0, 0.35),
+    0 2px 6px rgba(157, 124, 216, 0.18);
+}
+
+button.danger {
+  background: #1c141a;
+  border-color: #5a2f38;
+  box-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.36),
+    0 3px 10px rgba(247, 118, 142, 0.12);
+}
+
+button.danger:hover:not(:disabled) {
+  background: #281920;
+  border-color: #8a4655;
+  box-shadow:
+    0 2px 4px rgba(0, 0, 0, 0.36),
+    0 6px 14px rgba(247, 118, 142, 0.2);
+}
+
+button.small {
+  border-radius: 6px;
+}
+
+/* 标签栏 / 列表型按钮保持扁平 */
+.view-tab,
+.nav-button,
+.project,
+.agent-session,
+.review-filter,
+.config-cat,
+.asset-kind-tab,
+.preview-mode-switch button,
+.chip-x {
+  border-radius: 6px;
+  box-shadow: none;
+}
+
+.view-tab {
+  border-radius: 6px;
+}
+
+.view-tab:hover,
+.nav-button:hover,
+.project:hover,
+.agent-session:hover,
+.review-filter:hover,
+.config-cat:hover,
+.asset-kind-tab:hover,
+.preview-mode-switch button:hover,
+.chip-x:hover {
+  box-shadow: none;
+  transform: none;
+}
+
+.view-tab.on {
+  border-radius: 6px;
+  box-shadow: inset 0 0 0 1px rgba(122, 162, 247, 0.35), inset 0 -2px 0 var(--accent);
+}
+
+.splitter::before {
+  border-radius: 2px;
+}
+
+.modal-backdrop,
+.cost-overlay {
+  backdrop-filter: blur(4px);
+}
+
+.preview-screen {
+  border-radius: 6px;
+}
+
+/* ================================================================
+   布局对齐与接缝：统一内容区留白、卡片间距、侧栏行布局
+   ================================================================ */
+.sidebar {
+  padding: 10px;
+}
+
+.content {
+  box-sizing: border-box;
+}
+
+.main {
+  padding: 12px;
+  gap: 10px;
+}
+
+/* 文件 / 导出：与其它工作台一致的外边距、子项间距，避免贴边和紧挨 */
+.files-desk,
+.exports-desk {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  box-sizing: border-box;
+  height: 100%;
+  overflow: auto;
+}
+
+.files-desk > *,
+.exports-desk > * {
+  flex: 0 0 auto;
+}
+
+.exports-desk > .main {
+  padding: 0;
+  height: auto;
+  min-height: 0;
+  overflow: visible;
+  gap: 10px;
+}
+
+/* 剪辑：加大外框与各面板之间的接缝 */
+.editor-content {
+  padding: 10px;
+  gap: 10px;
+}
+
+/* 审阅 / 任务：统一外边距和面板间距 */
+.review-desk {
+  padding: 12px;
+  gap: 10px;
+}
+
+.jobs-desk {
+  padding: 12px;
+  gap: 10px;
+}
+
+.blockout-desk-content,
+.sources-desk,
+.platforms-desk,
+.config-desk {
+  padding: 0;
+}
+
+.blockout-desk-content > .main,
+.sources-desk > .main,
+.platforms-desk > .main,
+.config-desk > .main {
+  padding: 12px;
+  gap: 10px;
+}
+
+/* 右侧 Agent 栏：头部与内容统一内边距 */
+.agent-dock-head {
+  padding: 8px 10px;
+  gap: 8px;
+}
+
+.agent-dock-body {
+  padding: 10px;
+  gap: 10px;
+}
+
+/* 素材库左栏：勾选框与素材卡同一行，不再上下错位重叠 */
+.asset-sidebar .assets-panel {
+  padding: 10px;
+}
+
+.asset-side-tools {
+  gap: 8px;
+}
+
+.asset-sidebar .asset-search {
+  margin-top: 8px;
+}
+
+.asset-filter-row {
+  gap: 6px;
+  margin: 8px 0;
+}
+
+.asset-sidebar .asset-list {
+  gap: 8px;
+}
+
+.asset-sidebar .asset-list li.asset-row {
+  display: flex !important;
+  align-items: center;
+  gap: 5px;
+  padding: 0;
+  margin: 0;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  min-width: 0;
+}
+
+.asset-sidebar .asset-select {
+  flex: 0 0 auto;
+  margin: 0;
+}
+
+.asset-sidebar .asset-row .asset {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 6px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel-2);
+  box-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.28),
+    0 3px 8px rgba(157, 124, 216, 0.08);
+}
+
+.asset-sidebar .asset-row .asset:hover {
+  border-color: #3b4870;
+  background: #232a38;
+}
+
+.asset-sidebar .asset-row .asset.on {
+  background: #1c2433;
+  border-color: #33405e;
+}
+
+.asset-sidebar .asset-meta.asset-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+}
+
+.asset-sidebar .asset-meta .name {
+  flex: 0 0 auto;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.asset-sidebar .asset-sub {
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.asset-sidebar .asset-row-actions {
+  margin-left: 0;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 4px;
+}
+
+.asset-sidebar .asset-row-actions button {
+  padding: 2px 6px;
+  font-size: 10px;
+}
+
+/* 导出面板：分支标签与下拉保持同一行，不被 100% 宽度挤压换行 */
+.pack-actions {
+  gap: 10px 10px;
+  row-gap: 8px;
+}
+
+.field.inline {
+  flex: 0 1 auto;
+  flex-wrap: nowrap;
+  white-space: nowrap;
+}
+
+.field.inline select {
+  width: auto;
+  min-width: 150px;
+  max-width: 240px;
+  flex: 0 1 auto;
+  padding: 4px 8px;
+}
+
+/* 侧栏列表行：统一圆角、内边距和行间距 */
+.project-list {
+  gap: 4px;
+}
+
+.project {
+  padding: 6px 8px;
+  border-radius: 6px;
+}
+
+.source-site-list,
+.platform-side-list,
+.export-project-list,
+.job-list,
+.bo-object-list {
+  gap: 4px;
+}
+
+.source-site,
+.platform-side,
+.export-project {
+  padding: 6px 8px;
+  border-radius: 6px;
+}
+
+.job-row {
+  padding: 6px 8px;
+  gap: 7px;
+  border-radius: 6px;
+}
+
+.job-tabs {
+  gap: 4px;
+}
+
+.job-create {
+  padding: 8px;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.bo-object-list li {
+  padding: 5px 6px;
+  border-radius: 6px;
+}
+
+/* 审阅卡片与标签行间距 */
+.review-grid {
+  gap: 10px;
+}
+
+.review-card {
+  padding: 8px;
+  border-radius: 10px;
+}
+
+.label-chips {
+  gap: 6px;
+}
+
+.review-actions {
+  gap: 6px;
+}
+
+/* 文件页统计与最近素材间距 */
+.file-stats {
+  gap: 10px;
+}
+
+.file-stats > div {
+  padding: 10px;
+  border-radius: 8px;
+}
+
+.recent-assets {
+  gap: 8px;
+}
+
+.recent-asset {
+  border-radius: 8px;
+}
+
+/* 通用面板内容间距，避免子元素贴边 */
+.panel {
+  padding: 12px;
+}
+
+.desk-head,
+.panel-head {
+  padding-bottom: 10px;
+  margin-bottom: 10px;
+}
+
+.modal-head {
+  padding: 10px 12px;
+}
+
+.modal-body {
+  padding: 12px;
+  gap: 12px;
+}
+
+/* 顶部与底部留缝 */
+.topbar {
+  gap: 10px;
+  padding: 4px 12px;
+}
+
+.statusbar {
+  gap: 16px;
+  padding: 0 12px;
+}
+
+/* 收紧卡片之间的接缝：避免外层 gap 与卡片间距叠加后过大 */
+.main,
+.files-desk,
+.exports-desk,
+.editor-content,
+.review-desk,
+.jobs-desk,
+.config-desk > .main,
+.blockout-desk-content > .main,
+.sources-desk > .main,
+.platforms-desk > .main {
+  gap: 8px;
+}
+
+.exports-desk > .main {
+  gap: 8px;
+}
+
+.source-grid {
+  gap: 10px;
+}
+
+.platform-grid,
+.review-grid,
+.file-stats,
+.model-grid,
+.choice-cards {
+  gap: 8px;
+}
+
+.recent-assets {
+  gap: 6px;
+}
+
+.asset-sidebar .asset-list {
+  gap: 6px;
+}
+
+.panel-head,
+.desk-head {
+  margin-bottom: 8px;
+  padding-bottom: 8px;
+}
+
+.panel {
+  padding: 11px;
+}
+
+/* ================================================================
+   V1 + 紫色副强调色；卡片底色再压向黑色一点
+   ================================================================ */
+:root {
+  --accent-alt: #9d7cd8;
+  --accent-alt-strong: #bb9af7;
+  --card-bg: #151821;
+  --card-bg-2: #171b24;
+}
+
+/* 顶栏右端分段与状态栏左端分段：蓝主 / 紫副 */
+.topbar::after {
+  background: var(--accent-alt);
+}
+
+/* 右侧 Agent 区：紫色强调 */
+.agent-dock {
+  border-left-color: rgba(157, 124, 216, 0.42);
+  box-shadow: inset 1px 0 0 rgba(157, 124, 216, 0.1);
+}
+
+.agent-dock-head {
+  border-left-color: var(--accent-alt);
+}
+
+.agent-dock-title,
+.agent-role,
+.agent-dock .section-title {
+  color: var(--accent-alt-strong);
+}
+
+.agent-dock button.primary {
+  background: #3d3368;
+  border-color: #9d7cd8;
+  color: #f2edff;
+  box-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.4),
+    0 4px 14px rgba(157, 124, 216, 0.32);
+}
+
+.agent-dock button.primary:hover:not(:disabled) {
+  background: #4d417f;
+  border-color: var(--accent-alt-strong);
+  color: #ffffff;
+  box-shadow:
+    0 2px 4px rgba(0, 0, 0, 0.4),
+    0 8px 20px rgba(157, 124, 216, 0.42);
+}
+
+.agent-rail {
+  border-color: rgba(157, 124, 216, 0.38);
+  color: var(--accent-alt-strong);
+}
+
+.agent-rail:hover {
+  border-color: var(--accent-alt-strong);
+  color: #ffffff;
+}
+
+.agent-session.active {
+  background: #191828;
+  border-color: var(--accent-alt);
+}
+
+.agent-message.user {
+  border-color: rgba(157, 124, 216, 0.55);
+  background: #181626;
+}
+
+/* 选中态：卡片 / 审阅项用紫色作次级强调 */
+.choice-card.on,
+.model-card.on {
+  background: #17162a;
+  border-color: var(--accent-alt);
+  box-shadow:
+    0 1px 3px rgba(0, 0, 0, 0.4),
+    0 8px 20px rgba(157, 124, 216, 0.26);
+}
+
+.choice-card.on:hover,
+.model-card.on:hover {
+  border-color: var(--accent-alt-strong);
+  box-shadow:
+    0 2px 5px rgba(0, 0, 0, 0.4),
+    0 10px 26px rgba(157, 124, 216, 0.32);
+}
+
+.review-card.picked,
+.review-card.detail-on {
+  border-color: var(--accent-alt);
+  box-shadow:
+    0 1px 3px rgba(0, 0, 0, 0.36),
+    0 6px 16px rgba(157, 124, 216, 0.22);
+}
+
+/* 卡片 / 面板底色压向黑色，保留层次通过边框和阴影体现 */
+.panel,
+.create-project,
+.platform-login-box,
+.pairing-grant,
+.pairing-status,
+.review-detail,
+.job-create,
+.prompt-positive,
+.workflow-output,
+.tool-args,
+.blockout-json,
+.workflow-advanced,
+.generate-modal,
+.cost-dialog,
+.adobe-modal {
+  background: var(--card-bg);
+}
+
+.source-card,
+.platform-card,
+.model-card,
+.choice-card,
+.workflow-node,
+.blockout-editor,
+.blockout-viewer,
+.review-card,
+.file-stats > div,
+.asset-sidebar .asset-row .asset {
+  background: var(--card-bg-2);
+}
+
+.asset-list li,
+.job-list li,
+.pack-list li,
+.version-list li,
+.diagnostics-list li,
+.diagnostics-checks li,
+.review-history li,
+.cost-items li,
+.agent-message,
+.asset-batch {
+  background: var(--card-bg);
+}
+
+.asset-sidebar .asset-row .asset:hover {
+  background: #1d222d;
+}
+
+.asset-sidebar .asset-row .asset.on {
+  background: #1b2030;
+  border-color: var(--accent-alt);
+}
+
+.agent-dock button.primary:active:not(:disabled) {
+  box-shadow:
+    inset 0 1px 3px rgba(0, 0, 0, 0.4),
+    0 2px 6px rgba(157, 124, 216, 0.22);
+}
+
+/* ================================================================
+   品牌标识：左上角几何 S 徽标 + 双色字标
+   ================================================================ */
+.logo {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding-left: 0;
+  border-left: none;
+  line-height: 1;
+  color: var(--text);
+  text-shadow: none;
+}
+
+.logo .brand-mark {
+  flex: 0 0 auto;
+  width: 28px;
+  height: 28px;
+  filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.45));
+}
+
+.logo .logo-word {
+  display: inline-flex;
+  align-items: baseline;
+  font-size: 16px;
+  font-weight: 800;
+  letter-spacing: 0.045em;
+  color: var(--text);
+}
+
+.logo .logo-word em {
+  font-style: normal;
+  color: var(--accent);
+}
+
+.logo .logo-word::after {
+  content: "";
+}
+
+.sidebar-toggle .ui-icon {
+  display: block;
+}
+
+@media (max-width: 800px) {
+  .logo .brand-mark {
+    width: 24px;
+    height: 24px;
+  }
+
+  .logo .logo-word {
+    font-size: 13px;
+  }
+}
+
+/* 字标精修：SD 稳重、Workflow 轻盈，蓝紫微渐变收尾（图标保持不变） */
+.logo {
+  gap: 9px;
+}
+
+.logo .logo-word {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0;
+  font-family: "Segoe UI Variable Display", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+  font-size: 17px;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: 0;
+  text-rendering: geometricPrecision;
+  -webkit-font-smoothing: antialiased;
+  color: var(--text);
+}
+
+.logo .logo-word .logo-sd {
+  color: #eef2f8;
+  font-weight: 700;
+  letter-spacing: 0.055em;
+  margin-right: 2px;
+}
+
+.logo .logo-word em {
+  font-style: normal;
+  font-weight: 500;
+  letter-spacing: 0.012em;
+  background: linear-gradient(92deg, #8fb1ff 0%, #a99cf5 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.logo .logo-word::after {
+  content: none;
+}
+
+@media (max-width: 800px) {
+  .logo .logo-word {
+    font-size: 14px;
+  }
+}
+
+/* 字标 SD：S 主强调蓝，D 副强调紫，与左上角图标双色一致 */
+.logo .logo-word .logo-sd {
+  color: inherit;
+}
+
+.logo .logo-word .logo-s {
+  color: var(--accent, #7aa2f7);
+}
+
+.logo .logo-word .logo-d {
+  color: #bb9af7;
+}

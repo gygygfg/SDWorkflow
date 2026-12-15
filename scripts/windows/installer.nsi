@@ -2,7 +2,8 @@ Unicode true
 
 ; SDWorkflow 安装程序 —— Windows 11 风格（浅色、圆角按钮、单页向导）
 ;
-; 安装 sdwd.exe（WebView2 桌面壳）+ UI + 配置；运行内核由用户在界面里按需下载。
+; 默认入口 SDWorkflow.exe = Rune 原生桌面端；sdwd.exe = 后台服务 / CLI / WebView2 回退。
+; 同时安装 UI（Web 回退与服务端 /ui/）+ 配置；运行内核由用户在界面里按需下载。
 ; 静默安装：setup.exe /S
 
 !include "MUI2.nsh"
@@ -25,6 +26,7 @@ Unicode true
 
 !define APP_NAME "SDWorkflow"
 !define APP_EXE "SDWorkflow.exe"
+!define SERVICE_EXE "sdwd.exe"
 !define APP_ID "SDWorkflow"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_ID}"
 !define WEBVIEW2_KEY "SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
@@ -107,12 +109,12 @@ Function WelcomeCreate
   SendMessage $0 ${WM_SETFONT} $FontTitle 1
   SetCtlColors $0 0x111319 0xf6f7fb
 
-  ${NSD_CreateLabel} 16u 45u -16u 20u "素材、审阅、时间轴剪辑与多平台发布，装好即用。安装到当前用户，不需要管理员权限。"
+  ${NSD_CreateLabel} 16u 45u -16u 20u "Rune 原生桌面界面：素材、审阅、时间轴剪辑、3D 白模与多平台发布，装好即用。安装到当前用户，不需要管理员权限。"
   Pop $0
   SendMessage $0 ${WM_SETFONT} $FontBody 1
   SetCtlColors $0 0x4b5563 0xf6f7fb
 
-  ${NSD_CreateLabel} 16u 68u -16u 20u "版本 ${APP_VERSION} · 安装到 $INSTDIR$\r$\n首次安装会联网补齐 WebView2（约 2MB）并下载 ffmpeg/ffprobe（约 58MB）"
+  ${NSD_CreateLabel} 16u 68u -16u 20u "版本 ${APP_VERSION} · 安装到 $INSTDIR$\r$\n首次安装会下载 ffmpeg/ffprobe（约 58MB）；缺失时补齐 WebView2 回退运行时（约 2MB）"
   Pop $0
   SendMessage $0 ${WM_SETFONT} $FontSmall 1
   SetCtlColors $0 0x6b7280 0xf6f7fb
@@ -194,7 +196,7 @@ Function FinishCreate
   SendMessage $0 ${WM_SETFONT} $FontBody 1
   SetCtlColors $0 0x4b5563 0xf6f7fb
 
-  ${NSD_CreateLabel} 16u 72u -16u 30u "工程、素材、日志都在 $LOCALAPPDATA\SDWorkflow。界面用 Windows 11 自带的 WebView2 打开，不会另开浏览器。"
+  ${NSD_CreateLabel} 16u 72u -16u 30u "工程、素材、日志都在 $LOCALAPPDATA\SDWorkflow。默认使用 Rune 原生桌面界面；WebView2 回退壳仍保留在同目录的 sdwd.exe --desktop。"
   Pop $0
   SendMessage $0 ${WM_SETFONT} $FontSmall 1
   SetCtlColors $0 0x8b93a1 0xf6f7fb
@@ -221,11 +223,10 @@ Function FinishLeave
   ${Else}
     StrCpy $DoLaunch "0"
   ${EndIf}
-  ; 点「完成」时才启动，避免安装程序还没退出就先弹窗口；
-  ; SW_HIDE 让控制台子系统的 exe 不闪黑框，应用自己的窗口照常显示。
+  ; 点「完成」时才启动，避免安装程序还没退出就先弹窗口。
+  ; 默认入口是 Rune 原生桌面端 SDWorkflow.exe（GUI 子系统），不需要 --desktop。
   ${If} $DoLaunch == "1"
-    ; 必须带 --desktop：不带参数会走无界面的后台服务模式，用户看不到窗口。
-    ExecShell "open" '"$INSTDIR\${APP_EXE}" --desktop' "" SW_HIDE
+    ExecShell "open" '"$INSTDIR\${APP_EXE}"' "" SW_SHOWNORMAL
   ${EndIf}
 FunctionEnd
 
@@ -240,6 +241,7 @@ Section "Install"
 
   SetOutPath "$INSTDIR"
   File "${SRCDIR}\SDWorkflow.exe"
+  File "${SRCDIR}\sdwd.exe"
   File "${SRCDIR}\WebView2Loader.dll"
   ; 公网中转客户端；没有它只是中转不可用，P2P/局域网不受影响。
   File /nonfatal "${SRCDIR}\frpc.exe"
@@ -264,9 +266,9 @@ Section "Install"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 
   CreateDirectory "$SMPROGRAMS\${APP_NAME}"
-  CreateShortcut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "--desktop" "$INSTDIR\app.ico" 0
+  CreateShortcut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\app.ico" 0
   ${If} $DoDesktop == "1"
-    CreateShortcut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "--desktop" "$INSTDIR\app.ico" 0
+    CreateShortcut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\app.ico" 0
   ${EndIf}
 
   WriteRegStr HKCU "Software\${APP_ID}" "InstallDir" "$INSTDIR"
@@ -278,8 +280,8 @@ Section "Install"
   WriteRegStr HKCU "${UNINST_KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegDWORD HKCU "${UNINST_KEY}" "NoModify" 1
   WriteRegDWORD HKCU "${UNINST_KEY}" "NoRepair" 1
-  ; 约 22MB exe + 17MB frpc + 150MB ffmpeg/ffprobe（未装依赖时略大，仅影响“应用和功能”里的显示）
-  WriteRegDWORD HKCU "${UNINST_KEY}" "EstimatedSize" 195000
+  ; 约 22MB sdwd + 48MB 原生入口 + 17MB frpc + 150MB ffmpeg/ffprobe（仅影响“应用和功能”里的显示）
+  WriteRegDWORD HKCU "${UNINST_KEY}" "EstimatedSize" 240000
 
   ReadRegStr $0 HKLM "${WEBVIEW2_KEY}" "pv"
   ReadRegStr $1 HKCU "Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" "pv"
@@ -304,8 +306,15 @@ SectionEnd
     System::Call 'user32::PostMessageW(i r1, i 0x0111, i 1002, i 0) i .r2'
     Sleep 1200
   ${EndIf}
-  ; 兜底：窗口没找到或进程没退（例如控制台实例、托盘初始化失败）。
+  ; 原生窗口没有托盘：直接发 WM_CLOSE 让它退出；随后对两个进程名兜底强杀。
+  System::Call 'user32::FindWindowW(p 0, w "SDWorkflow") i .r2'
+  ${If} $2 != 0
+    System::Call 'user32::PostMessageW(i r2, i 0x0010, i 0, i 0) i .r2'
+    Sleep 800
+  ${EndIf}
   nsExec::Exec 'taskkill /IM SDWorkflow.exe /F'
+  Pop $0
+  nsExec::Exec 'taskkill /IM sdwd.exe /F'
   Pop $0
   Sleep 800
 !macroend
@@ -384,25 +393,32 @@ FunctionEnd
 ; 但 NSIS 的 File 写入会失败并静默跳过）。所以不猜“可不可写”，
 ; 直接把旧 exe 改名让位（运行中的镜像也能改名），再写新文件。
 Function EnsureExeWritable
-  ${IfNot} ${FileExists} "$INSTDIR\${APP_EXE}"
+  StrCpy $R0 "${APP_EXE}"
+  Call EnsureOneExeWritable
+  StrCpy $R0 "${SERVICE_EXE}"
+  Call EnsureOneExeWritable
+FunctionEnd
+
+Function EnsureOneExeWritable
+  ${IfNot} ${FileExists} "$INSTDIR\$R0"
     Return
   ${EndIf}
-  Delete "$INSTDIR\${APP_EXE}.old"
+  Delete "$INSTDIR\$R0.old"
   ClearErrors
-  Rename "$INSTDIR\${APP_EXE}" "$INSTDIR\${APP_EXE}.old"
+  Rename "$INSTDIR\$R0" "$INSTDIR\$R0.old"
   ${If} ${Errors}
     ; 可能刚被 taskkill，镜像还没释放：等一会儿再试一次。
     Sleep 1500
     ClearErrors
-    Delete "$INSTDIR\${APP_EXE}.old"
-    Rename "$INSTDIR\${APP_EXE}" "$INSTDIR\${APP_EXE}.old"
+    Delete "$INSTDIR\$R0.old"
+    Rename "$INSTDIR\$R0" "$INSTDIR\$R0.old"
   ${EndIf}
   ${If} ${Errors}
     ${If} ${Silent}
       SetErrorLevel 2
       Abort
     ${Else}
-      MessageBox MB_ICONSTOP|MB_OK "${APP_EXE} 被占用，关闭 ${APP_NAME} 后重新运行安装程序。"
+      MessageBox MB_ICONSTOP|MB_OK "$R0 被占用，关闭 ${APP_NAME} 后重新运行安装程序。"
       Abort
     ${EndIf}
   ${EndIf}
@@ -422,6 +438,7 @@ Section "Uninstall"
 
   ; 升级时改名让位留下的旧 exe
   Delete "$INSTDIR\${APP_EXE}.old"
+  Delete "$INSTDIR\${SERVICE_EXE}.old"
 
   Delete "$DESKTOP\${APP_NAME}.lnk"
   Delete "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk"

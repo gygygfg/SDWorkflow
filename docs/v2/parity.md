@@ -49,7 +49,7 @@ v1 参考清单在 `docs/v2/inventory/`（330 条路由、45 个 Agent 工具）
 | 素材源评分/申请引导 | ✓ | 部分 | 目录 + 搜索 + 下载入库（SSRF/大小/类型校验）+ bench |
 | 平台登录/发布/作品指标 | ✓ | 已实现，未对真实账号验收 | 有头浏览器人工登录 + 本机 profile 复用 + 发布作业 + 作品/指标同步；真实扫码、发布、指标必须用用户账号复核 |
 | 手机配对 / P2P | ✓ | ✓ | 设备表/一次性配对码/二维码/token 哈希/撤销 + iroh P2P + 公网中转回退；手机 WebView 走 P2P 时 `http://127.0.0.1`，不需要装本地 CA |
-| Windows 桌面壳 / NSIS / 托盘 / 单实例 | ✓ | ✓ | WebView2 + 真机验收 |
+| Windows 桌面壳 / NSIS / 托盘 / 单实例 | ✓ | ✓ | 默认 Rune 原生入口 + `sdwd --desktop` WebView2 回退；真机验收 |
 | Android WebView 客户端 | ✓ | ✓ | debug APK + 模拟器验收 |
 | 自动更新 | ✓ | ✓ | 清单签名 + SHA-256 + Authenticode |
 | 日志/诊断 | ✓ | ✓ | JSONL 轮转、诊断 API/页面 |

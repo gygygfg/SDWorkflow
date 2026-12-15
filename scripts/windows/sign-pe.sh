@@ -2,10 +2,10 @@
 # 给 Windows PE 做 Authenticode 签名（exe / NSIS 安装包）。
 #
 #   SDW_CODESIGN_PFX=cert.pfx SDW_CODESIGN_PASSWORD=xxx \
-#     scripts/windows/sign-pe.sh dist/windows/SDWorkflow.exe
+#     scripts/windows/sign-pe.sh dist/windows/stage/sdwd.exe
 #
 #   SDW_CODESIGN_CERT=cert.pem SDW_CODESIGN_KEY=key.pem \
-#     scripts/windows/sign-pe.sh dist/windows/SDWorkflow.exe
+#     scripts/windows/sign-pe.sh dist/windows/stage/sdwd.exe
 #
 # 只接受带 Code Signing EKU 的证书；TLS/Web 服务器证书会被拒绝（退出码 4）。
 set -euo pipefail
