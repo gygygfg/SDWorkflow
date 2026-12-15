@@ -1,0 +1,88 @@
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+
+# rust
+target/
+# 打包产物（交叉编译 exe / NSIS 安装包 / ebk OEM）
+/dist/
+
+# ui
+ui/node_modules/
+ui/dist/
+ui/test-results/
+ui/blob-report/
+ui/playwright-report/
+
+# secrets
+.env
+.env.*
+!.env.example
+
+# runtime data
+*.db
+*.db-wal
+*.db-shm
+/models/
+/build/
+ui/tsconfig.tsbuildinfo
+
+# ComfyUI 运行时（源码已 vendored，环境/模型不进库）
+third_party/comfyui/venv/
+third_party/comfyui/models/
+third_party/comfyui/input/
+third_party/comfyui/output/
+third_party/comfyui/temp/
+third_party/comfyui/user/
+third_party/comfyui/__pycache__/
+third_party/comfyui/**/__pycache__/
+# comfyman 安装时生成的依赖锁/标记（config/deps 才是源）
+third_party/comfyui/sdw-requirements.txt
+third_party/comfyui/.sdw-deps-ok
+# 源码解压完整后的标记（provision 写的，不进库）
+third_party/comfyui/.sdw-src-ok
+third_party/comfyui/venv
+third_party/comfyui/models
+third_party/comfyui/input
+third_party/comfyui/output
+third_party/comfyui/temp
+third_party/comfyui/user
+/Image_1794988603909_944.jpg
+
+# 本地编译的 whisper.cpp（安装脚本按需构建，不进库）
+third_party/whisper.cpp/
+third_party/bin/
+
+# frpc.exe（Windows 隧道客户端，打包时按需下载，见 third_party/frp/README.md）
+third_party/frp/frpc.exe
+
+# 自动申请公网链路的跳板机凭证（打包时由 SDW_RELAY_ENROLL_* 生成，不进仓库）
+config/relay_enroll.json
+config/log_upload.json
+
+# 沙箱残留（删不掉的空/乱码目录），不要入库
+benchmarks/_wt/
+# 逐站探针产物：可随时用 `sdwd crawl-audit` 再生，不入库（汇总在 docs/crawler-benchmark.md）
+benchmarks/probes/
+
+# v2：legacy 只读参考，不参与构建
+/legacy/target/
+/legacy/ui/node_modules/
+/legacy/ui/dist/
+
+# v2 本地运行数据
+/.sdw/
+
+.codereviewer
+
+# 证书/私钥/签名材料（配置值放 .env，不进仓库）
+*.pem
+*.key
+*.crt
+*.cer
+*.p12
+*.pfx
+*.jks
+*.keystore
+android/keystore.properties

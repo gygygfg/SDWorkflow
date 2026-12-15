@@ -1,0 +1,19 @@
+[package]
+name = "sdw-store"
+description = "SDWorkflow v2 SQLite 仓储实现"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# 只给性能测试/基准用：批量灌数据，生产二进制不开启。
+perf-seed = []
+
+[dependencies]
+sdw-domain = { path = "../sdw-domain" }
+sdw-app = { path = "../sdw-app" }
+rusqlite.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true

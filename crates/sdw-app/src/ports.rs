@@ -1,0 +1,1246 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use thiserror::Error;
+
+use sdw_domain::agent::{AgentMessage, AgentSession, ToolCall, ToolSpec};
+use sdw_domain::asset::{Asset, AssetKind, AssetLabel, MediaState, Quality, ReviewState};
+use sdw_domain::branch::Branch;
+use sdw_domain::character::CharacterCard;
+use sdw_domain::config::{ConfigItem, ConfigKey, ConfigScope, ConfigVersion};
+use sdw_domain::cost::{CostDecision, CostEstimate};
+use sdw_domain::device::{Device, PairingCode};
+use sdw_domain::events::EventTopic;
+use sdw_domain::ids::{
+    AgentSessionId, AssetId, BranchId, CharacterId, DeviceId, JobId, PlatformSyncRunId, ProjectId,
+    PublishRecordId, WorkflowId, WorkflowRunId,
+};
+use sdw_domain::job::{Job, JobKind};
+use sdw_domain::platform::{PlatformAccount, PlatformSyncRun, PlatformWork, PublishRecord};
+use sdw_domain::project::Project;
+use sdw_domain::review::ReviewNote;
+use sdw_domain::timeline::TimelineDoc;
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum RepoError {
+    #[error("{0} 不存在")]
+    NotFound(String),
+
+    #[error("{0}")]
+    Conflict(String),
+
+    #[error("{0}")]
+    Other(String),
+}
+
+pub type RepoResult<T> = Result<T, RepoError>;
+
+pub trait ProjectRepo: Send + Sync {
+    fn insert(&self, project: &Project) -> RepoResult<()>;
+    fn list(&self, limit: usize, after: Option<&str>) -> RepoResult<Vec<Project>>;
+    fn get(&self, id: &ProjectId) -> RepoResult<Option<Project>>;
+    fn update(&self, project: &Project) -> RepoResult<()>;
+    fn delete(&self, id: &ProjectId) -> RepoResult<()>;
+}
+
+/// 素材搜索条件。所有字段可选，空条件等价于列表。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AssetFilter {
+    /// 文件名/相对路径子串，大小写不敏感。
+    pub query: Option<String>,
+    pub kind: Option<AssetKind>,
+    pub review_state: Option<ReviewState>,
+    pub quality: Option<Quality>,
+    pub media_state: Option<MediaState>,
+    /// `Some(true)` 只看回收站；其余情况排除回收站。
+    pub trashed: Option<bool>,
+}
+
+pub trait AssetRepo: Send + Sync {
+    fn insert(&self, asset: &Asset) -> RepoResult<()>;
+    fn list_by_project(
+        &self,
+        project_id: &ProjectId,
+        limit: usize,
+        after: Option<&str>,
+    ) -> RepoResult<Vec<Asset>>;
+
+    /// 按条件搜索素材（游标仍按 id 升序）。
+    ///
+    /// 默认实现报「不支持」，避免所有测试替身都必须实现；真实存储覆盖它。
+    fn search(
+        &self,
+        _project_id: &ProjectId,
+        _filter: &AssetFilter,
+        _limit: usize,
+        _after: Option<&str>,
+    ) -> RepoResult<Vec<Asset>> {
+        Err(RepoError::Other("当前存储不支持素材搜索".into()))
+    }
+    fn find_by_hash(&self, project_id: &ProjectId, hash: &str) -> RepoResult<Option<Asset>>;
+    fn get(&self, id: &AssetId) -> RepoResult<Option<Asset>>;
+    fn labels(&self, asset_id: &AssetId) -> RepoResult<Vec<AssetLabel>>;
+    fn add_label(&self, asset_id: &AssetId, label: &AssetLabel) -> RepoResult<()>;
+    fn remove_label(
+        &self,
+        asset_id: &AssetId,
+        key: &str,
+        value: &str,
+        removed_at: i64,
+    ) -> RepoResult<()>;
+    fn set_review_state(
+        &self,
+        asset_id: &AssetId,
+        state: sdw_domain::asset::ReviewState,
+    ) -> RepoResult<()>;
+
+    /// 未进回收站的素材总数（快照用）。
+    fn count_visible(&self) -> RepoResult<u64> {
+        Err(RepoError::Other("当前存储不支持素材计数".into()))
+    }
+
+    /// 彻底删除素材行（标签/审阅记录由外键级联）。只允许用户确认后的清理路径。
+    fn delete(&self, _asset_id: &AssetId) -> RepoResult<()> {
+        Err(RepoError::Other("当前存储不支持删除素材".into()))
+    }
+}
+
+/// 白模场景记录：`doc` 是校验后的 JSON 文本，仓储不解析业务字段。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockoutRecord {
+    pub revision: i64,
+    pub doc: String,
+    pub updated_at: i64,
+}
+
+pub trait BlockoutRepo: Send + Sync {
+    fn get(&self, project_id: &ProjectId) -> RepoResult<Option<BlockoutRecord>>;
+    fn put(
+        &self,
+        project_id: &ProjectId,
+        expected_revision: i64,
+        doc: &str,
+        updated_at: i64,
+    ) -> RepoResult<BlockoutRecord>;
+}
+
+pub trait JobRepo: Send + Sync {
+    fn insert(&self, job: &Job) -> RepoResult<()>;
+    fn list(
+        &self,
+        project_id: Option<&ProjectId>,
+        limit: usize,
+        after: Option<&str>,
+    ) -> RepoResult<Vec<Job>>;
+    fn get(&self, id: &JobId) -> RepoResult<Option<Job>>;
+    /// 写入新状态；只有当前行不是终态时才更新。返回 false 表示作业已被
+    /// 完成/失败/取消（用于防止 worker 覆盖用户取消）。
+    fn update(&self, job: &Job) -> RepoResult<bool>;
+
+    /// 原子领取最早入队的作业，并置为 running（attempt+1、started_at）。
+    fn claim_next(&self) -> RepoResult<Option<Job>>;
+}
+
+pub trait WorkflowRepo: Send + Sync {
+    fn insert(&self, workflow: &sdw_domain::workflow::Workflow) -> RepoResult<()>;
+    /// 条件更新：只有当前 revision 等于 `expected_revision` 才写入。
+    fn update(
+        &self,
+        workflow: &sdw_domain::workflow::Workflow,
+        expected_revision: i64,
+    ) -> RepoResult<bool>;
+    fn get(&self, id: &WorkflowId) -> RepoResult<Option<sdw_domain::workflow::Workflow>>;
+    fn list(
+        &self,
+        project_id: &ProjectId,
+        limit: usize,
+        after: Option<&str>,
+    ) -> RepoResult<Vec<sdw_domain::workflow::Workflow>>;
+    fn delete(&self, id: &WorkflowId) -> RepoResult<bool>;
+}
+
+pub trait WorkflowRunRepo: Send + Sync {
+    fn insert(&self, run: &sdw_domain::workflow::WorkflowRun) -> RepoResult<()>;
+    fn update(&self, run: &sdw_domain::workflow::WorkflowRun) -> RepoResult<bool>;
+    fn get(&self, id: &WorkflowRunId) -> RepoResult<Option<sdw_domain::workflow::WorkflowRun>>;
+    fn list(
+        &self,
+        workflow_id: &WorkflowId,
+        limit: usize,
+        after: Option<&str>,
+    ) -> RepoResult<Vec<sdw_domain::workflow::WorkflowRun>>;
+    /// 请求取消：排队中直接落 cancelled，运行中只置标记。返回是否有变化。
+    fn request_cancel(&self, id: &WorkflowRunId) -> RepoResult<bool>;
+    /// 服务重启后把遗留的 queued/running 标记为失败，返回条数。
+    fn interrupt_unfinished(&self) -> RepoResult<usize>;
+}
+
+pub trait ConfigRepo: Send + Sync {
+    fn list(
+        &self,
+        kind: &str,
+        scope: ConfigScope,
+        project_id: Option<&ProjectId>,
+    ) -> RepoResult<Vec<ConfigItem>>;
+    fn get(&self, key: &ConfigKey) -> RepoResult<Option<ConfigItem>>;
+    fn upsert(&self, item: &ConfigItem) -> RepoResult<()>;
+    fn delete(&self, key: &ConfigKey) -> RepoResult<()>;
+    fn versions(&self, key: &ConfigKey) -> RepoResult<Vec<ConfigVersion>>;
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimelineRecord {
+    pub project_id: ProjectId,
+    pub branch_id: BranchId,
+    pub doc: TimelineDoc,
+    pub revision: u64,
+    pub updated_at: i64,
+}
+
+pub trait TimelineRepo: Send + Sync {
+    fn get(
+        &self,
+        project_id: &ProjectId,
+        branch_id: &BranchId,
+    ) -> RepoResult<Option<TimelineRecord>>;
+    fn upsert(&self, record: &TimelineRecord) -> RepoResult<()>;
+}
+
+/// 工程分支仓储。`is_current` 在每个工程内唯一（数据库部分索引兜底）。
+pub trait BranchRepo: Send + Sync {
+    fn list(&self, project_id: &ProjectId) -> RepoResult<Vec<Branch>>;
+    fn get(&self, project_id: &ProjectId, id: &BranchId) -> RepoResult<Option<Branch>>;
+    fn current(&self, project_id: &ProjectId) -> RepoResult<Option<Branch>>;
+    fn insert(&self, branch: &Branch) -> RepoResult<()>;
+    /// 事务内把 `branch_id` 设为当前分支；分支不属于该工程时 NotFound。
+    fn set_current(
+        &self,
+        project_id: &ProjectId,
+        branch_id: &BranchId,
+        updated_at: i64,
+    ) -> RepoResult<()>;
+}
+
+pub trait ReviewRepo: Send + Sync {
+    fn add_note(&self, note: &ReviewNote) -> RepoResult<()>;
+    fn notes(&self, asset_id: &AssetId) -> RepoResult<Vec<ReviewNote>>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackRecord {
+    pub id: String,
+    pub project_id: ProjectId,
+    pub rel_path: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+    pub created_at: i64,
+}
+
+pub trait PackRepo: Send + Sync {
+    fn insert(&self, pack: &PackRecord) -> RepoResult<()>;
+    fn get(&self, id: &str) -> RepoResult<Option<PackRecord>>;
+    fn list(&self, project_id: &ProjectId) -> RepoResult<Vec<PackRecord>>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackEntry {
+    pub path: String,
+    pub bytes: Vec<u8>,
+}
+
+pub trait PackWriter: Send + Sync {
+    fn write(
+        &self,
+        project_id: &ProjectId,
+        pack_id: &str,
+        entries: &[PackEntry],
+    ) -> Result<(String, u64, String), String>;
+
+    /// 原样保存上传的 `.sdwpack` 字节（导入时保留源包，便于再次下载/校验）。
+    fn store(
+        &self,
+        project_id: &ProjectId,
+        pack_id: &str,
+        bytes: &[u8],
+    ) -> Result<(String, u64, String), String>;
+
+    fn read(&self, rel_path: &str) -> Result<Vec<u8>, String>;
+}
+
+/// 读取 `.sdwpack`（zip）字节。实现方负责拒绝不安全路径、超量条目和压缩炸弹。
+pub trait PackReader: Send + Sync {
+    fn unpack(&self, bytes: &[u8]) -> Result<Vec<PackEntry>, String>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportRecord {
+    pub id: String,
+    pub project_id: ProjectId,
+    /// 导出时所用的分支；旧记录/批次导出可能为空。
+    pub branch_id: Option<BranchId>,
+    pub rel_path: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+    pub created_at: i64,
+}
+
+pub trait ExportRepo: Send + Sync {
+    fn insert(&self, export: &ExportRecord) -> RepoResult<()>;
+    fn get(&self, id: &str) -> RepoResult<Option<ExportRecord>>;
+    fn list(&self, project_id: &ProjectId) -> RepoResult<Vec<ExportRecord>>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComposeTransition {
+    Fade,
+    Dissolve,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComposeClip {
+    pub rel_path: String,
+    pub kind: AssetKind,
+    pub duration_ms: u64,
+    /// 与前一个片段之间的转场；`None`/0 表示硬切。
+    pub transition: Option<(ComposeTransition, u64)>,
+}
+
+/// 叠加轨片段：画中画/贴片，按时间窗口叠在主轨上。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ComposeOverlay {
+    pub rel_path: String,
+    pub kind: AssetKind,
+    pub start_ms: u64,
+    pub duration_ms: u64,
+    /// 相对画布中心的偏移（画布宽/高比例，-1..=1）。
+    pub x: f64,
+    pub y: f64,
+    /// 叠加画面宽度占画布宽度的比例（0.05..=1）。
+    pub scale: f64,
+    /// 不透明度（0..=1）。
+    pub opacity: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComposeAudioClip {
+    pub rel_path: String,
+    pub start_ms: u64,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComposeSubtitle {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ComposeSpec {
+    pub id: String,
+    pub project_id: ProjectId,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub clips: Vec<ComposeClip>,
+    /// 主轨之上的叠加片段，按数组顺序从下往上叠。
+    pub overlays: Vec<ComposeOverlay>,
+    pub audio: Vec<ComposeAudioClip>,
+    pub subtitles: Vec<ComposeSubtitle>,
+}
+
+/// 图片序列 → 视频（白模运镜、逐帧动画）。每帧等长，时长 = 帧数 / fps。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameSequenceSpec {
+    pub project_id: ProjectId,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    /// 按播放顺序排列的素材相对路径。
+    pub frames: Vec<String>,
+}
+
+pub trait VideoComposer: Send + Sync {
+    fn compose(&self, spec: &ComposeSpec) -> Result<(String, u64, String), String>;
+    fn read(&self, rel_path: &str) -> Result<Vec<u8>, String>;
+    /// 直接返回 MP4 字节，不落导出目录；调用方负责入库。
+    fn compose_frames(&self, spec: &FrameSequenceSpec) -> Result<Vec<u8>, String>;
+    /// 本机 ffmpeg 是否可执行（导出前检查用）。
+    fn is_available(&self) -> bool {
+        true
+    }
+    /// 烧录字幕需要的字体是否可用。
+    fn subtitle_font_available(&self) -> bool {
+        true
+    }
+}
+
+/// 媒体体检得到的原始事实；质量判定在应用层做。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MediaFacts {
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub duration_ms: Option<u64>,
+    pub has_video: bool,
+    pub has_audio: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MediaProbeOutcome {
+    Facts(MediaFacts),
+    /// 本机没有探测器（例如 ffprobe 缺失）：保持 unchecked。
+    Unavailable(String),
+    /// 文本/其它类型不需要体检。
+    Unsupported,
+    /// 文件本身解不开：判 fail。
+    Invalid(String),
+}
+
+/// 媒体体检端口：图片读头部，音视频走 ffprobe。
+pub trait MediaProbe: Send + Sync {
+    fn probe(&self, bytes: &[u8], kind: AssetKind, extension: &str) -> MediaProbeOutcome;
+}
+
+/// 资产体检结论。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QualityVerdict {
+    pub quality: Quality,
+    pub reason: Option<String>,
+}
+
+/// 事件端口。实现方可以是内存广播、SSE、或未来的持久化 outbox。
+pub trait EventSink: Send + Sync {
+    fn publish(&self, topic: EventTopic, project_id: Option<String>);
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum BlobError {
+    #[error("文件存储失败: {0}")]
+    Io(String),
+
+    #[error("{0}")]
+    Invalid(String),
+
+    #[error("{0} 不存在")]
+    NotFound(String),
+}
+
+/// 素材二进制存储。内容寻址；实现方负责落盘和路径安全。
+pub trait BlobStore: Send + Sync {
+    fn put(
+        &self,
+        project_id: &ProjectId,
+        hash: &str,
+        extension: &str,
+        bytes: &[u8],
+    ) -> Result<String, BlobError>;
+
+    fn read(&self, rel_path: &str) -> Result<Vec<u8>, BlobError>;
+
+    /// 只判断文件在不在，不读内容；默认实现退化为 read。
+    fn exists(&self, rel_path: &str) -> bool {
+        self.read(rel_path).is_ok()
+    }
+
+    /// 删除文件；返回是否真的删掉了。不支持删除的存储默认视为「文件本来就不在」。
+    fn remove(&self, _rel_path: &str) -> Result<bool, BlobError> {
+        Ok(false)
+    }
+}
+
+pub trait CharacterRepo: Send + Sync {
+    fn list(&self, project_id: &ProjectId) -> RepoResult<Vec<CharacterCard>>;
+    fn get(&self, id: &CharacterId) -> RepoResult<Option<CharacterCard>>;
+    fn insert(&self, card: &CharacterCard) -> RepoResult<()>;
+    fn update(&self, card: &CharacterCard) -> RepoResult<()>;
+    fn delete(&self, id: &CharacterId) -> RepoResult<()>;
+}
+
+/// 设备与一次性配对码仓储。设备撤销写 `revoked_at`，不物理删除。
+pub trait DeviceRepo: Send + Sync {
+    fn insert_device(&self, device: &Device) -> RepoResult<()>;
+    fn list_devices(&self) -> RepoResult<Vec<Device>>;
+    fn get_device(&self, id: &DeviceId) -> RepoResult<Option<Device>>;
+    /// 只撤销未撤销的设备；返回是否真的写入了 `revoked_at`。
+    fn revoke_device(&self, id: &DeviceId, revoked_at: i64) -> RepoResult<bool>;
+    fn find_by_token_hash(&self, token_hash: &str) -> RepoResult<Option<Device>>;
+    fn touch_device(&self, id: &DeviceId, last_seen_at: i64) -> RepoResult<()>;
+
+    fn insert_pairing_code(&self, code: &PairingCode) -> RepoResult<()>;
+    fn get_pairing_code(&self, code_hash: &str) -> RepoResult<Option<PairingCode>>;
+    /// 原子消费：只有未使用且未过期时才写 `used_at`。
+    fn consume_pairing_code(&self, code_hash: &str, used_at: i64, now: i64) -> RepoResult<bool>;
+    /// 清理过期/已用码，并只保留最近 `keep` 个未使用码；返回删除行数。
+    fn prune_pairing_codes(&self, keep: usize, now: i64) -> RepoResult<usize>;
+}
+
+/// 设备能力需要知道本机 HTTPS 指纹与局域网地址；由组合根注入。
+pub trait DeviceEnvironment: Send + Sync {
+    fn ca_fingerprint(&self) -> Option<String>;
+    /// 已去掉结尾 `/` 的 `https://<局域网地址>:<端口>`。
+    fn https_base_url(&self) -> Option<String>;
+}
+
+/// 平台账号 / 发布记录 / 作品快照。
+///
+/// 作品同步是整批替换：同平台本次没返回的作品视为已删除，避免旧数据一直挂着。
+pub trait PlatformRepo: Send + Sync {
+    fn list_accounts(&self) -> RepoResult<Vec<PlatformAccount>>;
+    fn get_account(&self, platform: &str) -> RepoResult<Option<PlatformAccount>>;
+    fn upsert_account(&self, account: &PlatformAccount) -> RepoResult<()>;
+
+    fn insert_publish(&self, record: &PublishRecord) -> RepoResult<()>;
+    fn update_publish(&self, record: &PublishRecord) -> RepoResult<bool>;
+    fn get_publish(&self, id: &PublishRecordId) -> RepoResult<Option<PublishRecord>>;
+    fn list_publishes(&self, platform: &str, limit: usize) -> RepoResult<Vec<PublishRecord>>;
+
+    /// 按 `(platform, platform_work_id)` upsert；本次没返回的旧作品保留，
+    /// 避免平台只返回第一页时把后面的作品误删。
+    fn upsert_works(&self, platform: &str, works: &[PlatformWork]) -> RepoResult<usize>;
+    fn list_works(&self, platform: &str, limit: usize) -> RepoResult<Vec<PlatformWork>>;
+
+    fn insert_sync_run(&self, run: &PlatformSyncRun) -> RepoResult<()>;
+    fn finish_sync_run(
+        &self,
+        id: &PlatformSyncRunId,
+        status: &str,
+        source: &str,
+        items: i64,
+        note: &str,
+        error: Option<&str>,
+        finished_at: i64,
+    ) -> RepoResult<()>;
+    /// 最近一次成功同步完成的时间；没同步过就是 None。
+    fn last_synced_at(&self, platform: &str) -> RepoResult<Option<i64>>;
+}
+
+/// 浏览器自动化失败原因。`Unavailable` = 本机没法开浏览器；`NeedsLogin` = 会话过期；
+/// `Failed` = 页面改版/选择器失配/平台拒绝。
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum BrowserError {
+    #[error("{0}")]
+    Unavailable(String),
+    #[error("{0}")]
+    NeedsLogin(String),
+    #[error("{0}")]
+    Failed(String),
+}
+
+pub type BrowserResult<T> = Result<T, BrowserError>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoginOpen {
+    pub url: String,
+    pub reused: bool,
+    pub headed: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoginProbe {
+    pub logged_in: bool,
+    pub url: String,
+    pub cookie_count: i64,
+    pub matched_cookies: Vec<String>,
+    pub message: String,
+}
+
+/// 同步抓取结果：平台接口响应体原样带回，由领域层纯解析器归一化。
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorksFetch {
+    pub url: String,
+    pub source: String,
+    pub api_bodies: Vec<serde_json::Value>,
+    pub dom_items: Vec<serde_json::Value>,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishSelectors {
+    pub file_input: String,
+    pub title: String,
+    pub desc: String,
+    pub submit_labels: Vec<String>,
+    pub upload_entry_labels: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishRequest {
+    pub platform: String,
+    pub publish_url: String,
+    pub title: String,
+    pub desc: String,
+    pub tags: Vec<String>,
+    pub file_path: PathBuf,
+    pub cover_path: Option<PathBuf>,
+    pub selectors: PublishSelectors,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublishOutcome {
+    Published,
+    NeedsUserAction,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishAttempt {
+    pub outcome: PublishOutcome,
+    pub message: String,
+    pub remote_id: Option<String>,
+    pub url: Option<String>,
+}
+
+/// 有头/无头 Chrome + CDP。生产实现由 `sdw-adapters` 提供；测试用 fake。
+#[async_trait]
+pub trait PlatformBrowser: Send + Sync {
+    async fn open_login(
+        &self,
+        spec: &crate::platform::PlatformSpec,
+        profile_dir: &Path,
+    ) -> BrowserResult<LoginOpen>;
+
+    async fn probe_login(&self, spec: &crate::platform::PlatformSpec) -> BrowserResult<LoginProbe>;
+
+    async fn close(&self, platform: &str) -> BrowserResult<()>;
+
+    async fn fetch_works(
+        &self,
+        spec: &crate::platform::PlatformSpec,
+        profile_dir: &Path,
+    ) -> BrowserResult<WorksFetch>;
+
+    async fn publish(
+        &self,
+        spec: &crate::platform::PlatformSpec,
+        profile_dir: &Path,
+        request: &PublishRequest,
+    ) -> BrowserResult<PublishAttempt>;
+}
+
+pub type SharedProjectRepo = Arc<dyn ProjectRepo>;
+pub type SharedAssetRepo = Arc<dyn AssetRepo>;
+pub type SharedJobRepo = Arc<dyn JobRepo>;
+pub type SharedConfigRepo = Arc<dyn ConfigRepo>;
+pub type SharedTimelineRepo = Arc<dyn TimelineRepo>;
+pub type SharedBranchRepo = Arc<dyn BranchRepo>;
+pub type SharedReviewRepo = Arc<dyn ReviewRepo>;
+pub type SharedPackRepo = Arc<dyn PackRepo>;
+pub type SharedPackWriter = Arc<dyn PackWriter>;
+pub type SharedPackReader = Arc<dyn PackReader>;
+pub type SharedExportRepo = Arc<dyn ExportRepo>;
+pub type SharedPlatformRepo = Arc<dyn PlatformRepo>;
+pub type SharedPlatformBrowser = Arc<dyn PlatformBrowser>;
+pub type SharedVideoComposer = Arc<dyn VideoComposer>;
+pub type SharedEventSink = Arc<dyn EventSink>;
+pub type SharedBlobStore = Arc<dyn BlobStore>;
+pub type SharedThumbnailer = Arc<dyn Thumbnailer>;
+pub type SharedDeviceRepo = Arc<dyn DeviceRepo>;
+pub type SharedDeviceEnvironment = Arc<dyn DeviceEnvironment>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ThumbError {
+    #[error("{0}")]
+    Unsupported(String),
+
+    #[error("{0}")]
+    Io(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Thumbnail {
+    pub bytes: Vec<u8>,
+    pub mime: &'static str,
+}
+
+pub trait Thumbnailer: Send + Sync {
+    fn thumb(&self, hash: &str, bytes: &[u8], width: u32) -> Result<Thumbnail, ThumbError>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ExecutorError {
+    #[error("{0}")]
+    Failed(String),
+
+    #[error("{0}")]
+    Unavailable(String),
+
+    #[error("作业已取消")]
+    Cancelled,
+}
+
+/// 作业执行器。真实模型/本地渲染由 adapters 实现；测试用 fake。
+#[async_trait]
+pub trait JobExecutor: Send + Sync {
+    async fn execute(&self, job: &Job) -> Result<serde_json::Value, ExecutorError>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelRoute {
+    pub provider: String,
+    pub base_url: String,
+    pub model: String,
+    pub api_key_env: Option<String>,
+    pub timeout_secs: u64,
+    /// provider 专属配置（ComfyUI workflow 等）。
+    pub options: serde_json::Value,
+}
+
+pub trait ModelRouteResolver: Send + Sync {
+    fn resolve(&self, project_id: ProjectId, kind: JobKind) -> Result<Option<ModelRoute>, String>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum GatewayError {
+    #[error("{0}")]
+    Unavailable(String),
+
+    #[error("{0}")]
+    Failed(String),
+}
+
+/// 一次生成的真实用量。只用于对账/展示，不参与花费确认（金额仍由价格表算）。
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct UsageStats {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub media_seconds: f64,
+    pub characters: u64,
+}
+
+impl UsageStats {
+    pub fn is_empty(&self) -> bool {
+        self.prompt_tokens == 0
+            && self.completion_tokens == 0
+            && self.media_seconds <= 0.0
+            && self.characters == 0
+    }
+}
+
+/// 语音转写请求：文件字节 + 可选语言/提示词。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranscriptionRequest {
+    pub bytes: Vec<u8>,
+    pub filename: String,
+    pub mime: String,
+    pub language: Option<String>,
+    pub prompt: Option<String>,
+    /// 请求分段时间戳（verbose_json）。
+    pub segments: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TranscriptionSegment {
+    pub start: f64,
+    pub end: f64,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Transcription {
+    pub text: String,
+    /// provider 回报的音频时长；没有时为 0。
+    pub seconds: f64,
+    pub segments: Vec<TranscriptionSegment>,
+}
+
+/// 视觉分析请求：图片字节 + 提示词。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VisionRequest {
+    pub bytes: Vec<u8>,
+    pub mime: String,
+    pub prompt: String,
+    pub max_tokens: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct VisionResult {
+    pub text: String,
+    pub usage: UsageStats,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct GeneratedMedia {
+    pub bytes: Vec<u8>,
+    pub mime: String,
+    /// provider 明确返回的时长/秒数；本地/未返回时为 0。
+    pub usage: UsageStats,
+}
+
+/// 图片局部重绘请求：底图 + 可选遮罩 + 提示词。
+///
+/// 和普通生成一样按图片价格估价；遮罩必须是同尺寸图片（透明区域为可编辑区）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImageEditRequest {
+    pub bytes: Vec<u8>,
+    pub mime: String,
+    pub mask: Option<AssetBytes>,
+    pub prompt: String,
+    pub width: u32,
+    pub height: u32,
+    /// 作业原始输入。ComfyUI 从里面读 `negative`/`seed`/`steps`/`job_id`，
+    /// OpenAI-compatible 忽略它。
+    pub options: serde_json::Value,
+}
+
+/// 媒体生成请求：金额估价和实际生成都用同一组参数，避免“按 720p 估价、
+/// 实际生成 1080p”这种不一致。`options` 是作业原始输入，provider 专用字段
+/// （voice/format 等）从这里读，不参与截图/资产元数据。
+#[derive(Debug, Clone, PartialEq)]
+pub struct MediaRequest {
+    pub kind: JobKind,
+    pub prompt: String,
+    pub count: u64,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub duration_s: f64,
+    pub options: serde_json::Value,
+}
+
+impl MediaRequest {
+    pub fn size(&self) -> String {
+        format!("{}x{}", self.width, self.height)
+    }
+}
+
+#[async_trait]
+pub trait ModelGateway: Send + Sync {
+    async fn chat(
+        &self,
+        route: &ModelRoute,
+        prompt: &str,
+        max_tokens: u64,
+    ) -> Result<String, GatewayError>;
+
+    /// 与 `chat` 相同，但额外返回供应商报告的真实 token 用量。
+    /// 默认实现兼容只返回文本的实现；真实网关应覆盖它。
+    async fn chat_with_usage(
+        &self,
+        route: &ModelRoute,
+        prompt: &str,
+        max_tokens: u64,
+    ) -> Result<(String, UsageStats), GatewayError> {
+        Ok((
+            self.chat(route, prompt, max_tokens).await?,
+            UsageStats::default(),
+        ))
+    }
+
+    /// 视觉分析（图片 + 提示词 → 文本）。默认不支持。
+    async fn vision(
+        &self,
+        _route: &ModelRoute,
+        _request: &VisionRequest,
+    ) -> Result<VisionResult, GatewayError> {
+        Err(GatewayError::Unavailable(
+            "当前模型网关不支持视觉分析".into(),
+        ))
+    }
+
+    /// 语音转写。默认不支持；OpenAI-compatible 应覆盖。
+    async fn transcribe(
+        &self,
+        _route: &ModelRoute,
+        _request: &TranscriptionRequest,
+    ) -> Result<Transcription, GatewayError> {
+        Err(GatewayError::Unavailable(
+            "当前模型网关不支持语音转写".into(),
+        ))
+    }
+
+    /// 生成 image/video/audio。`Other` 由实现返回 Unavailable。
+    async fn media(
+        &self,
+        route: &ModelRoute,
+        request: &MediaRequest,
+    ) -> Result<GeneratedMedia, GatewayError>;
+
+    /// 图片局部重绘（底图 + 可选遮罩）。默认不支持。
+    async fn edit_image(
+        &self,
+        _route: &ModelRoute,
+        _request: &ImageEditRequest,
+    ) -> Result<GeneratedMedia, GatewayError> {
+        Err(GatewayError::Unavailable(
+            "当前模型网关不支持图片局部重绘".into(),
+        ))
+    }
+}
+
+/// 视频镜头切分结果（纯检测，不生成素材）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct DetectedShots {
+    pub duration_s: f64,
+    pub shots: Vec<(f64, f64)>,
+}
+
+/// 一次素材源搜索命中的条目（还没下载入库）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct SourceHit {
+    pub site: String,
+    pub id: String,
+    pub title: String,
+    /// image / video / audio / model / icon
+    pub kind: String,
+    pub page_url: String,
+    pub download_url: String,
+    pub preview_url: Option<String>,
+    pub license: String,
+    pub author: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub commercial_ok: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SourceSearchQuery {
+    pub q: String,
+    pub kind: Option<String>,
+    pub site: Option<String>,
+    pub limit: usize,
+}
+
+/// 单个站点的搜索状态；`status` 是 ok/empty/missing_key/unmapped/unsupported/error。
+#[derive(Debug, Clone, PartialEq)]
+pub struct SourceSiteOutcome {
+    pub site: String,
+    pub status: String,
+    pub reason: Option<String>,
+    pub count: usize,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SourceSearchReport {
+    pub results: Vec<SourceHit>,
+    pub sites: Vec<SourceSiteOutcome>,
+}
+
+/// 从素材源下载回来的原始字节。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadedSource {
+    pub bytes: Vec<u8>,
+    pub mime: String,
+    pub filename: String,
+}
+
+/// 素材源下载器。实现必须做 SSRF 校验（只允许公网 http/https）和大小上限。
+#[async_trait]
+pub trait SourceDownloader: Send + Sync {
+    async fn download(&self, url: &str, max_bytes: u64) -> Result<DownloadedSource, String>;
+}
+
+/// 给导入的素材补标签（来源/许可/作者）；AssetService 实现它。
+pub trait AssetLabelSink: Send + Sync {
+    fn add_label(
+        &self,
+        asset_id: AssetId,
+        key: &str,
+        value: &str,
+        source: &str,
+    ) -> Result<(), crate::error::AppError>;
+    fn labels(
+        &self,
+        asset_id: AssetId,
+    ) -> Result<Vec<sdw_domain::asset::AssetLabel>, crate::error::AppError>;
+}
+
+/// 单个素材站的搜索适配器。只允许访问该站固定官方接口。
+#[async_trait]
+pub trait SourceSearcher: Send + Sync {
+    fn site_id(&self) -> &'static str;
+    async fn search(
+        &self,
+        q: &str,
+        kind: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<SourceHit>, String>;
+}
+
+pub trait ShotDetector: Send + Sync {
+    fn detect(&self, bytes: &[u8], extension: &str) -> Result<DetectedShots, String>;
+}
+
+/// 从视频里抽一帧（镜头分析用，纯本地、不产生费用）。
+pub trait FrameExtractor: Send + Sync {
+    fn extract(&self, bytes: &[u8], extension: &str, at_s: f64) -> Result<AssetBytes, String>;
+
+    /// 批量抽帧。默认逐个调用 `extract`；实现可以复用同一个临时输入文件。
+    fn extract_many(
+        &self,
+        bytes: &[u8],
+        extension: &str,
+        times: &[f64],
+    ) -> Result<Vec<AssetBytes>, String> {
+        times
+            .iter()
+            .map(|at_s| self.extract(bytes, extension, *at_s))
+            .collect()
+    }
+}
+
+/// 读取素材原始字节（首帧等需要把素材内容传给 provider）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssetBytes {
+    pub bytes: Vec<u8>,
+    pub mime: String,
+}
+
+pub trait AssetFileSource: Send + Sync {
+    fn read(&self, id: AssetId) -> Result<AssetBytes, crate::error::AppError>;
+}
+
+/// 生成结果入库端口。实现由 AssetService 提供，测试用 fake。
+pub trait GeneratedAssetSink: Send + Sync {
+    fn import(
+        &self,
+        project_id: ProjectId,
+        filename: &str,
+        bytes: &[u8],
+    ) -> Result<Asset, crate::error::AppError>;
+}
+
+/// Agent 会话仓储。消息按写入顺序追加，不原地修改。
+pub trait AgentRepo: Send + Sync {
+    fn insert_session(&self, session: &AgentSession) -> RepoResult<()>;
+    fn update_session(&self, session: &AgentSession) -> RepoResult<()>;
+    fn get_session(&self, id: &AgentSessionId) -> RepoResult<Option<AgentSession>>;
+    fn list_sessions(
+        &self,
+        project_id: Option<&ProjectId>,
+        limit: usize,
+        after: Option<&str>,
+    ) -> RepoResult<Vec<AgentSession>>;
+    fn append_message(&self, message: &AgentMessage) -> RepoResult<()>;
+    fn messages(&self, session_id: &AgentSessionId, limit: usize) -> RepoResult<Vec<AgentMessage>>;
+}
+
+/// 模型返回的一轮结果：普通文本、工具调用，或两者都有。
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AgentReply {
+    pub content: Option<String>,
+    pub tool_calls: Vec<ToolCall>,
+    /// 供应商报告的真实 token 用量（缺失时为零）。
+    pub usage: UsageStats,
+}
+
+/// 支持 tool calling 的对话端口。协议细节留在 adapters。
+#[async_trait]
+pub trait AgentModel: Send + Sync {
+    async fn chat(
+        &self,
+        route: &ModelRoute,
+        messages: &[AgentMessage],
+        tools: &[ToolSpec],
+        max_output_tokens: u64,
+    ) -> Result<AgentReply, GatewayError>;
+}
+
+/// Agent 工具面端口。`sdw-tools` 实现，`sdw-app` 只负责编排。
+pub trait ToolExecutor: Send + Sync {
+    fn specs(&self) -> Vec<ToolSpec>;
+    fn execute(
+        &self,
+        name: &str,
+        arguments: &serde_json::Value,
+    ) -> Result<serde_json::Value, String>;
+}
+
+/// 一次挂起中的工具审批。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolAsk {
+    pub id: String,
+    pub session_id: AgentSessionId,
+    pub project_id: Option<ProjectId>,
+    pub tool: String,
+    pub arguments: serde_json::Value,
+    pub created_at: i64,
+}
+
+/// 工具审批策略：只有配置里列出的工具才需要用户确认。
+pub trait ToolApprovalPolicy: Send + Sync {
+    fn requires_approval(&self, tool: &str, project_id: Option<ProjectId>) -> bool;
+}
+
+/// 工具审批网关：挂起、排队、通知与用户决策。
+#[async_trait]
+pub trait ToolApprovalGate: Send + Sync {
+    async fn ask(&self, ask: ToolAsk) -> sdw_domain::agent::ToolDecision;
+    async fn pending(&self) -> Option<ToolAsk>;
+    async fn answer(&self, id: &str, decision: sdw_domain::agent::ToolDecision) -> bool;
+}
+
+/// 对话模型路由：允许不绑定工程的全局会话。
+pub trait AgentRouteResolver: Send + Sync {
+    fn resolve_text(&self, project_id: Option<ProjectId>) -> Result<Option<ModelRoute>, String>;
+}
+
+/// 程序侧估价。实现只读价格表，不接受调用方传金额。
+pub trait CostEstimator: Send + Sync {
+    fn estimate_text(
+        &self,
+        route: &ModelRoute,
+        prompt_chars: usize,
+        max_output_tokens: u64,
+    ) -> CostEstimate;
+    fn estimate_media(&self, route: &ModelRoute, input: MediaCostInput) -> CostEstimate;
+    fn threshold_cny(&self) -> f64;
+    /// 按 provider 回报的真实 token 用量重算文本费用。价格表查不到时返回 None。
+    fn actual_text_cost(
+        &self,
+        route: &ModelRoute,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+    ) -> Option<f64> {
+        let _ = (route, prompt_tokens, completion_tokens);
+        None
+    }
+}
+
+/// 图片/视频估价的业务参数；数量/秒数/画布来自作业输入。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MediaCostInput {
+    pub kind: JobKind,
+    pub count: u64,
+    pub duration_s: f64,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+}
+
+/// 已放行的付费调用记录，用于月度预算与对账。
+///
+/// `total` 是放行时的程序估价（预算按它计算，偏保守）；`actual_total` 是
+/// provider 回报真实用量后按价格表重算的金额，未必等于估价。
+#[derive(Debug, Clone, PartialEq)]
+pub struct CostUsage {
+    pub id: String,
+    pub project_id: Option<ProjectId>,
+    pub subject: String,
+    pub kind: String,
+    pub provider: String,
+    pub model: String,
+    pub total: f64,
+    /// 按真实 token/秒数重算的金额；没有真实用量时为 None。
+    pub actual_total: Option<f64>,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub media_seconds: f64,
+    pub characters: u64,
+    pub currency: String,
+    pub created_at: i64,
+}
+
+/// 调用结束后回写真实用量。`id` 来自 `CostTicket`。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UsageUpdate {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub media_seconds: f64,
+    pub characters: u64,
+    pub actual_total: Option<f64>,
+}
+
+/// 按 provider/model/kind 聚合的对账行。
+#[derive(Debug, Clone, PartialEq)]
+pub struct CostSummary {
+    pub provider: String,
+    pub model: String,
+    pub kind: String,
+    pub calls: u64,
+    pub estimated_total: f64,
+    pub actual_total: f64,
+    pub unsettled_calls: u64,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub media_seconds: f64,
+    pub characters: u64,
+}
+
+/// 用户导入的供应商账单。
+pub trait BillRepo: Send + Sync {
+    fn insert(&self, bill: &sdw_domain::bill::CostBill) -> RepoResult<()>;
+    fn list(
+        &self,
+        limit: usize,
+        after: Option<&str>,
+    ) -> RepoResult<Vec<sdw_domain::bill::CostBill>>;
+    /// 与给定窗口有重叠的账单（按币种过滤）。
+    fn list_between(
+        &self,
+        currency: &str,
+        since_ms: i64,
+        until_ms: i64,
+        limit: usize,
+    ) -> RepoResult<Vec<sdw_domain::bill::CostBill>>;
+    fn delete(&self, id: &sdw_domain::ids::CostBillId) -> RepoResult<bool>;
+}
+
+pub trait CostLedger: Send + Sync {
+    fn record(&self, usage: &CostUsage) -> RepoResult<()>;
+    /// 回写真实用量。行不存在或已经回写过时返回 Ok(false)。
+    fn update_usage(&self, id: &str, update: &UsageUpdate) -> RepoResult<bool> {
+        let _ = (id, update);
+        Ok(false)
+    }
+    /// 调用失败时作废预先记账的估算行（只删还没回写真实用量的行）。
+    fn void_usage(&self, id: &str) -> RepoResult<bool> {
+        let _ = id;
+        Ok(false)
+    }
+    /// 当前自然月（UTC）的累计花费。
+    fn month_total(&self, currency: &str) -> RepoResult<f64>;
+    /// 按 provider/model/kind 聚合某时间点之后的用量。
+    fn summary(&self, since_ms: i64) -> RepoResult<Vec<CostSummary>> {
+        let _ = since_ms;
+        Ok(Vec::new())
+    }
+    /// 指定币种 + 时间窗口内的用量（账单对账用）。
+    fn summary_between(
+        &self,
+        currency: &str,
+        since_ms: i64,
+        until_ms: i64,
+    ) -> RepoResult<Vec<CostSummary>> {
+        let _ = (currency, since_ms, until_ms);
+        Ok(Vec::new())
+    }
+}
+
+/// 一次挂起中的花费确认。金额来自 `CostEstimate`。
+#[derive(Debug, Clone, PartialEq)]
+pub struct CostAsk {
+    pub id: String,
+    pub summary: String,
+    pub estimate: CostEstimate,
+    pub local_available: bool,
+    pub local_reason: String,
+    pub created_at: i64,
+}
+
+/// 花费确认网关。多个调用并发时由实现排队，一次只展示一个。
+#[async_trait]
+pub trait CostGate: Send + Sync {
+    async fn ask(
+        &self,
+        summary: String,
+        estimate: CostEstimate,
+        local_available: bool,
+        local_reason: String,
+    ) -> CostDecision;
+    async fn pending(&self) -> Option<CostAsk>;
+    async fn answer(&self, id: &str, decision: CostDecision) -> bool;
+}
+
+/// Adobe 工程格式编解码（PSD / XFL / prproj）。
+///
+/// 实现放在适配器层（`sdw-adapters::adobe`），应用层只依赖这个端口。
+pub trait AdobeCodec: Send + Sync {
+    fn read_psd(&self, bytes: &[u8]) -> Result<crate::adobe::PsdDocument, String>;
+    fn write_psd(&self, doc: &crate::adobe::PsdDocument) -> Result<Vec<u8>, String>;
+    fn read_xfl(&self, bytes: &[u8]) -> Result<crate::adobe::XflDocument, String>;
+    fn write_xfl(&self, doc: &crate::adobe::XflDocument) -> Result<Vec<u8>, String>;
+    fn read_prproj(&self, bytes: &[u8]) -> Result<crate::adobe::PrProject, String>;
+}

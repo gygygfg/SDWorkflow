@@ -1,0 +1,217 @@
+#!/usr/bin/env python3
+"""example 侧：给已安装的 SDWorkflow exe 发链路（自动申请用）。
+
+监听 127.0.0.1:8099，只由本机 nginx（443 上的 /sdw-link/）反代出去：
+
+  GET  /health          → 探活（不需要 token）
+  POST /new             → 申请链路，body {"machine_id","note","version"}
+                          带 Authorization: Bearer <enroll.token>
+                          → 链路包 JSON（和 `sdw-link add` 输出完全一样）
+
+同一台机器（machine_id 稳定）重复申请是**幂等**的：返回原来那条链路，
+不会占新端口、不会重复加 DNS 记录。换机器/重装系统才会分配新的。
+
+token 在 /etc/sdw-relay/enroll.token（openssl rand -hex 32），随安装包一起编进
+安装包 `.env` 的 `SDW_RELAY_ENROLL_*`；不在仓库里。
+"""
+import hmac
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+BASE = "/etc/sdw-relay"
+TOKEN = f"{BASE}/enroll.token"
+LINKS = f"{BASE}/links.json"
+SDW_LINK = "/usr/local/bin/sdw-link"
+LISTEN = os.environ.get("SDW_POOL_LISTEN", "127.0.0.1:8099")
+MAX_BODY = 8 * 1024
+MAX_LINKS = 40
+WINDOW = 600
+PER_IP = 20
+MACHINE_RE = re.compile(r"[a-z0-9_-]{6,64}")
+
+_hits = {}
+_started = time.time()
+
+
+def log(msg, **fields):
+    if fields:
+        msg = msg + " " + json.dumps(fields, ensure_ascii=False)
+    print(msg, flush=True)
+
+
+def enroll_token():
+    try:
+        with open(TOKEN) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def count_links():
+    try:
+        with open(LINKS) as f:
+            return len(json.load(f).get("links", {}))
+    except Exception:
+        return 0
+
+
+def rate_ok(ip):
+    now = time.time()
+    seen = [t for t in _hits.get(ip, []) if now - t < WINDOW]
+    if len(seen) >= PER_IP:
+        _hits[ip] = seen
+        return False
+    seen.append(now)
+    _hits[ip] = seen
+    return True
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "sdw-pool/1"
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):  # 默认日志太吵，走 journal 只留状态码
+        pass
+
+    def _json(self, code, payload):
+        body = json.dumps(payload, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header("content-type", "application/json; charset=utf-8")
+        self.send_header("cache-control", "no-store")
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _client_ip(self):
+        return (
+            self.headers.get("x-real-ip")
+            or (self.client_address[0] if self.client_address else "?")
+        )
+
+    def _authed(self):
+        want = enroll_token()
+        if not want:
+            log("拒绝：/etc/sdw-relay/enroll.token 为空或不存在")
+            return False
+        got = self.headers.get("authorization", "")
+        prefix = "Bearer "
+        if not got.startswith(prefix):
+            return False
+        return hmac.compare_digest(got[len(prefix):].strip(), want)
+
+    def do_GET(self):
+        path = urllib.parse.urlparse(self.path).path
+        if path in ("/health", "/healthz"):
+            return self._json(200, {"ok": True, "links": count_links(),
+                                    "uptime": int(time.time() - _started)})
+        return self._json(404, {"code": "not_found"})
+
+    def do_POST(self):
+        path = urllib.parse.urlparse(self.path).path
+        if path != "/new":
+            return self._json(404, {"code": "not_found"})
+        ip = self._client_ip()
+        if not self._authed():
+            log("申请被拒：token 不对", ip=ip)
+            return self._json(401, {"code": "unauthorized",
+                                    "message": "enrollment token 不正确"})
+        if not rate_ok(ip):
+            log("申请被拒：限流", ip=ip)
+            return self._json(429, {"code": "rate_limited",
+                                    "message": "申请太频繁，十分钟后再试"})
+        try:
+            raw = self.rfile.read(int(self.headers.get("content-length") or 0))
+        except ValueError:
+            raw = b""
+        if len(raw) > MAX_BODY:
+            return self._json(413, {"code": "too_large"})
+        try:
+            body = json.loads(raw or b"{}")
+        except json.JSONDecodeError:
+            return self._json(400, {"code": "bad_json"})
+        machine = str(body.get("machine_id") or "").strip().lower()
+        if not MACHINE_RE.fullmatch(machine):
+            return self._json(400, {"code": "bad_machine",
+                                    "message": "machine_id 不合法"})
+        note = str(body.get("note") or "").strip()[:64]
+        version = str(body.get("version") or "").strip()[:32]
+        # v2 客户端要 nginx 终止 TLS（mode=nginx）；老客户端不带这个字段，保持透传。
+        mode = str(body.get("mode") or "").strip().lower()
+        if mode not in ("", "nginx", "passthrough"):
+            return self._json(400, {"code": "bad_mode",
+                                    "message": "mode 只接受 nginx / passthrough"})
+
+        if count_links() >= MAX_LINKS and not _machine_known(machine):
+            # 池子满了先回收墓碑链路（离线且很久没人用），还满才拒绝
+            before = count_links()
+            _prune_stale()
+            if count_links() >= MAX_LINKS:
+                log("申请被拒：链路数到上限", links=count_links(), pruned=before - count_links())
+                return self._json(429, {"code": "pool_full",
+                                        "message": "链路池满了，先在跳板机 sdw-link health / prune 回收"})
+            log("池子满，已回收墓碑链路", before=before, after=count_links())
+
+        args = [SDW_LINK, "add", "--machine", machine]
+        if mode:
+            args += ["--mode", mode]
+        if note:
+            args += ["--note", note]
+        try:
+            proc = subprocess.run(args, capture_output=True, text=True, timeout=90)
+        except subprocess.TimeoutExpired:
+            return self._json(504, {"code": "timeout", "message": "分配链路超时"})
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or "").strip()[-400:]
+            log("分配失败", machine=machine, err=err)
+            return self._json(500, {"code": "allocate_failed", "message": err})
+        try:
+            bundle = json.loads(proc.stdout)
+        except json.JSONDecodeError:
+            log("分配输出不是 JSON", machine=machine)
+            return self._json(500, {"code": "bad_bundle"})
+        log("已发链路", machine=machine, host=bundle.get("host"),
+            version=version, ip=ip)
+        return self._json(200, bundle)
+
+
+def _prune_stale():
+    """回收离线且默认 30 天没用过的链路；失败不影响本次申请。"""
+    try:
+        proc = subprocess.run([SDW_LINK, "prune", "--idle-days", "30"],
+                              capture_output=True, text=True, timeout=60)
+    except Exception as e:  # noqa: BLE001 - 回收只是尽力而为
+        log("回收墓碑链路失败", err=str(e))
+        return
+    out = (proc.stdout or "").strip()
+    if out:
+        log("回收墓碑链路", out=out[-400:], code=proc.returncode)
+
+
+def _machine_known(machine):
+    try:
+        with open(LINKS) as f:
+            links = json.load(f).get("links", {})
+    except Exception:
+        return False
+    return any(v.get("machine") == machine for v in links.values())
+
+
+def main():
+    host, _, port = LISTEN.partition(":")
+    srv = ThreadingHTTPServer((host or "127.0.0.1", int(port or 8099)), Handler)
+    log(f"sdw-pool 监听 {LISTEN}；已有链路 {count_links()} 条；"
+        f"token {'已配置' if enroll_token() else '缺失！'}")
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    sys.exit(main())

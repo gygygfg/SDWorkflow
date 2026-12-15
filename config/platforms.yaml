@@ -1,0 +1,149 @@
+version: 1
+# 平台自动化配置（v2）。
+#
+# 来源：legacy/config/platforms.yaml（v1）。字段按 v2 收敛：去掉 v1 的
+# 账号/会话加密存储相关项，补上发布页选择器。
+#
+# 硬约束：
+# - 登录只能由真人在有头浏览器里扫码/填验证码完成；程序只负责开浏览器、
+#   复用 profile、检测登录态。这里不配置任何账号密码，也不自动注册。
+# - 所有平台当前都 **没有对真实账号验收**：`verified: false`，每个平台
+#   `unverified: true`。同步/发布失败时按真实情况报错，不生成占位作品或指标。
+# - `cookie_names` 故意留空：v1 没有记录各站 cookie 名，我们不猜。登录态先只
+#   靠页面 URL / 文案标记判定；真人验收后可把真实 cookie 名填进来，命中即视为
+#   已登录（仍需通过页面标记校验，避免验证码页误判）。
+verified: false
+
+platforms:
+  - id: douyin
+    label: 抖音
+    unverified: true
+    login_methods: [qr, phone, password]
+    login_url: https://creator.douyin.com/
+    data_url: https://creator.douyin.com/creator-micro/content/manage
+    publish_url: https://creator.douyin.com/creator-micro/content/upload
+    cookie_names: []
+    content_url_markers: ["creator-micro/content", "creator-micro/manage", "creator-micro/data"]
+    content_text_markers: ["作品管理", "内容管理", "作品数据", "数据中心"]
+    exclude_text_markers: ["扫码登录", "验证码登录", "手机号登录"]
+    data_url_patterns: ["/aweme/", "/creator/", "/api/"]
+    title_keys: [title, item_title, desc, caption, aweme_desc]
+    id_keys: [aweme_id, item_id, group_id]
+    cover_keys: [cover, cover_url, cover_uri, origin_cover, dynamic_cover]
+    work_url_template: "https://www.douyin.com/video/{id}"
+    metric_keys:
+      views: [play_count, view_count, vv, play_cnt, watch_count]
+      likes: [digg_count, like_count, likes, like_cnt]
+      comments: [comment_count, comments, comment_cnt]
+      shares: [share_count, shares, share_cnt]
+      favorites: [collect_count, favorite_count, favorites, collect_cnt]
+      followers: [follower_count, fans_count, new_follower_count]
+      completion_rate: [completion_rate, finish_rate, play_finish_rate]
+      revenue: [revenue, income, settle_amount, estimate_amount]
+    publish:
+      enabled: true
+      file_input_selector: 'input[type=file][accept*="video"]'
+      title_selector: 'input[placeholder*="作品标题"]'
+      desc_selector: '.zone-container[contenteditable="true"], .editor-kit-container[contenteditable="true"]'
+      submit_labels: ["发布", "立即发布", "发布作品"]
+      upload_entry_labels: ["上传视频"]
+
+  - id: kuaishou
+    label: 快手
+    unverified: true
+    login_methods: [qr, phone, password]
+    login_url: https://cp.kuaishou.com/
+    data_url: https://cp.kuaishou.com/article/manage/video
+    publish_url: https://cp.kuaishou.com/article/publish/video
+    cookie_names: []
+    content_url_markers: ["/article/manage", "/profile", "/creator", "/content"]
+    content_text_markers: ["作品管理", "作品数据", "视频管理", "内容管理", "作品列表"]
+    exclude_text_markers: ["魔法表情", "表情包", "贴纸", "素材库", "平台介绍", "立即登录"]
+    data_url_patterns: ["/rest/", "/api/", "/article/", "/pc/"]
+    title_keys: [caption, photo_caption, photoCaption, desc, title]
+    id_keys: [photo_id, photoId, work_id, item_id]
+    cover_keys: [cover, cover_url, coverUrl, photo_cover, thumbnail]
+    work_url_template: "https://www.kuaishou.com/short-video/{id}"
+    metric_keys:
+      views: [view_count, play_count, vv, play_cnt, view_num]
+      likes: [like_count, digg_count, likes, like_num]
+      comments: [comment_count, comments, comment_num]
+      shares: [share_count, shares, share_num]
+      favorites: [collect_count, favorite_count, collect_num]
+      followers: [follower_count, fans_count]
+      completion_rate: [completion_rate, finish_rate]
+      revenue: [revenue, income, settle_amount]
+    publish:
+      enabled: true
+      file_input_selector: 'input[type=file][accept*="video"]'
+      title_selector: ""
+      desc_selector: '[data-placeholder*="作品描述"][contenteditable="true"], [contenteditable="true"]'
+      submit_labels: ["发布", "立即发布", "发布作品"]
+      upload_entry_labels: []
+
+  - id: xiaohongshu
+    label: 小红书
+    unverified: true
+    login_methods: [phone, password]
+    login_url: https://creator.xiaohongshu.com/
+    data_url: https://creator.xiaohongshu.com/creator/notemanage
+    publish_url: https://creator.xiaohongshu.com/publish/publish
+    cookie_names: []
+    content_url_markers: ["/creator/notemanage", "/new/note-manager", "/new/creator", "/creator/note", "/creator/data"]
+    content_text_markers: ["笔记管理", "作品管理", "笔记数据", "数据中心"]
+    exclude_text_markers: ["加入我们", "解锁创作者", "发送验证码"]
+    data_url_patterns: ["/api/", "/creator/", "/note/"]
+    title_keys: [title, display_title, note_title, desc]
+    id_keys: [note_id, noteId, item_id]
+    cover_keys: [cover, cover_url, coverUrl, image, images]
+    work_url_template: "https://www.xiaohongshu.com/explore/{id}"
+    metric_keys:
+      views: [view_count, read_count, vv, play_count, view_num]
+      likes: [liked_count, like_count, likes, liked_num]
+      comments: [comment_count, comments, comment_num]
+      shares: [share_count, shares, share_num]
+      favorites: [collected_count, collect_count, favorites, collect_num]
+      followers: [follower_count, fans_count]
+      completion_rate: [completion_rate, finish_rate]
+      revenue: [revenue, income]
+    publish:
+      enabled: true
+      file_input_selector: 'input[type=file][accept*="video"], input[type=file]'
+      title_selector: 'input[placeholder*="标题"]'
+      desc_selector: '.tiptap[contenteditable="true"], [contenteditable="true"]'
+      submit_labels: ["发布", "立即发布", "发布作品"]
+      upload_entry_labels: []
+
+  - id: shortdramas
+    label: 红果 · 短剧创作者中心
+    unverified: true
+    login_methods: [phone, password]
+    login_url: https://www.shortdramas.com/page/login
+    data_url: https://www.shortdramas.com/page/copyright/book-manage
+    publish_url: https://www.shortdramas.com/page/copyright/book-manage
+    cookie_names: []
+    content_url_markers: ["creator.shortdramas.com", "/playlet", "/work", "/data"]
+    content_text_markers: ["作品", "短剧", "数据", "收益"]
+    exclude_text_markers: ["登录/注册", "请输入手机号", "扫码登录"]
+    data_url_patterns: ["/api/", "/playlet/", "/creator/", "/work/"]
+    title_keys: [title, playlet_name, drama_name, work_name]
+    id_keys: [playlet_id, drama_id, work_id, item_id]
+    cover_keys: [cover, cover_url, coverUrl, poster, poster_url]
+    work_url_template: ""
+    metric_keys:
+      views: [play_count, play_num, view_count, vv, watch_count]
+      likes: [like_count, likes, digg_count]
+      comments: [comment_count, comments]
+      shares: [share_count, shares]
+      favorites: [collect_count, favorite_count, favorites]
+      followers: [follower_count, fans_count]
+      completion_rate: [completion_rate, finish_rate]
+      revenue: [revenue, income, settle_amount, amount]
+    # 红果没有单人作品「发布」页（v1 走正片管理/申报流程），这一轮明确不支持。
+    publish:
+      enabled: false
+      file_input_selector: ""
+      title_selector: ""
+      desc_selector: ""
+      submit_labels: []
+      upload_entry_labels: []

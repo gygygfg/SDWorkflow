@@ -1,0 +1,15 @@
+[Unit]
+Description=SDWorkflow iroh relay (P2P fallback)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/iroh-relay -c /etc/sdw-relay/iroh-relay.toml
+Restart=always
+RestartSec=3
+LimitNOFILE=65535
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

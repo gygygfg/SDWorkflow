@@ -1,0 +1,666 @@
+version: 1
+# 部署时自动安装的模型清单（`sdwd models install --preset h3`）
+#
+# 顺序：ModelScope（阿里魔搭）优先 → hf-mirror 回落。
+# sha256 留空表示"官方未公布"，此时至少校验体积；下载完成后会打印实测哈希，
+# 建议第一次下载后把哈希填回来（下次起就能做完整性校验）。
+models:
+  # ---------------------------------------------------------------- H3（本地视频主力）
+  - id: h3-fl2va-int8
+    title: MiniMax H3 FL2VA（pruned INT8）
+    target: diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors
+    size_bytes: 20970379616
+    # 2026-12-10 生产机真实下载 20,970,379,616 字节后实测（sdwd models verify）
+    sha256: "e889202c41dafb67b10d67b97f0d8541508036a6090af23425a5c2615d03c47a"
+    presets: [h3, all]
+    license: MiniMax H3 Community License
+    modelscope:
+      repo: Comfy-Org/MiniMax-H3
+      path: diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors
+      revision: master
+    huggingface:
+      repo: Comfy-Org/MiniMax-H3
+      path: diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors
+      revision: main
+
+  - id: h3-fl2va-fp8
+    title: MiniMax H3 FL2VA（pruned FP8，质量更高）
+    target: diffusion_models/minimax_h3_fl2va_pruned_fp8_scaled.safetensors
+    size_bytes: 20958205608
+    sha256: ""
+    presets: [h3]
+    license: MiniMax H3 Community License
+    modelscope:
+      repo: Comfy-Org/MiniMax-H3
+      path: diffusion_models/minimax_h3_fl2va_pruned_fp8_scaled.safetensors
+      revision: master
+    huggingface:
+      repo: Comfy-Org/MiniMax-H3
+      path: diffusion_models/minimax_h3_fl2va_pruned_fp8_scaled.safetensors
+      revision: main
+
+  - id: h3-fl2va-w6a8
+    title: MiniMax H3 FL2VA（pruned W6A8，最轻）
+    target: diffusion_models/minimax_h3_fl2va_pruned_w6a8.safetensors
+    size_bytes: 15983746636
+    sha256: ""
+    presets: [h3]
+    license: MiniMax H3 Community License
+    modelscope:
+      repo: Comfy-Org/MiniMax-H3
+      path: diffusion_models/minimax_h3_fl2va_pruned_w6a8.safetensors
+      revision: master
+    huggingface:
+      repo: Comfy-Org/MiniMax-H3
+      path: diffusion_models/minimax_h3_fl2va_pruned_w6a8.safetensors
+      revision: main
+
+  - id: h3-ref2va-int8
+    title: MiniMax H3 Ref2VA（pruned INT8，参考生视频/锁人物）
+    target: diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors
+    size_bytes: 20970379616
+    sha256: ""
+    presets: [h3]
+    license: MiniMax H3 Community License
+    modelscope:
+      repo: Comfy-Org/MiniMax-H3
+      path: diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors
+      revision: master
+    huggingface:
+      repo: Comfy-Org/MiniMax-H3
+      path: diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors
+      revision: main
+
+  - id: h3-text-encoder
+    title: H3 文本编码器（Qwen3-VL-32B NVFP4）
+    target: text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors
+    size_bytes: 15687142551
+    sha256: ""
+    presets: [h3]
+    license: MiniMax H3 Community License
+    modelscope:
+      repo: Comfy-Org/MiniMax-H3
+      path: text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors
+      revision: master
+    huggingface:
+      repo: Comfy-Org/MiniMax-H3
+      path: text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors
+      revision: main
+
+  - id: h3-text-encoder-int8
+    title: H3 文本编码器（Qwen3-VL-32B INT8）
+    target: text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors
+    size_bytes: 27141342152
+    # 2026-12-11 生产机真实下载 27,141,342,152 字节后实测（sdwd models verify）
+    sha256: "bc2ced0fbea64757fa9acddccfc0b3f4819d1dcf1da6c124d690d368be283923"
+    presets: [h3, h3_image]
+    license: MiniMax H3 Community License
+    modelscope:
+      repo: Comfy-Org/MiniMax-H3
+      path: text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors
+      revision: master
+    huggingface:
+      repo: Comfy-Org/MiniMax-H3
+      path: text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors
+      revision: main
+
+  - id: h3-video-vae
+    title: H3 视频 VAE
+    target: vae/minimax_h3_video_vae_fp16.safetensors
+    size_bytes: 5207808496
+    sha256: ""
+    presets: [h3, all]
+    license: MiniMax H3 Community License
+    modelscope:
+      repo: Comfy-Org/MiniMax-H3
+      path: vae/minimax_h3_video_vae_fp16.safetensors
+      revision: master
+    huggingface:
+      repo: Comfy-Org/MiniMax-H3
+      path: vae/minimax_h3_video_vae_fp16.safetensors
+      revision: main
+
+  - id: h3-video-vae-int8
+    title: H3 视频 VAE（INT8）
+    target: vae/minimax_h3_video_vae_int8_convrot.safetensors
+    size_bytes: 2811065184
+    sha256: ""
+    presets: [h3]
+    license: MiniMax H3 Community License
+    modelscope:
+      repo: Comfy-Org/MiniMax-H3
+      path: vae/minimax_h3_video_vae_int8_convrot.safetensors
+      revision: master
+    huggingface:
+      repo: Comfy-Org/MiniMax-H3
+      path: vae/minimax_h3_video_vae_int8_convrot.safetensors
+      revision: main
+
+  - id: h3-audio-vae
+    title: H3 音频 VAE
+    target: vae/minimax_h3_audio_vae_fp32.safetensors
+    size_bytes: 605254808
+    sha256: ""
+    presets: [h3, all]
+    license: MiniMax H3 Community License
+    modelscope:
+      repo: Comfy-Org/MiniMax-H3
+      path: vae/minimax_h3_audio_vae_fp32.safetensors
+      revision: master
+    huggingface:
+      repo: Comfy-Org/MiniMax-H3
+      path: vae/minimax_h3_audio_vae_fp32.safetensors
+      revision: main
+
+  - id: h3-turbo-lora
+    title: H3 Turbo LoRA（8 步加速）
+    target: loras/minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors
+    size_bytes: 1956193000
+    sha256: ""
+    presets: [h3, all]
+    license: MiniMax H3 Community License
+    modelscope:
+      repo: Comfy-Org/MiniMax-H3
+      path: loras/minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors
+      revision: master
+    huggingface:
+      repo: Comfy-Org/MiniMax-H3
+      path: loras/minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors
+      revision: main
+
+  # ---------------------------------------------------------------- 出图（MiniMax H3 Image）
+  # 同一个模型的多档量化；文本编码器与 H3 视频共用（qwen3vl_32b INT8），不重复占盘。
+  - id: h3-image-w4a8
+    title: MiniMax H3 Image（pruned W4A8，最轻）
+    target: diffusion_models/minimax_h3_image_pruned_w4a8.safetensors
+    size_bytes: 12549794530
+    sha256: ""
+    presets: [h3_image]
+    license: MiniMax H3 Image Community License
+    modelscope:
+      repo: Comfy-Org/MiniMax-H3-Image
+      path: diffusion_models/minimax_h3_image_pruned_w4a8.safetensors
+      revision: master
+    huggingface:
+      repo: Comfy-Org/MiniMax-H3-Image
+      path: diffusion_models/minimax_h3_image_pruned_w4a8.safetensors
+      revision: main
+
+  - id: h3-image-int8
+    title: MiniMax H3 Image（pruned INT8）
+    target: diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors
+    size_bytes: 20979314802
+    sha256: ""
+    presets: [h3_image]
+    license: MiniMax H3 Image Community License
+    modelscope:
+      repo: Comfy-Org/MiniMax-H3-Image
+      path: diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors
+      revision: master
+    huggingface:
+      repo: Comfy-Org/MiniMax-H3-Image
+      path: diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors
+      revision: main
+
+  - id: h3-image-bf16
+    title: MiniMax H3 Image（pruned BF16，最高质量）
+    target: diffusion_models/minimax_h3_image_pruned_bf16.safetensors
+    size_bytes: 40234657162
+    sha256: ""
+    presets: [h3_image]
+    license: MiniMax H3 Image Community License
+    modelscope:
+      repo: Comfy-Org/MiniMax-H3-Image
+      path: diffusion_models/minimax_h3_image_pruned_bf16.safetensors
+      revision: master
+    huggingface:
+      repo: Comfy-Org/MiniMax-H3-Image
+      path: diffusion_models/minimax_h3_image_pruned_bf16.safetensors
+      revision: main
+
+  - id: h3-image-vae
+    title: H3 Image 图像 VAE（FP16）
+    target: vae/minimax_h3_image_vae_fp16.safetensors
+    size_bytes: 1168505312
+    sha256: ""
+    presets: [h3_image]
+    license: MiniMax H3 Image Community License
+    modelscope:
+      repo: Comfy-Org/MiniMax-H3-Image
+      path: vae/minimax_h3_image_vae_fp16.safetensors
+      revision: master
+    huggingface:
+      repo: Comfy-Org/MiniMax-H3-Image
+      path: vae/minimax_h3_image_vae_fp16.safetensors
+      revision: main
+
+  # ---------------------------------------------------------------- 出图（Stable Diffusion 3.5）
+  # Comfy-Org 的 all-in-one fp8 检查点：MMDiT + CLIP-L/G + T5-XXL(fp8) + VAE 全在一个文件里，
+  # CheckpointLoaderSimple 直接用，不用再单独下文本编码器。
+  # 官方示例：https://comfyanonymous.github.io/ComfyUI_examples/sd3/
+  - id: sd35-medium
+    title: Stable Diffusion 3.5 Medium（全量 fp8，含 CLIP/T5/VAE）
+    target: checkpoints/sd3.5_medium_incl_clips_t5xxlfp8scaled.safetensors
+    size_bytes: 11638004202
+    sha256: 1778e8857679042c176c21cd8a0da7b29bded68be018557477f84419df79bacf
+    presets: [sd35]
+    license: Stability AI Community License
+    modelscope:
+      repo: Comfy-Org/stable-diffusion-3.5-fp8
+      path: sd3.5_medium_incl_clips_t5xxlfp8scaled.safetensors
+      revision: master
+    huggingface:
+      repo: Comfy-Org/stable-diffusion-3.5-fp8
+      path: sd3.5_medium_incl_clips_t5xxlfp8scaled.safetensors
+      revision: main
+
+  - id: sd35-large
+    title: Stable Diffusion 3.5 Large（全量 fp8，含 CLIP/T5/VAE）
+    target: checkpoints/sd3.5_large_fp8_scaled.safetensors
+    size_bytes: 14934922866
+    sha256: 5ad94d6f951556b1ab6b75930fd4effbafaf3130fe9df440e7f2d05a220dd1be
+    presets: [sd35]
+    license: Stability AI Community License
+    modelscope:
+      repo: Comfy-Org/stable-diffusion-3.5-fp8
+      path: sd3.5_large_fp8_scaled.safetensors
+      revision: master
+    huggingface:
+      repo: Comfy-Org/stable-diffusion-3.5-fp8
+      path: sd3.5_large_fp8_scaled.safetensors
+      revision: main
+
+  # 人脸 / 人手修复专用的 SD1.5 底座：低 denoise 局部重绘在 512 裁切块上又快又稳，
+  # 不再用于整张出图。下载「修复」预设时会一起带上。
+  - id: sd15-emaonly
+    title: 人脸 / 人手修复底座（Stable Diffusion 1.5 EMA-only）
+    target: checkpoints/v1-5-pruned-emaonly.safetensors
+    size_bytes: 4265146304
+    sha256: ""
+    presets: [fix]
+    license: CreativeML Open RAIL-M
+    modelscope:
+      repo: AI-ModelScope/stable-diffusion-v1-5
+      path: v1-5-pruned-emaonly.safetensors
+      revision: master
+    huggingface:
+      repo: stable-diffusion-v1-5/stable-diffusion-v1-5
+      path: v1-5-pruned-emaonly.safetensors
+      revision: main
+
+  - id: whisper-medium
+    title: Whisper medium（ggml，更准更慢）
+    target: whisper/ggml-medium.bin
+    size_bytes: 1533763059
+    sha256: ""
+    presets: [asr]
+    license: MIT
+    modelscope:
+      repo: cjc1887415157/whisper.cpp
+      path: ggml-medium.bin
+      revision: master
+    huggingface:
+      repo: ggerganov/whisper.cpp
+      path: ggml-medium.bin
+      revision: main
+
+  # ---------------------------------------------------------------- 本地视觉（Qwen3-VL）
+  # 本地看图 / 人物一致性核对。llama.cpp 本体由 `sdwd provision --vlm` 下载，
+  # 这两个权重在「配置 → 模型 → 本地视觉」或 `sdwd install-models --preset vlm` 下载。
+  # 没下载时 vlm_local 会自动兜底到云端识图模型（DeepSeek deepseek-flash）。
+  - id: qwen3vl-4b-q4
+    title: Qwen3-VL-4B（Q4_K_M，本地看图）
+    target: vlm/Qwen3VL-4B-Instruct-Q4_K_M.gguf
+    size_bytes: 2497281664
+    sha256: ""
+    presets: [vlm]
+    license: Apache-2.0
+    modelscope:
+      repo: Qwen/Qwen3-VL-4B-Instruct-GGUF
+      path: Qwen3VL-4B-Instruct-Q4_K_M.gguf
+      revision: master
+    huggingface:
+      repo: Qwen/Qwen3-VL-4B-Instruct-GGUF
+      path: Qwen3VL-4B-Instruct-Q4_K_M.gguf
+      revision: main
+
+  - id: qwen3vl-4b-q8
+    title: Qwen3-VL-4B（Q8_0，本地看图）
+    target: vlm/Qwen3VL-4B-Instruct-Q8_0.gguf
+    size_bytes: 4280406144
+    sha256: ""
+    presets: [vlm]
+    license: Apache-2.0
+    modelscope:
+      repo: Qwen/Qwen3-VL-4B-Instruct-GGUF
+      path: Qwen3VL-4B-Instruct-Q8_0.gguf
+      revision: master
+    huggingface:
+      repo: Qwen/Qwen3-VL-4B-Instruct-GGUF
+      path: Qwen3VL-4B-Instruct-Q8_0.gguf
+      revision: main
+
+  - id: qwen3vl-4b-f16
+    title: Qwen3-VL-4B（F16，本地看图 / 高质量）
+    target: vlm/Qwen3VL-4B-Instruct-F16.gguf
+    size_bytes: 8051286144
+    sha256: ""
+    presets: [vlm]
+    license: Apache-2.0
+    modelscope:
+      repo: Qwen/Qwen3-VL-4B-Instruct-GGUF
+      path: Qwen3VL-4B-Instruct-F16.gguf
+      revision: master
+    huggingface:
+      repo: Qwen/Qwen3-VL-4B-Instruct-GGUF
+      path: Qwen3VL-4B-Instruct-F16.gguf
+      revision: main
+
+  - id: qwen3vl-4b-mmproj
+    title: Qwen3-VL-4B 视觉投影（mmproj F16）
+    target: vlm/mmproj-Qwen3VL-4B-Instruct-F16.gguf
+    size_bytes: 836180256
+    sha256: ""
+    presets: [vlm]
+    license: Apache-2.0
+    modelscope:
+      repo: Qwen/Qwen3-VL-4B-Instruct-GGUF
+      path: mmproj-Qwen3VL-4B-Instruct-F16.gguf
+      revision: master
+    huggingface:
+      repo: Qwen/Qwen3-VL-4B-Instruct-GGUF
+      path: mmproj-Qwen3VL-4B-Instruct-F16.gguf
+      revision: main
+
+  - id: qwen3vl-4b-mmproj-q8
+    title: Qwen3-VL-4B 视觉投影（mmproj Q8_0）
+    target: vlm/mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf
+    size_bytes: 453974304
+    sha256: ""
+    presets: [vlm]
+    license: Apache-2.0
+    modelscope:
+      repo: Qwen/Qwen3-VL-4B-Instruct-GGUF
+      path: mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf
+      revision: master
+    huggingface:
+      repo: Qwen/Qwen3-VL-4B-Instruct-GGUF
+      path: mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf
+      revision: main
+
+  # ---------------------------------------------------------------- 人脸 / 人手修复（检测 + 局部重绘）
+  # ADetailer 的 YOLOv8 检测权重：先框出人脸/手，再裁切放大、用 SD1.5 局部重绘、贴回原图。
+  # 只做检测，重绘复用 sd15-emaonly，不再单独下一份 inpainting 模型。
+  - id: face-yolov8s
+    title: 人脸检测（ADetailer YOLOv8s）
+    target: detailer/face_yolov8s.pt
+    size_bytes: 22507707
+    sha256: ""
+    presets: [fix]
+    license: AGPL-3.0
+    modelscope:
+      repo: Bingsu/adetailer
+      path: face_yolov8s.pt
+      revision: master
+    huggingface:
+      repo: Bingsu/adetailer
+      path: face_yolov8s.pt
+      revision: main
+
+  - id: hand-yolov8s
+    title: 人手检测（ADetailer YOLOv8s）
+    target: detailer/hand_yolov8s.pt
+    size_bytes: 22507643
+    sha256: ""
+    presets: [fix]
+    license: AGPL-3.0
+    modelscope:
+      repo: Bingsu/adetailer
+      path: hand_yolov8s.pt
+      revision: master
+    huggingface:
+      repo: Bingsu/adetailer
+      path: hand_yolov8s.pt
+      revision: main
+
+  # ---------------------------------------------------------------- 分割（修图子 Agent）
+  # CLIPSeg：一句话 → 粗蒙版 + 候选框（transformers，CPU 2–3 秒）；SAM3 用它出框精修轮廓。
+  # 默认不打进安装包（合计约 2.4GB），用户在「配置 → 模型 → 分割模型」按需下载。
+  - id: clipseg-config
+    title: CLIPSeg 分割（config.json）
+    target: segment/clipseg/config.json
+    size_bytes: 4732
+    sha256: ""
+    presets: [segment]
+    license: Apache-2.0
+    modelscope:
+      repo: CIDAS/clipseg-rd64-refined
+      path: config.json
+      revision: master
+    huggingface:
+      repo: CIDAS/clipseg-rd64-refined
+      path: config.json
+      revision: main
+
+  - id: clipseg-merges
+    title: CLIPSeg 分割（merges.txt）
+    target: segment/clipseg/merges.txt
+    size_bytes: 524619
+    sha256: ""
+    presets: [segment]
+    license: Apache-2.0
+    modelscope:
+      repo: CIDAS/clipseg-rd64-refined
+      path: merges.txt
+      revision: master
+    huggingface:
+      repo: CIDAS/clipseg-rd64-refined
+      path: merges.txt
+      revision: main
+
+  - id: clipseg-weights
+    title: CLIPSeg 分割（模型权重）
+    target: segment/clipseg/model.safetensors
+    size_bytes: 603049496
+    sha256: ""
+    presets: [segment]
+    license: Apache-2.0
+    modelscope:
+      repo: CIDAS/clipseg-rd64-refined
+      path: model.safetensors
+      revision: master
+    huggingface:
+      repo: CIDAS/clipseg-rd64-refined
+      path: model.safetensors
+      revision: main
+
+  - id: clipseg-preprocessor
+    title: CLIPSeg 分割（preprocessor_config.json）
+    target: segment/clipseg/preprocessor_config.json
+    size_bytes: 380
+    sha256: ""
+    presets: [segment]
+    license: Apache-2.0
+    modelscope:
+      repo: CIDAS/clipseg-rd64-refined
+      path: preprocessor_config.json
+      revision: master
+    huggingface:
+      repo: CIDAS/clipseg-rd64-refined
+      path: preprocessor_config.json
+      revision: main
+
+  - id: clipseg-special-tokens
+    title: CLIPSeg 分割（special_tokens_map.json）
+    target: segment/clipseg/special_tokens_map.json
+    size_bytes: 472
+    sha256: ""
+    presets: [segment]
+    license: Apache-2.0
+    modelscope:
+      repo: CIDAS/clipseg-rd64-refined
+      path: special_tokens_map.json
+      revision: master
+    huggingface:
+      repo: CIDAS/clipseg-rd64-refined
+      path: special_tokens_map.json
+      revision: main
+
+  - id: clipseg-tokenizer
+    title: CLIPSeg 分割（tokenizer_config.json）
+    target: segment/clipseg/tokenizer_config.json
+    size_bytes: 974
+    sha256: ""
+    presets: [segment]
+    license: Apache-2.0
+    modelscope:
+      repo: CIDAS/clipseg-rd64-refined
+      path: tokenizer_config.json
+      revision: master
+    huggingface:
+      repo: CIDAS/clipseg-rd64-refined
+      path: tokenizer_config.json
+      revision: main
+
+  - id: clipseg-vocab
+    title: CLIPSeg 分割（vocab.json）
+    target: segment/clipseg/vocab.json
+    size_bytes: 1059962
+    sha256: ""
+    presets: [segment]
+    license: Apache-2.0
+    modelscope:
+      repo: CIDAS/clipseg-rd64-refined
+      path: vocab.json
+      revision: master
+    huggingface:
+      repo: CIDAS/clipseg-rd64-refined
+      path: vocab.json
+      revision: main
+
+  - id: sam3-multiplex-fp16
+    title: SAM3.1 轮廓精修（multiplex FP16）
+    target: checkpoints/sam3.1_multiplex_fp16.safetensors
+    size_bytes: 1745546848
+    sha256: "9ba99c92703c2e8b4f47de2d34a539bb8e18923049e238b780d70dbe6368eb03"
+    presets: [segment]
+    license: SAM License
+    modelscope:
+      repo: Comfy-Org/sam3.1
+      path: checkpoints/sam3.1_multiplex_fp16.safetensors
+      revision: master
+    huggingface:
+      repo: Comfy-Org/sam3.1
+      path: checkpoints/sam3.1_multiplex_fp16.safetensors
+      revision: main
+
+  # ---------------------------------------------------------------- 本地 Whisper（台词定位）
+  - id: whisper-base
+    title: Whisper base（ggml，最快）
+    target: whisper/ggml-base.bin
+    size_bytes: 147951465
+    sha256: ""
+    presets: [asr]
+    license: MIT
+    modelscope:
+      repo: cjc1887415157/whisper.cpp
+      path: ggml-base.bin
+      revision: master
+    huggingface:
+      repo: ggerganov/whisper.cpp
+      path: ggml-base.bin
+      revision: main
+
+  - id: whisper-small
+    title: Whisper small（ggml，台词定位）
+    target: whisper/ggml-small.bin
+    size_bytes: 487601967
+    sha256: ""
+    presets: [asr, all]
+    license: MIT
+    modelscope:
+      repo: cjc1887415157/whisper.cpp
+      path: ggml-small.bin
+      revision: master
+    huggingface:
+      repo: ggerganov/whisper.cpp
+      path: ggml-small.bin
+      revision: main
+
+  # ---------------------------------------------------------------- 位图 → 矢量（Unlimited-SVG）
+  # Baidu 的 MIT 模型：一张图重画成可编辑 SVG。两条运行时：
+  #   - ComfyUI：社区转换过的单文件权重（text_encoders 里当 CLIP 加载，约 9GB 显存）
+  #   - llama.cpp：GGUF 文本权重 + deepseekocr mmproj（同一 visual encoder，低显存/CPU 可跑）
+  # 注意：Xylolabs 的 mmproj 用了 patch 过的 `unlimitedsvg` projector，不能配上游 llama.cpp；
+  # 这里统一用 markldn 的 deepseekocr mmproj（b12651 起就支持该视觉栈）。
+  - id: unlimited-svg-comfy
+    title: Unlimited-SVG（ComfyUI 转换权重，位图转矢量）
+    target: text_encoders/unlimited_svg.safetensors
+    size_bytes: 6681443528
+    sha256: 864b016f16c87869efd82f81d85399a4ec4efe8ab8a8f7c273919431aa7c82d9
+    presets: [svg]
+    license: MIT
+    huggingface:
+      repo: jtydhr88/Unlimited-SVG-ComfyUI
+      path: unlimited_svg.safetensors
+      revision: main
+
+  - id: unlimited-svg-gguf-q8
+    title: Unlimited-SVG（GGUF Q8_0，位图转矢量）
+    target: svg/Unlimited-SVG-Q8_0.gguf
+    size_bytes: 3125988384
+    sha256: e35778a7dd13d9cf1fa2a506e918c3d665d90226a5054f36d1a410db0dcfcaa1
+    presets: [svg]
+    license: MIT
+    huggingface:
+      repo: markldn/Unlimited-SVG-GGUF
+      path: Unlimited-SVG-Q8_0.gguf
+      revision: main
+
+  - id: unlimited-svg-gguf-q6
+    title: Unlimited-SVG（GGUF Q6_K，位图转矢量）
+    target: svg/Unlimited-SVG-Q6_K.gguf
+    size_bytes: 2613124640
+    sha256: 24b4dffd1f8dd222e9fd72219a04f630ee8a5b76bcce8928f4b6094dff5c563a
+    presets: [svg]
+    license: MIT
+    huggingface:
+      repo: Xylolabs/Unlimited-SVG-GGUF
+      path: Unlimited-SVG-Q6_K.gguf
+      revision: main
+
+  - id: unlimited-svg-gguf-q5
+    title: Unlimited-SVG（GGUF Q5_K_M，位图转矢量）
+    target: svg/Unlimited-SVG-Q5_K_M.gguf
+    size_bytes: 2219057440
+    sha256: 9f0fac8babd1f08ef6fec50e78f5d7d3d1dbc40f2f38f2de2a354eab5d20cfd9
+    presets: [svg]
+    license: MIT
+    huggingface:
+      repo: Xylolabs/Unlimited-SVG-GGUF
+      path: Unlimited-SVG-Q5_K_M.gguf
+      revision: main
+
+  - id: unlimited-svg-gguf-q4
+    title: Unlimited-SVG（GGUF Q4_K_M，位图转矢量）
+    target: svg/Unlimited-SVG-Q4_K_M.gguf
+    size_bytes: 1950175520
+    sha256: d03987db3187d1ccfd7dfe4da7b8520b976783c3c16db1fadb9f22cbc409dada
+    presets: [svg]
+    license: MIT
+    huggingface:
+      repo: Xylolabs/Unlimited-SVG-GGUF
+      path: Unlimited-SVG-Q4_K_M.gguf
+      revision: main
+
+  - id: unlimited-svg-mmproj
+    title: Unlimited-SVG 视觉投影（deepseekocr mmproj F16）
+    target: svg/mmproj-Unlimited-SVG-F16.gguf
+    size_bytes: 825245696
+    sha256: e227ad3627b131b3cf6b3a97d15135f30cacd45df3925b377bfbd15d1805f13a
+    presets: [svg]
+    license: MIT
+    huggingface:
+      repo: markldn/Unlimited-SVG-GGUF
+      path: mmproj-Unlimited-SVG-F16.gguf
+      revision: main

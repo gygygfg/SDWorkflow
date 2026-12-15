@@ -1,0 +1,273 @@
+#!/usr/bin/env bash
+# 打包 + 真机验收脚手架自检：不依赖 Windows/Android 真机。
+#
+#   scripts/check-packaging.sh
+#
+# 分三层：
+#   1. 源文件/脚本存在、关键接线正确（CDP 调试端口、server_url、ui_ready 标记）；
+#   2. 演练/占位开关门禁（build-windows.sh 退出码 3）；
+#   3. 已有产物冒烟：NSIS 安装包内容/依赖/无演练字符串，APK 包名/版本/签名/DEX。
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+ROOT="$(pwd)"
+VERSION="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2 || echo 2.0.0-alpha.1)"
+
+fail() {
+  echo "PACKAGING FAIL: $*" >&2
+  exit 1
+}
+note() { echo "  - $*"; }
+
+# ---- 1. 源文件与接线 ----
+[ -f scripts/windows/build-windows.sh ] || fail "缺 Windows 构建脚本"
+[ -f scripts/windows/installer.nsi ] || fail "缺 NSIS 安装脚本"
+[ -f scripts/windows/acceptance.ps1 ] || fail "缺 Windows 真机验收脚本"
+[ -f scripts/android/build-apk.sh ] || fail "缺 Android 构建脚本"
+[ -f scripts/android/acceptance.sh ] || fail "缺 Android 真机验收脚本"
+[ -f scripts/build-installers.sh ] || fail "缺一键打包脚本"
+[ -f android/app/src/main/AndroidManifest.xml ] || fail "缺 Android Manifest"
+[ -f android/app/src/main/java/com/sdworkflow/app/MainActivity.kt ] || fail "缺 MainActivity.kt"
+[ -f third_party/webview2/WebView2Loader.dll ] || fail "缺 WebView2Loader.dll"
+
+grep -q 'SDWorkflow.exe' scripts/windows/installer.nsi || fail "NSIS 没安装 SDWorkflow.exe"
+grep -q 'File /r "${SRCDIR}\\ui"' scripts/windows/installer.nsi || fail "NSIS 没带 ui/dist"
+grep -q 'File /r "${SRCDIR}\\config"' scripts/windows/installer.nsi || fail "NSIS 没带 config"
+grep -q 'usesCleartextTraffic="true"' android/app/src/main/AndroidManifest.xml \
+  || fail "Android 没允许局域网 HTTP"
+grep -q 'MainActivity' android/app/src/main/AndroidManifest.xml \
+  || fail "Android Manifest 没注册 MainActivity"
+
+# 桌面壳只在设置 SDW_WEBVIEW_DEBUG_PORT 时开 CDP；验收脚本靠它读页面目标。
+grep -q 'SDW_WEBVIEW_DEBUG_PORT' crates/sdwd/src/desktop.rs \
+  || fail "desktop.rs 没接 SDW_WEBVIEW_DEBUG_PORT（WebView2 验收无法读 CDP）"
+grep -q 'remote-debugging-port' crates/sdwd/src/desktop.rs \
+  || fail "desktop.rs 没传 --remote-debugging-port"
+grep -q 'SDW_WEBVIEW_DEBUG_PORT' scripts/windows/acceptance.ps1 \
+  || fail "Windows 验收脚本没用 SDW_WEBVIEW_DEBUG_PORT"
+grep -q '/json' scripts/windows/acceptance.ps1 || fail "Windows 验收脚本没查 CDP /json"
+grep -q 'ui_ready' scripts/windows/acceptance.ps1 || fail "Windows 验收脚本没等 React 挂载"
+
+# ebk OEM hook：Windows VM 自动验收的入口。
+[ -f scripts/windows/ebk-oem/install.bat ] || fail "缺 scripts/windows/ebk-oem/install.bat"
+grep -q 'sdw-acceptance.ps1' scripts/windows/ebk-oem/install.bat \
+  || fail "OEM install.bat 没跑 acceptance.ps1"
+grep -q 'RESULT_winaccept.json' scripts/windows/ebk-oem/install.bat \
+  || fail "OEM install.bat 没写 RESULT_winaccept.json"
+grep -q 'MicrosoftEdgeWebview2Setup.exe' scripts/windows/ebk-oem/install.bat \
+  || fail "OEM install.bat 没处理 WebView2 运行时"
+
+grep -q 'Input.dispatchDragEvent' scripts/windows/acceptance.ps1 \
+  || fail "Windows 验收脚本没做文件拖放"
+grep -q 'FindWindowEx' scripts/windows/acceptance.ps1 \
+  || fail "Windows 验收脚本没驱动系统文件框"
+grep -q 'assets-panel' ui/src/features/projects/ProjectView.tsx \
+  || fail "前端素材面板没有拖放区域"
+grep -q 'SDWorkflowTray' crates/sdwd/src/desktop.rs \
+  || fail "桌面壳没有托盘窗口"
+grep -q 'SDWorkflowTray' scripts/windows/acceptance.ps1 \
+  || fail "Windows 验收没测托盘"
+[ -f scripts/windows/sign-pe.sh ] || fail "缺 Authenticode 签名脚本"
+grep -q 'Code signing : Yes' scripts/windows/sign-pe.sh \
+  || fail "签名脚本没有校验 Code Signing EKU"
+grep -q 'SDW_CODESIGN_PFX' scripts/windows/build-windows.sh \
+  || fail "打包脚本没接签名证书"
+grep -q 'Get-AuthenticodeSignature' scripts/windows/acceptance.ps1 \
+  || fail "Windows 验收没校验签名"
+
+# 设备 token + 桌面壳：回环 UI 必须自动下发 Cookie，否则 SDW_TOKEN 模式下桌面全 401。
+grep -q 'loopback_ui_cookie' crates/sdwd/src/http/middleware.rs \
+  || fail "没有回环 UI 的 token Cookie 中间件"
+grep -q 'into_make_service_with_connect_info' crates/sdwd/src/main.rs \
+  || fail "服务没接 ConnectInfo（回环 Cookie 拿不到对端地址）"
+grep -q 'SDW_TOKEN 桌面壳验收' scripts/windows/acceptance.ps1 \
+  || fail "Windows 验收没测 SDW_TOKEN 桌面壳"
+grep -q '启动失败诊断验收' scripts/windows/acceptance.ps1 \
+  || fail "Windows 验收没测启动失败诊断"
+grep -q 'desktop.log' crates/sdwd/src/main.rs \
+  || fail "启动失败没有写桌面日志"
+grep -q '覆盖安装验收' scripts/windows/acceptance.ps1 \
+  || fail "Windows 验收没测覆盖安装"
+grep -q 'CloseRunningApp' scripts/windows/installer.nsi \
+  || fail "安装器升级前没有关闭正在运行的旧实例"
+grep -q 'SetOverwrite on' scripts/windows/installer.nsi \
+  || fail "安装器没有强制覆盖文件"
+grep -q 'Get-FileHash' scripts/windows/acceptance.ps1 \
+  || fail "覆盖安装验收没有用哈希探针确认 exe 真被替换"
+grep -q 'FailedToBufferBody::LengthLimitError' crates/sdwd/src/http/extractors.rs \
+  || fail "超限上传没有结构化映射 413"
+grep -q 'ui_no_store' crates/sdwd/src/http/middleware.rs \
+  || fail "UI 文档没有禁用缓存（覆盖安装后可能引用旧资源）"
+grep -q 'Call CloseRunningApp' scripts/windows/installer.nsi \
+  && grep -q 'Call un.CloseRunningApp' scripts/windows/installer.nsi \
+  || fail "安装/卸载没有都关闭运行中的实例"
+grep -q 'APP_EXE}" --desktop' scripts/windows/installer.nsi \
+  || fail "安装完成页没有用 --desktop 启动（会只起后台服务、不弹窗口）"
+grep -q '卸载没有关闭运行中的实例' scripts/windows/acceptance.ps1 \
+  || fail "Windows 验收没测运行中卸载"
+
+# 自动更新：签名清单、哈希校验、协议白名单、CLI/API/UI 都要接上。
+[ -f crates/sdw-adapters/src/update.rs ] || fail "缺自动更新客户端"
+grep -q 'ED25519' crates/sdw-adapters/src/update.rs \
+  || fail "更新客户端没有校验清单签名"
+grep -q 'HashMismatch' crates/sdw-adapters/src/update.rs \
+  || fail "更新客户端没有 SHA-256 校验"
+grep -q 'InsecureUrl' crates/sdw-adapters/src/update.rs \
+  || fail "更新客户端没有协议白名单"
+grep -q 'update/status' crates/sdwd/src/http/v1/mod.rs \
+  || fail "没有 update/status 路由"
+grep -q 'update check' crates/sdwd/src/main.rs || fail "没有 update CLI"
+grep -q 'UpdateStatusResponse' crates/sdw-contract/src/openapi.rs \
+  || fail "更新 DTO 没进 OpenAPI"
+[ -f ui/src/features/update/UpdatePanel.tsx ] || fail "配置页没有更新面板"
+[ -f scripts/update/sign-manifest.sh ] || fail "缺清单签名脚本"
+grep -q '自动更新验收' scripts/windows/acceptance.ps1 \
+  || fail "Windows 验收没测自动更新"
+
+# 日志/诊断/稳定性
+[ -f crates/sdwd/src/logging.rs ] || fail "缺结构化日志"
+grep -q 'MAX_LOG_FILES' crates/sdwd/src/logging.rs || fail "日志没有轮转"
+grep -q 'http_request' crates/sdwd/src/http/middleware.rs \
+  || fail "没有请求日志中间件"
+grep -q 'CatchPanicLayer' crates/sdwd/src/http/mod.rs \
+  || fail "handler panic 没有转 JSON 500"
+grep -q 'shutdown_signal' crates/sdwd/src/main.rs \
+  || fail "服务没有信号退出"
+grep -q 'diagnostics' crates/sdwd/src/http/v1/mod.rs \
+  || fail "没有诊断路由"
+grep -q 'SDW_LOG_REQUESTS' scripts/windows/acceptance.ps1 \
+  || fail "Windows 验收没验证结构化日志"
+[ -f ui/src/features/diagnostics/DiagnosticsPanel.tsx ] || fail "配置页没有诊断面板"
+grep -q '诊断与结构化日志' scripts/windows/acceptance.ps1 \
+  || fail "Windows 验收没测诊断接口"
+
+# 更新包 Authenticode 校验
+[ -f crates/sdwd/src/update_verify.rs ] || fail "缺安装包签名校验"
+grep -q 'WinVerifyTrust' crates/sdwd/src/update_verify.rs \
+  || fail "安装包没有 WinVerifyTrust 校验"
+grep -q 'SDW_UPDATE_ALLOW_UNSIGNED' scripts/windows/build-windows.sh \
+  || fail "打包脚本没有拦截未签名放行开关"
+grep -q '未签名安装包默认被拒' scripts/windows/acceptance.ps1 \
+  || fail "Windows 验收没测未签名安装包被拒"
+grep -q '已签名安装包：Authenticode 有效' scripts/windows/acceptance.ps1 \
+  || fail "Windows 验收没测已签名安装包"
+
+# Android：地址可从 intent 传入，日志标记必须和验收脚本一致。
+grep -q 'server_url' android/app/src/main/java/com/sdworkflow/app/MainActivity.kt \
+  || fail "MainActivity 不支持 server_url intent extra"
+grep -q '"ui_ready"' android/app/src/main/java/com/sdworkflow/app/MainActivity.kt \
+  || fail "MainActivity 没输出 ui_ready 标记"
+grep -q 'server_url' scripts/android/acceptance.sh || fail "Android 验收脚本没传 server_url"
+grep -q 'ui_ready' scripts/android/acceptance.sh || fail "Android 验收脚本没等 ui_ready"
+grep -q 'connect_error invalid_url' android/app/src/main/java/com/sdworkflow/app/MainActivity.kt \
+  || fail "Android 没有记录非法地址"
+grep -q 'connect_error invalid_url' scripts/android/acceptance.sh \
+  || fail "Android 验收没测非法地址"
+
+# ---- 2. 演练/占位开关门禁 ----
+set +e
+SDW_REHEARSAL=1 scripts/windows/build-windows.sh --skip-ui >/dev/null 2>&1
+code=$?
+set -e
+[ "$code" -eq 3 ] || fail "build-windows.sh 没有以退出码 3 拒绝 SDW_REHEARSAL（实际 $code）"
+
+set +e
+SDW_STUB_RENDER=1 scripts/windows/build-windows.sh --skip-ui >/dev/null 2>&1
+code=$?
+set -e
+[ "$code" -eq 3 ] || fail "build-windows.sh 没有以退出码 3 拒绝 SDW_STUB_RENDER（实际 $code）"
+
+# ---- 3. 产物冒烟 ----
+TMPDIR_SMOKE="$(mktemp -d)"
+trap 'rm -rf "$TMPDIR_SMOKE"' EXIT
+
+SETUP="$(ls -1t dist/windows/*-setup.exe 2>/dev/null | head -1 || true)"
+if [ -n "$SETUP" ]; then
+  if command -v 7z >/dev/null; then
+    listing="$(7z l -ba "$SETUP" | awk '{print $NF}')"
+    for member in SDWorkflow.exe WebView2Loader.dll ui/dist/index.html \
+      config/defaults.yaml config/pricing.yaml config/budget.yaml; do
+      grep -qx "$member" <<<"$listing" || fail "安装包缺 $member"
+    done
+    note "安装包内容完整: $(basename "$SETUP")"
+
+    if [ "$(grep -c '^ui/dist/' <<<"$listing")" -lt 2 ]; then
+      fail "安装包 ui/dist 文件太少"
+    fi
+
+    7z x -y -o"$TMPDIR_SMOKE/win" "$SETUP" >/dev/null || fail "7z 解不开安装包"
+    if grep -a -q -E 'SDW_REHEARSAL|SDW_STUB_RENDER' "$TMPDIR_SMOKE/win/SDWorkflow.exe"; then
+      fail "安装包里的 SDWorkflow.exe 含演练/占位开关字符串"
+    fi
+    if grep -R -a -l -E 'SDW_REHEARSAL|SDW_STUB_RENDER' \
+      "$TMPDIR_SMOKE/win/config" "$TMPDIR_SMOKE/win/ui" >/dev/null 2>&1; then
+      fail "安装包里的 config/ui 含演练/占位开关字符串"
+    fi
+
+    if command -v objdump >/dev/null; then
+      # 先收完整输出再 grep：`objdump | grep -q` 在 pipefail 下会因 SIGPIPE 假失败。
+      imports="$(objdump -p "$TMPDIR_SMOKE/win/SDWorkflow.exe" 2>/dev/null || true)"
+      if ! grep -qi 'DLL Name: WebView2Loader.dll' <<<"$imports"; then
+        fail "SDWorkflow.exe 没有依赖 WebView2Loader.dll"
+      fi
+      note "SDWorkflow.exe 依赖 WebView2Loader.dll"
+    else
+      note "跳过 PE 依赖检查（没有 objdump）"
+    fi
+  else
+    note "跳过安装包内容检查（没有 7z）"
+  fi
+else
+  note "没有 dist/windows/*-setup.exe，跳过安装包冒烟"
+fi
+
+APK="$(ls -1t dist/android/*.apk 2>/dev/null | head -1 || true)"
+if [ -n "$APK" ]; then
+  SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+  if [ -z "$SDK" ]; then
+    for c in /opt/android-sdk "$HOME/Android/Sdk" "$HOME/Library/Android/sdk"; do
+      [ -d "$c" ] && SDK="$c" && break
+    done
+  fi
+  BUILD_TOOLS=""
+  if [ -n "$SDK" ] && [ -d "$SDK/build-tools" ]; then
+    BUILD_TOOLS="$(ls -d "$SDK"/build-tools/* 2>/dev/null | sort -V | tail -1)"
+  fi
+
+  if [ -n "$BUILD_TOOLS" ] && [ -x "$BUILD_TOOLS/aapt" ]; then
+    badging="$TMPDIR_SMOKE/badging.txt"
+    "$BUILD_TOOLS/aapt" dump badging "$APK" >"$badging" || fail "aapt 读不了 APK"
+    grep -q "package: name='com.sdworkflow.app'" "$badging" || fail "APK 包名不对"
+    grep -q "versionName='$VERSION'" "$badging" || fail "APK 版本不是 $VERSION"
+    grep -q "launchable-activity: name='com.sdworkflow.app.MainActivity'" "$badging" \
+      || fail "APK 启动 Activity 不是 MainActivity"
+    note "APK badging 正常: $(grep -m1 '^package:' "$badging" | cut -d' ' -f2-3)"
+
+    if [ -x "$BUILD_TOOLS/apksigner" ]; then
+      "$BUILD_TOOLS/apksigner" verify "$APK" >/dev/null 2>&1 || fail "APK 签名校验失败"
+      note "APK 签名有效"
+    fi
+  else
+    note "跳过 APK badging/签名检查（没有 Android build-tools）"
+  fi
+
+  dex_hit=0
+  for dex in $(unzip -Z1 "$APK" | grep -E '^classes[0-9]*\.dex$'); do
+    # grep -c 会读完整个流，避免 pipefail 把 unzip 的 SIGPIPE 当成失败。
+    if unzip -p "$APK" "$dex" | grep -a -c 'server_url' >/dev/null; then
+      dex_hit=1
+      break
+    fi
+  done
+  [ "$dex_hit" = 1 ] || fail "APK 的 DEX 里没有 server_url 验收入口"
+  note "APK DEX 含 server_url 验收入口"
+else
+  note "没有 dist/android/*.apk，跳过 APK 冒烟"
+fi
+
+if [ -d dist/installers ]; then
+  [ -f dist/installers/SHA256SUMS.txt ] || fail "dist/installers 缺 SHA256SUMS.txt"
+  ( cd dist/installers && sha256sum -c SHA256SUMS.txt >/dev/null ) || fail "安装包校验失败"
+fi
+
+echo "PACKAGING OK"

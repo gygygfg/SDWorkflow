@@ -1,0 +1,78 @@
+[package]
+name = "sdwd"
+description = "SDWorkflow v2 守护进程：HTTP transport、CLI 与组合根"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sdw-domain = { path = "../sdw-domain" }
+sdw-contract = { path = "../sdw-contract" }
+sdw-store = { path = "../sdw-store" }
+sdw-app = { path = "../sdw-app" }
+sdw-adapters = { path = "../sdw-adapters" }
+sdw-tools = { path = "../sdw-tools" }
+
+anyhow.workspace = true
+dotenvy.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+axum-server = { version = "0.7", features = ["tls-rustls"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+uuid.workspace = true
+base64.workspace = true
+image.workspace = true
+zip.workspace = true
+rcgen = "0.13"
+sha2.workspace = true
+reqwest.workspace = true
+iroh = "1.2"
+# 手机配对二维码：只启用 SVG 渲染，不拉 image 依赖。
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+
+[build-dependencies]
+# 版本号里的打包时间哈希（build.rs 用）。
+sha2.workspace = true
+
+[dev-dependencies]
+base64.workspace = true
+http-body-util.workspace = true
+sdw-store = { path = "../sdw-store", features = ["perf-seed"] }
+
+[target.'cfg(windows)'.dependencies]
+# 桌面壳：Windows 11 自带 WebView2，与 v1 保持同一套 wry/tao 组合。
+tao = "0.34"
+wry = "0.53"
+# WinRT：系统通知（Toast）、任务栏进度、资源管理器打开。
+windows = { version = "0.61", features = [
+    "Foundation",
+    "Data_Xml_Dom",
+    "UI_Notifications",
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_System_Registry",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Graphics_Dwm",
+    "Win32_Security_Cryptography",
+    "Win32_Security_Cryptography_Catalog",
+    "Win32_Security_Cryptography_Sip",
+    "Win32_Security_WinTrust",
+] }

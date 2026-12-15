@@ -1,0 +1,10 @@
+# 部署前把 <SDW_...> 替换成 .env 中的对应值（或渲染模板），不要把真实路径写进仓库
+enable_relay = true
+# 只给公网入口用；TLS 在 8446，由 sdw-relay 按 SNI 转发过来
+http_bind_addr = "127.0.0.1:8081"
+
+[tls]
+cert_mode = "Manual"
+https_bind_addr = "127.0.0.1:8446"
+manual_cert_path = "<SDW_DEPLOY_TLS_CERT>"
+manual_key_path = "<SDW_DEPLOY_TLS_KEY>"

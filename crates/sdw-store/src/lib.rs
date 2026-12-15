@@ -1,0 +1,10 @@
+//! SDWorkflow v2 SQLite 仓储实现。
+//!
+//! 这里实现 `sdw-app` 定义的仓储 trait；HTTP 层不直接接触 SQL。
+
+pub mod db;
+pub mod repo;
+#[cfg(feature = "perf-seed")]
+pub mod seed;
+
+pub use db::{Db, StoreError, SCHEMA_VERSION};

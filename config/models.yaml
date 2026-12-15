@@ -1,0 +1,93 @@
+version: 2
+# 能力 → 模型链（需求 §5.2）。路由只允许"本地→API"单向降级，绝不反向。
+capability_chains:
+  llm_analysis: [qwen_local:qwen3-4b-instruct-q4_k_m, deepseek:deepseek-chat]
+  llm_planner: [deepseek:deepseek-chat]
+  llm_repair: [deepseek:deepseek-chat]
+  roleplay: [doubao:doubao-seed-1.6]
+  vlm_local: [qwen_local:qwen3-vl-4b-q4]
+  prompt_compile: [qwen_local:qwen3-4b-instruct-q4_k_m, deepseek:deepseek-chat]
+  image_t2i: [comfy_local:flux-klein-int8, comfy_local:sdxl-fp8]
+  image_inpaint: [comfy_local:flux-fill, comfy_local:sdxl-inpaint]
+  matte: [comfy_local:birefnet]
+  # 位图 → 矢量：ComfyUI 权重优先，缺了再退 GGUF（llama.cpp）
+  image_svg: [comfy_local:unlimited-svg, svg_llama:unlimited-svg]
+  # D58：本地 H3 优先（自带音频与口型），API 只做终版 2K
+  video_i2v: [h3_local:minimax-h3-fl2va-pruned-int8, ark:doubao-seedance-2-0-fast-260128, minimax:MiniMax-Hailuo-2.3-Fast]
+  video_t2v: [h3_local:minimax-h3-fl2va-pruned-int8, ark:doubao-seedance-2-0-fast-260128]
+  video_ref2v: [h3_local:minimax-h3-ref2va-pruned-int8]
+  tts: [doubao:tts]
+  state_restore: [local_rules]
+  asset_rehydrate: [comfy_local:minimax-h3-fl2va-pruned-int8, ark:doubao-seedance-2-0-fast-260128]
+  guide_user: [local_bridge]
+
+# 本地模型资源画像（GPU Broker 与磁盘配额用；数值来自需求 §2.4 实测与权重体积）
+local_models:
+  # 本地流程验证 / 8G 显存档：INT4 极轻量版本，权重自行放置。
+  # worker 会先问 ComfyUI 有哪些文件，按 int4 → int8/fp8 → fp16 的顺序自动降级。
+  # 这里的显存/内存是估算值，实测后按机器改。
+  minimax-h3-fl2va-pruned-int4:
+    display: MiniMax H3 FL2VA（pruned INT4，本地验证）
+    stage: 生成
+    disk_gb: 11
+    vram_peak_gb: 4.5
+    system_ram_gb: 16
+    needs: {cuda: "13.x", comfyui: ">=0.30.0"}
+  minimax-h3-fl2va-pruned-int8:
+    display: MiniMax H3 FL2VA（pruned INT8）
+    stage: 生成
+    disk_gb: 21
+    vram_peak_gb: 7.4         # 实测 7.0–7.7GB（含桌面占用）
+    system_ram_gb: 28         # DiT ~20GB + 文本编码器 ~8GB 常驻
+    needs: {cuda: "13.x", comfyui: ">=0.30.0"}
+    presets:
+      draft: {width: 480, height: 832, frames: 124, steps: 8, note: "turbo LoRA"}
+      film: {width: 544, height: 800, frames: 124, steps: 20}
+  minimax-h3-ref2va-pruned-int8:
+    display: MiniMax H3 Ref2VA（参考生视频，锁人物）
+    stage: 生成
+    disk_gb: 21
+    vram_peak_gb: 7.5
+    system_ram_gb: 28
+    needs: {cuda: "13.x", comfyui: ">=0.30.0"}
+  qwen3vl-32b-nvfp4-te:
+    display: H3 文本编码器（Qwen3-VL-32B NVFP4）
+    stage: 生成
+    disk_gb: 15
+    vram_peak_gb: 0           # 编码完即可换出
+    system_ram_gb: 8
+  wan2.2-ti2v-5b:
+    display: Wan2.2 TI2V-5B（备用档）
+    stage: 生成
+    disk_gb: 10
+    vram_peak_gb: 7.5
+    system_ram_gb: 4
+  flux-klein-int8:
+    display: FLUX Klein INT8
+    stage: 生成
+    disk_gb: 12
+    vram_peak_gb: 6.5
+    system_ram_gb: 6
+  sdxl-fp8:
+    display: SDXL 1.0 fp8
+    stage: 生成
+    disk_gb: 7
+    vram_peak_gb: 4.5
+    system_ram_gb: 3
+  unlimited-svg:
+    display: Unlimited-SVG（位图转矢量）
+    stage: 生成
+    disk_gb: 7
+    vram_peak_gb: 9.5        # 社区实测约 9GB（RTX 5090，2048² 输入）
+    system_ram_gb: 12
+    needs: {comfyui: ">=0.46.0"}
+    presets:
+      comfy: {max_length: 8000, temperature: 0.0, note: "复杂图可升到 30000 token，时间按比例涨"}
+      gguf: {max_length: 8000, temperature: 0.0, note: "CPU 上默认 8000 token，避免一条作业跑半小时"}
+
+# 降级策略
+fallback:
+  direction: local_to_api_only
+  retries_per_provider: 2
+  backoff_ms: [500, 2000]
+  on_fail: raise_and_offer_manual

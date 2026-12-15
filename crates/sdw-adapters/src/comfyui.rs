@@ -1,0 +1,831 @@
+//! ComfyUI 本地执行器。
+//!
+//! 配置里给一个 workflow 模板（JSON），用 `__PROMPT__` / `__NEGATIVE__` / `__SEED__`
+//! 占位；提交 `/prompt`，轮询 `/history`，再下载 `/view` 输出。
+
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use serde_json::{json, Value};
+use uuid::Uuid;
+
+use base64::Engine;
+use sdw_app::ports::{
+    GatewayError, GeneratedMedia, ImageEditRequest, MediaRequest, ModelGateway, ModelRoute,
+    UsageStats,
+};
+use sdw_domain::job::JobKind;
+
+pub struct ComfyUiGateway {
+    http: reqwest::Client,
+}
+
+impl Default for ComfyUiGateway {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ComfyUiGateway {
+    pub fn new() -> Self {
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self { http }
+    }
+}
+
+#[async_trait]
+impl ModelGateway for ComfyUiGateway {
+    async fn chat(
+        &self,
+        _route: &ModelRoute,
+        _prompt: &str,
+        _max_tokens: u64,
+    ) -> Result<String, GatewayError> {
+        Err(GatewayError::Unavailable("ComfyUI 不支持文本生成".into()))
+    }
+
+    async fn media(
+        &self,
+        route: &ModelRoute,
+        request: &MediaRequest,
+    ) -> Result<GeneratedMedia, GatewayError> {
+        if !matches!(
+            request.kind,
+            JobKind::Image | JobKind::Video | JobKind::Audio
+        ) {
+            return Err(GatewayError::Unavailable(
+                "ComfyUI 只支持 image/video/audio 作业".into(),
+            ));
+        }
+        let workflow = resolve_workflow(&route.options)?;
+        // 作业输入优先于模型配置：负面词/种子是每次生成的可变参数。
+        let negative = request
+            .options
+            .get("negative")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                route
+                    .options
+                    .get("negative")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.trim().is_empty())
+            })
+            .unwrap_or("");
+        let seed = request
+            .options
+            .get("seed")
+            .and_then(Value::as_u64)
+            .or_else(|| route.options.get("seed").and_then(Value::as_u64))
+            .unwrap_or_else(fresh_seed);
+        // 先替换请求占位（宽高/时长等以作业为准），再补 v1 的 `_defaults`，
+        // 否则 `_defaults` 会抢在作业参数前面，512→1024 这类覆盖会失效。
+        // 首帧是 data URL 时先上传到 ComfyUI 的 input 目录：`LoadImage` 只认文件名。
+        let base = route.base_url.trim_end_matches('/');
+        let first_frame = match request
+            .options
+            .get("first_frame_image")
+            .and_then(Value::as_str)
+        {
+            Some(raw) if raw.starts_with("data:") => self.upload_data_url(base, raw).await?,
+            Some(raw) if !raw.trim().is_empty() => raw.to_string(),
+            _ => String::new(),
+        };
+        let workflow = with_defaults(
+            substitute(workflow, request, negative, seed, &first_frame, ""),
+            &request.options,
+        );
+        return self.run_workflow(route, request, workflow).await;
+    }
+
+    async fn edit_image(
+        &self,
+        route: &ModelRoute,
+        edit: &ImageEditRequest,
+    ) -> Result<GeneratedMedia, GatewayError> {
+        let workflow = resolve_workflow(&route.options)?;
+        let base = route.base_url.trim_end_matches('/');
+        let first_frame = self.upload_bytes(base, &edit.bytes, &edit.mime).await?;
+        let mask = match &edit.mask {
+            Some(mask) => self.upload_bytes(base, &mask.bytes, &mask.mime).await?,
+            None => String::new(),
+        };
+        let options = edit.options.clone();
+        let request = MediaRequest {
+            kind: JobKind::Image,
+            prompt: edit.prompt.clone(),
+            count: 1,
+            width: edit.width,
+            height: edit.height,
+            fps: 24,
+            duration_s: 0.0,
+            options: options.clone(),
+        };
+        let negative = options
+            .get("negative")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                route
+                    .options
+                    .get("negative")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.trim().is_empty())
+            })
+            .unwrap_or("");
+        let seed = options
+            .get("seed")
+            .and_then(Value::as_u64)
+            .or_else(|| route.options.get("seed").and_then(Value::as_u64))
+            .unwrap_or_else(fresh_seed);
+        let workflow = with_defaults(
+            substitute(workflow, &request, negative, seed, &first_frame, &mask),
+            &options,
+        );
+        self.run_workflow(route, &request, workflow).await
+    }
+}
+
+impl ComfyUiGateway {
+    /// `data:<mime>;base64,<payload>` → 上传到 ComfyUI，返回 `subfolder/name`。
+    async fn upload_data_url(&self, base: &str, raw: &str) -> Result<String, GatewayError> {
+        let payload = raw
+            .split_once(',')
+            .map(|(_, body)| body)
+            .filter(|_| raw.starts_with("data:"))
+            .ok_or_else(|| GatewayError::Failed("首帧不是合法的 data URL".into()))?;
+        let mime = raw
+            .strip_prefix("data:")
+            .and_then(|rest| rest.split(';').next())
+            .unwrap_or("image/png");
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(payload.trim())
+            .map_err(|e| GatewayError::Failed(format!("首帧 base64 解码失败: {e}")))?;
+        self.upload_bytes(base, &bytes, mime).await
+    }
+
+    /// 上传图片到 ComfyUI 的 `input` 目录（`/upload/image`）。
+    async fn upload_bytes(
+        &self,
+        base: &str,
+        bytes: &[u8],
+        mime: &str,
+    ) -> Result<String, GatewayError> {
+        let ext = match mime {
+            "image/jpeg" => "jpg",
+            "image/webp" => "webp",
+            "image/gif" => "gif",
+            _ => "png",
+        };
+        let name = format!("sdw-{}.{}", Uuid::now_v7(), ext);
+        let part = reqwest::multipart::Part::bytes(bytes.to_vec())
+            .file_name(name.clone())
+            .mime_str(mime)
+            .map_err(|e| GatewayError::Failed(format!("上传图片失败: {e}")))?;
+        let form = reqwest::multipart::Form::new()
+            .part("image", part)
+            .text("overwrite", "true")
+            .text("type", "input");
+        let response = self
+            .http
+            .post(format!("{base}/upload/image"))
+            .multipart(form)
+            .send()
+            .await
+            .map_err(|e| GatewayError::Unavailable(format!("ComfyUI 上传失败: {e}")))?;
+        let status = response.status().as_u16();
+        let text = response
+            .text()
+            .await
+            .map_err(|e| GatewayError::Unavailable(format!("读取 ComfyUI 上传响应失败: {e}")))?;
+        if !(200..300).contains(&status) {
+            return Err(GatewayError::Failed(format!(
+                "ComfyUI 上传 HTTP {status}: {}",
+                brief(&text)
+            )));
+        }
+        let body: Value = serde_json::from_str(&text)
+            .map_err(|e| GatewayError::Failed(format!("ComfyUI 上传响应不是 JSON: {e}")))?;
+        let name = body
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| GatewayError::Failed("ComfyUI 上传响应缺少 name".into()))?;
+        let subfolder = body
+            .get("subfolder")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim_matches('/');
+        Ok(if subfolder.is_empty() {
+            name.to_string()
+        } else {
+            format!("{subfolder}/{name}")
+        })
+    }
+
+    /// 提交工作流 → 轮询 `/history` → 下载 `/view`。
+    async fn run_workflow(
+        &self,
+        route: &ModelRoute,
+        request: &MediaRequest,
+        workflow: Value,
+    ) -> Result<GeneratedMedia, GatewayError> {
+        let base = route.base_url.trim_end_matches('/');
+        let client_id = Uuid::now_v7().to_string();
+        let response = self
+            .http
+            .post(format!("{base}/prompt"))
+            .timeout(Duration::from_secs(route.timeout_secs))
+            .json(&json!({ "prompt": workflow, "client_id": client_id }))
+            .send()
+            .await
+            .map_err(|e| GatewayError::Unavailable(format!("ComfyUI 提交失败: {e}")))?;
+        let status = response.status().as_u16();
+        let text = response
+            .text()
+            .await
+            .map_err(|e| GatewayError::Unavailable(format!("读取 ComfyUI 响应失败: {e}")))?;
+        if !(200..300).contains(&status) {
+            return Err(GatewayError::Failed(format!(
+                "ComfyUI HTTP {status}: {}",
+                brief(&text)
+            )));
+        }
+        let body: Value = serde_json::from_str(&text)
+            .map_err(|e| GatewayError::Failed(format!("ComfyUI /prompt 不是 JSON: {e}")))?;
+        let prompt_id = body
+            .get("prompt_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| GatewayError::Failed("ComfyUI 响应缺少 prompt_id".into()))?;
+
+        let started = Instant::now();
+        let timeout = Duration::from_secs(route.timeout_secs.max(1));
+        let output = loop {
+            if started.elapsed() > timeout {
+                return Err(GatewayError::Failed("ComfyUI 生成超时".into()));
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let response = self
+                .http
+                .get(format!("{base}/history/{prompt_id}"))
+                .timeout(Duration::from_secs(route.timeout_secs))
+                .send()
+                .await
+                .map_err(|e| GatewayError::Unavailable(format!("ComfyUI 轮询失败: {e}")))?;
+            if !response.status().is_success() {
+                continue;
+            }
+            let history: Value = response
+                .json()
+                .await
+                .map_err(|e| GatewayError::Failed(format!("ComfyUI /history 不是 JSON: {e}")))?;
+            if let Some(file) = find_output(&history, prompt_id) {
+                break file;
+            }
+        };
+
+        let response = self
+            .http
+            .get(format!("{base}/view"))
+            .query(&[
+                ("filename", output.filename.as_str()),
+                ("subfolder", output.subfolder.as_str()),
+                ("type", output.file_type.as_str()),
+            ])
+            .timeout(Duration::from_secs(route.timeout_secs))
+            .send()
+            .await
+            .map_err(|e| GatewayError::Unavailable(format!("ComfyUI 下载失败: {e}")))?;
+        let status = response.status().as_u16();
+        if !(200..300).contains(&status) {
+            return Err(GatewayError::Failed(format!("ComfyUI 下载 HTTP {status}")));
+        }
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|e| GatewayError::Unavailable(format!("读取 ComfyUI 输出失败: {e}")))?
+            .to_vec();
+        if bytes.is_empty() {
+            return Err(GatewayError::Failed("ComfyUI 输出为空".into()));
+        }
+        let mime = mime_for(&output.filename, request.kind).to_string();
+        Ok(GeneratedMedia {
+            bytes,
+            mime,
+            usage: UsageStats {
+                media_seconds: if request.kind == JobKind::Video {
+                    request.duration_s.max(0.0)
+                } else {
+                    0.0
+                },
+                ..UsageStats::default()
+            },
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+struct OutputFile {
+    filename: String,
+    subfolder: String,
+    file_type: String,
+}
+
+fn find_output(history: &Value, prompt_id: &str) -> Option<OutputFile> {
+    let entry = history.get(prompt_id).unwrap_or(history);
+    let outputs = entry.get("outputs")?.as_object()?;
+    for node in outputs.values() {
+        for key in ["images", "gifs", "videos", "video", "audio", "audios"] {
+            let Some(items) = node.get(key).and_then(Value::as_array) else {
+                continue;
+            };
+            for item in items {
+                let Some(filename) = item.get("filename").and_then(Value::as_str) else {
+                    continue;
+                };
+                return Some(OutputFile {
+                    filename: filename.to_string(),
+                    subfolder: item
+                        .get("subfolder")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    file_type: item
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("output")
+                        .to_string(),
+                });
+            }
+        }
+    }
+    None
+}
+
+/// 取工作流：内联 `workflow` 优先；为空时按 `workflow_ref` 读内置目录。
+///
+/// 内置目录默认 `config/comfy-workflows/<id>.json`，可用 `SDW_COMFY_WORKFLOWS` 覆盖。
+fn resolve_workflow(options: &Value) -> Result<Value, GatewayError> {
+    if let Some(workflow) = options.get("workflow") {
+        if workflow.is_object() && !workflow.as_object().is_some_and(|map| map.is_empty()) {
+            return Ok(workflow.clone());
+        }
+    }
+    let Some(id) = options
+        .get("workflow_ref")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    else {
+        return Err(GatewayError::Failed(
+            "ComfyUI 配置缺少 workflow / workflow_ref".into(),
+        ));
+    };
+    crate::comfy_workflows::get(id)
+        .map(|(value, _)| value)
+        .map_err(|error| GatewayError::Failed(error))
+}
+
+/// 每次作业换一个种子；显式给了 `seed` 时才固定（复现/测试用）。
+fn fresh_seed() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    nanos ^ COUNTER.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed)
+}
+
+fn substitute(
+    value: Value,
+    request: &MediaRequest,
+    negative: &str,
+    seed: u64,
+    first_frame: &str,
+    mask: &str,
+) -> Value {
+    let seconds = if request.duration_s.fract() == 0.0 {
+        format!("{}", request.duration_s as u64)
+    } else {
+        format!("{}", request.duration_s)
+    };
+    let job_id = request
+        .options
+        .get("job_id")
+        .and_then(Value::as_str)
+        .unwrap_or("job");
+    match value {
+        Value::String(text) => Value::String(
+            text.replace("__PROMPT__", &request.prompt)
+                .replace("__NEGATIVE__", negative)
+                .replace("__SEED__", &seed.to_string())
+                .replace("__WIDTH__", &request.width.to_string())
+                .replace("__HEIGHT__", &request.height.to_string())
+                .replace("__FPS__", &request.fps.to_string())
+                .replace("__SECONDS__", &seconds)
+                .replace("__COUNT__", &request.count.to_string())
+                .replace("__FIRST_FRAME__", first_frame)
+                .replace("__MASK__", mask)
+                .replace("__JOB_ID__", job_id)
+                // v1 迁移过来的 workflow 用 {{key}} 占位。
+                .replace("{{prompt}}", &request.prompt)
+                .replace("{{negative}}", negative)
+                .replace("{{seed}}", &seed.to_string())
+                .replace("{{width}}", &request.width.to_string())
+                .replace("{{height}}", &request.height.to_string())
+                .replace("{{fps}}", &request.fps.to_string())
+                .replace("{{seconds}}", &seconds)
+                .replace("{{count}}", &request.count.to_string())
+                .replace("{{first_frame}}", first_frame)
+                .replace("{{mask}}", mask)
+                .replace("{{job_id}}", job_id),
+        ),
+        Value::Array(items) => Value::Array(
+            items
+                .into_iter()
+                .map(|item| substitute(item, request, negative, seed, first_frame, mask))
+                .collect(),
+        ),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(key, value)| {
+                    (
+                        key,
+                        substitute(value, request, negative, seed, first_frame, mask),
+                    )
+                })
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+/// 合并 v1 workflow 的 `_defaults`，并去掉 `_` 开头/非节点键。
+///
+/// ComfyUI 的 prompt 只接受节点 id → 节点对象；`_defaults`/`_meta` 这类键不能提交。
+/// `overrides` 是作业输入，其中的采样参数（阶段/CFG/采样器/shift/denoise）优先于
+/// 工作流默认值；宽高/时长已经由 `substitute` 直接替换，这里不再处理。
+fn with_defaults(workflow: Value, overrides: &Value) -> Value {
+    let Some(map) = workflow.as_object() else {
+        return workflow;
+    };
+    let mut defaults = map
+        .get("_defaults")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    for key in ["steps", "cfg", "sampler", "scheduler", "shift", "denoise"] {
+        if let Some(value) = overrides.get(key) {
+            if value.is_number() || value.is_string() {
+                defaults.insert(key.to_string(), value.clone());
+            }
+        }
+    }
+    let mut out = serde_json::Map::new();
+    for (key, value) in map {
+        if key.starts_with('_') {
+            continue;
+        }
+        out.insert(key.clone(), fill_defaults(value.clone(), &defaults));
+    }
+    Value::Object(out)
+}
+
+fn fill_defaults(value: Value, defaults: &serde_json::Map<String, Value>) -> Value {
+    match value {
+        Value::String(text) => {
+            let mut text = text;
+            for (key, default) in defaults {
+                let placeholder = format!("{{{{{key}}}}}");
+                if !text.contains(&placeholder) {
+                    continue;
+                }
+                let replacement = match default {
+                    Value::String(value) => value.clone(),
+                    other => other.to_string(),
+                };
+                text = text.replace(&placeholder, &replacement);
+            }
+            Value::String(text)
+        }
+        Value::Array(items) => Value::Array(
+            items
+                .into_iter()
+                .map(|item| fill_defaults(item, defaults))
+                .collect(),
+        ),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(key, value)| (key, fill_defaults(value, defaults)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+fn mime_for(filename: &str, kind: JobKind) -> &'static str {
+    let ext = filename
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "wav" => "audio/wav",
+        "mp3" => "audio/mpeg",
+        "flac" => "audio/flac",
+        "ogg" | "oga" => "audio/ogg",
+        "m4a" => "audio/mp4",
+        _ => match kind {
+            JobKind::Video => "video/mp4",
+            JobKind::Audio => "audio/wav",
+            _ => "image/png",
+        },
+    }
+}
+
+fn brief(text: &str) -> String {
+    text.chars()
+        .take(300)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use axum::extract::{Query, State};
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+    use serde_json::json;
+
+    use super::*;
+
+    #[derive(Clone, Default)]
+    struct Mock {
+        submitted: Arc<Mutex<Vec<Value>>>,
+        views: Arc<Mutex<Vec<std::collections::HashMap<String, String>>>>,
+        uploads: Arc<Mutex<Vec<(String, usize)>>>,
+    }
+
+    async fn submit(State(mock): State<Mock>, Json(body): Json<Value>) -> Json<Value> {
+        mock.submitted.lock().unwrap().push(body);
+        Json(json!({"prompt_id": "p1"}))
+    }
+
+    async fn history(State(_mock): State<Mock>) -> Json<Value> {
+        Json(json!({
+            "p1": {
+                "outputs": {
+                    "9": {
+                        "images": [{"filename": "out.png", "subfolder": "", "type": "output"}]
+                    }
+                }
+            }
+        }))
+    }
+
+    async fn upload(
+        State(mock): State<Mock>,
+        headers: axum::http::HeaderMap,
+        body: axum::body::Bytes,
+    ) -> Json<Value> {
+        // 不引入 axum 的 multipart feature，只校验确实是 multipart 且带图片字节。
+        let content_type = headers
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        assert!(content_type.starts_with("multipart/form-data"));
+        assert!(String::from_utf8_lossy(&body).contains("filename=\"sdw-"));
+        let payload = body.len();
+        mock.uploads.lock().unwrap().push((content_type, payload));
+        Json(json!({"name": "uploaded.png", "subfolder": "", "type": "input"}))
+    }
+
+    async fn view(
+        State(mock): State<Mock>,
+        Query(query): Query<std::collections::HashMap<String, String>>,
+    ) -> Vec<u8> {
+        mock.views.lock().unwrap().push(query);
+        b"png-bytes".to_vec()
+    }
+
+    async fn server() -> (String, Arc<Mock>) {
+        let mock = Arc::new(Mock::default());
+        let app = Router::new()
+            .route("/prompt", post(submit))
+            .route("/history/:id", get(history))
+            .route("/view", get(view))
+            .route("/upload/image", post(upload))
+            .with_state((*mock).clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{addr}"), mock)
+    }
+
+    fn route(base_url: &str) -> ModelRoute {
+        ModelRoute {
+            provider: "comfyui".into(),
+            base_url: base_url.into(),
+            model: "local".into(),
+            api_key_env: None,
+            timeout_secs: 5,
+            options: json!({
+                "workflow": {
+                    "3": {"inputs": {"text": "__PROMPT__", "seed": "__SEED__"}},
+                    "4": {"inputs": {"text": "__NEGATIVE__"}},
+                    "5": {"inputs": {"width": "__WIDTH__", "height": "__HEIGHT__", "seconds": "__SECONDS__"}}
+                }
+            }),
+        }
+    }
+
+    fn request(prompt: &str, kind: JobKind) -> MediaRequest {
+        MediaRequest {
+            kind,
+            prompt: prompt.into(),
+            count: 1,
+            width: 1024,
+            height: 768,
+            fps: 24,
+            duration_s: 6.0,
+            options: json!({}),
+        }
+    }
+
+    #[tokio::test]
+    async fn submits_substituted_workflow_and_downloads_output() {
+        let (base, mock) = server().await;
+        let gateway = ComfyUiGateway::new();
+        let mut req = request("a cat", JobKind::Image);
+        req.options = json!({"seed": 0});
+        let media = gateway.media(&route(&base), &req).await.unwrap();
+        assert_eq!(media.bytes, b"png-bytes");
+        assert_eq!(media.mime, "image/png");
+        let submitted = mock.submitted.lock().unwrap();
+        assert_eq!(submitted[0]["prompt"]["3"]["inputs"]["text"], "a cat");
+        assert_eq!(submitted[0]["prompt"]["3"]["inputs"]["seed"], "0");
+        assert_eq!(submitted[0]["prompt"]["5"]["inputs"]["width"], "1024");
+        assert_eq!(submitted[0]["prompt"]["5"]["inputs"]["height"], "768");
+        assert_eq!(submitted[0]["prompt"]["5"]["inputs"]["seconds"], "6");
+        assert_eq!(mock.views.lock().unwrap()[0]["filename"], "out.png");
+    }
+
+    /// 生产机实测发现：作业里的负面词/宽高/步数被模型配置和 v1 `_defaults` 吃掉。
+    #[tokio::test]
+    async fn job_input_wins_over_v1_defaults() {
+        let (base, mock) = server().await;
+        let gateway = ComfyUiGateway::new();
+        let mut route = route(&base);
+        route.options = json!({ "workflow_ref": "sd15_t2i" });
+        let mut req = request("一只猫", JobKind::Image);
+        req.width = 640;
+        req.height = 384;
+        req.options = json!({
+            "negative": "blurry, watermark",
+            "steps": 12,
+            "cfg": 5.5,
+            "seed": 42,
+            "job_id": "01a2-job"
+        });
+        gateway.media(&route, &req).await.unwrap();
+        let submitted = mock.submitted.lock().unwrap();
+        let wf = &submitted[0]["prompt"];
+        assert_eq!(wf["5"]["inputs"]["width"], "640");
+        assert_eq!(wf["5"]["inputs"]["height"], "384");
+        assert_eq!(wf["3"]["inputs"]["steps"], "12");
+        assert_eq!(wf["3"]["inputs"]["cfg"], "5.5");
+        assert_eq!(wf["3"]["inputs"]["seed"], "42");
+        assert_eq!(wf["6"]["inputs"]["text"], "一只猫");
+        assert_eq!(wf["7"]["inputs"]["text"], "blurry, watermark");
+        assert_eq!(wf["9"]["inputs"]["filename_prefix"], "sdw/01a2-job");
+        // v1 默认值仍然补齐没被作业覆盖的字段。
+        assert_eq!(wf["3"]["inputs"]["scheduler"], "normal");
+        assert_eq!(wf["3"]["inputs"]["sampler_name"], "euler");
+    }
+
+    /// 首帧/遮罩是 data URL：ComfyUI 的 `LoadImage` 只认文件名，必须先上传。
+    #[tokio::test]
+    async fn uploads_first_frame_and_mask_for_edit() {
+        let (base, mock) = server().await;
+        let gateway = ComfyUiGateway::new();
+        let mut route = route(&base);
+        route.options = json!({ "workflow_ref": "sd15_inpaint" });
+        let edit = ImageEditRequest {
+            bytes: b"base-png".to_vec(),
+            mime: "image/png".into(),
+            mask: Some(sdw_app::ports::AssetBytes {
+                bytes: b"mask-png".to_vec(),
+                mime: "image/png".into(),
+            }),
+            prompt: "换成夜空".into(),
+            width: 512,
+            height: 512,
+            options: json!({"negative": "blurry", "seed": 9, "job_id": "01job"}),
+        };
+        gateway.edit_image(&route, &edit).await.unwrap();
+        let uploads = mock.uploads.lock().unwrap();
+        assert_eq!(uploads.len(), 2);
+        assert!(uploads[0].1 > 0 && uploads[1].1 > 0);
+        drop(uploads);
+        let submitted = mock.submitted.lock().unwrap();
+        let wf = &submitted[0]["prompt"];
+        assert_eq!(wf["5"]["inputs"]["image"], "uploaded.png");
+        assert_eq!(wf["6"]["inputs"]["image"], "uploaded.png");
+        assert_eq!(wf["8"]["inputs"]["text"], "换成夜空");
+        assert_eq!(wf["9"]["inputs"]["text"], "blurry");
+    }
+
+    /// 视频首帧走 `MediaRequest.options.first_frame_image`（data URL）也要上传。
+    #[tokio::test]
+    async fn uploads_video_first_frame() {
+        let (base, mock) = server().await;
+        let gateway = ComfyUiGateway::new();
+        let mut route = route(&base);
+        route.options = json!({
+            "workflow": {"7": {"inputs": {"image": "{{first_frame}}"}}},
+            "seed": 3
+        });
+        let mut req = request("推镜", JobKind::Video);
+        req.options = json!({
+            "first_frame_image": "data:image/png;base64,cG5nLWJ5dGVz"
+        });
+        gateway.media(&route, &req).await.unwrap();
+        assert_eq!(mock.uploads.lock().unwrap().len(), 1);
+        let submitted = mock.submitted.lock().unwrap();
+        assert_eq!(
+            submitted[0]["prompt"]["7"]["inputs"]["image"],
+            "uploaded.png"
+        );
+    }
+
+    #[test]
+    fn fresh_seed_changes_per_job() {
+        let a = fresh_seed();
+        let b = fresh_seed();
+        assert_ne!(a, b);
+        // 显式 seed 时不走随机，保证可复现。
+        let mut req = request("x", JobKind::Image);
+        req.options = json!({"seed": 7});
+        let wf = substitute(
+            json!({"3": {"inputs": {"seed": "{{seed}}"}}}),
+            &req,
+            "",
+            7,
+            "",
+            "",
+        );
+        assert_eq!(wf["3"]["inputs"]["seed"], "7");
+    }
+
+    #[test]
+    fn fills_v1_defaults_and_reads_embedded_catalog() {
+        let workflow: Value = serde_json::from_str(
+            r#"{"_defaults":{"steps":8,"sampler":"euler"},"3":{"inputs":{"text":"{{prompt}}","steps":"{{steps}}","sampler_name":"{{sampler}}","seed":"{{seed}}"}}}"#,
+        )
+        .unwrap();
+        let workflow = with_defaults(workflow, &json!({}));
+        assert!(workflow.get("_defaults").is_none());
+        assert_eq!(workflow["3"]["inputs"]["steps"], "8");
+        assert_eq!(workflow["3"]["inputs"]["sampler_name"], "euler");
+
+        let (embedded, _) = crate::comfy_workflows::get("sd15_t2i").unwrap();
+        assert!(embedded.is_object());
+        assert!(crate::comfy_workflows::get("../etc/passwd").is_err());
+    }
+
+    #[tokio::test]
+    async fn missing_workflow_and_text_are_errors() {
+        let gateway = ComfyUiGateway::new();
+        let mut r = route("http://127.0.0.1:1");
+        r.options = json!({});
+        assert!(matches!(
+            gateway
+                .media(&r, &request("x", JobKind::Image))
+                .await
+                .unwrap_err(),
+            GatewayError::Failed(_)
+        ));
+        assert!(matches!(
+            gateway.chat(&r, "x", 1000).await.unwrap_err(),
+            GatewayError::Unavailable(_)
+        ));
+    }
+}

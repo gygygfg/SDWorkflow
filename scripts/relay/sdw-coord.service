@@ -1,0 +1,16 @@
+[Unit]
+Description=SDWorkflow P2P coordination (pairing code -> iroh ticket)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/sdw-coord
+Environment=SDW_COORD_LISTEN=127.0.0.1:8100
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

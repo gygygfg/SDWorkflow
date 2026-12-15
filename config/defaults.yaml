@@ -1,0 +1,59 @@
+# v2 配置默认值（最低优先级）
+# 用户配置页写入的全局/工程值会覆盖这里；环境变量只用于密钥，不作为普通配置来源。
+# Agent 工具审批：默认不拦截。写入 tools: [project_create] 或 all: true 后，
+# Agent 调用对应工具前会挂起，等待用户在界面确认。
+agent:
+  approval:
+    tools: []
+
+# Windows 桌面壳：关闭窗口时默认收进托盘后台运行；也可以改成直接退出进程。
+desktop:
+  default:
+    close_behavior: tray
+
+models:
+  text:
+    enabled: false
+    provider: openai_compatible
+    base_url: http://127.0.0.1:8080/v1
+    model: local-text
+    api_key_env: SDW_TEXT_KEY
+    timeout_secs: 60
+  image:
+    enabled: false
+    provider: openai_compatible
+    base_url: http://127.0.0.1:8080/v1
+    model: local-image
+    api_key_env: SDW_IMAGE_KEY
+    timeout_secs: 120
+  video:
+    enabled: false
+    provider: comfyui
+    base_url: http://127.0.0.1:8188
+    model: local-video
+    timeout_secs: 600
+    # workflow 是 ComfyUI API 格式的 JSON；用 __PROMPT__ / __NEGATIVE__ / __SEED__
+    # / __WIDTH__ / __HEIGHT__ / __FPS__ / __SECONDS__ / __COUNT__ 占位
+    workflow: {}
+  vision:
+    enabled: false
+    provider: openai_compatible
+    base_url: http://127.0.0.1:8080/v1
+    model: local-vision
+    api_key_env: SDW_VISION_KEY
+    timeout_secs: 120
+  asr:
+    enabled: false
+    provider: openai_compatible
+    base_url: http://127.0.0.1:8080/v1
+    model: whisper-1
+    api_key_env: SDW_ASR_KEY
+    timeout_secs: 300
+  audio:
+    enabled: false
+    provider: openai_compatible
+    base_url: http://127.0.0.1:8080/v1
+    model: local-audio
+    api_key_env: SDW_AUDIO_KEY
+    timeout_secs: 120
+    # TTS：voice / format / speed / instructions 可在作业 input 里覆盖

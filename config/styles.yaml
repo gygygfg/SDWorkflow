@@ -1,0 +1,764 @@
+version: 1
+# 风格卡（v2）：把「整片视觉语言」变成提示词文本约束。
+#
+# 来源（与 v1 相同）：
+# - mg-styles-15 (MIT) https://github.com/Vincentwei1021/mg-styles-15
+# - dsh-drawai   (MIT) https://github.com/fourzkw/dsh-drawai
+# - 短剧影视 5 条为本项目自有，和 config/prompt_tags.yaml 的场景词配套。
+#
+# 只放文本与色值；参考帧/样片包 v2 尚未接入（v1 的 assets.packs 不迁移）。
+# 生字策略：模型只出底图，标题/字幕/花字交给时间轴和导出阶段。
+
+assets:
+  # 参考帧/样片按需下载；不进仓库、不进安装包。
+  enabled: true
+  packs:
+    - id: drawai-style-frames
+      label: 15 种整片风格参考帧（约 40MB，DrawAI / MIT）
+      url: "https://github.com/fourzkw/dsh-drawai/releases/download/style-frames-20261116/drawai-style-frames-20261116.tar.gz"
+      mirror: ""
+      sha256: "84633b64bb2374a221f95237af5347f8b5d8caff86c4c5d32e27b677d02c1a71"
+      bytes: 41540880
+      format: tar.gz
+      install_dir: drawai-style-frames
+      includes: ["15 种风格的关键帧", "风格索引说明"]
+      note: 上游 DrawAI 的参考帧包（MIT）。装到 SDW_HOME/style-assets/drawai-style-frames；商用请自行核对上游许可与素材来源。
+
+styles:
+  # ------------------------------------------------------------------ MG 整片
+  - id: flat-vector
+    name: 扁平矢量
+    en: Flat / Vector 2D
+    family: mg
+    tags:
+      - style.use:product
+      - style.use:explainer
+      - style.mood:playful
+      - style.texture:flat
+      - style.motion:bounce
+      - style.palette.tone:bold
+      - style.text:timeline
+    ref_dir: "01-flat-vector"
+    summary: 纯色块与几何造型，靠弹跳和变形推动节奏。
+    use_for: [产品宣传, 功能解释, 科普]
+    aspect: ["16:9", "9:16"]
+    palette:
+      bg: "#2B2BFF"
+      ink: "#FFF6E9"
+      accent: "#FF5A4E"
+      extra: ["#1F1FCC", "#FFC62B", "#2EE6A8", "#A3A3FF"]
+      grade: ["#2B2BFF", "#A3A3FF", "#FFF6E9", "#FFC62B"]
+    fonts: { title: "Fredoka", body: "Resource Han Rounded", mono: "JetBrains Mono" }
+    texture: 零渐变、零阴影、零描边，只有纯色块
+    motion: { bpm: 120, cut_frames: 15, easing: "过冲 1.56 后回弹", camera: "匀速推镜，可穿窗放大", transition: "擦除" }
+    text_policy: 模型只出底图，标题和角标在时间轴加，不要让模型写字
+    image_prompt: |
+      扁平矢量插画，纯色块造型，零渐变零阴影零描边，钴蓝底色，奶油白与珊瑚红点缀，
+      几何化的建筑与人物剪影，画面一侧留出整块标题区，干净的平面设计感
+    video_prompt: |
+      2D 扁平动效，色块从画面外冲出后挤压回弹，落地压到六成再弹回，
+      元素以底边为锚错峰升起，段落之间用擦除转场，镜头缓慢推近
+    negative: "照片感，写实材质，渐变，投影，3D 渲染，文字，水印"
+    checks: ["同屏纯色不超过 5 种", "每次落地都有挤压回弹", "标题区没有被主体占满"]
+    source: { repo: "Vincentwei1021/mg-styles-15", license: "MIT", url: "https://github.com/Vincentwei1021/mg-styles-15/blob/main/prompts/01-flat-vector.md" }
+
+  - id: line-art
+    name: 一笔画
+    en: Line Art
+    family: mg
+    tags:
+      - style.use:brand
+      - style.use:culture
+      - style.mood:elegant
+      - style.texture:line
+      - style.motion:draw
+      - style.palette.tone:dark
+      - style.text:timeline
+    ref_dir: "02-line-art"
+    summary: 一条连续细线生长成画面，留白与柔光撑住轻盈感。
+    use_for: [品牌片头, 概念解释, 文化]
+    aspect: ["16:9", "9:16"]
+    palette:
+      bg: "#0B1320"
+      ink: "#E9D7A5"
+      accent: "#FFF6DC"
+      extra: ["#967D50", "#24344C", "#F2E0AE"]
+      grade: ["#0B1320", "#24344C", "#967D50", "#FFF6DC"]
+    fonts: { title: "Cormorant Garamond", body: "Noto Serif SC", mono: "JetBrains Mono" }
+    texture: 深底、细线、纸面颗粒，不能用粗描边
+    motion: { bpm: 72, cut_frames: 13, easing: "笔尖匀速，收笔略慢", camera: "轻微推拉，保持线宽", transition: "硬切" }
+    text_policy: 线条优先，标题用细衬线字后期叠加
+    image_prompt: |
+      深蓝黑底上的一条金色细线，连续勾勒出简洁的主体轮廓，大量留白，
+      纸面颗粒与柔和光泽，极简线稿，不要填色，不要粗描边
+    video_prompt: |
+      单条细线连续生长，笔尖从画面一侧进入，线条按弧长匀速延伸，
+      新墨发亮、旧线缓慢变暗，轻微纸面颗粒，镜头极缓推近
+    negative: "粗线，填色，渐变，霓虹，写实照片，文字，水印"
+    checks: ["线宽全片一致", "留白不少于三分之一", "没有断线或回头补线"]
+    source: { repo: "Vincentwei1021/mg-styles-15", license: "MIT", url: "https://github.com/Vincentwei1021/mg-styles-15/blob/main/prompts/02-line-art.md" }
+
+  - id: isometric
+    name: 等轴 2.5D
+    en: Isometric 2.5D
+    family: mg
+    tags:
+      - style.use:product
+      - style.use:explainer
+      - style.mood:friendly
+      - style.texture:clay
+      - style.motion:grow
+      - style.palette.tone:pastel
+      - style.text:timeline
+    ref_dir: "03-isometric"
+    summary: 正交等轴视角的模块化小场景，靠一层层长出来。
+    use_for: [产品生态, 流程解释, 城市/空间]
+    aspect: ["16:9", "9:16"]
+    palette:
+      bg: "#EEEAFC"
+      ink: "#2C2960"
+      accent: "#62F0F2"
+      extra: ["#F4F1FD", "#E6E1F7", "#94DFBD", "#FFF0C8", "#FFC4AC"]
+      grade: ["#EEEAFC", "#E6E1F7", "#94DFBD", "#FFF0C8"]
+    fonts: { title: "Unbounded", body: "HarmonyOS Sans SC", mono: "JetBrains Mono" }
+    texture: 奶白陶土顶面，侧面才上色，棱线 2:1
+    motion: { bpm: 120, cut_frames: 15, easing: "落下加速、触地压扁", camera: "正交机位，可拉远露出浮岛", transition: "擦除" }
+    text_policy: 标题平躺在等轴地面上，后期叠加，不要模型生字
+    image_prompt: |
+      等轴 2.5D 场景，正交视角，棱线保持 2:1 斜率，奶白色陶土顶面与彩色侧面，
+      模块化的小楼、道路与树木，浅紫底色，干净的柔光，画面右下留空
+    video_prompt: |
+      等轴场景从空底盘开始逐层生长，底座先落、墙体延后、屋顶再晚半秒，
+      落下有重力加速与触地压扁，冲击波向外扩散点亮窗户，最后镜头拉远露出浮岛
+    negative: "透视相机，写实照片，脏纹理，强阴影，文字，水印"
+    checks: ["全片没有透视变形", "顶面与侧面颜色分开", "生长顺序有先后，不是整体淡入"]
+    source: { repo: "Vincentwei1021/mg-styles-15", license: "MIT", url: "https://github.com/Vincentwei1021/mg-styles-15/blob/main/prompts/03-isometric.md" }
+
+  - id: cel-boil
+    name: 逐帧手绘
+    en: Cel / Line Boil
+    family: mg
+    tags:
+      - style.use:story
+      - style.use:social
+      - style.mood:handmade
+      - style.texture:paper
+      - style.motion:boil
+      - style.palette.tone:warm
+      - style.text:timeline
+    ref_dir: "05-cel-boil"
+    summary: 每张画重抖一次线条，纸张质感与错位填色带来手作感。
+    use_for: [故事片头, 情绪片段, 儿童/治愈]
+    aspect: ["16:9", "9:16"]
+    palette:
+      bg: "#f4e9d0"
+      ink: "#1c1613"
+      accent: "#e5402b"
+      extra: ["#fff6e2", "#ffc425", "#d9573f", "#e0cba6"]
+      grade: ["#f4e9d0", "#ffc425", "#d9573f", "#1c1613"]
+    fonts: { title: "Caveat", body: "LXGW Marker Gothic", mono: "JetBrains Mono" }
+    texture: 纸底 + 纸齿，线条有轻微沸腾
+    motion: { bpm: 120, cut_frames: 2, easing: "一拍二，线条逐帧抖动", camera: "固定机位为主", transition: "硬切" }
+    text_policy: 手写字后期叠加，模型只画画面
+    image_prompt: |
+      手绘动画赛璐璐质感，温暖米色纸底，墨线清楚，填色故意错开几像素，
+      线条边缘有轻微抖动，纸张纤维可见，构图简洁，留出标题位
+    video_prompt: |
+      逐帧手绘动画，线条每张画轻微抖动，一拍二播放，填色层与墨线错位，
+      动作有手作的顿挫感，纸面曝光轻微跳变，固定机位
+    negative: "3D，照片，平滑渐变，数字锐利边缘，文字，水印"
+    checks: ["线条逐帧有抖动", "填色与线稿错位", "没有数字感的光滑边缘"]
+    source: { repo: "Vincentwei1021/mg-styles-15", license: "MIT", url: "https://github.com/Vincentwei1021/mg-styles-15/blob/main/prompts/05-cel-boil.md" }
+
+  - id: collage
+    name: 拼贴剪贴
+    en: Collage / Cutout
+    family: mg
+    tags:
+      - style.use:social
+      - style.use:culture
+      - style.mood:handmade
+      - style.texture:collage
+      - style.motion:cutout
+      - style.palette.tone:warm
+      - style.text:timeline
+    ref_dir: "06-collage"
+    summary: 撕纸边缘、印刷纹理与错层贴纸拼出手工剪贴的节奏。
+    use_for: [生活方式, 活动预告, 杂志感]
+    aspect: ["16:9", "9:16"]
+    palette:
+      bg: "#F2ECDF"
+      ink: "#16130F"
+      accent: "#D2261C"
+      extra: ["#EFE8DA", "#E3CFAE", "#7A5516", "#C4A077"]
+      grade: ["#F2ECDF", "#C4A077", "#7A5516", "#16130F"]
+    fonts: { title: "Anton", body: "Noto Serif SC", mono: "IBM Plex Mono" }
+    texture: 纸张、胶带、撕边、套印偏移
+    motion: { bpm: 90, cut_frames: 3, easing: "落点过冲后回弹 1.01", camera: "轻微手持抖动", transition: "硬切" }
+    text_policy: 剪报字可以后期贴，模型不要生成可读文字
+    image_prompt: |
+      手工拼贴风格，撕纸边缘、胶带、旧报纸纹理、套印错位，米色纸底，
+      红色与芥末黄点缀，层叠的纸片与照片碎片，画面有手作的不规则边
+    video_prompt: |
+      拼贴元素逐张拍上画面，落下时放大一点再回弹，静止元素也有轻微抖动，
+      运动量化到 12fps，阴影随高度变化，硬切转场
+    negative: "3D 渲染，干净渐变，光滑边缘，写实照片，文字，水印"
+    checks: ["边缘有撕纸感", "元素不是同时出现", "套印有轻微偏移"]
+    source: { repo: "Vincentwei1021/mg-styles-15", license: "MIT", url: "https://github.com/Vincentwei1021/mg-styles-15/blob/main/prompts/06-collage.md" }
+
+  - id: liquid
+    name: 液态流动
+    en: Liquid Motion
+    family: mg
+    tags:
+      - style.use:product
+      - style.use:beauty
+      - style.mood:bold
+      - style.texture:liquid
+      - style.motion:flow
+      - style.palette.tone:neon
+      - style.text:timeline
+    ref_dir: "07-liquid"
+    summary: 稠液在光里流动、融合、回弹，靠材质本身出戏。
+    use_for: [美妆, 饮品, 抽象品牌]
+    aspect: ["16:9", "9:16"]
+    palette:
+      bg: "#371E3E"
+      ink: "#FFE8F0"
+      accent: "#FF5C0F"
+      extra: ["#4C2955", "#7C4684", "#FFC8E0", "#8F1FFF", "#FF1A70"]
+      grade: ["#371E3E", "#7C4684", "#FF1A70", "#FF5C0F"]
+    fonts: { title: "Fraunces", body: "Noto Serif SC", mono: "JetBrains Mono" }
+    texture: 一种材质：稠液体，边缘 1–2px 高光唇线
+    motion: { bpm: 150, cut_frames: 2, easing: "落地压扁再回弹", camera: "近景微距，缓慢环绕", transition: "硬切" }
+    text_policy: 标题后期叠在负空间，不要模型生字
+    image_prompt: |
+      微距稠液体质感，紫红与橙色内部透光，球缘有一圈细高光，
+      液体表面有轻微张力和波纹，深紫背景，棚拍布光，画面留出文字负空间
+    video_prompt: |
+      稠液从上方滴落，接触面先压扁再回弹，溅出五到七条细丝，
+      多层液面错帧压上来，液滴拉长后短暂成形，镜头缓慢环绕微距
+    negative: "水花四溅，透明玻璃，写实水果，文字，水印"
+    checks: ["材质统一，没有第二种液体", "接触点有压扁与细丝", "高光在球缘不在中心"]
+    source: { repo: "Vincentwei1021/mg-styles-15", license: "MIT", url: "https://github.com/Vincentwei1021/mg-styles-15/blob/main/prompts/07-liquid.md" }
+
+  - id: morph
+    name: 一形万象
+    en: Shape Morph
+    family: mg
+    tags:
+      - style.use:brand
+      - style.use:explainer
+      - style.mood:minimal
+      - style.texture:solid
+      - style.motion:morph
+      - style.palette.tone:neutral
+      - style.text:timeline
+    ref_dir: "08-morph"
+    summary: 一个实心剪影在不同形态之间连续变形。
+    use_for: [品牌理念, 转场段落, 极简广告]
+    aspect: ["16:9", "9:16"]
+    palette:
+      bg: "#F4EEE3"
+      ink: "#16151B"
+      accent: "#FF4F2B"
+      extra: ["#E7E1D7", "#DED8CF", "#908C89", "#FFB627", "#2438E8"]
+      grade: ["#F4EEE3", "#DED8CF", "#908C89", "#16151B"]
+    fonts: { title: "Outfit", body: "HarmonyOS Sans SC", mono: "IBM Plex Mono" }
+    texture: 单形实心，无描边无渐变，终场加丝网印颗粒
+    motion: { bpm: 150, cut_frames: 25, easing: "变形匀速，落地压扁回弹", camera: "固定机位，偶发轻微推近", transition: "擦除" }
+    text_policy: 文字作为下一形态参与变形时，用后期贴图，不要让模型生字
+    image_prompt: |
+      极简形变画面，米白纸底，一个深色实心剪影居中，无描边无渐变，
+      轮廓简洁可辨，留出大量负空间，轻微纸纹
+    video_prompt: |
+      同一个实心剪影从圆形变成胶囊、再变成具体物件，变形靠轮廓逐点插值，
+      中途必须经过圆或胶囊，落地有压扁回弹，终场加丝网印颗粒
+    negative: "多个主体，描边，渐变，写实照片，文字，水印"
+    checks: ["全片只有一个主体", "变形中点经过圆/胶囊", "没有交叉淡化"]
+    source: { repo: "Vincentwei1021/mg-styles-15", license: "MIT", url: "https://github.com/Vincentwei1021/mg-styles-15/blob/main/prompts/08-morph.md" }
+
+  - id: bauhaus
+    name: 几何构成
+    en: Bauhaus / Geometric
+    family: mg
+    tags:
+      - style.use:brand
+      - style.use:culture
+      - style.mood:bold
+      - style.texture:print
+      - style.motion:cut
+      - style.palette.tone:bold
+      - style.text:timeline
+    ref_dir: "09-bauhaus"
+    summary: 基础几何与纸/红/黄/蓝/墨五色，按节拍切换构成。
+    use_for: [设计品牌, 展览, 节拍短片]
+    aspect: ["16:9", "9:16"]
+    palette:
+      bg: "#F1E9DA"
+      ink: "#111111"
+      accent: "#E03C31"
+      extra: ["#F2B705", "#1E4FA3", "#EDE4D3", "#8C8172"]
+      grade: ["#F1E9DA", "#E8DECB", "#E03C31", "#1E4FA3"]
+    fonts: { title: "Anton", body: "HarmonyOS Sans SC", mono: "IBM Plex Mono" }
+    texture: 纸纹 + 四色套印偏移 2–4px
+    motion: { bpm: 120, cut_frames: 15, easing: "每 15 帧一次状态切换，切换间完全静止", camera: "固定机位", transition: "硬切" }
+    text_policy: 字作为几何块面后期叠加，模型不生成文字
+    image_prompt: |
+      包豪斯几何构成，米色纸底，只用黑、红、黄、蓝四色，
+      正方形、四分之一圆、半圆、三角形在网格上组合，直角几何，
+      无圆角矩形，纸纹与轻微套印偏移
+    video_prompt: |
+      几何块面每半秒切换一次构图，切换之间完全静止，四色套印有 2–4px 偏移，
+      元素按网格对齐，硬切，不添加缓动
+    negative: "渐变，圆角，阴影，照片，插画人物，文字，水印"
+    checks: ["只有五色", "切点对齐节拍", "没有圆角矩形"]
+    source: { repo: "Vincentwei1021/mg-styles-15", license: "MIT", url: "https://github.com/Vincentwei1021/mg-styles-15/blob/main/prompts/09-bauhaus.md" }
+
+  - id: synthwave
+    name: 复古合成波
+    en: Synthwave / Y2K
+    family: mg
+    tags:
+      - style.use:music
+      - style.use:game
+      - style.mood:retro
+      - style.texture:neon
+      - style.motion:pulse
+      - style.palette.tone:neon
+      - style.text:timeline
+    ref_dir: "10-synthwave"
+    summary: 霓虹透视网格、条纹落日、镀铬字与 VHS 质感。
+    use_for: [音乐, 游戏, 复古主题]
+    aspect: ["16:9", "9:16"]
+    palette:
+      bg: "#120A2A"
+      ink: "#F4F4FF"
+      accent: "#FF2FB8"
+      extra: ["#2A1055", "#3A1A4E", "#8FF9FF", "#E6C465", "#EF933D"]
+      grade: ["#120A2A", "#3A1A4E", "#FF2FB8", "#8FF9FF"]
+    fonts: { title: "Michroma", body: "Douyin Sans", mono: "JetBrains Mono" }
+    texture: 霓虹双辉光、扫描线、RGB 分离、4:3 圆角遮罩
+    motion: { bpm: 100, cut_frames: 18, easing: "脉冲式呼吸", camera: "沿网格向前推进", transition: "硬切" }
+    text_policy: 镀铬字后期做，模型只出场景
+    image_prompt: |
+      80 年代合成波场景，深紫夜空，洋红到橙色的条纹落日，
+      霓虹透视网格向地平线延伸，远处有镀铬质感的几何体，
+      扫描线、轻微 RGB 分离、VHS 噪点，画面中央留出标题区
+    video_prompt: |
+      霓虹网格从地平线冲向镜头，条纹落日缓慢下沈，
+      双辉光轻微呼吸，随机 glitch 抽帧与扫描线，镜头沿网格向前推进
+    negative: "白天，自然光，写实城市，3D 卡通，文字，水印"
+    checks: ["网格透视正确", "辉光有紧/宽两层", "没有过曝成白块"]
+    source: { repo: "Vincentwei1021/mg-styles-15", license: "MIT", url: "https://github.com/Vincentwei1021/mg-styles-15/blob/main/prompts/10-synthwave.md" }
+
+  - id: aurora-glass
+    name: 极光玻璃
+    en: Aurora / Glassmorphism
+    family: mg
+    tags:
+      - style.use:product
+      - style.use:saas
+      - style.mood:dreamy
+      - style.texture:glass
+      - style.motion:drift
+      - style.palette.tone:cool
+      - style.text:timeline
+    ref_dir: "12-aurora-glass"
+    summary: 柔和极光缓慢流动，半透明玻璃层次叠在上面。
+    use_for: [SaaS, AI 产品, 夜间氛围]
+    aspect: ["16:9", "9:16"]
+    palette:
+      bg: "#040312"
+      ink: "#FFFFFF"
+      accent: "#7050FF"
+      extra: ["#171043", "#0B0726", "#2F46F2", "#34CFF0", "#B653F0"]
+      grade: ["#040312", "#171043", "#2F46F2", "#34CFF0"]
+    fonts: { title: "Sora", body: "Inter", mono: "JetBrains Mono" }
+    texture: 深底 + 加色色斑 + 30px 背景模糊玻璃
+    motion: { bpm: 80, cut_frames: 22, easing: "极缓，最短动作 0.75s", camera: "固定机位，色斑漂移", transition: "硬切" }
+    text_policy: 标题后期叠玻璃卡上，模型不生成文字
+    image_prompt: |
+      深黑蓝底上的柔和极光色斑，紫、蓝、青三色缓慢弥散，
+      前景一层半透明磨砂玻璃卡片，1px 白色内描边，轻微折射，
+      极简空间，画面留出标题位
+    video_prompt: |
+      极光色斑极缓慢漂移，玻璃卡片轻微上浮，文字区域保持稳定，
+      没有快速跳变，镜头固定，整体呼吸感
+    negative: "写实风景，强对比，快速运动，文字，水印"
+    checks: ["没有提亮的灰", "动作不短于 0.75 秒", "玻璃边缘有内描边"]
+    source: { repo: "Vincentwei1021/mg-styles-15", license: "MIT", url: "https://github.com/Vincentwei1021/mg-styles-15/blob/main/prompts/12-aurora-glass.md" }
+
+  - id: variety-caption
+    name: 综艺花字
+    en: Variety Kinetic Captions
+    family: mg
+    tags:
+      - style.use:social
+      - style.use:short_video
+      - style.mood:energetic
+      - style.texture:sticker
+      - style.motion:bounce
+      - style.palette.tone:neon
+      - style.text:timeline
+    ref_dir: "18-hanazi"
+    summary: 多层描边的醒目花字，逐字弹跳，文字就是主角。
+    use_for: [竖屏短视频, 综艺, 口播切片]
+    aspect: ["9:16"]
+    palette:
+      bg: "#1B1B22"
+      ink: "#FFFFFF"
+      accent: "#FFE14D"
+      extra: ["#1E2A78", "#0E1440", "#A9C4E0", "#FF3D7F", "#2CCBF2", "#FF9A1F"]
+      grade: ["#1B1B22", "#1E2A78", "#FF3D7F", "#FFE14D"]
+    fonts: { title: "Luckiest Guy", body: "Douyin Sans", mono: "JetBrains Mono" }
+    texture: 三层描边、手绘几何装饰，无 emoji
+    motion: { bpm: 120, cut_frames: 15, easing: "逐字弹簧，峰值 1.15", camera: "固定机位", transition: "擦除" }
+    text_policy: 文字是主角：花字在时间轴做，模型只出背景和人物
+    image_prompt: |
+      竖屏综艺背景，深色底配高饱和色块，人物或主体居中偏下，
+      画面上方留出大面积花字区，手绘感的四角星与放射线装饰，
+      干净、明亮、有冲击力，不要生成文字
+    video_prompt: |
+      背景轻微推近，主体保持稳定，花字区留空，
+      装饰元素逐个小幅弹入，节奏轻快，镜头不晃
+    negative: "写实风景，低饱和，复杂纹理，文字，emoji，水印"
+    checks: ["花字区不被主体占住", "描边在深底上也清楚", "一行不超过 5 字"]
+    source: { repo: "Vincentwei1021/mg-styles-15", license: "MIT", url: "https://github.com/Vincentwei1021/mg-styles-15/blob/main/prompts/18-hanazi.md" }
+
+  - id: sticker-explainer
+    name: 粗描边贴纸
+    en: Sticker Explainer MG
+    family: mg
+    tags:
+      - style.use:explainer
+      - style.use:social
+      - style.mood:friendly
+      - style.texture:sticker
+      - style.motion:pop
+      - style.palette.tone:neutral
+      - style.text:timeline
+    ref_dir: "19-paperclip"
+    summary: 白描边贴纸与手写小人，用轻松的方式讲清一件事。
+    use_for: [知识科普, 教程, 口播配图]
+    aspect: ["16:9", "9:16"]
+    palette:
+      bg: "#1D2731"
+      ink: "#25313D"
+      accent: "#FF5A36"
+      extra: ["#E9EEF2", "#F7F9FB", "#8C9AA8", "#CDD6DE"]
+      grade: ["#1D2731", "#8C9AA8", "#E9EEF2", "#FF5A36"]
+    fonts: { title: "Inter", body: "Inter", mono: "JetBrains Mono" }
+    texture: 所有元素 10px 白描边，网点底
+    motion: { bpm: 120, cut_frames: 15, easing: "贴纸弹入，轻微回弹", camera: "同一张长画布里推拉", transition: "硬切" }
+    text_policy: 章节头与标注后期加，模型不生成可读文字
+    image_prompt: |
+      浅灰蓝底配细网点，白色粗描边的贴纸风格插画，
+      简洁的小人和物件，一个橙色强调元素，干净、扁平、可读性强，
+      画面像一块可以向下滚动的手机构图，留出文字位
+    video_prompt: |
+      镜头在一块长画布上缓慢下移，贴纸元素依次弹入，
+      白描边保持粗细一致，橙色强调元素在关键句出现，不切镜
+    negative: "写实照片，细线，渐变，复杂背景，文字，水印"
+    checks: ["描边粗细统一", "强调色只有一个", "同屏元素不超过 5 个"]
+    source: { repo: "Vincentwei1021/mg-styles-15", license: "MIT", url: "https://github.com/Vincentwei1021/mg-styles-15/blob/main/prompts/19-paperclip.md" }
+
+  - id: pixel-art
+    name: 像素 8-bit
+    en: Pixel Art / 8-bit
+    family: mg
+    tags:
+      - style.use:game
+      - style.use:social
+      - style.mood:retro
+      - style.texture:pixel
+      - style.motion:step
+      - style.palette.tone:neon
+      - style.text:timeline
+    ref_dir: "20-pixel"
+    summary: 低分辨率像素、有限色板、阶梯式动作与横向卷轴。
+    use_for: [游戏, 怀旧, 玩梗]
+    aspect: ["16:9", "9:16"]
+    palette:
+      bg: "#1b1a33"
+      ink: "#ffffff"
+      accent: "#ffd166"
+      extra: ["#0d0b1a", "#2a2f5a", "#8cc8f5", "#5b9bea"]
+      grade: ["#1b1a33", "#2a2f5a", "#8cc8f5", "#ffd166"]
+    fonts: { title: "Press Start 2P", body: "Fusion Pixel 12", mono: "Press Start 2P" }
+    texture: 源像素 6×6 方块，无抗锯齿，CRT 扫描线
+    motion: { bpm: 150, cut_frames: 3, easing: "阶梯式，不做平滑缓动", camera: "横向卷轴，多层视差", transition: "硬切" }
+    text_policy: 像素字后期叠，模型不生成文字
+    image_prompt: |
+      8-bit 像素游戏画面，低分辨率像素块，有限色板，
+      深蓝夜空与远处山脉，横向卷轴场景，像素小人剪影，
+      CRT 扫描线与轻微色差，复古游戏感，不要生成文字
+    video_prompt: |
+      横向卷轴，主角固定在画面左侧，四层视差以不同速度移动，
+      角色动作 10fps、金币 15fps，像素无抗锯齿无亚像素位移，
+      CRT 扫描线与四角暗角
+    negative: "平滑渐变，高清写实，抗锯齿，3D 渲染，文字，水印"
+    checks: ["像素块大小一致", "没有亚像素位移", "同屏颜色不超过 32 色"]
+    source: { repo: "Vincentwei1021/mg-styles-15", license: "MIT", url: "https://github.com/Vincentwei1021/mg-styles-15/blob/main/prompts/20-pixel.md" }
+
+  - id: hud-fui
+    name: 赛博 HUD
+    en: Cyberpunk HUD / FUI
+    family: mg
+    tags:
+      - style.use:tech
+      - style.use:trailer
+      - style.mood:tense
+      - style.texture:hud
+      - style.motion:scan
+      - style.palette.tone:dark
+      - style.text:timeline
+    ref_dir: "22-hud"
+    summary: 深色底上的发光细线、扫描环与滚动数据，科幻界面质感。
+    use_for: [科技产品, 预告片, 数据可视化]
+    aspect: ["16:9", "9:16"]
+    palette:
+      bg: "#020A0D"
+      ink: "#E8FEFF"
+      accent: "#00E5FF"
+      extra: ["#0E3A42", "#0B7C8C", "#6B8C93", "#FF2A1F"]
+      grade: ["#020A0D", "#0B7C8C", "#00E5FF", "#FF2A1F"]
+    fonts: { title: "Bahnschrift", body: "MiSans", mono: "Cascadia Mono" }
+    texture: 96% 近黑，1–1.5px 青线，扫描线与径向色差
+    motion: { bpm: 120, cut_frames: 5, easing: "数字乱码后定值，锁定瞬间加速", camera: "轻微推进与抖动", transition: "擦除" }
+    text_policy: 数字与标签后期叠，模型只出界面底与主体
+    image_prompt: |
+      科幻 HUD 界面，近黑底，青色 1px 细线与扫描环，
+      中心一个不清晰的主体剪影，四角直角框，滚动数据条，
+      扫描线、径向色差、轻微故障切片，画面留出数据位，不要生成可读文字
+    video_prompt: |
+      扫描环旋转，数据条滚动，数字先乱码后锁定，
+      锁定瞬间画面压成橙红色调，轻微镜头推进与抖动，
+      一切保持不完全干净，叠加扫描线与颗粒
+    negative: "明亮背景，彩色卡通，写实风景，文字，水印"
+    checks: ["暗部占画面九成以上", "细线不超过 2px", "锁定帧有明确色偏"]
+    source: { repo: "Vincentwei1021/mg-styles-15", license: "MIT", url: "https://github.com/Vincentwei1021/mg-styles-15/blob/main/prompts/22-hud.md" }
+
+  - id: ink-wash
+    name: 水墨写意
+    en: Chinese Ink Wash
+    family: mg
+    tags:
+      - style.use:culture
+      - style.use:story
+      - style.mood:poetic
+      - style.texture:ink
+      - style.motion:draw
+      - style.palette.tone:neutral
+      - style.text:timeline
+    ref_dir: "23-ink-wash"
+    summary: 宣纸、浓淡墨色与留白，笔触带飞白与洇开。
+    use_for: [国风, 文化, 诗意向]
+    aspect: ["16:9", "9:16"]
+    palette:
+      bg: "#EFE6D0"
+      ink: "#14120F"
+      accent: "#C4281E"
+      extra: ["#F7F1E2", "#6F8AA0", "#8A7C64", "#C9B58C", "#D8553F"]
+      grade: ["#EFE6D0", "#C9B58C", "#8A7C64", "#14120F"]
+    fonts: { title: "Long Cang", body: "Noto Serif SC", mono: "IBM Plex Mono" }
+    texture: 宣纸纤维、笔毛飞白、两遍墨晕
+    motion: { bpm: 60, cut_frames: 30, easing: "笔压起收，极缓", camera: "固定或极缓横移", transition: "硬切" }
+    text_policy: 题字后期叠，模型只画水墨画面
+    image_prompt: |
+      中国水墨写意画，米色宣纸底，墨分五色，浓淡墨与大量留白，
+      毛笔笔触有飞白与洇开，一枝/一山/一舟的极简构图，
+      右下角留出题字位，不要出现第二种黑色
+    video_prompt: |
+      毛笔在宣纸上落笔，墨迹从笔尖向外洇开，笔停但气不断，
+      镜头极缓横移，留白保持稳定，末尾钤印轻轻压下
+    negative: "彩色照片，霓虹，3D，粗描边，文字，水印"
+    checks: ["没有纯白纯黑背景", "墨色层次分明", "留白不少于一半"]
+    source: { repo: "Vincentwei1021/mg-styles-15", license: "MIT", url: "https://github.com/Vincentwei1021/mg-styles-15/blob/main/prompts/23-ink-wash.md" }
+
+  # ------------------------------------------------------------------ 短剧影视
+  - id: rain-night
+    name: 雨夜冷调
+    en: Rainy Night Noir
+    family: drama
+    tags:
+      - style.use:drama
+      - style.genre:urban
+      - style.genre:suspense
+      - style.mood:gritty
+      - style.light:rainy
+      - style.light:neon
+      - style.grade:cool
+      - style.camera:handheld
+      - style.palette.tone:cold
+    summary: 低饱和蓝灰、湿面反光、青紫霓虹，短剧对峙戏的默认底色。
+    use_for: [都市短剧, 悬疑, 对峙]
+    aspect: ["9:16"]
+    palette:
+      bg: "#0e1420"
+      ink: "#c0caf5"
+      accent: "#7aa2f7"
+      extra: ["#3d5a8a", "#9ece6a", "#1b2434"]
+      grade: ["#0e1420", "#3d5a8a", "#7aa2f7", "#c0caf5"]
+    fonts: { title: "Noto Serif SC", body: "HarmonyOS Sans SC", mono: "JetBrains Mono" }
+    texture: 湿地面反光、雨雾、轻微胶片颗粒
+    motion: { bpm: 0, cut_frames: 0, easing: "缓慢推近，情绪节点停顿", camera: "中近景手持微晃，正反打", transition: "硬切" }
+    text_policy: 对白走字幕轨，画面不生成文字
+    image_prompt: |
+      电影感短剧剧照，雨夜城市巷口，湿地面反射青紫霓虹与暖黄路灯，
+      低饱和蓝灰色调，浅景深，空气里有雨雾，人物面部有冷光与一侧暖光，
+      9:16 竖构图，写实电影摄影，胶片颗粒
+    video_prompt: |
+      雨夜对峙，镜头从中景缓慢推近到近景，人物呼吸与雨丝有细微运动，
+      背景霓虹在湿地面晃动，轻微手持晃动，情绪节点停顿半秒，
+      不要快速运镜，不要变脸
+    negative: "白天，高饱和，卡通，多人，畸形手，文字，水印"
+    checks: ["肤色没有被冷光完全吃掉", "背景霓虹不抢主体", "雨丝方向一致"]
+    source: { repo: "", license: "本项目自有", url: "" }
+
+  - id: warm-memory
+    name: 暖调回忆
+    en: Warm Memory
+    family: drama
+    tags:
+      - style.use:drama
+      - style.genre:romance
+      - style.genre:family
+      - style.mood:warm
+      - style.light:soft
+      - style.grade:warm
+      - style.camera:static
+      - style.palette.tone:warm
+    summary: 琥珀色、柔光、轻颗粒，用于回忆/和解/日常。
+    use_for: [回忆, 情感, 家庭]
+    aspect: ["9:16"]
+    palette:
+      bg: "#1f1410"
+      ink: "#f5e6c8"
+      accent: "#e0af68"
+      extra: ["#f7768e", "#ffcc99", "#8a6a4a"]
+      grade: ["#1f1410", "#8a6a4a", "#e0af68", "#f5e6c8"]
+    fonts: { title: "Noto Serif SC", body: "HarmonyOS Sans SC", mono: "JetBrains Mono" }
+    texture: 柔光、轻颗粒、暖色高光溢出
+    motion: { bpm: 0, cut_frames: 0, easing: "缓慢、留白", camera: "固定或极缓推近", transition: "叠化" }
+    text_policy: 旁白/对白走字幕轨
+    image_prompt: |
+      电影感回忆画面，琥珀色暖光，窗边柔和的逆光，空气里有细小尘埃，
+      低对比、轻微高光溢出，人物轮廓柔和，浅景深，
+      9:16 竖构图，写实电影摄影，轻胶片颗粒
+    video_prompt: |
+      固定机位或极缓推近，人物动作放慢，光线有轻微呼吸，
+      尘埃在光束里缓慢浮动，转场用叠化，不要快切
+    negative: "冷色调，高对比，锐利数字感，卡通，文字，水印"
+    checks: ["高光不糊成一片", "肤色偏暖但不过橙", "运动幅度小"]
+    source: { repo: "", license: "本项目自有", url: "" }
+
+  - id: neon-cyber
+    name: 赛博霓虹
+    en: Neon Cyber
+    family: drama
+    tags:
+      - style.use:drama
+      - style.genre:scifi
+      - style.genre:urban
+      - style.mood:tense
+      - style.light:neon
+      - style.grade:high_contrast
+      - style.camera:orbit
+      - style.palette.tone:neon
+    summary: 青紫主调、高对比、湿面反光，适合科技/夜场/反派登场。
+    use_for: [科幻, 夜场, 反派]
+    aspect: ["9:16"]
+    palette:
+      bg: "#0b1020"
+      ink: "#e6f0ff"
+      accent: "#2ac3de"
+      extra: ["#7aa2f7", "#bb9af7", "#1b2434", "#ff2fb8"]
+      grade: ["#0b1020", "#7aa2f7", "#bb9af7", "#2ac3de"]
+    fonts: { title: "Orbitron", body: "HarmonyOS Sans SC", mono: "JetBrains Mono" }
+    texture: 霓虹反光、体积光、轻微色差
+    motion: { bpm: 0, cut_frames: 0, easing: "推近/环绕，锁定瞬间加速", camera: "低机位仰拍，缓慢环绕", transition: "硬切" }
+    text_policy: 界面标签后期叠，画面不生成文字
+    image_prompt: |
+      赛博朋克夜景，青紫霓虹灯管与全息招牌，湿地面强反光，
+      高对比、暗部压深，人物被青色轮廓光勾边，体积光穿过烟雾，
+      9:16 竖构图，电影感写实摄影，轻微镜头色差
+    video_prompt: |
+      低机位仰拍人物，镜头缓慢环绕，霓虹在湿地面拉出长反光，
+      烟雾缓慢流动，情绪节点突然推近，保持人物五官稳定
+    negative: "白天，低对比，卡通，过度磨皮，文字，水印"
+    checks: ["暗部仍能看清轮廓", "霓虹不糊成色块", "人物不被背景吃掉"]
+    source: { repo: "", license: "本项目自有", url: "" }
+
+  - id: film-grain
+    name: 胶片颗粒
+    en: Film Grain
+    family: drama
+    tags:
+      - style.use:drama
+      - style.genre:documentary
+      - style.mood:gritty
+      - style.light:natural
+      - style.grade:film
+      - style.camera:handheld
+      - style.palette.tone:neutral
+    summary: 低饱和、柔和高光、明显颗粒，像 16mm 纪录片。
+    use_for: [纪实, 年代, 独白]
+    aspect: ["9:16"]
+    palette:
+      bg: "#14130f"
+      ink: "#e8e1cf"
+      accent: "#c9a227"
+      extra: ["#5a5546", "#8f8770", "#2b2922"]
+      grade: ["#14130f", "#5a5546", "#c9a227", "#e8e1cf"]
+    fonts: { title: "Cormorant Garamond", body: "Noto Serif SC", mono: "JetBrains Mono" }
+    texture: 16mm 颗粒、轻微漏光、柔和高光
+    motion: { bpm: 0, cut_frames: 0, easing: "自然、克制", camera: "手持轻微晃动，固定焦段", transition: "硬切" }
+    text_policy: 字幕轨单独做，画面不生成文字
+    image_prompt: |
+      16mm 胶片质感电影剧照，低饱和暖灰调，柔和高光与明显颗粒，
+      轻微漏光与暗角，自然光，人物在环境中不刻意打光，
+      9:16 竖构图，纪实摄影感
+    video_prompt: |
+      手持轻微晃动，颗粒持续存在，高光柔和不过曝，
+      偶发轻微漏光，镜头保持克制，不做炫技运镜
+    negative: "数码锐利，高饱和，HDR，卡通，文字，水印"
+    checks: ["颗粒不糊成噪点", "高光有细节", "晃动幅度不晕"]
+    source: { repo: "", license: "本项目自有", url: "" }
+
+  - id: ink-cinema
+    name: 国风影视
+    en: Chinese Ink Cinema
+    family: drama
+    tags:
+      - style.use:drama
+      - style.genre:period
+      - style.genre:wuxia
+      - style.mood:poetic
+      - style.light:soft
+      - style.grade:low_sat
+      - style.camera:slow_push
+      - style.palette.tone:cool
+    summary: 水墨的色与光，但落在真人短剧上：青灰、留白、雾气。
+    use_for: [古风, 武侠, 国风短剧]
+    aspect: ["9:16"]
+    palette:
+      bg: "#1a1d1c"
+      ink: "#e9e4d6"
+      accent: "#b23a2e"
+      extra: ["#6f8aa0", "#8a7c64", "#3c4a46"]
+      grade: ["#1a1d1c", "#3c4a46", "#6f8aa0", "#e9e4d6"]
+    fonts: { title: "Long Cang", body: "Noto Serif SC", mono: "JetBrains Mono" }
+    texture: 雾气、柔光、低饱和，少量朱红点缀
+    motion: { bpm: 0, cut_frames: 0, easing: "缓慢、留白", camera: "横移/缓慢推近", transition: "叠化" }
+    text_policy: 题字与对白后期叠
+    image_prompt: |
+      国风电影感画面，青灰与墨绿色调，山雾与留白，
+      人物穿深色古装站在雾中，一束柔光从侧后方来，
+      少量朱红点缀，低饱和，9:16 竖构图，写实电影摄影
+    video_prompt: |
+      山雾缓慢流动，镜头极缓横移或推近，衣摆与发丝有轻微运动，
+      光线柔和，转场用叠化，不要快切与炫光
+    negative: "高饱和，霓虹，现代建筑，卡通，文字，水印"
+    checks: ["画面有留白", "朱红只做点缀", "雾气不吞掉主体"]
+    source: { repo: "", license: "本项目自有", url: "" }

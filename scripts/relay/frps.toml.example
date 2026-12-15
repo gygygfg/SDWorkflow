@@ -1,0 +1,18 @@
+# /etc/sdw-relay/frps.toml —— 隧道控制口（不新开端口，藏在 443 的随机 SNI 后面）
+#
+# 生成方式见 docs/relay.md：
+#   openssl rand -hex 32 > /etc/sdw-relay/frps.token
+#   隧道证书：tunnel-ca.pem / tunnel.pem（SAN 只写 control_sni）
+bindAddr = "127.0.0.1"
+bindPort = 7000
+proxyBindAddr = "127.0.0.1"
+auth.method = "token"
+auth.token = "<cat /etc/sdw-relay/frps.token>"
+allowPorts = [{ start = 5560, end = 5599 }]
+transport.tls.force = true
+transport.tls.certFile = "/etc/sdw-relay/tunnel.pem"
+transport.tls.keyFile = "/etc/sdw-relay/tunnel.key"
+log.to = "/var/log/sdw-frps.log"
+log.level = "info"
+# 一条链路一条隧道；留点余量给重连
+maxPortsPerClient = 4

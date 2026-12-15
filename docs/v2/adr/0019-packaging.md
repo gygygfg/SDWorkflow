@@ -1,0 +1,53 @@
+# ADR-0019：Windows 用 WebView2 壳，Android 用最小 WebView 客户端
+
+- 状态：接受
+- 日期：2026-12-07
+
+## 背景
+
+v2 的 `sdwd` 是纯 HTTP 服务。要交付给普通用户，Windows 需要一个“双击即用”的窗口，
+Android 需要一个能连到桌面端的客户端。v1 的桌面壳、配对、CA、P2P 都还没有迁移。
+
+## 决策
+
+### Windows
+
+- `sdwd` 增加 `--desktop`：后台线程启动 axum，主线程用 `wry` + `tao` 打开 WebView2，
+  地址指向 `http://127.0.0.1:8801/ui/`。
+- `--lan` 把监听地址改成 `0.0.0.0:8801`，但 WebView 仍访问 `127.0.0.1`。
+- 安装包只带 `SDWorkflow.exe`、`WebView2Loader.dll`、`app.ico`、`ui/dist` 和
+  `config/defaults.yaml|pricing.yaml|budget.yaml`，不下载运行时内核。
+- 安装器用 NSIS，装到当前用户目录，创建开始菜单/桌面快捷方式，参数 `--desktop`。
+- 单实例：`--desktop` 用命名互斥量 `Local\SDWorkflowDesktop`；第二个进程
+  `FindWindowW` 找到已有窗口后 `ShowWindow/SetForegroundWindow`，然后退出。
+- 系统托盘：Win32 隐藏窗口 + `Shell_NotifyIconW`，菜单“显示 SDWorkflow / 退出”；
+  托盘窗口类名 `SDWorkflowTray`，命令 ID 1001/1002 供验收直接 PostMessage。
+- `scripts/windows/build-windows.sh` 检测 `SDW_REHEARSAL` / `SDW_STUB_RENDER`，
+  命中直接退出 3；安装内容里出现这些字符串也拒绝。
+
+### Android
+
+- v2 暂不迁移 v1 的二维码/CA/TLS/P2P。手机端是一个最小 WebView 壳：
+  输入局域网地址、保存、加载 `/ui/`、主框架失败回设置页。
+- 移除 v1 的 iroh/zxing/配对源码，避免 APK 依赖 v2 服务端没有的能力。
+- debug APK 直接用 Android debug key；release 走 `android/keystore.properties`。
+
+### 验收
+
+- Windows：`SDW_WEBVIEW_DEBUG_PORT` 仅给 WebView2 加 `--remote-debugging-port`，
+  `scripts/windows/acceptance.ps1` 用 CDP 确认 `/ui/` 页面目标、React 挂载、
+  同源 API 和截图；不设置变量时启动行为不变。
+- Android：`MainActivity` 支持 `server_url` intent extra，并输出 `page_loaded` /
+  `page_error` / `ui_ready` 日志；`scripts/android/acceptance.sh` 用这些标记判定成功。
+- 两条链路都只产出 `dist/acceptance/` 下的验收日志和截图，不写业务数据。
+
+## 后果
+
+- Windows 有可安装、可启动的交付物，UI 通过本地 HTTP 加载，上传/拖放等浏览器能力
+  与网页端一致。
+- Android 只能作为桌面端的局域网客户端；没有 token 注入，`SDW_TOKEN` 模式下不可用。
+- 可选 HTTPS：`SDW_TLS_CERT`/`SDW_TLS_KEY`/`SDW_TLS_ADDR` 额外起一个 TLS 监听
+  （默认 `0.0.0.0:8443`）；TLS 打开时 `--lan` 的 HTTP 仍只绑回环给桌面壳。
+- 桌面壳没有自动更新；代码签名后续按需补。单实例、系统托盘和可选 HTTPS 已支持。
+- Android 截图验收在模拟器上跑通；Windows CDP 验收脚本需在真 Windows 上执行一次，
+  上传/拖放的真手势仍要人工点。

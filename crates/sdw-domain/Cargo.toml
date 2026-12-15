@@ -1,0 +1,16 @@
+[package]
+name = "sdw-domain"
+description = "SDWorkflow v2 领域模型：实体、值对象与纯规则（零 IO）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+utoipa = { workspace = true, optional = true }
+uuid.workspace = true
+
+[features]
+openapi = ["dep:utoipa"]

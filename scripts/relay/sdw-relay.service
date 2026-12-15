@@ -1,0 +1,16 @@
+[Unit]
+Description=SDWorkflow relay (SNI router on :443)
+After=network-online.target nginx.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/sdw-relay
+Environment=SDW_RELAY_REGISTRY=/etc/sdw-relay/registry.json
+Restart=always
+RestartSec=3
+LimitNOFILE=65535
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

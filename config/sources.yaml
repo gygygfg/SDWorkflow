@@ -1,0 +1,188 @@
+version: 1
+# 素材来源目录（v2）。
+#
+# 这里是「有哪些站、怎么接、许可和风险是什么」的事实源；搜索/抓取/发布尚未接入。
+# 规则（与 AGENTS.md 一致）：
+# - 未实测的站点必须标 `unverified: true`，不得编造延迟、条数或结果；
+# - 未实测站点不进排名，界面只显示灰色「未实测」；
+# - 评测分数只能由 `sdwd sources bench` 写入 SDW_HOME/state/sources-score.json，
+#   程序只读这个文件，不在这里手填分数；
+# - API key 只能由用户自己粘贴，目录里只写环境变量名，不写值。
+sites:
+  - id: pexels
+    name: Pexels
+    kinds: [image, video]
+    access: api
+    homepage: https://www.pexels.com
+    api_docs: https://www.pexels.com/api/documentation/
+    apply_url: https://www.pexels.com/api/new/
+    auth_env: PEXELS_API_KEY
+    license: Pexels License
+    license_url: https://www.pexels.com/license/
+    commercial_ok: true
+    license_risk: low
+    notes: 免费商用；官方 API 需要 key，按官网要求署名。
+    unverified: true
+
+  - id: pixabay
+    name: Pixabay
+    kinds: [image, video]
+    access: api
+    homepage: https://pixabay.com
+    api_docs: https://pixabay.com/api/docs/
+    apply_url: https://pixabay.com/api/docs/
+    auth_env: PIXABAY_API_KEY
+    license: Pixabay Content License
+    license_url: https://pixabay.com/service/license-summary/
+    commercial_ok: true
+    license_risk: low
+    notes: 免费商用；音乐/音效暂未接入 v2。
+    unverified: true
+
+  - id: openverse
+    name: Openverse
+    kinds: [image, audio]
+    access: api
+    homepage: https://openverse.org
+    api_docs: https://api.openverse.org/v1/
+    license: 按条目（CC / 公有领域）
+    license_url: https://openverse.org/
+    commercial_ok: false
+    license_risk: verify
+    notes: CC 聚合；默认只看可商用许可（排除 NC/ND），逐条核对。
+    unverified: true
+
+  - id: unsplash
+    name: Unsplash
+    kinds: [image]
+    access: api
+    homepage: https://unsplash.com
+    api_docs: https://unsplash.com/documentation
+    apply_url: https://unsplash.com/developers
+    auth_env: UNSPLASH_ACCESS_KEY
+    license: Unsplash License
+    license_url: https://unsplash.com/license
+    commercial_ok: true
+    license_risk: low
+    notes: 免费商用；API 需申请 access key，按官网要求署名。
+    unverified: true
+
+  - id: freesound
+    name: Freesound
+    kinds: [audio]
+    access: api
+    homepage: https://freesound.org
+    api_docs: https://freesound.org/docs/api/
+    apply_url: https://freesound.org/apiv2/apply/
+    auth_env: FREESOUND_API_KEY
+    license: 按条目（CC0 / CC-BY / CC-BY-NC / CC-Sampling+）
+    license_url: https://freesound.org/help/faq/#licenses
+    commercial_ok: false
+    license_risk: verify
+    notes: 只导入预览音频；商用按条目许可核对。
+    unverified: true
+
+  - id: jamendo
+    name: Jamendo
+    kinds: [audio]
+    access: api
+    homepage: https://www.jamendo.com
+    api_docs: https://developer.jamendo.com/v3.0
+    apply_url: https://devportal.jamendo.com/
+    auth_env: JAMENDO_CLIENT_ID
+    license: 按条目 CC
+    license_url: https://www.jamendo.com/legal/licenses
+    commercial_ok: false
+    license_risk: verify
+    notes: 背景音乐；按条目显示 CC 许可。
+    unverified: true
+
+  - id: polyhaven
+    name: Poly Haven
+    kinds: [image]
+    access: api
+    homepage: https://polyhaven.com
+    api_docs: https://api.polyhaven.com/
+    license: CC0
+    license_url: https://polyhaven.com/license
+    commercial_ok: true
+    license_risk: low
+    notes: HDRI/材质预览图；3D 原文件导入未接。
+    unverified: true
+
+  - id: wikimedia
+    name: Wikimedia Commons
+    kinds: [image, video, audio]
+    access: api
+    homepage: https://commons.wikimedia.org
+    api_docs: https://commons.wikimedia.org/w/api.php
+    license: 按条目（CC / 公有领域）
+    license_url: https://commons.wikimedia.org/wiki/Commons:Licensing
+    commercial_ok: false
+    license_risk: verify
+    notes: 官方 MediaWiki API，无需 key；中文查询建议先翻译成英文。
+    unverified: true
+
+  - id: mixkit
+    name: Mixkit
+    kinds: [video]
+    access: browser
+    homepage: https://mixkit.co
+    license: Mixkit License
+    license_url: https://mixkit.co/license/
+    commercial_ok: false
+    license_risk: verify
+    notes: 无稳定 API；需用户确认条款后由浏览器适配器访问，Restricted 条目不默认算可商用。
+    unverified: true
+
+  - id: coverr
+    name: Coverr
+    kinds: [video]
+    access: browser
+    homepage: https://coverr.co
+    license: Coverr License
+    license_url: https://coverr.co/license
+    commercial_ok: false
+    license_risk: verify
+    notes: 无稳定 API；需用户确认条款后由浏览器适配器访问。
+    unverified: true
+
+  - id: huggingface
+    name: Hugging Face
+    kinds: [model]
+    access: model
+    homepage: https://huggingface.co
+    api_docs: https://huggingface.co/docs/api-inference/
+    license: 按模型
+    license_url: https://huggingface.co/
+    commercial_ok: false
+    license_risk: verify
+    notes: 只做模型元信息检索；下载走模型库并需用户确认许可和磁盘。
+    unverified: true
+
+  - id: civitai
+    name: Civitai
+    kinds: [model]
+    access: model
+    homepage: https://civitai.com
+    api_docs: https://github.com/civitai/civitai/wiki/REST-API-Reference
+    auth_env: CIVITAI_API_KEY
+    license: 按模型
+    license_url: https://civitai.com/content/licenses
+    commercial_ok: false
+    license_risk: verify
+    notes: 只做检索；过滤 NSFW，商用许可逐模型核对。
+    unverified: true
+
+  - id: iconify
+    name: Iconify（200+ 图标集）
+    kinds: [icon]
+    access: api
+    homepage: https://iconify.design
+    api_docs: https://iconify.design/docs/api/
+    license: 按图标集（Iconify 汇总）
+    license_url: https://iconify.design/docs/icons/licenses/
+    commercial_ok: false
+    license_risk: verify
+    notes: 免 key；30 万+ 图标，各集合许可不同，导出前在集合页核对。
+    unverified: true

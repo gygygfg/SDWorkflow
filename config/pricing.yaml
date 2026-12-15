@@ -1,0 +1,182 @@
+# 程序侧价格表（元）。Agent 不参与估价，也不允许改价。
+#
+# 来源（2026-11-22 核对）：
+# - DeepSeek: https://api-docs.deepseek.com/zh-cn/quick_start/pricing/
+# - 火山方舟: https://ark.volcengine.com/region:cn-beijing/docs/model-pricing
+# - MiniMax:  https://platform.minimaxi.com/document/price
+# - 阿里百炼: https://help.aliyun.com/zh/model-studio/model-pricing
+#
+# 单价单位：
+# - text:  元 / 百万 tokens
+# - image: 元 / 张
+# - video: fixed=元/条；per_second=元/秒；video_tokens=元/百万 video tokens
+#
+# 官网有活动价时这里默认写刊例价（宁可贵算，不少算）。
+version: 1
+currency: CNY
+updated_at: "2026-11-22"
+sources:
+  deepseek: https://api-docs.deepseek.com/zh-cn/quick_start/pricing/
+  ark: https://ark.volcengine.com/region:cn-beijing/docs/model-pricing
+  minimax: https://platform.minimaxi.com/document/price
+  bailian: https://help.aliyun.com/zh/model-studio/model-pricing
+
+providers:
+  deepseek:
+    default_models:
+      text: deepseek-chat
+    text:
+      deepseek-flash:
+        peak:
+          input: 2.00
+          cached_input: 0.04
+          output: 8.00
+        off_peak:
+          input: 1.00
+          cached_input: 0.02
+          output: 4.00
+      # 旧名已下线，调用会映射到 Flash；保留别名，历史模板不改也能估
+      deepseek-chat:
+        peak:
+          input: 2.00
+          cached_input: 0.04
+          output: 8.00
+        off_peak:
+          input: 1.00
+          cached_input: 0.02
+          output: 4.00
+      deepseek-v4-pro:
+        peak:
+          input: 9.00
+          cached_input: 0.30
+          output: 27.00
+        off_peak:
+          input: 4.50
+          cached_input: 0.15
+          output: 13.50
+
+  ark:
+    default_models:
+      text: doubao-seed-2-0-lite-260428
+      image: doubao-seedream-5-0-flash-260915
+      video: doubao-seedance-2-0-fast-260128
+    text:
+      doubao-seed-2-0-lite-260428:
+        tiers:
+          - max_input: 32000
+            input: 0.60
+            cached_input: 0.12
+            output: 3.60
+          - max_input: 128000
+            input: 0.90
+            cached_input: 0.18
+            output: 5.40
+          - max_input: 256000
+            input: 1.80
+            cached_input: 0.36
+            output: 10.80
+    image:
+      doubao-seedream-5-0-flash-260915:
+        output: 0.12
+        input: 0.00
+    video:
+      # 2026-12-06 官网刊例价（元/M video token），按 720p 不含视频输入：
+      #   2.0 标准 46（1080p 51、4K 26）；2.0-fast 37；2.0-mini 23。
+      # 价格表只支持一档 token 单价，这里统一按 720p 估价；1080p/4K 会估高，不会少算。
+      # 官网链接：https://docs.volcengine.com/docs/82379/1544106
+      doubao-seedance-2-0-fast-260128:
+        billing: video_tokens
+        token_price: 37.00
+      doubao-seedance-2-0-260128:
+        billing: video_tokens
+        token_price: 46.00
+      doubao-seedance-2-0-mini-260615:
+        billing: video_tokens
+        token_price: 23.00
+      doubao-seedance-2-5-260628:
+        billing: video_tokens
+        token_price: 70.00
+      # 老型号保留，历史作业/模板还能估价。
+      doubao-seedance-1-0-pro-fast-251015:
+        billing: video_tokens
+        token_price: 4.20
+        offline_token_price: 2.10
+
+  bailian:
+    default_models:
+      text: qwen-flash
+      image: wan2.2-t2i-flash
+    text:
+      qwen-flash:
+        tiers:
+          - max_input: 128000
+            input: 0.15
+            output: 1.50
+          - max_input: 256000
+            input: 0.60
+            output: 6.00
+          - max_input: 1000000
+            input: 1.20
+            output: 12.00
+    image:
+      wan2.2-t2i-flash:
+        output: 0.14
+        input: 0.00
+
+  minimax:
+    default_models:
+      text: MiniMax-M3.1-Flash
+      video: MiniMax-Hailuo-2.3-Fast
+    text:
+      MiniMax-M3.1-Flash:
+        input: 1.00
+        cached_input: 0.10
+        output: 4.00
+    video:
+      MiniMax-Hailuo-2.3-Fast:
+        billing: fixed
+        prices:
+          - resolution: "768P"
+            seconds: 6
+            cny: 1.35
+          - resolution: "768P"
+            seconds: 10
+            cny: 2.25
+          - resolution: "1080P"
+            seconds: 6
+            cny: 2.31
+      MiniMax-H3:
+        billing: per_second
+        output:
+          "768P": 0.50
+          "2K": 0.80
+        input:
+          "768P": 0.50
+          "2K": 0.80
+        input_image: 0.20
+        free_images: 5
+      MiniMax-H3-Highspeed:
+        billing: per_second
+        output:
+          "768P": 0.40
+          "480P": 0.26
+        input:
+          "768P": 0.40
+          "480P": 0.26
+        input_image: 0.20
+        free_images: 5
+      MiniMax-H3-Lite:
+        billing: per_second
+        output:
+          "768P": 0.26
+          "480P": 0.16
+        input:
+          "768P": 0.26
+          "480P": 0.16
+        input_image: 0.13
+        free_images: 5
+
+# 花费确认阈值：单次估价超过这个金额（元）才挂起；价格表里查不到的
+# 保守默认价（confidence=fallback）一律确认，避免静默放行算不出成本的调用。
+confirmation:
+  threshold_cny: 1.0

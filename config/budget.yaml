@@ -1,0 +1,5 @@
+version: 1
+# 预算守卫（需求：入队/调用前检查，不是事后告警）。
+# <= 0 表示不限制；金额单位：CNY。
+monthly_cap_cny: 200
+per_job_max_cny: 20

@@ -1,0 +1,19 @@
+[Unit]
+Description=SDWorkflow client log collector (127.0.0.1:8111 -> /srv/sdw-logs)
+After=network.target
+
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/bin/python3 /usr/local/sbin/sdw-log-collector
+Restart=always
+RestartSec=3
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadOnlyPaths=/etc/sdw-log
+ReadWritePaths=/srv/sdw-logs
+
+[Install]
+WantedBy=multi-user.target

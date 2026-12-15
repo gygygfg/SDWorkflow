@@ -1,0 +1,604 @@
+#!/usr/bin/env python3
+"""跳板机侧：给 SDWorkflow 分配/回收公网链路。
+
+  sdw-link add [--note home-pc] [--dns] [--machine <安装ID>]
+                                             # 生成链路包（JSON 打到 stdout）
+                                             # 同一 machine 重复调用是幂等的
+  sdw-link list
+  sdw-link health [--json]                   # 每条链路现在是否在线 / 最后转发时间
+  sdw-link prune [--idle-days 30] [--dry-run]
+                                             # 回收没人用、后端也不在的墓碑链路
+  sdw-link rm <id>
+  sdw-link ca                                # 打印隧道 CA（frpc 用）
+
+链路包由 sdw-pool（`POST /sdw-link/new`）发给已安装的 exe 自动申请，不需要在
+Windows 界面里手工粘贴。每条链路：
+  随机子域 <id>.sdw.<zone> → 127.0.0.1:<port>（frps）
+
+DNS 由 zone 里的一条通配记录 `*.sdw.<zone> A <public-ip>` 统一承接（DNS only），
+所以 `add` 默认**不再逐条调 Cloudflare API**；只有特别需要独立记录时才加 `--dns`。
+"""
+import datetime
+import json
+import os
+import random
+import re
+import socket
+import subprocess
+import sys
+import time
+import urllib.request
+
+BASE = "/etc/sdw-relay"
+REG = f"{BASE}/registry.json"
+LINKS = f"{BASE}/links.json"
+CFENV = f"{BASE}/cf.env"
+TOKEN = f"{BASE}/frps.token"
+CA = f"{BASE}/tunnel-ca.pem"
+# sdw-relay 每 30 秒落盘一次「这条链路最后一次真的连上后端」的时间
+SEEN = os.environ.get("SDW_RELAY_SEEN", f"{BASE}/seen.json")
+PRUNE_IDLE_DAYS = 30
+def _load_env_defaults():
+    """从 .env / SDW_ENV_FILE 读取本地配置；不覆盖已有环境变量。"""
+    candidates = [
+        os.environ.get("SDW_ENV_FILE", ""),
+        ".env",
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", ".env"),
+        os.path.join(BASE, ".env"),
+    ]
+    for path in candidates:
+        if not path or not os.path.isfile(path):
+            continue
+        try:
+            for line in open(path, encoding="utf-8"):
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, value = line.split("=", 1)
+                os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+        except OSError:
+            pass
+
+
+_load_env_defaults()
+ZONE = os.environ.get("SDW_LINK_ZONE", "").strip()
+if not ZONE:
+    raise SystemExit("缺少 SDW_LINK_ZONE（在 .env 或环境变量中配置）")
+SUFFIX = os.environ.get("SDW_LINK_SUFFIX", "sdw")
+PUBLIC_IP = os.environ.get("SDW_PUBLIC_IP", "").strip()
+if not PUBLIC_IP:
+    raise SystemExit("缺少 SDW_PUBLIC_IP（在 .env 或环境变量中配置）")
+CONTROL_SNI = os.environ.get("SDW_CONTROL_SNI", "t-9f3c2a.invalid")
+PORT_START, PORT_END = 5560, 5599
+# mode=nginx 的链路：域名先落到本机 nginx（由它终止 TLS），再按 Host 转到 frp 端口。
+# mode=passthrough（老链路）：保持原来的 SNI 透传，客户端自己终止 TLS。
+LINK_BACKEND = "127.0.0.1:4453"
+# nginx 终止 TLS 时用现成的通配证书（只覆盖一级子域），
+# 所以 v2 链路域名是单级：sdw-<id>.<zone>
+LINK_PREFIX = "sdw-"
+LINK_SUFFIX = f".{ZONE}"
+NGINX_MAP = "/etc/nginx/conf.d/sdw-links-map.conf"
+
+
+def load(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return default
+
+
+def save(path, data):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def new_id():
+    # 10 位小写字母数字，约 50 bit；避开容易看错的字符
+    alphabet = "abcdefghjkmnpqrstuvwxyz23456789"
+    return "".join(random.choice(alphabet) for _ in range(10))
+
+
+# ---------------------------------------------------------------- 链路健康
+
+def load_seen():
+    """relay 落盘的「最后转发时间」：{host: unix_ts}。"""
+    try:
+        with open(SEEN) as f:
+            data = json.load(f)
+        return {str(k).lower(): int(v) for k, v in data.items()}
+    except Exception:
+        return {}
+
+
+def parse_ts(raw):
+    raw = (raw or "").strip()
+    if not raw:
+        return 0
+    try:
+        return int(datetime.datetime.strptime(raw, "%Y-%m-%dT%H:%M:%S%z").timestamp())
+    except ValueError:
+        return 0
+
+
+def last_alive(link, seen):
+    """这条链路最后一次有流量的时间：relay 记录优先，其次申请/创建时间。"""
+    host = (link.get("host") or "").lower()
+    return max(
+        parse_ts(link.get("last_seen")),
+        parse_ts(link.get("created")),
+        int(seen.get(host) or 0),
+    )
+
+
+def port_alive(port):
+    """frps 只在 frpc 登录后才监听远端端口，所以这就等于「隧道在不在」。"""
+    try:
+        with socket.create_connection(("127.0.0.1", int(port)), timeout=1.0):
+            return True
+    except OSError:
+        return False
+
+
+def fmt_age(ts):
+    if not ts:
+        return "—"
+    days = max(0.0, time.time() - ts) / 86400
+    if days < 1:
+        return f"{days * 24:.1f} 小时前"
+    return f"{days:.1f} 天前"
+
+
+def sync_nginx():
+    """把 mode=nginx 的链路同步成 nginx 的 Host→上游端口表，并平滑 reload。
+
+    老链路（mode 不是 nginx）保持 127.0.0.1:<port> 直连透传，不受影响。
+    """
+    reg = load(REG, {})
+    links = load(LINKS, {"links": {}})
+    backends = reg.setdefault("backends", {})
+    rows = []
+    for _lid, v in links["links"].items():
+        host = (v.get("host") or "").lower()
+        port = int(v.get("port") or 0)
+        if not host or not port:
+            continue
+        if v.get("mode") == "nginx":
+            backends[host] = LINK_BACKEND
+            rows.append((host, port))
+        else:
+            backends.setdefault(host, f"127.0.0.1:{port}")
+    for host in list(backends):
+        if (host.startswith(LINK_PREFIX) and host.endswith(LINK_SUFFIX)
+                and host not in links_hosts(links)):
+            del backends[host]
+    save(REG, reg)
+
+    lines = [
+        "# 由 sdw-link 生成：mode=nginx 的链路域名 → frp 远端端口",
+        "map $host $sdw_link_upstream {",
+        '    default "";',
+    ]
+    for host, port in sorted(rows):
+        lines.append(f'    "{host}" "127.0.0.1:{port}";')
+    lines.extend([
+        "}",
+        "",
+        "map $http_upgrade $sdw_connection_upgrade {",
+        "    default upgrade;",
+        "    '' close;",
+        "}",
+        "",
+    ])
+    tmp = NGINX_MAP + ".tmp"
+    with open(tmp, "w") as f:
+        f.write("\n".join(lines))
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, NGINX_MAP)
+    check = subprocess.run(["nginx", "-t"], capture_output=True, text=True)
+    if check.returncode != 0:
+        print("nginx -t 失败，链路表已写但没 reload：" +
+              (check.stderr or "")[-400:], file=sys.stderr)
+        return
+    subprocess.run(["nginx", "-s", "reload"], capture_output=True, text=True)
+
+
+def links_hosts(links):
+    return {(v.get("host") or "").lower() for v in links.get("links", {}).values()}
+
+
+def remove_link(lid, quiet=False):
+    """删链路：links.json + registry.json + 可选 DNS。调用方负责确认要不要删。"""
+    links = load(LINKS, {"links": {}})
+    v = links["links"].pop(lid, None)
+    if not v:
+        raise SystemExit(f"没有这条链路：{lid}")
+    reg = load(REG, {})
+    save(LINKS, links)
+    sync_nginx()
+    dns_del(v.get("dns_id"))
+    if not quiet:
+        print(f"已删除 {lid}（{v.get('host')}）")
+    return v
+
+
+def read_token():
+    with open(TOKEN) as f:
+        return f.read().strip()
+
+
+def ca_pem():
+    with open(CA) as f:
+        return f.read().strip()
+
+
+def cf_env():
+    if not os.path.exists(CFENV):
+        return None
+    env = {}
+    with open(CFENV) as f:
+        for line in f:
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                env[k.strip()] = v.strip().strip('"').strip("'")
+    return env
+
+
+def cf_call(path, method="GET", data=None):
+    env = cf_env()
+    cf_token = os.environ.get("SDW_CF_API_TOKEN") or (env or {}).get("CF_API_TOKEN")
+    if not cf_token:
+        raise SystemExit(
+            "没有 Cloudflare token：在 .env 设置 SDW_CF_API_TOKEN，或写 /etc/sdw-relay/cf.env（CF_API_TOKEN=...）"
+        )
+    req = urllib.request.Request(
+        "https://api.cloudflare.com/client/v4" + path,
+        method=method,
+        data=json.dumps(data).encode() if data is not None else None,
+        headers={
+            "Authorization": "Bearer " + cf_token,
+            "Content-Type": "application/json",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=20) as r:
+        body = json.load(r)
+    if not body.get("success"):
+        raise SystemExit(f"Cloudflare API 失败：{body.get('errors')}")
+    return body["result"]
+
+
+def zone_id():
+    env = cf_env() or {}
+    zone = env.get("CF_ZONE", ZONE)
+    rows = cf_call(f"/zones?name={zone}")
+    if not rows:
+        raise SystemExit(f"Cloudflare 里找不到 zone {zone}")
+    return rows[0]["id"]
+
+
+def dns_add(name):
+    rec = cf_call(
+        f"/zones/{zone_id()}/dns_records",
+        "POST",
+        {
+            "type": "A",
+            "name": name,
+            "content": PUBLIC_IP,
+            "proxied": False,
+            "ttl": 1,
+            "comment": "sdw relay link",
+        },
+    )
+    return rec["id"], name
+
+
+def dns_del(record_id):
+    if not record_id:
+        return
+    try:
+        cf_call(f"/zones/{zone_id()}/dns_records/{record_id}", "DELETE")
+    except SystemExit as e:
+        print(f"（删除 DNS 记录失败，可能已经没了：{e}）", file=sys.stderr)
+
+
+def wait_dns(host, timeout=45):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            infos = socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)
+            if PUBLIC_IP in {i[4][0] for i in infos}:
+                return True
+        except socket.gaierror:
+            pass
+        time.sleep(2)
+    return False
+
+
+def bundle(link_id, port, host=None):
+    return {
+        "enabled": True,
+        "host": host or f"{link_id}.{SUFFIX}.{ZONE}",
+        "link_id": link_id,
+        "listen": "127.0.0.1:18466",
+        "invite_ttl": 600,
+        "frp": {
+            "server": ZONE,
+            "port": 443,
+            "sni": CONTROL_SNI,
+            "token": read_token(),
+            "remote_port": port,
+            "ca_pem": ca_pem(),
+        },
+    }
+
+
+def find_by_machine(links, machine):
+    for lid, v in links.get("links", {}).items():
+        if machine and v.get("machine") == machine:
+            return lid, v
+    return None, None
+
+
+def cmd_add(argv):
+    note = ""
+    # 默认走通配 DNS；--dns 才为这条链路单独建 A 记录（老部署/排障用）
+    make_dns = False
+    machine = ""
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--note":
+            note = argv[i + 1]
+            i += 2
+        elif argv[i] == "--dns":
+            make_dns = True
+            i += 1
+        elif argv[i] == "--no-dns":
+            # 旧参数：现在默认就是 no-dns，保留兼容
+            make_dns = False
+            i += 1
+        elif argv[i] == "--machine":
+            machine = argv[i + 1].strip().lower()
+            i += 2
+        elif argv[i] == "--mode":
+            mode = argv[i + 1].strip().lower()
+            if mode not in ("nginx", "passthrough"):
+                raise SystemExit("--mode 只接受 nginx / passthrough")
+            i += 2
+        else:
+            raise SystemExit(f"未知参数 {argv[i]}")
+    if machine and not re.fullmatch(r"[a-z0-9_-]{6,64}", machine):
+        raise SystemExit("machine 只允许 6-64 位小写字母/数字/-/_")
+    links = load(LINKS, {"links": {}})
+
+    # 幂等：同一台机器重复申请，直接返回原来的链路（不新开端口/不重复加 DNS）
+    if machine:
+        lid, v = find_by_machine(links, machine)
+        if v:
+            v["last_seen"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+            if note:
+                v["note"] = note
+            # 同一台机器从 v1 升级到 v2（或反过来）时切换入站方式。
+            if v.get("mode", "passthrough") != mode:
+                v["mode"] = mode
+                reg = load(REG, {})
+                reg.setdefault("backends", {})[v.get("host", "")] = (
+                    LINK_BACKEND if mode == "nginx" else f"127.0.0.1:{int(v.get('port', 0))}"
+                )
+                save(REG, reg)
+                print(f"链路 {lid} 的入站方式改为 {mode}", file=sys.stderr)
+            save(LINKS, links)
+            sync_nginx()
+            print(
+                f"链路 {lid} 已在用（machine={machine}）→ {v.get('host')} "
+                f"→ 127.0.0.1:{v.get('port')}",
+                file=sys.stderr,
+            )
+            print(json.dumps(bundle(lid, int(v["port"]), v.get("host")), indent=2, ensure_ascii=False))
+            return
+
+    reg = load(REG, {})
+    used = {int(v.get("port", 0)) for v in links["links"].values()}
+    port = next((p for p in range(PORT_START, PORT_END + 1) if p not in used), None)
+    if port is None:
+        raise SystemExit("端口用完了，先 rm 掉旧链路")
+    link_id = new_id()
+    while (
+        f"{link_id}.{SUFFIX}.{ZONE}" in reg.get("backends", {})
+        or link_id in links["links"]
+        or (f"{LINK_PREFIX}{link_id}.{ZONE}" in reg.get("backends", {}))
+    ):
+        link_id = new_id()
+    host = f"{LINK_PREFIX}{link_id}.{ZONE}" if mode == "nginx" else f"{link_id}.{SUFFIX}.{ZONE}"
+    if mode == "nginx":
+        # 现成证书是 *.<zone>（一级子域），DNS 里没有一级通配，逐条加 A 记录。
+        make_dns = True
+    rec_id = None
+    if make_dns:
+        rec_id, host = dns_add(host)
+        if not wait_dns(host):
+            print(
+                f"警告：{host} 还没解析到 {PUBLIC_IP}"
+                "（可能被 NXDOMAIN 缓存，稍等再扫）",
+                file=sys.stderr,
+            )
+    links["links"][link_id] = {
+        "mode": mode,
+        "port": port,
+        "host": host,
+        "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "last_seen": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "note": note,
+        "machine": machine,
+        "dns_id": rec_id,
+    }
+    save(LINKS, links)
+    reg.setdefault("backends", {})[host] = LINK_BACKEND if mode == "nginx" else f"127.0.0.1:{port}"
+    save(REG, reg)
+    sync_nginx()
+    print(
+        f"链路 {link_id} → {host} → 127.0.0.1:{port}"
+        "（已写入 registry，relay 3 秒内生效）",
+        file=sys.stderr,
+    )
+    print(json.dumps(bundle(link_id, port, host), indent=2, ensure_ascii=False))
+
+
+def cmd_list(_):
+    links = load(LINKS, {"links": {}})
+    if not links["links"]:
+        print("（还没有链路）")
+        return
+    for lid, v in sorted(links["links"].items()):
+        machine = v.get("machine") or "-"
+        print(
+            f"{lid}  {v.get('host',''):45s} :{v.get('port')}  "
+            f"machine={machine:32s} {v.get('note','')}"
+        )
+
+
+def cmd_rm(argv):
+    if not argv:
+        raise SystemExit("用法：sdw-link rm <id>")
+    remove_link(argv[0])
+
+
+def cmd_health(argv):
+    as_json = "--json" in argv
+    links = load(LINKS, {"links": {}})
+    reg = load(REG, {})
+    backends = reg.get("backends", {})
+    seen = load_seen()
+    rows = []
+    for lid, v in sorted(links["links"].items()):
+        port = int(v.get("port") or 0)
+        host = v.get("host") or ""
+        last = last_alive(v, seen)
+        rows.append(
+            {
+                "id": lid,
+                "host": host,
+                "port": port,
+                "online": port_alive(port),
+                "routed": host in backends,
+                "machine": v.get("machine") or "",
+                "note": v.get("note") or "",
+                "last_alive": last,
+                "idle_days": round((time.time() - last) / 86400, 1) if last else None,
+            }
+        )
+    if as_json:
+        print(json.dumps({"links": rows, "seen": SEEN}, indent=2, ensure_ascii=False))
+        return
+    if not rows:
+        print("（还没有链路）")
+        return
+    for r in rows:
+        if r["online"]:
+            state = "在线"
+        elif not r["routed"]:
+            state = "离线(registry 缺)"
+        else:
+            state = "离线"
+        print(
+            f"{r['id']}  {r['host']:45s} :{r['port']}  {state:16s} "
+            f"最后转发 {fmt_age(r['last_alive'])}  {r['note']}"
+        )
+    dead = [r for r in rows if not r["online"]]
+    print(f"\n共 {len(rows)} 条：在线 {len(rows) - len(dead)}，离线 {len(dead)}")
+    if dead:
+        print("离线 = 那台电脑的 sdwd/frpc 现在没连上（或者已经不再用这条链路）。")
+        print(f"长期没人用的可以用 `sdw-link prune` 回收（默认 {PRUNE_IDLE_DAYS} 天）。")
+
+
+def cmd_prune(argv):
+    idle_days = PRUNE_IDLE_DAYS
+    dry = False
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--idle-days":
+            idle_days = int(argv[i + 1])
+            i += 2
+        elif argv[i] == "--dry-run":
+            dry = True
+            i += 1
+        else:
+            raise SystemExit(f"未知参数 {argv[i]}")
+    if idle_days < 1:
+        raise SystemExit("--idle-days 至少 1（别把正在用的链路删了）")
+
+    links = load(LINKS, {"links": {}})
+    seen = load_seen()
+    cutoff = time.time() - idle_days * 86400
+    victims = []
+    for lid, v in links["links"].items():
+        port = int(v.get("port") or 0)
+        if port_alive(port):
+            continue  # 在线的一律不动
+        if last_alive(v, seen) >= cutoff:
+            continue  # 还在活跃期
+        victims.append((lid, v))
+    if not victims:
+        print(f"没有需要回收的链路（离线且超过 {idle_days} 天没用过的）")
+        return
+    for lid, v in victims:
+        print(
+            f"{'（演练）' if dry else ''}回收 {lid}  {v.get('host')}  "
+            f"最后转发 {fmt_age(last_alive(v, seen))}"
+        )
+        if not dry:
+            remove_link(lid, quiet=True)
+    print(
+        f"\n{'会回收' if dry else '已回收'} {len(victims)} 条；"
+        f"在线链路不受影响。"
+    )
+
+
+def cmd_sync(_):
+    sync_nginx()
+    links = load(LINKS, {"links": {}})
+    print(f"已同步 {len(links.get('links', {}))} 条链路的 nginx 分发表：{NGINX_MAP}")
+
+
+def cmd_ca(_):
+    print(ca_pem())
+
+
+def cmd_show(argv):
+    """sdw-link show <id>：打印这条链路现在的链路包（不含 machine）。"""
+    if not argv:
+        raise SystemExit("用法：sdw-link show <id>")
+    links = load(LINKS, {"links": {}})
+    v = links["links"].get(argv[0])
+    if not v:
+        raise SystemExit(f"没有这条链路：{argv[0]}")
+    print(json.dumps(bundle(argv[0], int(v["port"]), v.get("host")), indent=2, ensure_ascii=False))
+
+
+def main():
+    if len(sys.argv) < 2:
+        print(__doc__)
+        return
+    cmd = sys.argv[1]
+    rest = sys.argv[2:]
+    table = {
+        "add": cmd_add,
+        "list": cmd_list,
+        "health": cmd_health,
+        "prune": cmd_prune,
+        "show": cmd_show,
+        "rm": cmd_rm,
+        "ca": cmd_ca,
+        "sync": cmd_sync,
+    }
+    if cmd not in table:
+        raise SystemExit(f"未知命令 {cmd}")
+    table[cmd](rest)
+
+
+if __name__ == "__main__":
+    main()

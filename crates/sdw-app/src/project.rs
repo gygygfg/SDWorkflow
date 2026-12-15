@@ -1,0 +1,417 @@
+use std::sync::Arc;
+
+use sdw_domain::branch::Branch;
+use sdw_domain::events::EventTopic;
+use sdw_domain::ids::ProjectId;
+use sdw_domain::project::{Project, ProjectStatus};
+
+use crate::error::AppError;
+use crate::page::{clamp_limit, finish};
+use crate::ports::{BranchRepo, ProjectRepo, RepoError, SharedEventSink};
+
+pub use crate::page::Page;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewProject {
+    pub name: String,
+    pub root_path: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UpdateProject {
+    pub name: Option<String>,
+    pub status: Option<ProjectStatus>,
+}
+
+pub struct ProjectService {
+    repo: Arc<dyn ProjectRepo>,
+    branches: Arc<dyn BranchRepo>,
+    events: Arc<dyn crate::ports::EventSink>,
+}
+
+impl ProjectService {
+    pub fn new(
+        repo: Arc<dyn ProjectRepo>,
+        branches: Arc<dyn BranchRepo>,
+        events: SharedEventSink,
+    ) -> Self {
+        Self {
+            repo,
+            branches,
+            events,
+        }
+    }
+
+    pub fn create(&self, input: NewProject) -> Result<Project, AppError> {
+        let project = Project::new(ProjectId::new(), input.name, input.root_path)?;
+        self.repo.insert(&project)?;
+        // 每个工程默认一条 main 分支。分支写失败时回滚工程，避免出现无分支工程。
+        let main = Branch::main(project.id)?;
+        if let Err(error) = self.branches.insert(&main) {
+            let _ = self.repo.delete(&project.id);
+            return Err(error.into());
+        }
+        self.events
+            .publish(EventTopic::Projects, Some(project.id.to_string()));
+        Ok(project)
+    }
+
+    /// 工程总数（快照用，不走分页）。
+    pub fn count(&self) -> Result<usize, AppError> {
+        Ok(self.repo.list(1_000_000, None)?.len())
+    }
+
+    pub fn list(&self, limit: usize, cursor: Option<&str>) -> Result<Page<Project>, AppError> {
+        let limit = clamp_limit(limit);
+        let items = self.repo.list(limit + 1, cursor)?;
+        Ok(finish(items, limit, |p| p.id.to_string()))
+    }
+
+    pub fn get(&self, id: ProjectId) -> Result<Project, AppError> {
+        self.repo
+            .get(&id)?
+            .ok_or_else(|| AppError::not_found(format!("工程 {id} 不存在")))
+    }
+
+    pub fn update(&self, id: ProjectId, input: UpdateProject) -> Result<Project, AppError> {
+        if input.name.is_none() && input.status.is_none() {
+            return Err(AppError::Domain(sdw_domain::DomainError::validation(
+                "没有可更新的字段",
+            )));
+        }
+
+        let mut project = self.get(id)?;
+
+        if let Some(name) = input.name {
+            project.rename(name)?;
+        }
+
+        if let Some(target) = input.status {
+            match (project.status, target) {
+                (ProjectStatus::Active, ProjectStatus::Archived) => project.archive()?,
+                (ProjectStatus::Archived, ProjectStatus::Active) => project.restore()?,
+                _ => {}
+            }
+        }
+
+        self.repo.update(&project)?;
+        self.events
+            .publish(EventTopic::Projects, Some(project.id.to_string()));
+        Ok(project)
+    }
+
+    pub fn delete(&self, id: ProjectId) -> Result<(), AppError> {
+        self.repo.delete(&id)?;
+        self.events
+            .publish(EventTopic::Projects, Some(id.to_string()));
+        Ok(())
+    }
+}
+
+impl From<RepoError> for AppError {
+    fn from(value: RepoError) -> Self {
+        match value {
+            RepoError::NotFound(message) => AppError::NotFound(message),
+            RepoError::Conflict(message) => AppError::Conflict(message),
+            RepoError::Other(message) => AppError::Internal(message),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    use sdw_domain::branch::Branch;
+    use sdw_domain::ids::BranchId;
+    use sdw_domain::project::Project;
+
+    use super::*;
+    use crate::ports::{RepoResult, SharedBranchRepo, SharedProjectRepo};
+
+    #[derive(Default)]
+    struct FakeProjectRepo {
+        rows: Mutex<BTreeMap<String, Project>>,
+    }
+
+    impl ProjectRepo for FakeProjectRepo {
+        fn insert(&self, project: &Project) -> RepoResult<()> {
+            let mut rows = self.rows.lock().unwrap();
+            if rows.contains_key(&project.id.to_string()) {
+                return Err(RepoError::Conflict("重复工程".into()));
+            }
+            rows.insert(project.id.to_string(), project.clone());
+            Ok(())
+        }
+
+        fn list(&self, limit: usize, after: Option<&str>) -> RepoResult<Vec<Project>> {
+            let rows = self.rows.lock().unwrap();
+            Ok(rows
+                .values()
+                .filter(|p| {
+                    after
+                        .map(|a| p.id.to_string() > a.to_string())
+                        .unwrap_or(true)
+                })
+                .take(limit)
+                .cloned()
+                .collect())
+        }
+
+        fn get(&self, id: &ProjectId) -> RepoResult<Option<Project>> {
+            Ok(self.rows.lock().unwrap().get(&id.to_string()).cloned())
+        }
+
+        fn update(&self, project: &Project) -> RepoResult<()> {
+            let mut rows = self.rows.lock().unwrap();
+            if !rows.contains_key(&project.id.to_string()) {
+                return Err(RepoError::NotFound(project.id.to_string()));
+            }
+            rows.insert(project.id.to_string(), project.clone());
+            Ok(())
+        }
+
+        fn delete(&self, id: &ProjectId) -> RepoResult<()> {
+            let mut rows = self.rows.lock().unwrap();
+            rows.remove(&id.to_string())
+                .map(|_| ())
+                .ok_or_else(|| RepoError::NotFound(id.to_string()))
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeEvents {
+        published: Mutex<Vec<(EventTopic, Option<String>)>>,
+    }
+
+    impl crate::ports::EventSink for FakeEvents {
+        fn publish(&self, topic: EventTopic, project_id: Option<String>) {
+            self.published.lock().unwrap().push((topic, project_id));
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeBranches {
+        rows: Mutex<BTreeMap<String, Branch>>,
+    }
+
+    impl BranchRepo for FakeBranches {
+        fn list(&self, project_id: &ProjectId) -> RepoResult<Vec<Branch>> {
+            Ok(self
+                .rows
+                .lock()
+                .unwrap()
+                .values()
+                .filter(|b| b.project_id == *project_id)
+                .cloned()
+                .collect())
+        }
+        fn get(&self, project_id: &ProjectId, id: &BranchId) -> RepoResult<Option<Branch>> {
+            Ok(self
+                .rows
+                .lock()
+                .unwrap()
+                .get(&id.to_string())
+                .filter(|b| b.project_id == *project_id)
+                .cloned())
+        }
+        fn current(&self, project_id: &ProjectId) -> RepoResult<Option<Branch>> {
+            Ok(self
+                .rows
+                .lock()
+                .unwrap()
+                .values()
+                .find(|b| b.project_id == *project_id && b.is_current)
+                .cloned())
+        }
+        fn insert(&self, branch: &Branch) -> RepoResult<()> {
+            self.rows
+                .lock()
+                .unwrap()
+                .insert(branch.id.to_string(), branch.clone());
+            Ok(())
+        }
+        fn set_current(
+            &self,
+            project_id: &ProjectId,
+            branch_id: &BranchId,
+            updated_at: i64,
+        ) -> RepoResult<()> {
+            let mut rows = self.rows.lock().unwrap();
+            for branch in rows.values_mut() {
+                if branch.project_id == *project_id {
+                    branch.is_current = branch.id == *branch_id;
+                    if branch.is_current {
+                        branch.updated_at = updated_at;
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn service() -> (
+        ProjectService,
+        SharedProjectRepo,
+        SharedBranchRepo,
+        Arc<FakeEvents>,
+    ) {
+        let repo: SharedProjectRepo = Arc::new(FakeProjectRepo::default());
+        let branches: SharedBranchRepo = Arc::new(FakeBranches::default());
+        let events = Arc::new(FakeEvents::default());
+        (
+            ProjectService::new(repo.clone(), branches.clone(), events.clone()),
+            repo,
+            branches,
+            events,
+        )
+    }
+
+    #[test]
+    fn create_trims_and_publishes_event() {
+        let (svc, _repo, _branches, events) = service();
+        let p = svc
+            .create(NewProject {
+                name: "  新工程  ".into(),
+                root_path: "/tmp/p".into(),
+            })
+            .unwrap();
+        assert_eq!(p.name, "新工程");
+        let published = events.published.lock().unwrap();
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0].0, EventTopic::Projects);
+        assert_eq!(published[0].1.as_deref(), Some(p.id.to_string().as_str()));
+    }
+
+    #[test]
+    fn create_rejects_blank_name() {
+        let (svc, _, _branches, events) = service();
+        assert!(svc
+            .create(NewProject {
+                name: " ".into(),
+                root_path: "/tmp/p".into(),
+            })
+            .is_err());
+        assert!(events.published.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn create_auto_creates_main_branch() {
+        let (svc, _, branches, _) = service();
+        let p = svc
+            .create(NewProject {
+                name: "分支工程".into(),
+                root_path: "/tmp/p".into(),
+            })
+            .unwrap();
+        let list = branches.list(&p.id).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "main");
+        assert!(list[0].is_current);
+        assert_eq!(list[0].project_id, p.id);
+    }
+
+    #[test]
+    fn list_uses_cursor_and_reports_next_page() {
+        let (svc, _, _branches, _) = service();
+        let mut ids = Vec::new();
+        for i in 0..5 {
+            let p = svc
+                .create(NewProject {
+                    name: format!("p{i}"),
+                    root_path: format!("/tmp/p{i}"),
+                })
+                .unwrap();
+            ids.push(p.id);
+        }
+        ids.sort();
+
+        let first = svc.list(2, None).unwrap();
+        assert_eq!(first.items.len(), 2);
+        let cursor = first.next_cursor.clone().unwrap();
+        assert_eq!(cursor, first.items[1].id.to_string());
+
+        let second = svc.list(2, Some(&cursor)).unwrap();
+        assert_eq!(second.items.len(), 2);
+        assert_ne!(second.items[0].id, first.items[0].id);
+
+        let third = svc.list(2, second.next_cursor.as_deref()).unwrap();
+        assert_eq!(third.items.len(), 1);
+        assert!(third.next_cursor.is_none());
+    }
+
+    #[test]
+    fn limit_is_clamped_and_zero_becomes_one() {
+        let (svc, _, _branches, _) = service();
+        for i in 0..3 {
+            svc.create(NewProject {
+                name: format!("p{i}"),
+                root_path: format!("/tmp/p{i}"),
+            })
+            .unwrap();
+        }
+        assert_eq!(svc.list(0, None).unwrap().items.len(), 1);
+        assert_eq!(svc.list(usize::MAX, None).unwrap().items.len(), 3);
+    }
+
+    #[test]
+    fn get_missing_project_is_not_found() {
+        let (svc, _, _branches, _) = service();
+        let err = svc.get(ProjectId::new()).unwrap_err();
+        assert!(matches!(err, AppError::NotFound(_)));
+    }
+
+    #[test]
+    fn update_name_and_archive_bumps_revision_and_publishes() {
+        let (svc, _, _branches, events) = service();
+        let p = svc
+            .create(NewProject {
+                name: "a".into(),
+                root_path: "/tmp/a".into(),
+            })
+            .unwrap();
+        let before = p.revision;
+        events.published.lock().unwrap().clear();
+
+        let updated = svc
+            .update(
+                p.id,
+                UpdateProject {
+                    name: Some("b".into()),
+                    status: Some(ProjectStatus::Archived),
+                },
+            )
+            .unwrap();
+        assert_eq!(updated.name, "b");
+        assert_eq!(updated.status, ProjectStatus::Archived);
+        assert!(updated.revision > before);
+        assert_eq!(events.published.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn update_without_fields_is_rejected() {
+        let (svc, _, _branches, _) = service();
+        let p = svc
+            .create(NewProject {
+                name: "a".into(),
+                root_path: "/tmp/a".into(),
+            })
+            .unwrap();
+        assert!(svc.update(p.id, UpdateProject::default()).is_err());
+    }
+
+    #[test]
+    fn delete_then_get_is_not_found() {
+        let (svc, _, _branches, events) = service();
+        let p = svc
+            .create(NewProject {
+                name: "a".into(),
+                root_path: "/tmp/a".into(),
+            })
+            .unwrap();
+        svc.delete(p.id).unwrap();
+        assert!(svc.get(p.id).is_err());
+        assert_eq!(events.published.lock().unwrap().len(), 2);
+    }
+}
