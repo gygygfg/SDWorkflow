@@ -1,8 +1,8 @@
-import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-
-import { adobeApi, type AdobeExportResult } from "../../shared/api/adobe";
+import { useEffect, useState } from "react";
+import { type AdobeExportResult, adobeApi } from "../../shared/api/adobe";
 import { branchesApi } from "../../shared/api/branches";
+import { must } from "../../shared/must";
 
 type Props = {
 	projectId: string | null;
@@ -20,7 +20,7 @@ export function AdobeExportPanel({ projectId }: Props) {
 	const branches = useQuery({
 		queryKey: ["branches", projectId],
 		enabled: !!projectId,
-		queryFn: () => branchesApi.list(projectId!),
+		queryFn: () => branchesApi.list(must(projectId)),
 	});
 
 	useEffect(() => {
@@ -87,6 +87,7 @@ export function AdobeExportPanel({ projectId }: Props) {
 					</select>
 				</label>
 				<button
+					type="button"
 					data-testid="adobe-export-premiere"
 					onClick={() => void run("premiere")}
 					disabled={busy !== null || !branchId}
@@ -94,6 +95,7 @@ export function AdobeExportPanel({ projectId }: Props) {
 					{busy === "premiere" ? "打包中…" : "导出 Premiere 交换包"}
 				</button>
 				<button
+					type="button"
 					className="ghost"
 					data-testid="adobe-export-fla"
 					onClick={() => void run("fla")}

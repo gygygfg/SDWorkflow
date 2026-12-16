@@ -38,7 +38,8 @@ test("provider catalog auto-loads cached model types without search or manual co
 									model_type: "vision",
 									call_method: "chat_completions",
 									confidence: 93,
-									reason: "模型名/元数据表明支持图像理解，可走 Chat Completions",
+									reason:
+										"模型名/元数据表明支持图像理解，可走 Chat Completions",
 									capabilities: ["text", "vision"],
 									needs_review: false,
 									source: "remote",
@@ -76,7 +77,8 @@ test("provider catalog auto-loads cached model types without search or manual co
 							key_present: false,
 							key_hint: null,
 							docs_url: "https://www.volcengine.com/docs/82379",
-							summary: "豆包文本/视觉、Seedream 图片、Seedance 视频，兼容 OpenAI 协议。",
+							summary:
+								"豆包文本/视觉、Seedream 图片、Seedance 视频，兼容 OpenAI 协议。",
 							default_models: [],
 							configured_roles: [],
 							models: [
@@ -91,7 +93,8 @@ test("provider catalog auto-loads cached model types without search or manual co
 									source: "preset",
 								},
 							],
-							models_error: "未设置环境变量 ARK_API_KEY，无法在线获取；仅列出内置已知模型",
+							models_error:
+								"未设置环境变量 ARK_API_KEY，无法在线获取；仅列出内置已知模型",
 							models_fetched_at: null,
 							models_from_cache: false,
 						},
@@ -119,7 +122,8 @@ test("provider catalog auto-loads cached model types without search or manual co
 							key_present: true,
 							key_hint: "sk-d****",
 							docs_url: "https://api-docs.deepseek.com/",
-							summary: "DeepSeek 对话与推理模型，兼容 OpenAI Chat Completions。",
+							summary:
+								"DeepSeek 对话与推理模型，兼容 OpenAI Chat Completions。",
 							default_models: [],
 							configured_roles: [],
 							models: [
@@ -128,7 +132,8 @@ test("provider catalog auto-loads cached model types without search or manual co
 									model_type: "text",
 									call_method: "chat_completions",
 									confidence: 88,
-									reason: "模型名/元数据表明是文本对话模型，走 Chat Completions",
+									reason:
+										"模型名/元数据表明是文本对话模型，走 Chat Completions",
 									capabilities: ["text"],
 									needs_review: false,
 									source: "remote",
@@ -153,23 +158,43 @@ test("provider catalog auto-loads cached model types without search or manual co
 	await expect(page.getByTestId("provider-card-minimax")).toBeVisible();
 	await expect(page.getByTestId("provider-card-deepseek")).toBeVisible();
 	await expect(page.locator(".provider-card")).toHaveCount(4);
+	await expect(page.locator(".model-card")).toHaveCount(0);
+	await expect(page.getByText("剧本、提示词、分镜描述")).toHaveCount(0);
 
 	// 打开页面即自动请求目录与缓存模型列表，不需要点击任何按钮。
 	await expect.poll(() => catalogCalls).toBeGreaterThan(0);
 	await expect(page.getByTestId("provider-card-bailian")).toContainText(
 		"DASHSCOPE_API_KEY",
 	);
-	await expect(page.getByTestId("provider-card-bailian")).toContainText(
-		"本地缓存",
-	);
+	await expect(page.getByTestId("provider-card-bailian")).toContainText(/缓存/);
 	await expect(page.getByTestId("provider-card-ark")).toContainText(
 		"火山引擎方舟",
 	);
 	await expect(page.getByTestId("provider-card-ark")).toContainText(
 		"未设置环境变量 ARK_API_KEY",
 	);
+	await expect(page.getByTestId("provider-card-minimax")).toContainText(
+		/暂无模型/,
+	);
 
+	const bailianModels = page.getByTestId("provider-models-bailian");
 	const visionRow = page.getByTestId("provider-model-bailian-qwen-vl-max");
+	await expect(bailianModels).toBeVisible();
+	await expect(bailianModels).not.toHaveAttribute("open", "");
+	await expect(bailianModels.locator("summary")).toContainText(/模型/);
+	await expect(bailianModels.locator("summary")).toContainText("共 3 个");
+	await expect(bailianModels.locator("summary")).toContainText("在线 3");
+	await expect(visionRow).toBeHidden();
+
+	const arkModels = page.getByTestId("provider-models-ark");
+	await expect(arkModels).not.toHaveAttribute("open", "");
+	await expect(arkModels.locator("summary")).toContainText("共 1 个");
+	await expect(arkModels.locator("summary")).toContainText("内置 1");
+	await expect(page.getByTestId("provider-models-minimax")).toHaveCount(0);
+
+	await bailianModels.locator("summary").click();
+	await expect(bailianModels).toHaveAttribute("open", "");
+	await expect(visionRow).toBeVisible();
 	await expect(visionRow).toContainText("vision");
 	await expect(visionRow).toContainText("chat_completions");
 	await expect(visionRow).toContainText("text / vision");
@@ -186,6 +211,10 @@ test("provider catalog auto-loads cached model types without search or manual co
 	const unknownRow = page.getByTestId("provider-model-bailian-mystery-model");
 	await expect(unknownRow).toContainText("unknown");
 	await expect(unknownRow).toContainText("需确认");
+
+	await bailianModels.locator("summary").click();
+	await expect(bailianModels).not.toHaveAttribute("open", "");
+	await expect(visionRow).toBeHidden();
 
 	// 不提供搜索模型按钮、手选角色或应用按钮。
 	await expect(page.getByTestId("provider-search-bailian")).toHaveCount(0);

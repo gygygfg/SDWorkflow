@@ -38,13 +38,25 @@ export function ReviewActions({ assetId }: { assetId: string }) {
 
 	return (
 		<span className="review-actions">
-			<button className="ghost small" onClick={() => act("approve")}>
+			<button
+				type="button"
+				className="ghost small"
+				onClick={() => act("approve")}
+			>
 				通过
 			</button>
-			<button className="ghost small" onClick={() => act("reject")}>
+			<button
+				type="button"
+				className="ghost small"
+				onClick={() => act("reject")}
+			>
 				打回
 			</button>
-			<button className="ghost small" onClick={() => act("rework")}>
+			<button
+				type="button"
+				className="ghost small"
+				onClick={() => act("rework")}
+			>
 				返工
 			</button>
 			{review.error instanceof Error ? (

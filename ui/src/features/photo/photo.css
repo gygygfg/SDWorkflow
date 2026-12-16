@@ -580,3 +580,4 @@
   background: #232a38;
   border-color: #3b4870;
 }
+.pe-close { background: none; border: 0; color: inherit; cursor: pointer; font: inherit; padding: 0 4px; }

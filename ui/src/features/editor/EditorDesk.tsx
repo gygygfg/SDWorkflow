@@ -1,18 +1,19 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useState } from "react";
-
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { adobeApi } from "../../shared/api/adobe";
+import { projectsApi } from "../../shared/api/projects";
+import type { Asset } from "../../shared/api/types";
+import { workflowsApi } from "../../shared/api/workflows";
+import { isExternalFileDrag } from "../../shared/dnd";
+import { must } from "../../shared/must";
+import { type PhotoAsset, PhotoEditor } from "../photo/PhotoEditor";
+import { ProjectsSidebar } from "../projects/ProjectsSidebar";
+import { TrackSelectOptions } from "../timeline/timelineShared";
+import { WorkflowInputEditor } from "../workflows/WorkflowInputEditor";
 import { AssetSidebar } from "./AssetSidebar";
 import { PreviewStage } from "./PreviewStage";
 import { TimelineEditor } from "./TimelineEditor";
-import { PhotoEditor, type PhotoAsset } from "../photo/PhotoEditor";
 import { useTimeline } from "./useTimeline";
-import { adobeApi } from "../../shared/api/adobe";
-import { projectsApi } from "../../shared/api/projects";
-import { isExternalFileDrag } from "../../shared/dnd";
-import { ProjectsSidebar } from "../projects/ProjectsSidebar";
-import { workflowsApi } from "../../shared/api/workflows";
-import { WorkflowInputEditor } from "../workflows/WorkflowInputEditor";
-import type { Asset } from "../../shared/api/types";
 
 type Props = {
 	projectId: string | null;
@@ -21,6 +22,127 @@ type Props = {
 	focusAssetId?: string | null;
 	onFocusConsumed?: () => void;
 };
+
+type TimelineApi = ReturnType<typeof useTimeline>;
+
+function isEditableTarget(target: HTMLElement | null): boolean {
+	if (!target) return false;
+	return (
+		["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName) ||
+		target.isContentEditable
+	);
+}
+
+function controlOwnsShortcut(target: HTMLElement | null): boolean {
+	return Boolean(target?.closest('button, a, [role="button"]'));
+}
+
+function handleEditorSave(
+	event: KeyboardEvent,
+	timeline: TimelineApi,
+): boolean {
+	if (event.key.toLowerCase() !== "s") return false;
+	event.preventDefault();
+	if (timeline.dirty) timeline.save.mutate();
+	return true;
+}
+
+function handleEditorModKey(
+	event: KeyboardEvent,
+	ctx: {
+		timeline: TimelineApi;
+		selectedClipId: string | null;
+		playheadMs: number;
+		targetTrackId: string;
+		setSelectedClipId: (id: string | null) => void;
+	},
+): void {
+	const key = event.key.toLowerCase();
+	if (key === "z") {
+		event.preventDefault();
+		if (event.shiftKey) ctx.timeline.redo();
+		else ctx.timeline.undo();
+		return;
+	}
+	if (key === "y") {
+		event.preventDefault();
+		ctx.timeline.redo();
+		return;
+	}
+	if (key === "c") {
+		if (!ctx.selectedClipId) return;
+		event.preventDefault();
+		ctx.timeline.copyClip(ctx.selectedClipId);
+		return;
+	}
+	if (key === "v") {
+		event.preventDefault();
+		const id = ctx.timeline.pasteClip(
+			ctx.playheadMs,
+			ctx.targetTrackId || undefined,
+		);
+		if (id) ctx.setSelectedClipId(id);
+		return;
+	}
+	if (key === "d") {
+		event.preventDefault();
+		if (!ctx.selectedClipId) {
+			ctx.setSelectedClipId(null);
+			return;
+		}
+		const id = ctx.timeline.duplicateClip(ctx.selectedClipId);
+		if (id) ctx.setSelectedClipId(id);
+	}
+}
+
+function handleEditorPlainKey(
+	event: KeyboardEvent,
+	ctx: {
+		timeline: TimelineApi;
+		selectedClipId: string | null;
+		setPlaying: (updater: (value: boolean) => boolean) => void;
+		setSelectedClipId: (id: string | null) => void;
+	},
+): void {
+	const target = event.target as HTMLElement | null;
+	if (event.code === "Space") {
+		if (controlOwnsShortcut(target)) return;
+		event.preventDefault();
+		ctx.setPlaying((value) => !value);
+		return;
+	}
+	if (event.key !== "Backspace" && event.key !== "Delete") return;
+	if (controlOwnsShortcut(target)) return;
+	const clipId = ctx.selectedClipId;
+	if (!clipId) return;
+	event.preventDefault();
+	if (event.shiftKey) ctx.timeline.rippleDelete(clipId);
+	else ctx.timeline.removeClip(clipId);
+	ctx.setSelectedClipId(null);
+}
+
+function handleEditorKey(
+	event: KeyboardEvent,
+	ctx: {
+		photoAsset: PhotoAsset | null;
+		timeline: TimelineApi;
+		selectedClipId: string | null;
+		playheadMs: number;
+		targetTrackId: string;
+		setSelectedClipId: (id: string | null) => void;
+		setPlaying: (updater: (value: boolean) => boolean) => void;
+	},
+): void {
+	if (ctx.photoAsset) return;
+	const mod = event.ctrlKey || event.metaKey;
+	if (mod && handleEditorSave(event, ctx.timeline)) return;
+	if (isEditableTarget(event.target as HTMLElement | null)) return;
+	if (mod) {
+		handleEditorModKey(event, ctx);
+		return;
+	}
+	handleEditorPlainKey(event, ctx);
+}
 
 /** 剪辑：左素材，中上预览 + 中下时间轴，右 Agent 由壳层渲染。 */
 export function EditorDesk({
@@ -44,19 +166,55 @@ export function EditorDesk({
 	const project = useQuery({
 		queryKey: ["project", projectId],
 		enabled: !!projectId,
-		queryFn: () => projectsApi.get(projectId!),
+		queryFn: () => projectsApi.get(must(projectId)),
 	});
 	const assetsQuery = useQuery({
 		queryKey: ["assets", projectId],
 		enabled: !!projectId,
-		queryFn: () => projectsApi.assets(projectId!, 200),
+		queryFn: () => projectsApi.assets(must(projectId), 200),
 	});
 	const timeline = useTimeline(projectId);
 	const assets = assetsQuery.data?.data ?? [];
 	const videoTracks =
 		timeline.doc?.tracks.filter((track) => track.kind === "video") ?? [];
 
+	const openPsd = useCallback(async (asset: Asset) => {
+		setSelectedAssetId(asset.id);
+		setMode("asset");
+		setPlaying(false);
+		try {
+			const response = await adobeApi.document(asset.id);
+			const doc = response.data;
+			if (doc.format !== "psd" || doc.layers.length === 0) {
+				setPhotoAsset(null);
+				return;
+			}
+			setPhotoAsset({
+				asset_id: asset.id,
+				kind: "image",
+				rel_path: asset.rel_path,
+				psd: {
+					previewUrl: adobeApi.previewUrl(asset.id),
+					docWidth: doc.width,
+					docHeight: doc.height,
+					layers: doc.layers.map((layer) => ({
+						name: layer.name,
+						visible: layer.visible,
+						opacity: layer.opacity,
+						blend: layer.blend,
+						left: layer.left,
+						top: layer.top,
+						pngUrl: adobeApi.layerUrl(asset.id, layer.index),
+					})),
+				},
+			});
+		} catch {
+			setPhotoAsset(null);
+		}
+	}, []);
+
 	useEffect(() => {
+		void projectId;
 		setSelectedAssetId(null);
 		setPlayheadMs(0);
 		setPlaying(false);
@@ -79,7 +237,7 @@ export function EditorDesk({
 			void openPsd(target);
 		}
 		onFocusConsumed?.();
-	}, [assets, focusAssetId, onFocusConsumed]);
+	}, [assets, focusAssetId, onFocusConsumed, openPsd]);
 
 	const activeClip = useMemo(() => {
 		if (!timeline.doc) return null;
@@ -126,109 +284,19 @@ export function EditorDesk({
 
 	useEffect(() => {
 		const onKey = (event: KeyboardEvent) => {
-			// P 图打开时由 PhotoEditor 自己处理撤销/重做/选区等快捷键，避免同时改到时间轴。
-			if (photoAsset) return;
-			const mod = event.ctrlKey || event.metaKey;
-			if (mod && event.key.toLowerCase() === "s") {
-				event.preventDefault();
-				if (timeline.dirty) timeline.save.mutate();
-				return;
-			}
-			const target = event.target as HTMLElement | null;
-			if (target && ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))
-				return;
-			if (target?.isContentEditable) return;
-			if (mod && event.key.toLowerCase() === "z") {
-				event.preventDefault();
-				if (event.shiftKey) timeline.redo();
-				else timeline.undo();
-				return;
-			}
-			if (mod && event.key.toLowerCase() === "y") {
-				event.preventDefault();
-				timeline.redo();
-				return;
-			}
-			if (mod && event.key.toLowerCase() === "c") {
-				if (selectedClipId) {
-					event.preventDefault();
-					timeline.copyClip(selectedClipId);
-				}
-				return;
-			}
-			if (mod && event.key.toLowerCase() === "v") {
-				event.preventDefault();
-				const id = timeline.pasteClip(
-					playheadMs,
-					targetTrackId || undefined,
-				);
-				if (id) setSelectedClipId(id);
-				return;
-			}
-			if (mod && event.key.toLowerCase() === "d") {
-				event.preventDefault();
-				if (selectedClipId) {
-					const id = timeline.duplicateClip(selectedClipId);
-					if (id) setSelectedClipId(id);
-				} else {
-					setSelectedClipId(null);
-				}
-				return;
-			}
-			if (event.code === "Space") {
-				// 焦点在按钮/链接上时交给控件自己处理，避免和播放按钮各切换一次。
-				if (target?.closest('button, a, [role="button"]')) return;
-				event.preventDefault();
-				setPlaying((value) => !value);
-			}
-			if (event.key === "Backspace" || event.key === "Delete") {
-				if (target?.closest('button, a, [role="button"]')) return;
-				if (selectedClipId) {
-					event.preventDefault();
-					if (event.shiftKey) timeline.rippleDelete(selectedClipId);
-					else timeline.removeClip(selectedClipId);
-					setSelectedClipId(null);
-				}
-			}
+			handleEditorKey(event, {
+				photoAsset,
+				timeline,
+				selectedClipId,
+				playheadMs,
+				targetTrackId,
+				setSelectedClipId,
+				setPlaying,
+			});
 		};
 		window.addEventListener("keydown", onKey);
 		return () => window.removeEventListener("keydown", onKey);
 	}, [photoAsset, playheadMs, selectedClipId, targetTrackId, timeline]);
-
-	const openPsd = async (asset: Asset) => {
-		setSelectedAssetId(asset.id);
-		setMode("asset");
-		setPlaying(false);
-		try {
-			const response = await adobeApi.document(asset.id);
-			const doc = response.data;
-			if (doc.format !== "psd" || doc.layers.length === 0) {
-				setPhotoAsset(null);
-				return;
-			}
-			setPhotoAsset({
-				asset_id: asset.id,
-				kind: "image",
-				rel_path: asset.rel_path,
-				psd: {
-					previewUrl: adobeApi.previewUrl(asset.id),
-					docWidth: doc.width,
-					docHeight: doc.height,
-					layers: doc.layers.map((layer) => ({
-						name: layer.name,
-						visible: layer.visible,
-						opacity: layer.opacity,
-						blend: layer.blend,
-						left: layer.left,
-						top: layer.top,
-						pngUrl: adobeApi.layerUrl(asset.id, layer.index),
-					})),
-				},
-			});
-		} catch {
-			setPhotoAsset(null);
-		}
-	};
 
 	const openAsset = (asset: Asset) => {
 		setSelectedAssetId(asset.id);
@@ -248,7 +316,7 @@ export function EditorDesk({
 	};
 
 	const openPhoto = () => {
-		if (!selectedAsset || selectedAsset.kind !== "image") return;
+		if (selectedAsset?.kind !== "image") return;
 		setPhotoAsset({
 			asset_id: selectedAsset.id,
 			kind: selectedAsset.kind,
@@ -315,6 +383,7 @@ export function EditorDesk({
 					</span>
 					{photoAsset ? (
 						<button
+							type="button"
 							className="ghost small photo-close"
 							onClick={() => setPhotoAsset(null)}
 						>
@@ -322,6 +391,7 @@ export function EditorDesk({
 						</button>
 					) : null}
 					<button
+						type="button"
 						className="ghost small"
 						data-testid="editor-undo"
 						onClick={timeline.undo}
@@ -331,6 +401,7 @@ export function EditorDesk({
 						↶
 					</button>
 					<button
+						type="button"
 						className="ghost small"
 						data-testid="editor-redo"
 						onClick={timeline.redo}
@@ -340,6 +411,7 @@ export function EditorDesk({
 						↷
 					</button>
 					<button
+						type="button"
 						className="ghost small"
 						data-testid="editor-split"
 						onClick={() => {
@@ -351,13 +423,14 @@ export function EditorDesk({
 						分割
 					</button>
 					<button
+						type="button"
 						className="ghost small"
 						data-testid="editor-delete"
 						onClick={() => {
-								if (selectedClipId) {
-									timeline.removeClip(selectedClipId);
-									setSelectedClipId(null);
-								}
+							if (selectedClipId) {
+								timeline.removeClip(selectedClipId);
+								setSelectedClipId(null);
+							}
 						}}
 						disabled={!selectedClipId}
 						title="删除选中片段"
@@ -371,14 +444,9 @@ export function EditorDesk({
 						onChange={(event) => setTargetTrackId(event.target.value)}
 						disabled={videoTracks.length === 0}
 					>
-						<option value="">主轨</option>
-						{videoTracks.slice(1).map((track, index) => (
-							<option key={track.id} value={track.id}>
-								叠加轨 {index + 1}
-							</option>
-						))}
+						<TrackSelectOptions baseValue="" tracks={videoTracks} />
 					</select>
-					<span className="badge" aria-label="当前分支">
+					<span className="badge" role="status" aria-label="当前分支">
 						当前 {timeline.currentBranch?.name ?? "…"}
 					</span>
 					<select
@@ -405,6 +473,7 @@ export function EditorDesk({
 						maxLength={64}
 					/>
 					<button
+						type="button"
 						className="ghost small"
 						onClick={() => timeline.createBranch.mutate()}
 						disabled={
@@ -419,10 +488,11 @@ export function EditorDesk({
 						</span>
 					) : null}
 					<div className="spacer" />
-					<button className="ghost small" onClick={onGoConfig}>
+					<button type="button" className="ghost small" onClick={onGoConfig}>
 						配置
 					</button>
 					<button
+						type="button"
 						className="primary small"
 						data-testid="editor-save"
 						onClick={() => timeline.save.mutate()}
@@ -533,6 +603,7 @@ function GenerateButton({
 	return (
 		<>
 			<button
+				type="button"
 				className="small generate-btn"
 				data-testid="editor-generate"
 				onClick={() => setOpen(true)}
@@ -553,14 +624,16 @@ function GenerateButton({
 	);
 }
 
+type DialogAction = () => void;
+
 function GenerateDialog({
 	projectId,
 	onClose,
 	onGoConfig,
 }: {
 	projectId: string;
-	onClose: () => void;
-	onGoConfig: () => void;
+	onClose: DialogAction;
+	onGoConfig: DialogAction;
 }) {
 	const [selected, setSelected] = useState<string | null>(null);
 	const [input, setInput] = useState("{}");
@@ -584,21 +657,25 @@ function GenerateDialog({
 	});
 
 	return (
-		<div className="modal-backdrop" onClick={onClose}>
+		<div className="modal-backdrop" role="none" onClick={onClose}>
 			<div
 				className="modal generate-modal"
+				role="dialog"
+				aria-modal="true"
+				aria-label="生成"
 				onClick={(event) => event.stopPropagation()}
+				onKeyDown={(event) => event.stopPropagation()}
 			>
 				<header className="modal-head">
 					<b>生成</b>
-					<button className="ghost small" onClick={onClose}>
+					<button type="button" className="ghost small" onClick={onClose}>
 						×
 					</button>
 				</header>
 				{rows.length === 0 ? (
 					<div className="modal-body">
 						<p className="muted">这个工程还没有工作流。</p>
-						<button className="primary" onClick={onGoConfig}>
+						<button type="button" className="primary" onClick={onGoConfig}>
 							去配置新建工作流
 						</button>
 					</div>
@@ -623,6 +700,7 @@ function GenerateDialog({
 						</div>
 						<div className="modal-actions">
 							<button
+								type="button"
 								className="primary"
 								onClick={() => {
 									try {
@@ -637,7 +715,7 @@ function GenerateDialog({
 							>
 								{run.isPending ? "提交中…" : "运行工作流"}
 							</button>
-							<button className="ghost" onClick={onGoConfig}>
+							<button type="button" className="ghost" onClick={onGoConfig}>
 								编辑工作流
 							</button>
 						</div>

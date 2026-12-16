@@ -94,20 +94,23 @@ export const DEFAULT_PHOTO_STATE: PhotoState = {
 
 const KEY = "sdw.photo.v1.";
 
+function mergePhotoState(v: Partial<PhotoState>): PhotoState {
+	return {
+		adjust: { ...DEFAULT_ADJUST, ...(v.adjust ?? {}) },
+		colorOn: v.colorOn ?? true,
+		text: { ...DEFAULT_TEXT, ...(v.text ?? {}) },
+		rasters: Array.isArray(v.rasters) ? v.rasters : [],
+		texts: Array.isArray(v.texts) ? v.texts : undefined,
+		paths: Array.isArray(v.paths) ? v.paths : [],
+		basePng: typeof v.basePng === "string" ? v.basePng : undefined,
+	};
+}
+
 export function loadPhotoState(assetId: string): PhotoState {
 	try {
 		const raw = localStorage.getItem(KEY + assetId);
 		if (!raw) return DEFAULT_PHOTO_STATE;
-		const v = JSON.parse(raw) as Partial<PhotoState>;
-		return {
-			adjust: { ...DEFAULT_ADJUST, ...(v.adjust ?? {}) },
-			colorOn: v.colorOn ?? true,
-			text: { ...DEFAULT_TEXT, ...(v.text ?? {}) },
-			rasters: Array.isArray(v.rasters) ? v.rasters : [],
-			texts: Array.isArray(v.texts) ? v.texts : undefined,
-			paths: Array.isArray(v.paths) ? v.paths : [],
-			basePng: typeof v.basePng === "string" ? v.basePng : undefined,
-		};
+		return mergePhotoState(JSON.parse(raw) as Partial<PhotoState>);
 	} catch {
 		return DEFAULT_PHOTO_STATE;
 	}
@@ -195,7 +198,9 @@ export function drawPhotoText(
 	if (cur) lines.push(cur);
 	const lh = fontPx * 1.35;
 	const top = text.y * h - ((lines.length - 1) * lh) / 2;
-	lines.forEach((ln, i) => ctx.fillText(ln, text.x * w, top + i * lh));
+	lines.forEach((ln, i) => {
+		ctx.fillText(ln, text.x * w, top + i * lh);
+	});
 	ctx.shadowColor = "transparent";
 }
 

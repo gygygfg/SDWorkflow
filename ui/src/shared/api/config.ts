@@ -1,13 +1,11 @@
-import { api, queryString, type Data, type List } from "./client";
-import type {
-	LocalModelsResponse,
-	ProviderCatalogResponse,
-	ProviderStatusResponse,
-} from "./types";
+import { api, type Data, type List, queryString } from "./client";
 import type {
 	ConfigItem,
 	ConfigScope,
 	ConfigVersion,
+	LocalModelsResponse,
+	ProviderCatalogResponse,
+	ProviderStatusResponse,
 	ResolvedConfig,
 } from "./types";
 

@@ -7,7 +7,6 @@ import {
 	useRef,
 	useState,
 } from "react";
-
 import { isAdobeProjectFile } from "../shared/api/adobe";
 import { projectsApi } from "../shared/api/projects";
 import type { Project } from "../shared/api/types";
@@ -17,6 +16,7 @@ import {
 	useDesktopConfig,
 } from "../shared/desktop";
 import { filesFromDataTransfer, isExternalFileDrag } from "../shared/dnd";
+import { invalidateProjectAssets } from "../shared/query";
 import {
 	AGENT_DEFAULT,
 	AGENT_MAX,
@@ -178,13 +178,7 @@ async function uploadMediaFiles(
 			onError(error instanceof Error ? error.message : "导入素材失败");
 		}
 	}
-	void queryClient.invalidateQueries({ queryKey: ["assets", projectId] });
-	void queryClient.invalidateQueries({
-		queryKey: ["branch-assets", projectId],
-	});
-	void queryClient.invalidateQueries({
-		queryKey: ["review-summary", projectId],
-	});
+	invalidateProjectAssets(queryClient, projectId);
 }
 
 export function useGlobalFileDrop(

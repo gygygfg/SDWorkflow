@@ -1,4 +1,4 @@
-import { api, queryString, type Data } from "./client";
+import { api, type Data, queryString } from "./client";
 import type {
 	Diagnostics,
 	Health,

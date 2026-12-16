@@ -6,6 +6,7 @@ import { jobsApi } from "../../shared/api/jobs";
 import { projectsApi } from "../../shared/api/projects";
 import { timelineApi } from "../../shared/api/timeline";
 import type { Job, JobKind, JobState } from "../../shared/api/types";
+import { JobSummaryFields, summarizeJob } from "./jobsShared";
 
 const KINDS: JobKind[] = [
 	"image",
@@ -160,6 +161,7 @@ export function JobsPanel({ projectId }: { projectId: string }) {
 					<option value="cancelled">已取消</option>
 				</select>
 				<button
+					type="button"
 					className="ghost"
 					onClick={() => refresh()}
 					disabled={jobs.isFetching}
@@ -305,13 +307,11 @@ export function JobsPanel({ projectId }: { projectId: string }) {
 			<ul className="job-list">
 				{visible.map((job: Job) => (
 					<li key={job.id}>
-						<span className={`state ${job.state}`}>{job.state}</span>
-						<span className="job-kind">{job.kind}</span>
-						<span className="job-input">{summarize(job.input)}</span>
-						<span className="job-time">{formatTime(job.created_at)}</span>
+						<JobSummaryFields job={job} time={formatTime(job.created_at)} />
 						<span className="job-actions">
 							{job.state === "queued" ? (
 								<button
+									type="button"
 									className="ghost small"
 									onClick={() => claim.mutate(job.id)}
 								>
@@ -321,12 +321,14 @@ export function JobsPanel({ projectId }: { projectId: string }) {
 							{job.state === "running" ? (
 								<>
 									<button
+										type="button"
 										className="ghost small"
 										onClick={() => complete.mutate(job.id)}
 									>
 										完成
 									</button>
 									<button
+										type="button"
 										className="ghost small danger-text"
 										onClick={() => fail.mutate(job.id)}
 									>
@@ -336,6 +338,7 @@ export function JobsPanel({ projectId }: { projectId: string }) {
 							) : null}
 							{job.state === "queued" || job.state === "running" ? (
 								<button
+									type="button"
 									className="ghost small danger-text"
 									onClick={() => cancel.mutate(job.id)}
 									disabled={cancel.isPending}
@@ -345,6 +348,7 @@ export function JobsPanel({ projectId }: { projectId: string }) {
 							) : null}
 							{job.kind === "asr" && job.state === "succeeded" ? (
 								<button
+									type="button"
 									className="ghost small"
 									onClick={() => applyAsr.mutate(job.id)}
 									disabled={applyAsr.isPending}
@@ -369,28 +373,18 @@ function formatTime(ms: number): string {
 	return Number.isNaN(date.getTime()) ? "" : date.toLocaleString();
 }
 
-function summarizeOutput(value: unknown): string {
-	if (value && typeof value === "object") {
-		const shots = (value as { shots?: unknown }).shots;
-		if (Array.isArray(shots)) {
-			const preview = shots.slice(0, 3).map((shot) => {
-				const row = shot as { start_s?: unknown; text?: unknown };
-				const at =
-					typeof row.start_s === "number" ? `${row.start_s.toFixed(1)}s ` : "";
-				return `${at}${String(row.text ?? "")}`;
-			});
-			return `${shots.length} 个镜头：${preview.join(" / ")}${
-				shots.length > 3 ? " …" : ""
-			}`;
-		}
-	}
-	return summarize(value);
+function shotPreview(shot: unknown): string {
+	const row = shot as { start_s?: unknown; text?: unknown };
+	const at =
+		typeof row.start_s === "number" ? `${row.start_s.toFixed(1)}s ` : "";
+	return `${at}${String(row.text ?? "")}`;
 }
 
-function summarize(value: unknown): string {
-	if (value && typeof value === "object" && "prompt" in value) {
-		const prompt = (value as { prompt?: unknown }).prompt;
-		if (typeof prompt === "string" && prompt.trim()) return prompt;
-	}
-	return JSON.stringify(value);
+function summarizeOutput(value: unknown): string {
+	if (!value || typeof value !== "object") return summarizeJob(value);
+	const shots = (value as { shots?: unknown }).shots;
+	if (!Array.isArray(shots)) return summarizeJob(value);
+	const preview = shots.slice(0, 3).map(shotPreview);
+	const suffix = shots.length > 3 ? " …" : "";
+	return `${shots.length} 个镜头：${preview.join(" / ")}${suffix}`;
 }

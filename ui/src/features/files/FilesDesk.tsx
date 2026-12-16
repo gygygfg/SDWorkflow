@@ -1,13 +1,12 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRef } from "react";
-
+import { assetsApi, projectsApi } from "../../shared/api/projects";
+import type { Project } from "../../shared/api/types";
+import { must } from "../../shared/must";
 import { CharacterPanel } from "../characters/CharacterPanel";
 import { ExportPanel } from "../exports/ExportPanel";
 import { PackPanel } from "../packs/PackPanel";
 import { ProjectsSidebar } from "../projects/ProjectsSidebar";
-import { assetsApi } from "../../shared/api/projects";
-import { projectsApi } from "../../shared/api/projects";
-import type { Project } from "../../shared/api/types";
 
 type Props = {
 	projectId: string | null;
@@ -34,22 +33,22 @@ export function FilesDesk({
 	const project = useQuery({
 		queryKey: ["project", projectId],
 		enabled: !!projectId,
-		queryFn: () => projectsApi.get(projectId!),
+		queryFn: () => projectsApi.get(must(projectId)),
 	});
 	const summary = useQuery({
 		queryKey: ["review-summary", projectId],
 		enabled: !!projectId,
-		queryFn: () => assetsApi.reviewSummary(projectId!),
+		queryFn: () => assetsApi.reviewSummary(must(projectId)),
 	});
 	const recent = useQuery({
 		queryKey: ["assets", projectId, "recent"],
 		enabled: !!projectId,
-		queryFn: () => projectsApi.assets(projectId!, 12),
+		queryFn: () => projectsApi.assets(must(projectId), 12),
 	});
 
 	const archive = useMutation({
 		mutationFn: (status: "active" | "archived") =>
-			projectsApi.update(projectId!, { status }),
+			projectsApi.update(must(projectId), { status }),
 		onSuccess: () => {
 			void queryClient.invalidateQueries({ queryKey: ["project", projectId] });
 			void queryClient.invalidateQueries({ queryKey: ["projects"] });
@@ -57,7 +56,7 @@ export function FilesDesk({
 	});
 
 	const remove = useMutation({
-		mutationFn: () => projectsApi.remove(projectId!),
+		mutationFn: () => projectsApi.remove(must(projectId)),
 		onSuccess: () => {
 			onSelectProject("");
 			void queryClient.invalidateQueries({ queryKey: ["projects"] });
@@ -111,6 +110,7 @@ export function FilesDesk({
 									}}
 								/>
 								<button
+									type="button"
 									className="ghost"
 									data-testid="open-adobe-project"
 									title="打开 Photoshop / Premiere / Animate 工程"
@@ -122,6 +122,7 @@ export function FilesDesk({
 									{current.status === "archived" ? "已归档" : "进行中"}
 								</span>
 								<button
+									type="button"
 									className="ghost"
 									data-testid="archive-project"
 									onClick={() =>
@@ -134,6 +135,7 @@ export function FilesDesk({
 									{current.status === "archived" ? "取消归档" : "归档"}
 								</button>
 								<button
+									type="button"
 									className="danger"
 									onClick={() => {
 										if (window.confirm(`彻底删除工程「${current.name}」？`))
@@ -186,6 +188,7 @@ export function FilesDesk({
 								<div className="recent-assets">
 									{(recent.data?.data ?? []).map((asset) => (
 										<button
+											type="button"
 											key={asset.id}
 											className="recent-asset"
 											title={`${asset.rel_path}\n${shortDate(asset.created_at)}`}

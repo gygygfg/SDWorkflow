@@ -3,10 +3,10 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { configApi } from "../../shared/api/config";
 import { systemApi } from "../../shared/api/system";
 import {
+	type CloseBehavior,
 	nativeBridge,
 	readCloseBehavior,
 	useDesktopConfig,
-	type CloseBehavior,
 } from "../../shared/desktop";
 
 /** 配置 → 桌面：关闭窗口时后台运行还是退出进程。仅 Windows 桌面壳生效。 */
@@ -65,35 +65,41 @@ export function DesktopSettingsPanel() {
 					role="radiogroup"
 					aria-label="关闭窗口行为"
 				>
-					<button
-						type="button"
-						role="radio"
-						aria-checked={behavior === "tray"}
-						className={`choice-card ${behavior === "tray" ? "on" : ""}`}
-						data-testid="close-behavior-tray"
-						onClick={() => choose("tray")}
-						disabled={save.isPending}
-					>
-						<b>最小化到托盘</b>
-						<span>
-							窗口收进系统托盘，后台服务、下载和任务继续跑。再点一次桌面图标或托盘
-							「显示」就回到前台。
+					<label className={`choice-card ${behavior === "tray" ? "on" : ""}`}>
+						<input
+							type="radio"
+							name="close-behavior"
+							value="tray"
+							checked={behavior === "tray"}
+							data-testid="close-behavior-tray"
+							onChange={() => choose("tray")}
+							disabled={save.isPending}
+						/>
+						<span className="choice-card-body">
+							<b>最小化到托盘</b>
+							<span>
+								窗口收进系统托盘，后台服务、下载和任务继续跑。再点一次桌面图标或托盘
+								「显示」就回到前台。
+							</span>
 						</span>
-					</button>
-					<button
-						type="button"
-						role="radio"
-						aria-checked={behavior === "exit"}
-						className={`choice-card ${behavior === "exit" ? "on" : ""}`}
-						data-testid="close-behavior-exit"
-						onClick={() => choose("exit")}
-						disabled={save.isPending}
-					>
-						<b>退出进程</b>
-						<span>
-							关闭窗口时同时停止后台服务；下次打开会重新启动服务并连接现有数据。
+					</label>
+					<label className={`choice-card ${behavior === "exit" ? "on" : ""}`}>
+						<input
+							type="radio"
+							name="close-behavior"
+							value="exit"
+							checked={behavior === "exit"}
+							data-testid="close-behavior-exit"
+							onChange={() => choose("exit")}
+							disabled={save.isPending}
+						/>
+						<span className="choice-card-body">
+							<b>退出进程</b>
+							<span>
+								关闭窗口时同时停止后台服务；下次打开会重新启动服务并连接现有数据。
+							</span>
 						</span>
-					</button>
+					</label>
 				</div>
 				{save.isPending ? <p className="muted">保存中…</p> : null}
 				{save.error instanceof Error ? (

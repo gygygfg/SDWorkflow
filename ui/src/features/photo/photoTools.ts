@@ -1,3 +1,4 @@
+import { must } from "../../shared/must";
 export type Point = { x: number; y: number };
 export type Rect = { x: number; y: number; w: number; h: number };
 export type SelectionMode = "new" | "add" | "subtract" | "intersect";
@@ -101,11 +102,12 @@ export function selectionMaskCanvas(
 	height: number,
 ): HTMLCanvasElement {
 	const cached = maskCache.get(selection);
-	if (cached && cached.width === width && cached.height === height) return cached;
+	if (cached && cached.width === width && cached.height === height)
+		return cached;
 	const canvas = document.createElement("canvas");
 	canvas.width = width;
 	canvas.height = height;
-	const ctx = canvas.getContext("2d")!;
+	const ctx = must(canvas.getContext("2d"));
 	if (selection.kind === "mask") {
 		const data = ctx.createImageData(width, height);
 		const maxW = Math.min(width, selection.w);
@@ -130,7 +132,8 @@ export function selectionMaskCanvas(
 			ctx.rect(selection.x, selection.y, selection.w, selection.h);
 		} else if (selection.points.length) {
 			ctx.moveTo(selection.points[0].x, selection.points[0].y);
-			for (const point of selection.points.slice(1)) ctx.lineTo(point.x, point.y);
+			for (const point of selection.points.slice(1))
+				ctx.lineTo(point.x, point.y);
 			ctx.closePath();
 		}
 		ctx.fill();
@@ -202,9 +205,12 @@ function selectionAlpha(
 	height: number,
 ): Uint8ClampedArray {
 	const canvas = selectionMaskCanvas(selection, width, height);
-	const data = canvas
-		.getContext("2d")!
-		.getImageData(0, 0, width, height).data;
+	const data = must(canvas.getContext("2d")).getImageData(
+		0,
+		0,
+		width,
+		height,
+	).data;
 	const alpha = new Uint8ClampedArray(width * height);
 	for (let i = 0, j = 3; i < alpha.length; i += 1, j += 4) {
 		alpha[i] = data[j];
@@ -261,7 +267,12 @@ export function featherSelection(
 ): Selection | null {
 	if (!selection) return null;
 	if (radius <= 0) return selection;
-	const mask = blurMaskAlpha(selectionAlpha(selection, width, height), width, height, radius);
+	const mask = blurMaskAlpha(
+		selectionAlpha(selection, width, height),
+		width,
+		height,
+		radius,
+	);
 	const { bounds, count } = boundsFromMask(mask, width, height);
 	if (count === 0) return null;
 	return { kind: "mask", mask, w: width, h: height, bounds };
@@ -292,7 +303,8 @@ export function combineSelection(
 			const a = base[i];
 			const b = operand[i];
 			if (mode === "add") combined[i] = Math.max(a, b);
-			else if (mode === "subtract") combined[i] = Math.round((a * (255 - b)) / 255);
+			else if (mode === "subtract")
+				combined[i] = Math.round((a * (255 - b)) / 255);
 			else combined[i] = Math.round((a * b) / 255);
 		}
 		operand = combined;
@@ -391,7 +403,7 @@ export function blurStamp(
 	const patch = document.createElement("canvas");
 	patch.width = bw;
 	patch.height = bh;
-	const pctx = patch.getContext("2d")!;
+	const pctx = must(patch.getContext("2d"));
 	pctx.filter = `blur(${Math.max(1, r * 0.16)}px)`;
 	pctx.drawImage(source, -x0, -y0, source.width, source.height);
 	pctx.filter = "none";
@@ -424,9 +436,12 @@ export function healStamp(
 	const bw = x1 - x0;
 	const bh = y1 - y0;
 	if (bw <= 0 || bh <= 0) return;
-	const srcData = source
-		.getContext("2d")!
-		.getImageData(0, 0, width, height).data;
+	const srcData = must(source.getContext("2d")).getImageData(
+		0,
+		0,
+		width,
+		height,
+	).data;
 	let sr = 0;
 	let sg = 0;
 	let sb = 0;
@@ -434,8 +449,16 @@ export function healStamp(
 	let samples = 0;
 	const ring0 = r * 0.95;
 	const ring1 = r * 1.55;
-	for (let yy = Math.max(0, Math.floor(y - ring1)); yy <= Math.min(height - 1, Math.ceil(y + ring1)); yy += 1) {
-		for (let xx = Math.max(0, Math.floor(x - ring1)); xx <= Math.min(width - 1, Math.ceil(x + ring1)); xx += 1) {
+	for (
+		let yy = Math.max(0, Math.floor(y - ring1));
+		yy <= Math.min(height - 1, Math.ceil(y + ring1));
+		yy += 1
+	) {
+		for (
+			let xx = Math.max(0, Math.floor(x - ring1));
+			xx <= Math.min(width - 1, Math.ceil(x + ring1));
+			xx += 1
+		) {
 			const dx = xx + 0.5 - x;
 			const dy = yy + 0.5 - y;
 			const dist = Math.sqrt(dx * dx + dy * dy);
@@ -461,7 +484,7 @@ export function healStamp(
 	const patch = document.createElement("canvas");
 	patch.width = bw;
 	patch.height = bh;
-	const pctx = patch.getContext("2d")!;
+	const pctx = must(patch.getContext("2d"));
 	const image = pctx.createImageData(bw, bh);
 	for (let py = 0; py < bh; py += 1) {
 		for (let px = 0; px < bw; px += 1) {
@@ -474,7 +497,8 @@ export function healStamp(
 			image.data[idx] = avg[0];
 			image.data[idx + 1] = avg[1];
 			image.data[idx + 2] = avg[2];
-			image.data[idx + 3] = avg[3] * feather * Math.max(0.05, Math.min(1, strength));
+			image.data[idx + 3] =
+				avg[3] * feather * Math.max(0.05, Math.min(1, strength));
 		}
 	}
 	pctx.putImageData(image, 0, 0);

@@ -101,39 +101,48 @@ export function AgentSettingsPanel() {
 					role="radiogroup"
 					aria-label="Agent 审批范围"
 				>
-					<button
-						type="button"
-						role="radio"
-						aria-checked={mode === "none"}
-						className={`choice-card ${mode === "none" ? "on" : ""}`}
-						data-testid="agent-approval-none"
-						onClick={() => setMode("none")}
-					>
-						<b>不拦截</b>
-						<span>Agent 直接执行工具；适合只读、低风险操作。</span>
-					</button>
-					<button
-						type="button"
-						role="radio"
-						aria-checked={mode === "all"}
-						className={`choice-card ${mode === "all" ? "on" : ""}`}
-						data-testid="agent-approval-all"
-						onClick={() => setMode("all")}
-					>
-						<b>全部工具</b>
-						<span>每次工具调用都先确认；最安全，但操作会慢一些。</span>
-					</button>
-					<button
-						type="button"
-						role="radio"
-						aria-checked={mode === "tools"}
-						className={`choice-card ${mode === "tools" ? "on" : ""}`}
-						data-testid="agent-approval-tools"
-						onClick={() => setMode("tools")}
-					>
-						<b>指定工具</b>
-						<span>只拦截下面勾选的工具，其它工具照常执行。</span>
-					</button>
+					<label className={`choice-card ${mode === "none" ? "on" : ""}`}>
+						<input
+							type="radio"
+							name="agent-approval-mode"
+							value="none"
+							checked={mode === "none"}
+							data-testid="agent-approval-none"
+							onChange={() => setMode("none")}
+						/>
+						<span className="choice-card-body">
+							<b>不拦截</b>
+							<span>Agent 直接执行工具；适合只读、低风险操作。</span>
+						</span>
+					</label>
+					<label className={`choice-card ${mode === "all" ? "on" : ""}`}>
+						<input
+							type="radio"
+							name="agent-approval-mode"
+							value="all"
+							checked={mode === "all"}
+							data-testid="agent-approval-all"
+							onChange={() => setMode("all")}
+						/>
+						<span className="choice-card-body">
+							<b>全部工具</b>
+							<span>每次工具调用都先确认；最安全，但操作会慢一些。</span>
+						</span>
+					</label>
+					<label className={`choice-card ${mode === "tools" ? "on" : ""}`}>
+						<input
+							type="radio"
+							name="agent-approval-mode"
+							value="tools"
+							checked={mode === "tools"}
+							data-testid="agent-approval-tools"
+							onChange={() => setMode("tools")}
+						/>
+						<span className="choice-card-body">
+							<b>指定工具</b>
+							<span>只拦截下面勾选的工具，其它工具照常执行。</span>
+						</span>
+					</label>
 				</div>
 			</section>
 
@@ -179,7 +188,7 @@ export function AgentSettingsPanel() {
 			) : null}
 
 			<div className="config-actions">
-				<button onClick={saveNow} disabled={save.isPending}>
+				<button type="button" onClick={saveNow} disabled={save.isPending}>
 					{save.isPending ? "保存中…" : "保存审批设置"}
 				</button>
 				{save.error instanceof Error ? (

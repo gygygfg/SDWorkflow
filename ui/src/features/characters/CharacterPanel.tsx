@@ -37,6 +37,7 @@ export function CharacterPanel({ projectId }: { projectId: string }) {
 	const [editing, setEditing] = useState<CharacterCard | null>(null);
 
 	useEffect(() => {
+		void projectId;
 		setForm({ ...EMPTY });
 		setEditing(null);
 	}, [projectId]);
@@ -113,10 +114,15 @@ export function CharacterPanel({ projectId }: { projectId: string }) {
 							) : null}
 						</div>
 						<div className="character-actions">
-							<button className="ghost small" onClick={() => edit(card)}>
+							<button
+								type="button"
+								className="ghost small"
+								onClick={() => edit(card)}
+							>
 								编辑
 							</button>
 							<button
+								type="button"
 								className="ghost small danger-text"
 								onClick={() => remove.mutate(card.id)}
 								disabled={remove.isPending}
@@ -212,6 +218,7 @@ export function CharacterPanel({ projectId }: { projectId: string }) {
 
 				<div className="prompt-actions">
 					<button
+						type="button"
 						onClick={() => save.mutate()}
 						disabled={!form.name.trim() || save.isPending}
 					>
@@ -219,6 +226,7 @@ export function CharacterPanel({ projectId }: { projectId: string }) {
 					</button>
 					{editing ? (
 						<button
+							type="button"
 							className="ghost"
 							onClick={() => {
 								setEditing(null);

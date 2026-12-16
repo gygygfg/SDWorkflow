@@ -51,7 +51,11 @@ function clipOpacity(clip: TimelineClip, playheadMs: number) {
 	if (clip.fade_out_ms && remaining < clip.fade_out_ms) {
 		alpha *= remaining / clip.fade_out_ms;
 	}
-	if (clip.transition && clip.transition.kind !== "cut" && clip.transition.duration_ms > 0) {
+	if (
+		clip.transition &&
+		clip.transition.kind !== "cut" &&
+		clip.transition.duration_ms > 0
+	) {
 		if (local < clip.transition.duration_ms) {
 			alpha *= local / clip.transition.duration_ms;
 		}
@@ -106,6 +110,8 @@ function TimelineVideo({
 	const ref = useRef<HTMLVideoElement | null>(null);
 
 	useEffect(() => {
+		void asset.id;
+		void clip.id;
 		const video = ref.current;
 		if (!video) return;
 		try {
@@ -137,14 +143,7 @@ function TimelineVideo({
 				// 元数据尚未就绪时稍后会被 loadedmetadata 修正。
 			}
 		}
-	}, [
-		clip.id,
-		clip.source_in_ms,
-		clip.speed,
-		clip.start_ms,
-		playheadMs,
-		playing,
-	]);
+	}, [clip, playheadMs, playing]);
 
 	return (
 		<video
@@ -191,6 +190,8 @@ function TimelineAudio({
 	const gain = (clip.volume ?? 1) * clipOpacity(clip, playheadMs);
 
 	useEffect(() => {
+		void asset.id;
+		void clip.id;
 		const audio = ref.current;
 		if (!audio) return;
 		try {
@@ -218,15 +219,7 @@ function TimelineAudio({
 			}
 		}
 		audio.volume = Math.max(0, Math.min(1, gain));
-	}, [
-		clip.id,
-		clip.source_in_ms,
-		clip.speed,
-		clip.start_ms,
-		gain,
-		playheadMs,
-		playing,
-	]);
+	}, [clip, gain, playheadMs, playing]);
 
 	return (
 		<audio
@@ -289,7 +282,9 @@ export function PreviewStage({
 		return out;
 	}, [assetsById, doc, mode, playheadMs]);
 
-	const firstVideoTrackId = doc?.tracks.find((track) => track.kind === "video")?.id;
+	const firstVideoTrackId = doc?.tracks.find(
+		(track) => track.kind === "video",
+	)?.id;
 	const videoLayers = layers.filter(
 		(layer) =>
 			layer.track.kind === "video" &&
@@ -316,6 +311,7 @@ export function PreviewStage({
 
 	useEffect(() => {
 		if (mode !== "asset") return;
+		void asset?.id;
 		const video = videoRef.current;
 		if (!video) return;
 		if (playing) {
@@ -341,6 +337,7 @@ export function PreviewStage({
 				<div className="preview-tools">
 					<span className="preview-mode-switch">
 						<button
+							type="button"
 							className={mode === "timeline" ? "on" : ""}
 							onClick={() => onMode("timeline")}
 							disabled={!clip && !hasTimeline}
@@ -348,6 +345,7 @@ export function PreviewStage({
 							时间轴
 						</button>
 						<button
+							type="button"
 							className={mode === "asset" ? "on" : ""}
 							onClick={() => onMode("asset")}
 							disabled={!asset}
@@ -357,6 +355,7 @@ export function PreviewStage({
 					</span>
 					{asset && asset.kind !== "text" ? (
 						<button
+							type="button"
 							className="primary small"
 							onClick={onAddClip}
 							title="加入时间轴"
@@ -366,6 +365,7 @@ export function PreviewStage({
 					) : null}
 					{asset?.kind === "image" ? (
 						<button
+							type="button"
 							className="ghost small"
 							onClick={onOpenPhoto}
 							title="进入 P 图"
@@ -390,7 +390,7 @@ export function PreviewStage({
 								}
 							>
 								{mainLayers.length === 0 ? (
-									<div className="preview-gap" aria-label="主轨空隙" />
+									<div className="preview-gap" role="presentation" />
 								) : (
 									mainLayers.map(({ track, clip: item, asset: layerAsset }) => {
 										if (!layerAsset) return null;
@@ -421,38 +421,40 @@ export function PreviewStage({
 										);
 									})
 								)}
-								{overlayLayers.map(({ track, clip: item, asset: layerAsset }) => {
-									if (!layerAsset) return null;
-									const transform = layerTransform(item);
-									const opacity =
-										clipOpacity(item, playheadMs) *
-										(item.transform?.opacity ?? 1);
-									const style = { ...transform, opacity };
-									if (layerAsset.kind === "image") {
+								{overlayLayers.map(
+									({ track, clip: item, asset: layerAsset }) => {
+										if (!layerAsset) return null;
+										const transform = layerTransform(item);
+										const opacity =
+											clipOpacity(item, playheadMs) *
+											(item.transform?.opacity ?? 1);
+										const style = { ...transform, opacity };
+										if (layerAsset.kind === "image") {
+											return (
+												<img
+													key={item.id}
+													className="preview-layer overlay"
+													src={mediaUrl(layerAsset)}
+													alt={item.label || layerAsset.rel_path}
+													style={style}
+												/>
+											);
+										}
 										return (
-											<img
+											<TimelineVideo
 												key={item.id}
+												asset={layerAsset}
+												clip={item}
+												playheadMs={playheadMs}
+												playing={playing}
+												muted={track.muted ?? false}
+												volume={(item.volume ?? 1) * opacity}
 												className="preview-layer overlay"
-												src={mediaUrl(layerAsset)}
-												alt={item.label || layerAsset.rel_path}
 												style={style}
 											/>
 										);
-									}
-									return (
-										<TimelineVideo
-											key={item.id}
-											asset={layerAsset}
-											clip={item}
-											playheadMs={playheadMs}
-											playing={playing}
-												muted={track.muted ?? false}
-											volume={(item.volume ?? 1) * opacity}
-											className="preview-layer overlay"
-											style={style}
-										/>
-									);
-								})}
+									},
+								)}
 								{subtitleLayers.map(({ clip: item }) => (
 									<div
 										key={item.id}
@@ -534,7 +536,12 @@ export function PreviewStage({
 			</div>
 
 			<footer className="preview-controls">
-				<button className="btn" onClick={onTogglePlay} disabled={playDisabled}>
+				<button
+					type="button"
+					className="btn"
+					onClick={onTogglePlay}
+					disabled={playDisabled}
+				>
 					{playing ? "暂停" : "播放"}
 				</button>
 				<span className="mono">

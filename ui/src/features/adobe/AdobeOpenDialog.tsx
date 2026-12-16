@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useState } from "react";
 
 import {
-	adobeApi,
-	adobeFormatLabel,
 	type AdobeDocument,
 	type AdobeImportResult,
+	adobeApi,
+	adobeFormatLabel,
 } from "../../shared/api/adobe";
 
 type Props = {
@@ -86,7 +86,12 @@ export function AdobeOpenDialog({
 			>
 				<div className="modal-head">
 					<h2>打开 Adobe 工程</h2>
-					<button className="ghost small" onClick={onClose} aria-label="关闭">
+					<button
+						type="button"
+						className="ghost small"
+						onClick={onClose}
+						aria-label="关闭"
+					>
 						×
 					</button>
 				</div>
@@ -199,11 +204,12 @@ export function AdobeOpenDialog({
 					) : null}
 				</div>
 				<div className="modal-actions">
-					<button className="ghost" onClick={onClose}>
+					<button type="button" className="ghost" onClick={onClose}>
 						{result ? "关闭" : "取消"}
 					</button>
 					{doc && isPsd && doc.layer_count > 0 ? (
 						<button
+							type="button"
 							className="primary"
 							data-testid="adobe-open-photo"
 							onClick={() => onOpenPhoto(doc.asset_id)}
@@ -213,6 +219,7 @@ export function AdobeOpenDialog({
 					) : null}
 					{doc && canImport && !result ? (
 						<button
+							type="button"
 							className="primary"
 							data-testid="adobe-import-branch"
 							onClick={() => void importNow()}
@@ -222,7 +229,7 @@ export function AdobeOpenDialog({
 						</button>
 					) : null}
 					{result ? (
-						<button className="primary" onClick={onClose}>
+						<button type="button" className="primary" onClick={onClose}>
 							去剪辑查看
 						</button>
 					) : null}

@@ -1,4 +1,6 @@
 import { expect, test } from "@playwright/test";
+import { must } from "../src/shared/must";
+import { addAssetToTimeline, createProject } from "./helpers";
 
 test("create a project and run a job through the UI", async ({ page }) => {
 	await page.goto("/ui/");
@@ -7,12 +9,7 @@ test("create a project and run a job through the UI", async ({ page }) => {
 	).toBeVisible();
 
 	const name = `E2E-${Date.now()}`;
-	await page.getByTestId("tab-files").click();
-	await page.getByLabel("新工程").fill(name);
-	await page.getByRole("button", { name: "创建工程" }).click();
-
-	await expect(page.getByTestId("project-select")).not.toHaveValue("");
-	await expect(page.locator(".editor-project")).toContainText(name);
+	await createProject(page, name);
 
 	await page.getByTestId("tab-jobs").click();
 	await page.getByPlaceholder("提示词 / 说明").fill("一只猫在雨里");
@@ -35,11 +32,7 @@ test("create a project and run a job through the UI", async ({ page }) => {
 test("cancel a queued job and filter the task list", async ({ page }) => {
 	await page.goto("/ui/");
 	const name = `CANCEL-${Date.now()}`;
-	await page.getByTestId("tab-files").click();
-	await page.getByLabel("新工程").fill(name);
-	await page.getByRole("button", { name: "创建工程" }).click();
-	await expect(page.getByTestId("project-select")).not.toHaveValue("");
-	await expect(page.locator(".editor-project")).toContainText(name);
+	await createProject(page, name);
 
 	await page.getByTestId("tab-jobs").click();
 	await page.getByPlaceholder("提示词 / 说明").fill("会被取消的作业");
@@ -117,11 +110,7 @@ test("global task queue groups by project and batch cancels", async ({
 test("upload the same asset twice keeps one row", async ({ page }) => {
 	await page.goto("/ui/");
 	const name = `UPLOAD-${Date.now()}`;
-	await page.getByTestId("tab-files").click();
-	await page.getByLabel("新工程").fill(name);
-	await page.getByRole("button", { name: "创建工程" }).click();
-	await expect(page.getByTestId("project-select")).not.toHaveValue("");
-	await expect(page.locator(".editor-project")).toContainText(name);
+	await createProject(page, name);
 
 	const png = Buffer.from(
 		"iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAFElEQVR4nGP8z8Dwn4GBgYGJAQoAHxcCAk+Uzr4AAAAASUVORK5CYII=",
@@ -226,7 +215,7 @@ test("import a .sdwpack as a new project and verify it", async ({
 	const importedProject = projects.find((item) => item.name === importedName);
 	expect(importedProject).toBeTruthy();
 	const importedAssets = await request.get(
-		`/api/v1/projects/${importedProject!.id}/assets`,
+		`/api/v1/projects/${must(importedProject).id}/assets`,
 	);
 	const importedAssetId = (await importedAssets.json()).data[0].id;
 	expect(importedAssetId).not.toBe(assetId);
@@ -251,11 +240,7 @@ test("search and filter assets by name, kind and review state", async ({
 }) => {
 	await page.goto("/ui/");
 	const name = `SEARCH-${Date.now()}`;
-	await page.getByTestId("tab-files").click();
-	await page.getByLabel("新工程").fill(name);
-	await page.getByRole("button", { name: "创建工程" }).click();
-	await expect(page.getByTestId("project-select")).not.toHaveValue("");
-	await expect(page.locator(".editor-project")).toContainText(name);
+	await createProject(page, name);
 
 	const png = Buffer.from(
 		"iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAFElEQVR4nGP8z8Dwn4GBgYGJAQoAHxcCAk+Uzr4AAAAASUVORK5CYII=",
@@ -296,11 +281,7 @@ test("trash, restore and purge assets from the recycle bin", async ({
 }) => {
 	await page.goto("/ui/");
 	const name = `TRASH-${Date.now()}`;
-	await page.getByTestId("tab-files").click();
-	await page.getByLabel("新工程").fill(name);
-	await page.getByRole("button", { name: "创建工程" }).click();
-	await expect(page.getByTestId("project-select")).not.toHaveValue("");
-	await expect(page.locator(".editor-project")).toContainText(name);
+	await createProject(page, name);
 
 	const png = Buffer.from(
 		"iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAFElEQVR4nGP8z8Dwn4GBgYGJAQoAHxcCAk+Uzr4AAAAASUVORK5CYII=",
@@ -318,7 +299,7 @@ test("trash, restore and purge assets from the recycle bin", async ({
 
 	// 删除 = 移入回收站，普通列表消失。
 	const first = page.locator(".asset-list li").first();
-	const deletedName = await first.locator(".asset-path").innerText();
+	const deletedName = (await first.locator(".asset-path").textContent()) ?? "";
 	await first.getByRole("button", { name: "删除" }).click();
 	await expect(page.locator(".asset-list li")).toHaveCount(1);
 
@@ -352,11 +333,7 @@ test("trash, restore and purge assets from the recycle bin", async ({
 test("batch review selected assets and show the summary", async ({ page }) => {
 	await page.goto("/ui/");
 	const name = `BATCH-${Date.now()}`;
-	await page.getByTestId("tab-files").click();
-	await page.getByLabel("新工程").fill(name);
-	await page.getByRole("button", { name: "创建工程" }).click();
-	await expect(page.getByTestId("project-select")).not.toHaveValue("");
-	await expect(page.locator(".editor-project")).toContainText(name);
+	await createProject(page, name);
 
 	const png = Buffer.from(
 		"iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAFElEQVR4nGP8z8Dwn4GBgYGJAQoAHxcCAk+Uzr4AAAAASUVORK5CYII=",
@@ -393,11 +370,7 @@ test("batch review selected assets and show the summary", async ({ page }) => {
 test("drag and drop files onto the assets panel", async ({ page }) => {
 	await page.goto("/ui/");
 	const name = `DROP-${Date.now()}`;
-	await page.getByTestId("tab-files").click();
-	await page.getByLabel("新工程").fill(name);
-	await page.getByRole("button", { name: "创建工程" }).click();
-	await expect(page.getByTestId("project-select")).not.toHaveValue("");
-	await expect(page.locator(".editor-project")).toContainText(name);
+	await createProject(page, name);
 
 	const dataTransfer = await page.evaluateHandle(() => {
 		const dt = new DataTransfer();
@@ -427,11 +400,7 @@ test("drag and drop files onto the assets panel", async ({ page }) => {
 test("add and remove an asset label", async ({ page }) => {
 	await page.goto("/ui/");
 	const name = `LABEL-${Date.now()}`;
-	await page.getByTestId("tab-files").click();
-	await page.getByLabel("新工程").fill(name);
-	await page.getByRole("button", { name: "创建工程" }).click();
-	await expect(page.getByTestId("project-select")).not.toHaveValue("");
-	await expect(page.locator(".editor-project")).toContainText(name);
+	await createProject(page, name);
 
 	const png = Buffer.from(
 		"iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAFElEQVR4nGP8z8Dwn4GBgYGJAQoAHxcCAk+Uzr4AAAAASUVORK5CYII=",
@@ -458,11 +427,7 @@ test("add and remove an asset label", async ({ page }) => {
 test("review approve and reject updates state and label", async ({ page }) => {
 	await page.goto("/ui/");
 	const name = `REVIEW-${Date.now()}`;
-	await page.getByTestId("tab-files").click();
-	await page.getByLabel("新工程").fill(name);
-	await page.getByRole("button", { name: "创建工程" }).click();
-	await expect(page.getByTestId("project-select")).not.toHaveValue("");
-	await expect(page.locator(".editor-project")).toContainText(name);
+	await createProject(page, name);
 
 	const png = Buffer.from(
 		"iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAFElEQVR4nGP8z8Dwn4GBgYGJAQoAHxcCAk+Uzr4AAAAASUVORK5CYII=",
@@ -489,11 +454,7 @@ test("review approve and reject updates state and label", async ({ page }) => {
 test("auto quality check labels a tiny image", async ({ page }) => {
 	await page.goto("/ui/");
 	const name = `QUALITY-${Date.now()}`;
-	await page.getByTestId("tab-files").click();
-	await page.getByLabel("新工程").fill(name);
-	await page.getByRole("button", { name: "创建工程" }).click();
-	await expect(page.getByTestId("project-select")).not.toHaveValue("");
-	await expect(page.locator(".editor-project")).toContainText(name);
+	await createProject(page, name);
 
 	const png = Buffer.from(
 		"iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAFElEQVR4nGP8z8Dwn4GBgYGJAQoAHxcCAk+Uzr4AAAAASUVORK5CYII=",
@@ -516,11 +477,7 @@ test("auto quality check labels a tiny image", async ({ page }) => {
 test("pack project and download sdwpack", async ({ page }) => {
 	await page.goto("/ui/");
 	const name = `PACK-${Date.now()}`;
-	await page.getByTestId("tab-files").click();
-	await page.getByLabel("新工程").fill(name);
-	await page.getByRole("button", { name: "创建工程" }).click();
-	await expect(page.getByTestId("project-select")).not.toHaveValue("");
-	await expect(page.locator(".editor-project")).toContainText(name);
+	await createProject(page, name);
 
 	const png = Buffer.from(
 		"iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAFElEQVR4nGP8z8Dwn4GBgYGJAQoAHxcCAk+Uzr4AAAAASUVORK5CYII=",
@@ -548,11 +505,7 @@ test("pack project and download sdwpack", async ({ page }) => {
 test("export check blocks a project without a timeline", async ({ page }) => {
 	await page.goto("/ui/");
 	const name = `CHECK-${Date.now()}`;
-	await page.getByTestId("tab-files").click();
-	await page.getByLabel("新工程").fill(name);
-	await page.getByRole("button", { name: "创建工程" }).click();
-	await expect(page.getByTestId("project-select")).not.toHaveValue("");
-	await expect(page.locator(".editor-project")).toContainText(name);
+	await createProject(page, name);
 
 	await page.getByTestId("tab-files").click();
 	await expect(page.getByText("时间轴还没有保存")).toBeVisible();
@@ -562,11 +515,7 @@ test("export check blocks a project without a timeline", async ({ page }) => {
 test("export timeline to mp4", async ({ page }) => {
 	await page.goto("/ui/");
 	const name = `EXPORT-${Date.now()}`;
-	await page.getByTestId("tab-files").click();
-	await page.getByLabel("新工程").fill(name);
-	await page.getByRole("button", { name: "创建工程" }).click();
-	await expect(page.getByTestId("project-select")).not.toHaveValue("");
-	await expect(page.locator(".editor-project")).toContainText(name);
+	await createProject(page, name);
 
 	const png = Buffer.from(
 		"iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAFElEQVR4nGP8z8Dwn4GBgYGJAQoAHxcCAk+Uzr4AAAAASUVORK5CYII=",
@@ -596,11 +545,7 @@ test("export timeline to mp4", async ({ page }) => {
 test("batch export selected projects", async ({ page }) => {
 	await page.goto("/ui/");
 	const name = `BATCH-${Date.now()}`;
-	await page.getByTestId("tab-files").click();
-	await page.getByLabel("新工程").fill(name);
-	await page.getByRole("button", { name: "创建工程" }).click();
-	await expect(page.getByTestId("project-select")).not.toHaveValue("");
-	await expect(page.locator(".editor-project")).toContainText(name);
+	await createProject(page, name);
 
 	const png = Buffer.from(
 		"iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAFElEQVR4nGP8z8Dwn4GBgYGJAQoAHxcCAk+Uzr4AAAAASUVORK5CYII=",
@@ -653,25 +598,13 @@ test("agent creates a session and reports a missing model without losing the mes
 test("add an asset to the timeline and save revision", async ({ page }) => {
 	await page.goto("/ui/");
 	const name = `TIMELINE-${Date.now()}`;
-	await page.getByTestId("tab-files").click();
-	await page.getByLabel("新工程").fill(name);
-	await page.getByRole("button", { name: "创建工程" }).click();
-	await expect(page.getByTestId("project-select")).not.toHaveValue("");
-	await expect(page.locator(".editor-project")).toContainText(name);
+	await createProject(page, name);
 
 	const png = Buffer.from(
 		"iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAFElEQVR4nGP8z8Dwn4GBgYGJAQoAHxcCAk+Uzr4AAAAASUVORK5CYII=",
 		"base64",
 	);
-	await page.getByLabel("导入素材").setInputFiles({
-		name: "shot.png",
-		mimeType: "image/png",
-		buffer: png,
-	});
-	await expect(page.locator(".asset-list li")).toHaveCount(1);
-
-	await page.getByRole("button", { name: "加入时间轴" }).click();
-	await expect(page.locator(".timeline-clip")).toHaveCount(1);
+	await addAssetToTimeline(page, "shot.png", png, 1);
 
 	await page.getByTestId("editor-save").click();
 	await expect(page.locator(".editor-project")).toContainText("revision 1");
@@ -684,24 +617,13 @@ test("add an asset to the timeline and save revision", async ({ page }) => {
 test("edit timeline duration, transition and subtitle", async ({ page }) => {
 	await page.goto("/ui/");
 	const name = `TL-EDIT-${Date.now()}`;
-	await page.getByTestId("tab-files").click();
-	await page.getByLabel("新工程").fill(name);
-	await page.getByRole("button", { name: "创建工程" }).click();
-	await expect(page.getByTestId("project-select")).not.toHaveValue("");
-	await expect(page.locator(".editor-project")).toContainText(name);
+	await createProject(page, name);
 
 	const png = Buffer.from(
 		"iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAFElEQVR4nGP8z8Dwn4GBgYGJAQoAHxcCAk+Uzr4AAAAASUVORK5CYII=",
 		"base64",
 	);
-	await page.getByLabel("导入素材").setInputFiles({
-		name: "shot.png",
-		mimeType: "image/png",
-		buffer: png,
-	});
-	await page.getByRole("button", { name: "加入时间轴" }).click();
-	await page.getByRole("button", { name: "加入时间轴" }).click();
-	await expect(page.locator(".timeline-clip")).toHaveCount(2);
+	await addAssetToTimeline(page, "shot.png", png, 2);
 
 	// 第二个片段加淡入淡出；时长输入按秒。
 	const second = page.locator(".timeline-clip").nth(1);
@@ -730,11 +652,7 @@ test("edit timeline duration, transition and subtitle", async ({ page }) => {
 test("add an overlay track with transform and persist it", async ({ page }) => {
 	await page.goto("/ui/");
 	const name = `TL-OVERLAY-${Date.now()}`;
-	await page.getByTestId("tab-files").click();
-	await page.getByLabel("新工程").fill(name);
-	await page.getByRole("button", { name: "创建工程" }).click();
-	await expect(page.getByTestId("project-select")).not.toHaveValue("");
-	await expect(page.locator(".editor-project")).toContainText(name);
+	await createProject(page, name);
 
 	const png = Buffer.from(
 		"iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAFElEQVR4nGP8z8Dwn4GBgYGJAQoAHxcCAk+Uzr4AAAAASUVORK5CYII=",
@@ -796,11 +714,7 @@ test("create a character card and compile it into a prompt", async ({
 }) => {
 	await page.goto("/ui/");
 	const name = `CHAR-${Date.now()}`;
-	await page.getByTestId("tab-files").click();
-	await page.getByLabel("新工程").fill(name);
-	await page.getByRole("button", { name: "创建工程" }).click();
-	await expect(page.getByTestId("project-select")).not.toHaveValue("");
-	await expect(page.locator(".editor-project")).toContainText(name);
+	await createProject(page, name);
 
 	const png = Buffer.from(
 		"iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAFElEQVR4nGP8z8Dwn4GBgYGJAQoAHxcCAk+Uzr4AAAAASUVORK5CYII=",
@@ -931,11 +845,11 @@ test("export a workflow and import it back as a bundle", async ({
 	const projects = (
 		await (await request.get("/api/v1/projects?limit=100")).json()
 	).data as Array<{ id: string; name: string }>;
-	const projectId = projects.find((item) => item.name === project)!.id;
+	const projectId = must(projects.find((item) => item.name === project)).id;
 	const workflows = (
 		await (await request.get(`/api/v1/projects/${projectId}/workflows`)).json()
 	).data as Array<{ id: string; name: string }>;
-	const source = workflows.find((item) => item.name === "导出源流程")!;
+	const source = must(workflows.find((item) => item.name === "导出源流程"));
 	const exported = await request.get(`/api/v1/workflows/${source.id}/export`);
 	expect(exported.headers()["content-disposition"]).toContain(".sdwflow.json");
 	const bundle = JSON.parse(await exported.text());
@@ -963,10 +877,7 @@ test("agent approval settings and system panels", async ({ page, request }) => {
 	await page.getByTestId("tab-config").click();
 	await page.getByTestId("config-cat-agent").click();
 	await expect(page.getByRole("heading", { name: "Agent 审批" })).toBeVisible();
-	await expect(page.getByTestId("agent-approval-none")).toHaveAttribute(
-		"aria-checked",
-		"true",
-	);
+	await expect(page.getByTestId("agent-approval-none")).toBeChecked();
 
 	const approval = async () =>
 		(await (await request.get("/api/v1/config/agent/approval/resolve")).json())
@@ -982,7 +893,7 @@ test("agent approval settings and system panels", async ({ page, request }) => {
 	await page.getByTestId("agent-approval-tools").click();
 	await expect(page.locator(".approval-tools li").first()).toBeVisible();
 	const toolName = (
-		await page.locator(".approval-tools li b").first().innerText()
+		(await page.locator(".approval-tools li b").first().textContent()) ?? ""
 	).trim();
 	await page.getByLabel(`审批工具 ${toolName}`).check();
 	await page.getByRole("button", { name: "保存审批设置" }).click();
@@ -1072,11 +983,7 @@ test("show provider status without leaking keys", async ({ page }) => {
 test("archive and restore a project", async ({ page }) => {
 	await page.goto("/ui/");
 	const name = `ARCHIVE-${Date.now()}`;
-	await page.getByTestId("tab-files").click();
-	await page.getByLabel("新工程").fill(name);
-	await page.getByRole("button", { name: "创建工程" }).click();
-	await expect(page.getByTestId("project-select")).not.toHaveValue("");
-	await expect(page.locator(".editor-project")).toContainText(name);
+	await createProject(page, name);
 
 	await page.getByTestId("tab-files").click();
 	await page.getByRole("button", { name: "归档" }).click();

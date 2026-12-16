@@ -1,4 +1,6 @@
 import { expect, test } from "@playwright/test";
+import { must } from "../src/shared/must";
+import { createProject } from "./helpers";
 
 const PNG = Buffer.from(
 	"iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAFElEQVR4nGP8z8Dwn4GBgYGJAQoAHxcCAk+Uzr4AAAAASUVORK5CYII=",
@@ -6,10 +8,7 @@ const PNG = Buffer.from(
 );
 
 async function newProject(page: import("@playwright/test").Page, name: string) {
-	await page.getByTestId("tab-files").click();
-	await page.getByLabel("新工程").fill(name);
-	await page.getByRole("button", { name: "创建工程" }).click();
-	await expect(page.getByTestId("project-select")).not.toHaveValue("");
+	await createProject(page, name);
 }
 
 test("desk splitters resize, reset and persist across reloads", async ({
@@ -34,9 +33,9 @@ test("desk splitters resize, reset and persist across reloads", async ({
 	const before = await width();
 	const box = await splitter.boundingBox();
 	expect(box).not.toBeNull();
-	await page.mouse.move(box!.x + 3, box!.y + 200);
+	await page.mouse.move(must(box).x + 3, must(box).y + 200);
 	await page.mouse.down();
-	await page.mouse.move(box!.x + 63, box!.y + 200, { steps: 6 });
+	await page.mouse.move(must(box).x + 63, must(box).y + 200, { steps: 6 });
 	await page.mouse.up();
 	const after = await width();
 	expect(after).toBeGreaterThan(before);
@@ -47,9 +46,9 @@ test("desk splitters resize, reset and persist across reloads", async ({
 
 	// 再拖一次，刷新后仍然是拖动后的宽度。
 	const box2 = await splitter.boundingBox();
-	await page.mouse.move(box2!.x + 3, box2!.y + 200);
+	await page.mouse.move(must(box2).x + 3, must(box2).y + 200);
 	await page.mouse.down();
-	await page.mouse.move(box2!.x + 43, box2!.y + 200, { steps: 4 });
+	await page.mouse.move(must(box2).x + 43, must(box2).y + 200, { steps: 4 });
 	await page.mouse.up();
 	const persisted = await width();
 	expect(persisted).toBeGreaterThan(252);
@@ -122,7 +121,7 @@ test("review card opens a detail drawer with history and safe purge", async ({
 	await page.getByTestId("review-filter-pending").click();
 	await expect(page.locator(".review-card")).toHaveCount(1);
 	const peak = page.locator(".review-card").first();
-	const filename = await peak.locator(".asset-path").innerText();
+	const filename = (await peak.locator(".asset-path").textContent()) ?? "";
 	await peak.getByRole("button", { name: "详情" }).click();
 	page.once("dialog", (dialog) => dialog.accept("构图不对"));
 	await page
@@ -162,7 +161,7 @@ test("job desk lists workflow runs with input and state", async ({
 		id: string;
 		name: string;
 	}>;
-	const projectId = projects.find((item) => item.name === project)!.id;
+	const projectId = must(projects.find((item) => item.name === project)).id;
 	const created = await request.post(
 		`/api/v1/projects/${projectId}/workflows`,
 		{
@@ -226,15 +225,9 @@ test("desktop settings persist tray / exit close behavior", async ({
 	await page.getByTestId("tab-config").click();
 	await page.getByTestId("config-cat-desktop").click();
 
-	await expect(page.getByTestId("close-behavior-tray")).toHaveAttribute(
-		"aria-checked",
-		"true",
-	);
+	await expect(page.getByTestId("close-behavior-tray")).toBeChecked();
 	await page.getByTestId("close-behavior-exit").click();
-	await expect(page.getByTestId("close-behavior-exit")).toHaveAttribute(
-		"aria-checked",
-		"true",
-	);
+	await expect(page.getByTestId("close-behavior-exit")).toBeChecked();
 
 	const resolved = async () =>
 		(await (await request.get("/api/v1/config/desktop/default/resolve")).json())
@@ -246,9 +239,8 @@ test("desktop settings persist tray / exit close behavior", async ({
 	await expect.poll(resolved).toBe("tray");
 });
 
-test("model settings cards are read-only and toggle without raw JSON", async ({
+test("model settings page removes auto-configured role cards", async ({
 	page,
-	request,
 }) => {
 	await page.goto("/ui/");
 	await page.getByTestId("tab-config").click();
@@ -256,40 +248,10 @@ test("model settings cards are read-only and toggle without raw JSON", async ({
 	await expect(
 		page.getByRole("heading", { name: "模型与供应商" }),
 	).toBeVisible();
-
-	const card = page
-		.locator(".model-card")
-		.filter({ hasText: "剧本、提示词、分镜描述" })
-		.first();
-	await expect(card.locator(".model-card-readonly")).toContainText(
-		"http://127.0.0.1:8080/v1",
-	);
-	await expect(card.locator(".model-card-readonly")).toContainText(
-		"local-text",
-	);
-	await expect(card.getByLabel("文本 服务地址")).toHaveCount(0);
-	await expect(card.getByLabel("文本 模型名")).toHaveCount(0);
-	await expect(card.getByRole("button", { name: "保存" })).toHaveCount(0);
-
-	const resolve = async () =>
-		(await (await request.get("/api/v1/config/models/text/resolve")).json())
-			.data.value as {
-			enabled: boolean;
-			model: string;
-		};
-
-	// 开关直接落库，不需要再点保存。
-	await card.getByLabel("启用 文本").check();
-	await expect(card.locator(".model-switch")).toContainText("已启用");
-	await expect.poll(async () => (await resolve()).enabled).toBe(true);
-	await expect.poll(async () => (await resolve()).model).toBe("local-text");
-
-	await card.getByLabel("启用 文本").uncheck();
-	await expect.poll(async () => (await resolve()).enabled).toBe(false);
-
-	// 清理：删掉覆盖值，回到默认禁用配置。
-	await request.delete("/api/v1/config/models/text?scope=global");
-	await expect(page).toHaveURL(/\/ui\//);
+	await expect(page.locator(".model-card")).toHaveCount(0);
+	await expect(page.getByText("剧本、提示词、分镜描述")).toHaveCount(0);
+	await expect(page.getByText("镜头视频（默认走 ComfyUI）")).toHaveCount(0);
+	await expect(page.getByTestId("provider-card-bailian")).toBeVisible();
 });
 
 test("import and clear a ComfyUI workflow without editing JSON", async ({
@@ -300,16 +262,14 @@ test("import and clear a ComfyUI workflow without editing JSON", async ({
 	await page.getByTestId("tab-config").click();
 	await page.getByTestId("config-cat-models").click();
 
-	const card = page
-		.locator(".model-card")
-		.filter({ hasText: "镜头视频" })
-		.first();
-	await card.getByLabel("导入 ComfyUI 工作流").setInputFiles({
+	const panel = page.locator(".comfy-workflow-panel");
+	await expect(panel).toContainText("未配置");
+	await panel.getByLabel("导入 ComfyUI 工作流").setInputFiles({
 		name: "comfy.json",
 		mimeType: "application/json",
 		buffer: Buffer.from(JSON.stringify({ 1: { class_type: "KSampler" } })),
 	});
-	await expect(card).toContainText("已配置");
+	await expect(panel).toContainText("已配置");
 
 	await expect
 		.poll(async () => {
@@ -320,7 +280,7 @@ test("import and clear a ComfyUI workflow without editing JSON", async ({
 		})
 		.toBe(true);
 
-	await card.getByRole("button", { name: "清除" }).click();
-	await expect(card).toContainText("未配置");
+	await panel.getByRole("button", { name: "清除" }).click();
+	await expect(panel).toContainText("未配置");
 	await request.delete("/api/v1/config/models/video?scope=global");
 });

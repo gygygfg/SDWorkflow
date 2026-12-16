@@ -4844,6 +4844,51 @@ body.col-resizing * {
   font-size: 10px;
 }
 
+.provider-models {
+  display: grid;
+  gap: 6px;
+}
+
+.provider-models > summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 10px;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+
+.provider-models > summary::-webkit-details-marker {
+  display: none;
+}
+
+.provider-models > summary::before {
+  content: "▸";
+  color: var(--accent);
+  font-size: 10px;
+  transition: transform 0.15s ease;
+}
+
+.provider-models[open] > summary::before {
+  transform: rotate(90deg);
+}
+
+.provider-models > summary:hover {
+  background: var(--panel-2);
+}
+
+.provider-models > summary b {
+  color: var(--text);
+  font-weight: 600;
+}
+
 .provider-model-list {
   list-style: none;
   margin: 0;
@@ -7021,3 +7066,8 @@ button.small {
 .logo .logo-word .logo-d {
   color: #bb9af7;
 }
+.timeline-ruler { display: block; width: 100%; padding: 0; color: inherit; font: inherit; text-align: left; border-top: 0; border-left: 0; border-right: 0; }
+.timeline-tool-group { margin: 0; padding: 0; border: 0; }
+.splitter { border: 0; margin: 0; padding: 0; background: transparent; }
+.choice-card input[type='radio'] { accent-color: var(--accent); }
+.choice-card-body { display: flex; flex-direction: column; gap: 4px; }

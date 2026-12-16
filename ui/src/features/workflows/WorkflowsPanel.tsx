@@ -1,10 +1,11 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
-
 import { ApiError } from "../../shared/api/client";
-import { workflowsApi } from "../../shared/api/workflows";
-import { WorkflowInputEditor } from "./WorkflowInputEditor";
 import type { JobKind, Workflow, WorkflowRun } from "../../shared/api/types";
+import { workflowsApi } from "../../shared/api/workflows";
+import { must } from "../../shared/must";
+import { activePolling } from "../../shared/query";
+import { WorkflowInputEditor } from "./WorkflowInputEditor";
 
 const DEFAULT_DOC = {
 	nodes: [
@@ -59,7 +60,7 @@ export function WorkflowsPanel({ projectId }: { projectId: string | null }) {
 	const list = useQuery({
 		queryKey: ["workflows", projectId],
 		enabled: !!projectId,
-		queryFn: () => workflowsApi.list(projectId!, 50),
+		queryFn: () => workflowsApi.list(must(projectId), 50),
 	});
 
 	useEffect(() => {
@@ -70,24 +71,21 @@ export function WorkflowsPanel({ projectId }: { projectId: string | null }) {
 	const selected =
 		(list.data?.data ?? []).find((item) => item.id === selectedId) ?? null;
 
+	const selectedDoc = selected?.doc;
+	const selectedName = selected?.name;
+	const selectedRevision = selected?.revision;
 	useEffect(() => {
-		if (!selected) return;
-		setName(selected.name);
-		setDoc(pretty(selected.doc));
-	}, [selected?.id, selected?.revision]);
+		if (selectedName === undefined || selectedDoc === undefined) return;
+		void selectedRevision;
+		setName(selectedName);
+		setDoc(pretty(selectedDoc));
+	}, [selectedName, selectedDoc, selectedRevision]);
 
 	const runs = useQuery({
 		queryKey: ["workflow-runs", selectedId],
 		enabled: !!selectedId,
-		queryFn: () => workflowsApi.listRuns(selectedId!, 20),
-		refetchInterval: (query) => {
-			const rows = query.state.data?.data;
-			return rows?.some(
-				(run) => run.state === "queued" || run.state === "running",
-			)
-				? 1500
-				: false;
-		},
+		queryFn: () => workflowsApi.listRuns(must(selectedId), 20),
+		refetchInterval: activePolling<WorkflowRun>(1500),
 	});
 
 	const parsedDoc = useMemo(() => parseDoc(doc), [doc]);
@@ -293,6 +291,7 @@ export function WorkflowsPanel({ projectId }: { projectId: string | null }) {
 					{rows.map((workflow: Workflow) => (
 						<li key={workflow.id}>
 							<button
+								type="button"
 								className={
 									workflow.id === selectedId
 										? "nav-button active"
@@ -320,6 +319,7 @@ export function WorkflowsPanel({ projectId }: { projectId: string | null }) {
 						onChange={(event) => setName(event.target.value)}
 					/>
 					<button
+						type="button"
 						className="ghost"
 						onClick={() => create.mutate()}
 						disabled={!projectId || create.isPending}
@@ -378,7 +378,7 @@ export function WorkflowsPanel({ projectId }: { projectId: string | null }) {
 						{nodes.map((node, index) => {
 							const id = nodeId(node);
 							return (
-								<div className="workflow-node" key={`${id || "node"}-${index}`}>
+								<div className="workflow-node" key={id || JSON.stringify(node)}>
 									<div className="workflow-node-head">
 										<code>{id || `#${index + 1}`}</code>
 										<select
@@ -395,6 +395,7 @@ export function WorkflowsPanel({ projectId }: { projectId: string | null }) {
 											))}
 										</select>
 										<button
+											type="button"
 											className="ghost small danger-text"
 											onClick={() => removeNode(index)}
 											disabled={!selected}
@@ -444,10 +445,16 @@ export function WorkflowsPanel({ projectId }: { projectId: string | null }) {
 				)}
 
 				<div className="config-actions">
-					<button className="ghost" onClick={addNode} disabled={!parsedDoc}>
+					<button
+						type="button"
+						className="ghost"
+						onClick={addNode}
+						disabled={!parsedDoc}
+					>
 						＋ 添加节点
 					</button>
 					<button
+						type="button"
 						onClick={() => save.mutate()}
 						disabled={!selected || save.isPending}
 					>
@@ -463,6 +470,7 @@ export function WorkflowsPanel({ projectId }: { projectId: string | null }) {
 						</a>
 					) : null}
 					<button
+						type="button"
 						className="ghost danger-text"
 						onClick={() => selected && remove.mutate(selected.id)}
 						disabled={!selected || remove.isPending}
@@ -496,12 +504,14 @@ export function WorkflowsPanel({ projectId }: { projectId: string | null }) {
 
 				<div className="config-actions">
 					<button
+						type="button"
 						onClick={() => run.mutate()}
 						disabled={!selected || run.isPending}
 					>
 						{run.isPending ? "提交中…" : "运行工作流"}
 					</button>
 					<button
+						type="button"
 						className="ghost"
 						onClick={() => refreshRuns()}
 						disabled={!selected || runs.isFetching}
@@ -522,6 +532,7 @@ export function WorkflowsPanel({ projectId }: { projectId: string | null }) {
 								{new Date(item.created_at).toLocaleString()}
 							</span>
 							<button
+								type="button"
 								className="ghost small"
 								onClick={() =>
 									setExpandedRun(expandedRun === item.id ? null : item.id)
@@ -531,6 +542,7 @@ export function WorkflowsPanel({ projectId }: { projectId: string | null }) {
 							</button>
 							{item.state === "queued" || item.state === "running" ? (
 								<button
+									type="button"
 									className="ghost small danger-text"
 									onClick={() => cancelRun.mutate(item.id)}
 									disabled={cancelRun.isPending}
@@ -540,6 +552,7 @@ export function WorkflowsPanel({ projectId }: { projectId: string | null }) {
 							) : null}
 							{item.state === "failed" || item.state === "cancelled" ? (
 								<button
+									type="button"
 									className="ghost small"
 									onClick={() => retryRun.mutate(item.id)}
 									disabled={retryRun.isPending}

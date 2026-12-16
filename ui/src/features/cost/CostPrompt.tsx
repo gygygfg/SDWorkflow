@@ -6,6 +6,7 @@ import type {
 	CostConfidence,
 	CostDecision,
 } from "../../shared/api/types";
+import { invalidateAgentSessions } from "../../shared/query";
 
 const CONFIDENCE_LABEL: Record<CostConfidence, string> = {
 	official: "价格表精确匹配",
@@ -39,8 +40,7 @@ export function CostPrompt() {
 		onSettled: () => {
 			void queryClient.invalidateQueries({ queryKey: ["cost-pending"] });
 			void queryClient.invalidateQueries({ queryKey: ["cost-budget"] });
-			void queryClient.invalidateQueries({ queryKey: ["agent-session"] });
-			void queryClient.invalidateQueries({ queryKey: ["agent-sessions"] });
+			invalidateAgentSessions(queryClient);
 		},
 	});
 
@@ -94,8 +94,8 @@ function CostDialog({
 				</div>
 
 				<ul className="cost-items">
-					{ask.items.map((item, index) => (
-						<li key={`${item.label}-${index}`}>
+					{ask.items.map((item) => (
+						<li key={`${item.label}-${item.quantity}-${item.unit_price}`}>
 							<span>{item.label}</span>
 							<span className="muted">
 								{item.quantity} {item.unit} × {item.unit_price}
@@ -114,11 +114,16 @@ function CostDialog({
 				{error ? <p className="form-error">{error}</p> : null}
 
 				<div className="cost-actions">
-					<button onClick={() => onDecide("approve")} disabled={pending}>
+					<button
+						type="button"
+						onClick={() => onDecide("approve")}
+						disabled={pending}
+					>
 						{pending ? "处理中…" : "确认花费"}
 					</button>
 					{ask.local_available ? (
 						<button
+							type="button"
 							className="ghost"
 							onClick={() => onDecide("use_local")}
 							disabled={pending}
@@ -127,6 +132,7 @@ function CostDialog({
 						</button>
 					) : null}
 					<button
+						type="button"
 						className="ghost danger"
 						onClick={() => onDecide("cancel")}
 						disabled={pending}

@@ -41,6 +41,7 @@ export function AssetLabels({ assetId }: { assetId: string }) {
 					<span className="label-chip" key={`${label.key}=${label.value}`}>
 						{label.key}={label.value}
 						<button
+							type="button"
 							className="chip-x"
 							onClick={() =>
 								remove.mutate({ key: label.key, value: label.value })

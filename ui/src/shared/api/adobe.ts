@@ -1,4 +1,4 @@
-import { api, queryString, type Data } from "./client";
+import { api, type Data, queryString } from "./client";
 
 export type AdobeLayer = {
 	index: number;

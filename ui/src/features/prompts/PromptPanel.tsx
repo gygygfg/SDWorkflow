@@ -1,6 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect } from "react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 import { charactersApi } from "../../shared/api/characters";
 import { promptsApi } from "../../shared/api/prompts";
@@ -45,6 +44,7 @@ export function PromptPanel({ projectId }: { projectId: string | null }) {
 	const stylePack = styleAssets.data?.data.packs[0];
 
 	useEffect(() => {
+		void projectId;
 		setCharacterIds([]);
 	}, [projectId]);
 
@@ -204,9 +204,9 @@ export function PromptPanel({ projectId }: { projectId: string | null }) {
 							]
 								.filter(Boolean)
 								.slice(0, 6)
-								.map((color, index) => (
+								.map((color) => (
 									<span
-										key={`${color}-${index}`}
+										key={color}
 										className="style-swatch"
 										style={{ background: color }}
 										title={color}
@@ -216,6 +216,7 @@ export function PromptPanel({ projectId }: { projectId: string | null }) {
 						{!selectedStyle.has_frame && stylePack && !stylePack.installed ? (
 							<span className="style-pack-actions">
 								<button
+									type="button"
 									className="ghost small"
 									onClick={() => installStylePack.mutate(stylePack.id)}
 									disabled={installStylePack.isPending}
@@ -273,6 +274,7 @@ export function PromptPanel({ projectId }: { projectId: string | null }) {
 
 				<div className="prompt-actions">
 					<button
+						type="button"
 						onClick={() => compile.mutate()}
 						disabled={compile.isPending || !subject.trim()}
 					>

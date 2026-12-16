@@ -1,7 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
-
-import { BlockoutPanel } from "./BlockoutPanel";
 import { blockoutApi } from "../../shared/api/blockout";
+import { must } from "../../shared/must";
+import { BlockoutPanel } from "./BlockoutPanel";
 
 type Props = {
 	projectId: string | null;
@@ -12,7 +12,7 @@ export function BlockoutDesk({ projectId }: Props) {
 	const scene = useQuery({
 		queryKey: ["blockout", projectId],
 		enabled: !!projectId,
-		queryFn: () => blockoutApi.get(projectId!),
+		queryFn: () => blockoutApi.get(must(projectId)),
 	});
 
 	const objects = scene.data?.data.scene?.objects ?? [];

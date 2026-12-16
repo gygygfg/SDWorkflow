@@ -74,6 +74,8 @@ export function AgentPanel({
 	const messages = detail.data?.data.messages ?? [];
 
 	useEffect(() => {
+		void messages.length;
+		void chat.isPending;
 		bottom.current?.scrollIntoView({ block: "end" });
 	}, [messages.length, chat.isPending]);
 
@@ -149,6 +151,7 @@ export function AgentPanel({
 					disabled={!selectedId || chat.isPending}
 				/>
 				<button
+					type="button"
 					onClick={send}
 					disabled={!selectedId || !draft.trim() || chat.isPending}
 				>
@@ -166,6 +169,7 @@ export function AgentPanel({
 			return (
 				<aside className="agent-dock collapsed" aria-label="Agent 聊天栏">
 					<button
+						type="button"
 						className="agent-rail"
 						title="展开 Agent"
 						aria-label="展开 Agent"
@@ -196,6 +200,7 @@ export function AgentPanel({
 						))}
 					</select>
 					<button
+						type="button"
 						className="ghost small"
 						title="新对话"
 						aria-label="新对话"
@@ -205,6 +210,7 @@ export function AgentPanel({
 						{create.isPending ? "…" : "＋"}
 					</button>
 					<button
+						type="button"
 						className="ghost small agent-collapse"
 						title="收起 Agent"
 						aria-label="收起 Agent"
@@ -243,7 +249,11 @@ export function AgentPanel({
 						会话
 						<span>{sessions.data?.data.length ?? 0}</span>
 					</div>
-					<button onClick={() => create.mutate()} disabled={create.isPending}>
+					<button
+						type="button"
+						onClick={() => create.mutate()}
+						disabled={create.isPending}
+					>
 						{create.isPending ? "创建中…" : "新对话"}
 					</button>
 					{create.error instanceof Error ? (
@@ -253,6 +263,7 @@ export function AgentPanel({
 						{sessions.data?.data.map((session) => (
 							<li key={session.id}>
 								<button
+									type="button"
 									className={
 										session.id === selectedId
 											? "agent-session active"

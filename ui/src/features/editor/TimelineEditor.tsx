@@ -1,11 +1,12 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
 	Asset,
 	TimelineClip,
 	TimelineDoc,
 	TimelineTrack,
 } from "../../shared/api/types";
+import { must } from "../../shared/must";
+import { TransitionOptions } from "../timeline/timelineShared";
 
 type Props = {
 	doc: TimelineDoc | null;
@@ -70,6 +71,121 @@ type ContextState = {
 	trackId: string;
 };
 
+type TimelineKeyContext = {
+	doc: TimelineDoc | null;
+	selectedClipId: string | null;
+	playheadMs: number;
+	context: ContextState | null;
+	durationMs: number;
+	splitAt: (clipId: string, atMs: number) => void;
+	updateClip: (
+		clipId: string,
+		patch: Partial<TimelineClip>,
+		record?: boolean,
+	) => void;
+	setPlayhead: (ms: number) => void;
+	setTool: (tool: "select" | "razor") => void;
+	setSnapping: (updater: (value: boolean) => boolean) => void;
+	setZoom: (updater: (value: number) => number) => void;
+};
+
+function isTimelineEditable(target: HTMLElement | null): boolean {
+	if (!target) return false;
+	return (
+		["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName) ||
+		target.isContentEditable
+	);
+}
+
+function handleTimelineSplitKey(
+	event: KeyboardEvent,
+	ctx: TimelineKeyContext,
+): boolean {
+	if (event.key.toLowerCase() !== "k") return false;
+	if (!ctx.selectedClipId) return true;
+	const found = findClip(ctx.doc, ctx.selectedClipId);
+	if (found && !found.track.locked) {
+		event.preventDefault();
+		ctx.splitAt(ctx.selectedClipId, ctx.playheadMs);
+	}
+	return true;
+}
+
+function handleTimelineZoomKey(
+	event: KeyboardEvent,
+	ctx: TimelineKeyContext,
+): boolean {
+	if (event.key === "=" || event.key === "+") {
+		event.preventDefault();
+		ctx.setZoom((value) => Math.min(3, Number((value + 0.1).toFixed(2))));
+		return true;
+	}
+	if (event.key === "-") {
+		event.preventDefault();
+		ctx.setZoom((value) => Math.max(0.5, Number((value - 0.1).toFixed(2))));
+		return true;
+	}
+	if (event.key === "Home") {
+		event.preventDefault();
+		ctx.setPlayhead(0);
+		return true;
+	}
+	if (event.key === "End") {
+		event.preventDefault();
+		ctx.setPlayhead(Math.max(0, Math.round(ctx.durationMs)));
+		return true;
+	}
+	return false;
+}
+
+function handleTimelineArrowKey(
+	event: KeyboardEvent,
+	ctx: TimelineKeyContext,
+): void {
+	if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+	const direction = event.key === "ArrowRight" ? 1 : -1;
+	const step = event.shiftKey ? 1000 : 100;
+	event.preventDefault();
+	if (ctx.selectedClipId) {
+		const found = findClip(ctx.doc, ctx.selectedClipId);
+		if (!found || found.track.locked) return;
+		const next = Math.max(0, found.clip.start_ms + direction * step);
+		if (next !== found.clip.start_ms) {
+			ctx.updateClip(ctx.selectedClipId, { start_ms: next });
+		}
+		return;
+	}
+	const limit = Math.max(ctx.durationMs, 6000);
+	ctx.setPlayhead(
+		Math.max(0, Math.min(limit, ctx.playheadMs + direction * step)),
+	);
+}
+
+function handleTimelineKey(
+	event: KeyboardEvent,
+	ctx: TimelineKeyContext,
+): void {
+	if (isTimelineEditable(event.target as HTMLElement | null)) return;
+	const mod = event.ctrlKey || event.metaKey;
+	if (mod && handleTimelineSplitKey(event, ctx)) return;
+	if (mod || event.altKey || ctx.context) return;
+	const lower = event.key.toLowerCase();
+	if (lower === "v") {
+		ctx.setTool("select");
+		return;
+	}
+	if (lower === "c") {
+		ctx.setTool("razor");
+		return;
+	}
+	if (lower === "s") {
+		ctx.setSnapping((value) => !value);
+		return;
+	}
+	if (handleTimelineZoomKey(event, ctx)) return;
+	handleTimelineArrowKey(event, ctx);
+}
+
 export function TimelineEditor({
 	doc,
 	assets,
@@ -125,39 +241,42 @@ export function TimelineEditor({
 		return map;
 	}, [assets]);
 
-	const snapTime = (
-		rawMs: number,
-		ignoreClipId?: string,
-	): { ms: number; guide: number | null } => {
-		const clamped = Math.max(0, rawMs);
-		if (!snapRef.current) return { ms: Math.round(clamped), guide: null };
-		const currentPps = ppsRef.current;
-		const threshold = (8 / currentPps) * 1000;
-		const current = docRef.current;
-		const candidates: number[] = [0, playheadRef.current];
-		for (const track of current?.tracks ?? []) {
-			for (const clip of track.clips) {
-				if (clip.id === ignoreClipId) continue;
-				candidates.push(clip.start_ms, clip.start_ms + clip.duration_ms);
+	const snapTime = useCallback(
+		(
+			rawMs: number,
+			ignoreClipId?: string,
+		): { ms: number; guide: number | null } => {
+			const clamped = Math.max(0, rawMs);
+			if (!snapRef.current) return { ms: Math.round(clamped), guide: null };
+			const currentPps = ppsRef.current;
+			const threshold = (8 / currentPps) * 1000;
+			const current = docRef.current;
+			const candidates: number[] = [0, playheadRef.current];
+			for (const track of current?.tracks ?? []) {
+				for (const clip of track.clips) {
+					if (clip.id === ignoreClipId) continue;
+					candidates.push(clip.start_ms, clip.start_ms + clip.duration_ms);
+				}
 			}
-		}
-		const grid =
-			zoomRef.current >= 2 ? 250 : zoomRef.current >= 1 ? 500 : 1000;
-		const max = Math.max(durationRef.current, clamped) + grid;
-		for (let t = 0; t <= max; t += grid) candidates.push(t);
-		let best: number | null = null;
-		let bestDistance = threshold;
-		for (const candidate of candidates) {
-			const distance = Math.abs(candidate - clamped);
-			if (distance < bestDistance) {
-				best = candidate;
-				bestDistance = distance;
+			const grid =
+				zoomRef.current >= 2 ? 250 : zoomRef.current >= 1 ? 500 : 1000;
+			const max = Math.max(durationRef.current, clamped) + grid;
+			for (let t = 0; t <= max; t += grid) candidates.push(t);
+			let best: number | null = null;
+			let bestDistance = threshold;
+			for (const candidate of candidates) {
+				const distance = Math.abs(candidate - clamped);
+				if (distance < bestDistance) {
+					best = candidate;
+					bestDistance = distance;
+				}
 			}
-		}
-		return best === null
-			? { ms: Math.round(clamped / 100) * 100, guide: null }
-			: { ms: best, guide: best };
-	};
+			return best === null
+				? { ms: Math.round(clamped / 100) * 100, guide: null }
+				: { ms: best, guide: best };
+		},
+		[],
+	);
 
 	useEffect(() => {
 		dragRef.current = drag;
@@ -175,17 +294,15 @@ export function TimelineEditor({
 			if (current.mode === "move") {
 				const next = snapTime(current.startMs + delta, current.clipId);
 				setSnapGuide(next.guide);
-				updateClip(
-					current.clipId,
-					{ start_ms: Math.max(0, next.ms) },
-					false,
-				);
+				updateClip(current.clipId, { start_ms: Math.max(0, next.ms) }, false);
 				const lane = (
-					document.elementFromPoint(event.clientX, event.clientY) as
-						| HTMLElement
-						| null
+					document.elementFromPoint(
+						event.clientX,
+						event.clientY,
+					) as HTMLElement | null
 				)?.closest<HTMLElement>(".timeline-lane[data-track-id]");
-				if (lane?.dataset.trackId) targetTrackRef.current = lane.dataset.trackId;
+				if (lane?.dataset.trackId)
+					targetTrackRef.current = lane.dataset.trackId;
 			} else if (current.mode === "trim-r") {
 				const rawEnd = current.startMs + current.durationMs + delta;
 				const next = snapTime(rawEnd, current.clipId);
@@ -204,10 +321,7 @@ export function TimelineEditor({
 					0,
 					current.startMs - Math.round(current.sourceInMs / current.speed),
 				);
-				const nextStart = Math.min(
-					end - 100,
-					Math.max(minStart, next.ms),
-				);
+				const nextStart = Math.min(end - 100, Math.max(minStart, next.ms));
 				const shift = nextStart - current.startMs;
 				updateClip(
 					current.clipId,
@@ -243,7 +357,7 @@ export function TimelineEditor({
 			window.removeEventListener("pointermove", onMove);
 			window.removeEventListener("pointerup", onUp);
 		};
-	}, [drag, moveClipToTrack, snapshot, updateClip]);
+	}, [drag, moveClipToTrack, snapTime, snapshot, updateClip]);
 
 	useEffect(() => {
 		if (!context) return;
@@ -263,80 +377,32 @@ export function TimelineEditor({
 	// 方向键微调选中片段或播放头、Home/End 跳到首尾、+/- 缩放时间轴。
 	useEffect(() => {
 		const onKey = (event: KeyboardEvent) => {
-			const target = event.target as HTMLElement | null;
-			if (
-				target &&
-				(["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName) ||
-					target.isContentEditable)
-			) {
-				return;
-			}
-			const mod = event.ctrlKey || event.metaKey;
-			const lower = event.key.toLowerCase();
-			if (mod && lower === "k") {
-				if (selectedClipId) {
-					const found = findClip(doc, selectedClipId);
-					if (found && !found.track.locked) {
-						event.preventDefault();
-						splitAt(selectedClipId, playheadMs);
-					}
-				}
-				return;
-			}
-			if (mod || event.altKey || context) return;
-			if (lower === "v") {
-				setTool("select");
-				return;
-			}
-			if (lower === "c") {
-				setTool("razor");
-				return;
-			}
-			if (lower === "s") {
-				setSnapping((value) => !value);
-				return;
-			}
-			if (event.key === "=" || event.key === "+") {
-				event.preventDefault();
-				setZoom((value) => Math.min(3, Number((value + 0.1).toFixed(2))));
-				return;
-			}
-			if (event.key === "-") {
-				event.preventDefault();
-				setZoom((value) => Math.max(0.5, Number((value - 0.1).toFixed(2))));
-				return;
-			}
-			if (event.key === "Home") {
-				event.preventDefault();
-				setPlayhead(0);
-				return;
-			}
-			if (event.key === "End") {
-				event.preventDefault();
-				setPlayhead(Math.max(0, Math.round(durationMs)));
-				return;
-			}
-			if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
-				const direction = event.key === "ArrowRight" ? 1 : -1;
-				const step = event.shiftKey ? 1000 : 100;
-				event.preventDefault();
-				if (selectedClipId) {
-					const found = findClip(doc, selectedClipId);
-					if (!found || found.track.locked) return;
-					const next = Math.max(0, found.clip.start_ms + direction * step);
-					if (next !== found.clip.start_ms) {
-						updateClip(selectedClipId, { start_ms: next });
-					}
-					return;
-				}
-				setPlayhead(
-					Math.max(0, Math.min(Math.max(durationMs, 6000), playheadMs + direction * step)),
-				);
-			}
+			handleTimelineKey(event, {
+				doc,
+				selectedClipId,
+				playheadMs,
+				context,
+				durationMs,
+				splitAt,
+				updateClip,
+				setPlayhead,
+				setTool,
+				setSnapping,
+				setZoom,
+			});
 		};
 		window.addEventListener("keydown", onKey);
 		return () => window.removeEventListener("keydown", onKey);
-	}, [context, doc, durationMs, playheadMs, selectedClipId, setPlayhead, splitAt, updateClip]);
+	}, [
+		context,
+		doc,
+		durationMs,
+		playheadMs,
+		selectedClipId,
+		setPlayhead,
+		splitAt,
+		updateClip,
+	]);
 
 	const ticks = [];
 	const tickStep = zoom >= 2 ? 0.5 : zoom >= 1 ? 1 : 2;
@@ -362,7 +428,11 @@ export function TimelineEditor({
 		const id = event.dataTransfer.getData("text/asset-id");
 		const asset = assetsById.get(id);
 		if (!asset) return;
-		addAsset(asset, timeAtClientX(event.clientX, event.currentTarget), track.id);
+		addAsset(
+			asset,
+			timeAtClientX(event.clientX, event.currentTarget),
+			track.id,
+		);
 	};
 
 	const onScrollDrop = (event: React.DragEvent) => {
@@ -373,16 +443,13 @@ export function TimelineEditor({
 		const asset = assetsById.get(id);
 		if (!asset) return;
 		const lane = (
-			document.elementFromPoint(event.clientX, event.clientY) as
-				| HTMLElement
-				| null
+			document.elementFromPoint(
+				event.clientX,
+				event.clientY,
+			) as HTMLElement | null
 		)?.closest<HTMLElement>(".timeline-lane[data-track-id]");
 		if (lane?.dataset.trackId) {
-			addAsset(
-				asset,
-				timeAtClientX(event.clientX, lane),
-				lane.dataset.trackId,
-			);
+			addAsset(asset, timeAtClientX(event.clientX, lane), lane.dataset.trackId);
 			return;
 		}
 		addAsset(asset, playheadMs);
@@ -392,7 +459,9 @@ export function TimelineEditor({
 	const contextLocked = contextFound?.track.locked ?? false;
 
 	return (
-		<section className={`timeline-editor panel${tool === "razor" ? " razor-mode" : ""}`}>
+		<section
+			className={`timeline-editor panel${tool === "razor" ? " razor-mode" : ""}`}
+		>
 			<header className="timeline-head">
 				<div className="timeline-title">
 					<b>时间轴</b>
@@ -403,8 +472,9 @@ export function TimelineEditor({
 					</span>
 				</div>
 				<div className="timeline-tools">
-					<div className="timeline-tool-group" role="group" aria-label="剪辑工具">
+					<fieldset className="timeline-tool-group" aria-label="剪辑工具">
 						<button
+							type="button"
 							className={tool === "select" ? "on" : ""}
 							onClick={() => setTool("select")}
 							title="选择工具 (V)"
@@ -413,6 +483,7 @@ export function TimelineEditor({
 							▰
 						</button>
 						<button
+							type="button"
 							className={tool === "razor" ? "on" : ""}
 							onClick={() => setTool("razor")}
 							title="剃刀工具 (C)"
@@ -420,8 +491,9 @@ export function TimelineEditor({
 						>
 							✂
 						</button>
-					</div>
+					</fieldset>
 					<button
+						type="button"
 						className={`ghost small timeline-snap${snapping ? " on" : ""}`}
 						onClick={() => setSnapping((value) => !value)}
 						title="吸附到片段边缘、播放头与网格"
@@ -430,6 +502,7 @@ export function TimelineEditor({
 						吸附
 					</button>
 					<button
+						type="button"
 						className="ghost small"
 						onClick={() => addTrack("video")}
 						title="新增叠加视频轨"
@@ -437,6 +510,7 @@ export function TimelineEditor({
 						+ 视频轨
 					</button>
 					<button
+						type="button"
 						className="ghost small"
 						onClick={() => addTrack("audio")}
 						title="新增音频轨"
@@ -457,6 +531,7 @@ export function TimelineEditor({
 						}}
 					/>
 					<button
+						type="button"
 						className="ghost small"
 						onClick={() => {
 							if (!subtitle.trim()) return;
@@ -483,6 +558,7 @@ export function TimelineEditor({
 			</header>
 
 			<div
+				role="none"
 				className={`timeline-scroll${dragOver ? " over" : ""}`}
 				ref={scrollRef}
 				onDragOver={(event) => {
@@ -498,12 +574,15 @@ export function TimelineEditor({
 				onDrop={onScrollDrop}
 			>
 				<div className="timeline-inner" style={{ width: innerW + 76 }}>
-					<div
+					<button
+						type="button"
 						className="timeline-ruler"
 						onClick={(event) => {
 							const rect = event.currentTarget.getBoundingClientRect();
 							const x = event.clientX - rect.left;
-							setPlayhead(Math.max(0, Math.round(((x / pps) * 1000) / 100) * 100));
+							setPlayhead(
+								Math.max(0, Math.round(((x / pps) * 1000) / 100) * 100),
+							);
 						}}
 					>
 						{ticks.map((second) => (
@@ -515,7 +594,7 @@ export function TimelineEditor({
 								{second.toFixed(second % 1 === 0 ? 0 : 1)}s
 							</span>
 						))}
-					</div>
+					</button>
 
 					{(doc?.tracks ?? []).map((track) => (
 						<div
@@ -533,14 +612,14 @@ export function TimelineEditor({
 											? "音频"
 											: track.id}
 								</span>
-								<div
-									className="timeline-track-actions"
-									onClick={(event) => event.stopPropagation()}
-								>
+								<div className="timeline-track-actions">
 									{track.kind === "audio" ? (
 										<button
+											type="button"
 											className={track.muted ? "on" : ""}
-											onClick={() => updateTrack(track.id, { muted: !track.muted })}
+											onClick={() =>
+												updateTrack(track.id, { muted: !track.muted })
+											}
 											title={track.muted ? "取消静音" : "静音轨"}
 											aria-label={track.muted ? "取消静音" : "静音轨"}
 										>
@@ -548,8 +627,11 @@ export function TimelineEditor({
 										</button>
 									) : (
 										<button
+											type="button"
 											className={track.hidden ? "on" : ""}
-											onClick={() => updateTrack(track.id, { hidden: !track.hidden })}
+											onClick={() =>
+												updateTrack(track.id, { hidden: !track.hidden })
+											}
 											title={track.hidden ? "显示轨道" : "隐藏轨道"}
 											aria-label={track.hidden ? "显示轨道" : "隐藏轨道"}
 										>
@@ -557,22 +639,27 @@ export function TimelineEditor({
 										</button>
 									)}
 									<button
+										type="button"
 										className={track.locked ? "on" : ""}
-										onClick={() => updateTrack(track.id, { locked: !track.locked })}
-										title={track.locked ? "解锁轨道" : "锁定轨道"}
-										aria-label={track.locked ? "解锁轨道" : "锁定轨道"}
+										onClick={() =>
+											updateTrack(track.id, { locked: !track.locked })
+										}
+										title={track.locked ? "解锁此轨" : "锁定此轨"}
+										aria-label={track.locked ? "解锁此轨" : "锁定此轨"}
 									>
 										{track.locked ? "🔒" : "🔓"}
 									</button>
 								</div>
 							</div>
 							<div
+								role="none"
 								className={`timeline-lane${track.locked ? " locked" : ""}${
 									track.hidden ? " hidden" : ""
 								}`}
 								data-track-id={track.id}
 								onDragOver={(event) => {
-									if (!event.dataTransfer.types.includes("text/asset-id")) return;
+									if (!event.dataTransfer.types.includes("text/asset-id"))
+										return;
 									event.preventDefault();
 									event.dataTransfer.dropEffect = "copy";
 									setDragOver(true);
@@ -595,10 +682,12 @@ export function TimelineEditor({
 									const disabled = clip.enabled === false;
 									const speed = clip.speed ?? 1;
 									const volume = clip.volume ?? 1;
-									const hasFade = (clip.fade_in_ms ?? 0) > 0 || (clip.fade_out_ms ?? 0) > 0;
+									const hasFade =
+										(clip.fade_in_ms ?? 0) > 0 || (clip.fade_out_ms ?? 0) > 0;
 									return (
 										<div
 											key={clip.id}
+											role="none"
 											className={`timeline-clip ${track.kind}${
 												selectedClipId === clip.id ? " on" : ""
 											}${disabled ? " disabled" : ""}${
@@ -614,7 +703,7 @@ export function TimelineEditor({
 													if (!track.locked) {
 														const at = timeAtClientX(
 															event.clientX,
-															event.currentTarget.parentElement!,
+															must(event.currentTarget.parentElement),
 														);
 														setPlayhead(at);
 														splitAt(clip.id, at);
@@ -640,11 +729,12 @@ export function TimelineEditor({
 												onSelectClip(clip.id);
 												if (tool === "razor" || track.locked) return;
 												const target = event.target as HTMLElement;
-												const mode = target.dataset.edge === "l"
-													? "trim-l"
-													: target.dataset.edge === "r"
-														? "trim-r"
-														: "move";
+												const mode =
+													target.dataset.edge === "l"
+														? "trim-l"
+														: target.dataset.edge === "r"
+															? "trim-r"
+															: "move";
 												const next: Drag = {
 													mode,
 													clipId: clip.id,
@@ -699,7 +789,10 @@ export function TimelineEditor({
 												) : null}
 												{hasFade ? <em>淡入出</em> : null}
 												{clip.transition ? (
-													<em>{TRANSITION_LABEL[clip.transition.kind] ?? clip.transition.kind}</em>
+													<em>
+														{TRANSITION_LABEL[clip.transition.kind] ??
+															clip.transition.kind}
+													</em>
 												) : null}
 											</span>
 											{!track.locked ? (
@@ -736,6 +829,7 @@ export function TimelineEditor({
 
 			{context ? (
 				<div
+					role="none"
 					className="timeline-context-overlay"
 					onPointerDown={() => setContext(null)}
 					onContextMenu={(event) => {
@@ -744,6 +838,7 @@ export function TimelineEditor({
 					}}
 				>
 					<div
+						role="menu"
 						className="timeline-context"
 						style={{
 							left: Math.max(4, Math.min(context.x, window.innerWidth - 190)),
@@ -752,6 +847,7 @@ export function TimelineEditor({
 						onPointerDown={(event) => event.stopPropagation()}
 					>
 						<button
+							type="button"
 							disabled={contextLocked}
 							onClick={() => {
 								splitAt(context.clipId, playheadMs);
@@ -761,6 +857,7 @@ export function TimelineEditor({
 							在播放头分割
 						</button>
 						<button
+							type="button"
 							disabled={contextLocked}
 							onClick={() => {
 								if (contextFound) {
@@ -771,9 +868,10 @@ export function TimelineEditor({
 								setContext(null);
 							}}
 						>
-							{contextFound?.clip.enabled === false ? "启用片段" : "停用片段"}
+							{contextFound?.clip.enabled === false ? "启用所选" : "停用所选"}
 						</button>
 						<button
+							type="button"
 							onClick={() => {
 								copyClip(context.clipId);
 								setContext(null);
@@ -782,6 +880,7 @@ export function TimelineEditor({
 							复制
 						</button>
 						<button
+							type="button"
 							disabled={contextLocked}
 							onClick={() => {
 								const id = duplicateClip(context.clipId);
@@ -789,9 +888,10 @@ export function TimelineEditor({
 								setContext(null);
 							}}
 						>
-							复制片段
+							复制已选片段
 						</button>
 						<button
+							type="button"
 							disabled={!clipboardReady}
 							onClick={() => {
 								const id = pasteClip(playheadMs);
@@ -803,6 +903,7 @@ export function TimelineEditor({
 						</button>
 						<span className="sep" />
 						<button
+							type="button"
 							disabled={contextLocked}
 							onClick={() => {
 								rippleDelete(context.clipId);
@@ -810,9 +911,10 @@ export function TimelineEditor({
 								setContext(null);
 							}}
 						>
-							波纹删除
+							波纹删除并左移
 						</button>
 						<button
+							type="button"
 							className="danger-text"
 							disabled={contextLocked}
 							onClick={() => {
@@ -848,6 +950,8 @@ export function TimelineEditor({
 	);
 }
 
+type ClipSelectHandler = (id: string | null) => void;
+
 function ClipInspector({
 	doc,
 	clipId,
@@ -879,7 +983,7 @@ function ClipInspector({
 	duplicateClip: (clipId: string) => string | null;
 	moveClipToTrack: (clipId: string, targetTrackId: string) => boolean;
 	clipboardReady: boolean;
-	onSelectClip: (id: string | null) => void;
+	onSelectClip: ClipSelectHandler;
 }) {
 	const found = findClip(doc, clipId);
 	if (!found) return null;
@@ -890,7 +994,10 @@ function ClipInspector({
 	const fadeIn = clip.fade_in_ms ?? 0;
 	const fadeOut = clip.fade_out_ms ?? 0;
 	const sourceIn = clip.source_in_ms ?? 0;
-	const numeric = (event: React.ChangeEvent<HTMLInputElement>, fallback: number) => {
+	const numeric = (
+		event: React.ChangeEvent<HTMLInputElement>,
+		fallback: number,
+	) => {
 		const value = Number(event.target.value);
 		return Number.isFinite(value) ? value : fallback;
 	};
@@ -1132,9 +1239,7 @@ function ClipInspector({
 								});
 							}}
 						>
-							<option value="cut">硬切</option>
-							<option value="fade">淡入淡出</option>
-							<option value="dissolve">叠化</option>
+							<TransitionOptions />
 						</select>
 					</label>
 					{moveTargets.length > 0 ? (
@@ -1150,7 +1255,11 @@ function ClipInspector({
 							>
 								<option value="">选择轨道</option>
 								{moveTargets.map((target) => (
-									<option key={target.id} value={target.id} disabled={target.locked}>
+									<option
+										key={target.id}
+										value={target.id}
+										disabled={target.locked}
+									>
 										{target.id}
 									</option>
 								))}
@@ -1160,6 +1269,7 @@ function ClipInspector({
 				</>
 			)}
 			<button
+				type="button"
 				className="ghost small"
 				disabled={locked}
 				onClick={() => splitAt(clip.id, playheadMs)}
@@ -1167,12 +1277,14 @@ function ClipInspector({
 				分割
 			</button>
 			<button
+				type="button"
 				className="ghost small"
 				onClick={() => copyClip(clip.id)}
 			>
 				复制
 			</button>
 			<button
+				type="button"
 				className="ghost small"
 				disabled={locked}
 				onClick={() => {
@@ -1180,9 +1292,10 @@ function ClipInspector({
 					if (id) onSelectClip(id);
 				}}
 			>
-				复制片段
+				复制已选片段
 			</button>
 			<button
+				type="button"
 				className="ghost small"
 				disabled={!clipboardReady || track.locked}
 				onClick={() => {
@@ -1193,6 +1306,7 @@ function ClipInspector({
 				粘贴
 			</button>
 			<button
+				type="button"
 				className="ghost small"
 				disabled={locked}
 				onClick={() => {
@@ -1200,9 +1314,10 @@ function ClipInspector({
 					onSelectClip(null);
 				}}
 			>
-				波纹删除
+				波纹删除并左移
 			</button>
 			<button
+				type="button"
 				className="ghost small danger-text"
 				disabled={locked}
 				onClick={() => removeClip(clip.id)}

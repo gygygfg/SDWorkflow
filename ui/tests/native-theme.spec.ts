@@ -23,11 +23,10 @@ test("desktop shell accent follows the Windows theme", async ({ page }) => {
 	await expect.poll(accent).toBe("#0078d7");
 
 	await page.evaluate(() => {
-		window.dispatchEvent(
-			new CustomEvent("sdw:theme", {
-				detail: { accent: "#c239b3", dark: true },
-			}),
-		);
+		const themeEvent = new CustomEvent("sdw:theme", {
+			detail: { accent: "#c239b3", dark: true },
+		});
+		window.dispatchEvent(themeEvent);
 	});
 	await expect.poll(accent).toBe("#c239b3");
 });

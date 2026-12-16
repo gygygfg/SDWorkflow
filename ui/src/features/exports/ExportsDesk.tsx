@@ -1,9 +1,8 @@
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
-
+import { projectsApi } from "../../shared/api/projects";
 import { AdobeExportPanel } from "./AdobeExportPanel";
 import { BatchExportPanel } from "./BatchExportPanel";
-import { projectsApi } from "../../shared/api/projects";
 
 type Props = {
 	projectId: string | null;
@@ -60,6 +59,7 @@ export function ExportsDesk({ projectId }: Props) {
 				/>
 				<div className="side-actions">
 					<button
+						type="button"
 						className="ghost small"
 						onClick={() =>
 							setSelected((current) => [
@@ -74,6 +74,7 @@ export function ExportsDesk({ projectId }: Props) {
 						全选
 					</button>
 					<button
+						type="button"
 						className="ghost small"
 						onClick={() => setSelected([])}
 						disabled={selected.length === 0}

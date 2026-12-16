@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { createProject } from "./helpers";
 
 /**
  * Adobe 工程链路：PSD 图层进 P 图、保存回 PSD；prproj 导入成时间轴分支。
@@ -9,10 +10,7 @@ test("adobe: open PSD in photo editor, save PSD, import premiere project", async
 }) => {
 	await page.goto("/ui/");
 	const name = `ADOBE-${Date.now()}`;
-	await page.getByTestId("tab-files").click();
-	await page.getByLabel("新工程").fill(name);
-	await page.getByRole("button", { name: "创建工程" }).click();
-	await expect(page.getByTestId("project-select")).toHaveValue(/.+/);
+	await createProject(page, name);
 	await page.getByTestId("tab-files").click();
 	await expect(page.getByTestId("open-adobe-project")).toBeVisible();
 

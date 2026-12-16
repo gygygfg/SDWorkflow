@@ -55,6 +55,7 @@ export function WorkflowInputEditor({
 								onChange={(event) => setValue(key, event.target.value)}
 							/>
 							<button
+								type="button"
 								className="ghost small danger-text"
 								onClick={() => remove(key)}
 							>
@@ -76,6 +77,7 @@ export function WorkflowInputEditor({
 							onChange={(event) => setNewValue(event.target.value)}
 						/>
 						<button
+							type="button"
 							className="ghost small"
 							onClick={add}
 							disabled={!newKey.trim()}

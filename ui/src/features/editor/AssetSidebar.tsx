@@ -1,12 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
-
-import { AssetLabels } from "../assets/AssetLabels";
-import { ReviewActions } from "../assets/ReviewActions";
-import { assetsApi, projectsApi } from "../../shared/api/projects";
-import { branchesApi } from "../../shared/api/branches";
 import { dispatchAdobeFile, isAdobeProjectFile } from "../../shared/api/adobe";
-import { isExternalFileDrag } from "../../shared/dnd";
+import { branchesApi } from "../../shared/api/branches";
+import { assetsApi, projectsApi } from "../../shared/api/projects";
 import type {
 	Asset,
 	AssetKind,
@@ -14,6 +10,14 @@ import type {
 	ReviewAction,
 	ReviewState,
 } from "../../shared/api/types";
+import { formatBytes } from "../../shared/format";
+import {
+	QualityFilterSelect,
+	ReviewFilterSelect,
+} from "../assets/AssetFilterSelects";
+import { AssetLabels } from "../assets/AssetLabels";
+import { assetDragLeave, assetDragOver } from "../assets/assetDrag";
+import { ReviewActions } from "../assets/ReviewActions";
 
 type Props = {
 	projectId: string;
@@ -29,13 +33,6 @@ const KIND_LABEL: Record<AssetKind, string> = {
 	text: "文本",
 	other: "其它",
 };
-
-function formatBytes(bytes: number) {
-	if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(1)}G`;
-	if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(0)}M`;
-	if (bytes >= 1024) return `${Math.round(bytes / 1024)}K`;
-	return `${bytes}B`;
-}
 
 /** 剪辑左栏：素材库。保留 .assets-panel / .upload-button / .asset-list 供真机验收。 */
 export function AssetSidebar({
@@ -202,23 +199,13 @@ export function AssetSidebar({
 	return (
 		<aside className="sidebar asset-sidebar">
 			<section
+				aria-label="素材库"
 				className={`assets-panel${dragging ? " drop-active" : ""}`}
-				onDragOver={(event) => {
-					if (!isExternalFileDrag(event.dataTransfer)) return;
-					event.preventDefault();
-					if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
-					setDragging(true);
-				}}
-				onDragLeave={(event) => {
-					const next = event.relatedTarget as Node | null;
-					if (!next || !event.currentTarget.contains(next)) setDragging(false);
-				}}
+				onDragOver={(event) => assetDragOver(event, setDragging)}
+				onDragLeave={(event) => assetDragLeave(event, setDragging)}
 				onDrop={(event) => {
-					if (!isExternalFileDrag(event.dataTransfer)) return;
-					event.preventDefault();
+					if (event.dataTransfer) event.preventDefault();
 					setDragging(false);
-					// 真正上传由 App 的全窗口 drop 兜底统一处理：WebView2 的 OLE 拖放
-					// 不一定命中子元素，两个 handler 同时传会产生并发重复。
 				}}
 			>
 				<div className="section-title">
@@ -239,6 +226,7 @@ export function AssetSidebar({
 						/>
 					</label>
 					<button
+						type="button"
 						className={showTrash ? "ghost small active" : "ghost small"}
 						onClick={() => {
 							setShowTrash((value) => !value);
@@ -276,34 +264,14 @@ export function AssetSidebar({
 							</option>
 						))}
 					</select>
-					<select
-						aria-label="审阅状态"
-						value={review}
-						onChange={(event) =>
-							setReview(event.target.value as "all" | ReviewState)
-						}
-					>
-						<option value="all">全部审阅</option>
-						<option value="pending">待审</option>
-						<option value="approved">通过</option>
-						<option value="rejected">打回</option>
-						<option value="rework">返工</option>
-					</select>
-					<select
-						aria-label="体检状态"
-						value={quality}
-						onChange={(event) =>
-							setQuality(event.target.value as "all" | Quality)
-						}
-					>
-						<option value="all">全部体检</option>
-						<option value="pass">通过</option>
-						<option value="warn">警告</option>
-						<option value="fail">不合格</option>
-						<option value="unchecked">未体检</option>
-					</select>
+					<ReviewFilterSelect value={review} onChange={setReview} />
+					<QualityFilterSelect value={quality} onChange={setQuality} />
 					{filtering ? (
-						<button className="ghost small" onClick={clearFilters}>
+						<button
+							type="button"
+							className="ghost small"
+							onClick={clearFilters}
+						>
 							清除筛选
 						</button>
 					) : null}
@@ -321,6 +289,7 @@ export function AssetSidebar({
 					<div className="branch-scope">
 						<span>其它分支素材 {otherOnly}</span>
 						<button
+							type="button"
 							className={showOthers ? "ghost small on" : "ghost small"}
 							onClick={() => setShowOthers((value) => !value)}
 						>
@@ -333,6 +302,7 @@ export function AssetSidebar({
 					<div className="asset-batch">
 						<span className="muted">已选 {selectedIds.length} 个</span>
 						<button
+							type="button"
 							className="ghost small"
 							onClick={() => batch.mutate("approve")}
 							disabled={batch.isPending}
@@ -340,6 +310,7 @@ export function AssetSidebar({
 							批量通过
 						</button>
 						<button
+							type="button"
 							className="ghost small"
 							onClick={() => batch.mutate("reject")}
 							disabled={batch.isPending}
@@ -347,6 +318,7 @@ export function AssetSidebar({
 							批量打回
 						</button>
 						<button
+							type="button"
 							className="ghost small"
 							onClick={() => batch.mutate("rework")}
 							disabled={batch.isPending}
@@ -388,6 +360,7 @@ export function AssetSidebar({
 								/>
 							) : null}
 							<div
+								role="none"
 								className={`asset ${selectedId === asset.id ? "on" : ""} ${
 									asset.media_state === "missing" ? "missing" : ""
 								}`}
@@ -442,6 +415,7 @@ export function AssetSidebar({
 									{showTrash ? (
 										<>
 											<button
+												type="button"
 												className="ghost small"
 												onClick={(event) => {
 													event.stopPropagation();
@@ -451,6 +425,7 @@ export function AssetSidebar({
 												恢复
 											</button>
 											<button
+												type="button"
 												className="ghost small danger-text"
 												onClick={(event) => {
 													event.stopPropagation();
@@ -468,6 +443,7 @@ export function AssetSidebar({
 										</>
 									) : (
 										<button
+											type="button"
 											className="ghost small"
 											onClick={(event) => {
 												event.stopPropagation();

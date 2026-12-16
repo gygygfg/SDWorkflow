@@ -2,12 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 
 import { agentApi } from "../../shared/api/agent";
-
-const DAYS = [7, 30, 90];
-
-function money(value: number): string {
-	return value.toFixed(value >= 1 ? 2 : 4);
-}
+import { CostWindowControls, money } from "./costShared";
 
 function dayMs(value: string, endOfDay: boolean): number | null {
 	if (!value) return null;
@@ -78,31 +73,19 @@ export function BillingPanel() {
 				供应商账单对账
 				<span>{data ? `${data.bills.length} 张账单` : "…"}</span>
 			</div>
-			<div className="config-actions">
-				<select
-					value={days}
-					onChange={(event) => setDays(Number(event.target.value))}
-				>
-					{DAYS.map((value) => (
-						<option key={value} value={value}>
-							最近 {value} 天
-						</option>
-					))}
-				</select>
-				<button
-					className="ghost"
-					onClick={() => refresh()}
-					disabled={reconcile.isFetching}
-				>
-					{reconcile.isFetching ? "刷新中…" : "刷新"}
-				</button>
+			<CostWindowControls
+				days={days}
+				onDaysChange={setDays}
+				onRefresh={() => refresh()}
+				fetching={reconcile.isFetching}
+			>
 				{data ? (
 					<span className="muted">
 						{data.currency} 账单 {money(data.bills_total)} · 实际用量{" "}
 						{money(data.usage_actual)} · 差额 {money(data.diff)}
 					</span>
 				) : null}
-			</div>
+			</CostWindowControls>
 
 			<div className="bill-form">
 				<label>
@@ -159,7 +142,11 @@ export function BillingPanel() {
 						onChange={(event) => setNote(event.target.value)}
 					/>
 				</label>
-				<button onClick={() => create.mutate()} disabled={create.isPending}>
+				<button
+					type="button"
+					onClick={() => create.mutate()}
+					disabled={create.isPending}
+				>
 					{create.isPending ? "导入中…" : "导入账单"}
 				</button>
 			</div>
@@ -188,6 +175,7 @@ export function BillingPanel() {
 						</span>
 						<span className="muted">{row.calls} 次</span>
 						<button
+							type="button"
 							className="ghost small danger-text"
 							onClick={() => remove.mutate(row.bill.id)}
 							disabled={remove.isPending}

@@ -3,7 +3,7 @@ import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 
 import type { BlockoutScene } from "../../shared/api/types";
-import { cameraAt, type CameraPose } from "./animation";
+import { type CameraPose, cameraAt } from "./animation";
 
 const DEG = Math.PI / 180;
 

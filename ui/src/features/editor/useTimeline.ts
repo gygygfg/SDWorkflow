@@ -1,6 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-
 import { branchesApi } from "../../shared/api/branches";
 import { timelineApi } from "../../shared/api/timeline";
 import type {
@@ -9,8 +8,23 @@ import type {
 	TimelineDoc,
 	TimelineTrack,
 } from "../../shared/api/types";
+import { must } from "../../shared/must";
+import {
+	createTimelineBranch,
+	DEFAULT_CLIP_MS,
+	endOf,
+	invalidateAfterBranchSwitch,
+	invalidateBranchList,
+	invalidateSavedTimeline,
+	saveTimelineDoc,
+	switchTimelineBranch,
+	trackFor,
+} from "../timeline/timelineShared";
 
-const DEFAULT_CLIP_MS = 3000;
+type ClipClipboard = {
+	clip: TimelineClip;
+	trackKind: TimelineTrack["kind"];
+};
 
 function newClipId() {
 	return `clip_${crypto.randomUUID()}`;
@@ -34,31 +48,6 @@ function cloneDoc(doc: TimelineDoc): TimelineDoc {
 	};
 }
 
-function trackFor(
-	doc: TimelineDoc,
-	kind: TimelineTrack["kind"],
-): TimelineTrack {
-	const existing = doc.tracks.find((track) => track.kind === kind);
-	if (existing) return existing;
-	const track: TimelineTrack = {
-		id: kind === "video" ? "v1" : kind === "audio" ? "a1" : "t1",
-		kind,
-		clips: [],
-		muted: false,
-		locked: false,
-		hidden: false,
-	};
-	doc.tracks.push(track);
-	return track;
-}
-
-function endOf(track: TimelineTrack): number {
-	return track.clips.reduce(
-		(max, clip) => Math.max(max, clip.start_ms + clip.duration_ms),
-		0,
-	);
-}
-
 function overlaps(
 	track: TimelineTrack,
 	start: number,
@@ -76,7 +65,10 @@ function overlaps(
 function clampClipFields(clip: TimelineClip) {
 	clip.speed = Math.min(8, Math.max(0.1, clip.speed ?? 1));
 	clip.volume = Math.min(2, Math.max(0, clip.volume ?? 1));
-	clip.fade_in_ms = Math.min(clip.duration_ms, Math.max(0, clip.fade_in_ms ?? 0));
+	clip.fade_in_ms = Math.min(
+		clip.duration_ms,
+		Math.max(0, clip.fade_in_ms ?? 0),
+	);
 	clip.fade_out_ms = Math.min(
 		clip.duration_ms,
 		Math.max(0, clip.fade_out_ms ?? 0),
@@ -94,68 +86,297 @@ function findClipTrack(doc: TimelineDoc, clipId: string) {
 	return null;
 }
 
-export function videoTracksOf(doc: TimelineDoc | null): TimelineTrack[] {
-	return doc?.tracks.filter((track) => track.kind === "video") ?? [];
+function copyClipFromDoc(
+	doc: TimelineDoc | null,
+	clipId: string,
+): ClipClipboard | null {
+	if (!doc) return null;
+	const found = findClipTrack(doc, clipId);
+	if (!found) return null;
+	return { clip: cloneClip(found.clip), trackKind: found.track.kind };
 }
 
-export function useTimeline(projectId: string | null) {
-	const queryClient = useQueryClient();
-	const [doc, setDoc] = useState<TimelineDoc | null>(null);
+function isTimelineAsset(asset: Asset): boolean {
+	return (
+		asset.kind === "image" || asset.kind === "video" || asset.kind === "audio"
+	);
+}
+
+function addAssetToDoc(
+	next: TimelineDoc,
+	asset: Asset,
+	atMs: number,
+	targetTrackId?: string,
+) {
+	if (!isTimelineAsset(asset)) return;
+	const kind = asset.kind === "audio" ? "audio" : "video";
+	const target =
+		kind === "video" && targetTrackId
+			? next.tracks.find(
+					(item) => item.kind === "video" && item.id === targetTrackId,
+				)
+			: undefined;
+	const lane = target ?? trackFor(next, kind);
+	if (lane.locked) return;
+	const start = overlaps(lane, atMs, DEFAULT_CLIP_MS) ? endOf(lane) : atMs;
+	lane.clips.push({
+		id: newClipId(),
+		asset_id: asset.id,
+		start_ms: start,
+		duration_ms: DEFAULT_CLIP_MS,
+		label: asset.rel_path.split("/").pop() ?? asset.rel_path,
+		enabled: true,
+		speed: 1,
+		volume: 1,
+		fade_in_ms: 0,
+		fade_out_ms: 0,
+		source_in_ms: 0,
+	});
+}
+
+function addTextToDoc(next: TimelineDoc, text: string, atMs: number) {
+	const value = text.trim();
+	if (!value) return;
+	const lane = trackFor(next, "text");
+	if (lane.locked) return;
+	lane.clips.push({
+		id: newClipId(),
+		asset_id: null,
+		start_ms: atMs,
+		duration_ms: DEFAULT_CLIP_MS,
+		label: value,
+		text: value,
+		enabled: true,
+		speed: 1,
+		volume: 1,
+		fade_in_ms: 0,
+		fade_out_ms: 0,
+		source_in_ms: 0,
+	});
+}
+
+function addTrackToDoc(next: TimelineDoc, kind: "video" | "audio") {
+	const count = next.tracks.filter((track) => track.kind === kind).length;
+	const prefix = kind === "video" ? "v" : "a";
+	next.tracks.push({
+		id: `${prefix}${count + 1}`,
+		kind,
+		clips: [],
+		muted: false,
+		locked: false,
+		hidden: false,
+	});
+}
+
+function removeClipFromDoc(next: TimelineDoc, clipId: string) {
+	for (const track of next.tracks) {
+		if (track.locked) continue;
+		track.clips = track.clips.filter((clip) => clip.id !== clipId);
+	}
+}
+
+function updateClipInDoc(
+	next: TimelineDoc,
+	clipId: string,
+	patch: Partial<TimelineClip>,
+) {
+	for (const track of next.tracks) {
+		const clip = track.clips.find((item) => item.id === clipId);
+		if (!clip) continue;
+		if (track.locked) return;
+		const nextStart = patch.start_ms ?? clip.start_ms;
+		const nextDuration = Math.max(100, patch.duration_ms ?? clip.duration_ms);
+		if (overlaps(track, nextStart, nextDuration, clipId)) return;
+		Object.assign(clip, patch);
+		clip.start_ms = Math.max(0, nextStart);
+		clip.duration_ms = nextDuration;
+		clampClipFields(clip);
+		return;
+	}
+}
+
+function splitClipInDoc(next: TimelineDoc, clipId: string, atMs: number) {
+	for (const track of next.tracks) {
+		const index = track.clips.findIndex((clip) => clip.id === clipId);
+		if (index < 0) continue;
+		if (track.locked) return;
+		const clip = track.clips[index];
+		if (
+			atMs <= clip.start_ms + 100 ||
+			atMs >= clip.start_ms + clip.duration_ms - 100
+		) {
+			return;
+		}
+		const left = { ...clip, duration_ms: atMs - clip.start_ms };
+		clampClipFields(left);
+		const right = {
+			...clip,
+			id: newClipId(),
+			start_ms: atMs,
+			duration_ms: clip.start_ms + clip.duration_ms - atMs,
+			transition: undefined,
+			source_in_ms: Math.max(
+				0,
+				Math.round(
+					(clip.source_in_ms ?? 0) + (atMs - clip.start_ms) * (clip.speed ?? 1),
+				),
+			),
+			fade_in_ms: 0,
+		};
+		clampClipFields(right);
+		track.clips.splice(index, 1, left, right);
+		return;
+	}
+}
+
+function updateTrackInDoc(
+	next: TimelineDoc,
+	trackId: string,
+	patch: Partial<Pick<TimelineTrack, "muted" | "locked" | "hidden">>,
+) {
+	const track = next.tracks.find((item) => item.id === trackId);
+	if (!track) return;
+	Object.assign(track, patch);
+}
+
+function pasteClipIntoDoc(
+	next: TimelineDoc,
+	clipboard: ClipClipboard,
+	atMs: number,
+	targetTrackId: string | undefined,
+	id: string,
+): boolean {
+	let kind = clipboard.trackKind;
+	let lane = targetTrackId
+		? next.tracks.find(
+				(track) => track.id === targetTrackId && track.kind === kind,
+			)
+		: undefined;
+	if (!lane) lane = next.tracks.find((track) => track.kind === kind);
+	if (!lane) lane = trackFor(next, kind);
+	if (lane.locked) return false;
+	kind = lane.kind;
+	const clip = cloneClip(clipboard.clip);
+	clip.id = id;
+	clip.start_ms = Math.max(0, atMs);
+	if (overlaps(lane, clip.start_ms, clip.duration_ms)) {
+		clip.start_ms = endOf(lane);
+	}
+	clampClipFields(clip);
+	lane.clips.push(clip);
+	return true;
+}
+
+function duplicateClipInDoc(
+	next: TimelineDoc,
+	sourceTrackId: string,
+	clipId: string,
+	id: string,
+) {
+	const track = next.tracks.find((item) => item.id === sourceTrackId);
+	if (!track || track.locked) return;
+	const original = track.clips.find((clip) => clip.id === clipId);
+	if (!original) return;
+	const copy = cloneClip(original);
+	copy.id = id;
+	copy.start_ms = original.start_ms + original.duration_ms;
+	if (overlaps(track, copy.start_ms, copy.duration_ms)) {
+		copy.start_ms = endOf(track);
+	}
+	clampClipFields(copy);
+	track.clips.push(copy);
+}
+
+function rippleDeleteInDoc(next: TimelineDoc, clipId: string) {
+	for (const track of next.tracks) {
+		if (track.locked) continue;
+		const index = track.clips.findIndex((clip) => clip.id === clipId);
+		if (index < 0) continue;
+		const [removed] = track.clips.splice(index, 1);
+		const end = removed.start_ms + removed.duration_ms;
+		track.clips = track.clips.map((clip) =>
+			clip.start_ms >= end
+				? {
+						...clip,
+						start_ms: Math.max(0, clip.start_ms - removed.duration_ms),
+					}
+				: clip,
+		);
+		return;
+	}
+}
+
+function canMoveClip(
+	doc: TimelineDoc | null,
+	clipId: string,
+	targetTrackId: string,
+): boolean {
+	if (!doc) return false;
+	const found = findClipTrack(doc, clipId);
+	const target = doc.tracks.find((track) => track.id === targetTrackId);
+	if (!found || !target || target.kind !== found.track.kind) return false;
+	if (found.track.locked || target.locked) return false;
+	if (found.track.id === target.id) return false;
+	return !overlaps(target, found.clip.start_ms, found.clip.duration_ms);
+}
+
+function moveClipInDoc(
+	next: TimelineDoc,
+	sourceTrackId: string,
+	clipId: string,
+	targetTrackId: string,
+) {
+	const sourceTrack = next.tracks.find((track) => track.id === sourceTrackId);
+	const targetTrack = next.tracks.find((track) => track.id === targetTrackId);
+	if (!sourceTrack || !targetTrack) return;
+	const index = sourceTrack.clips.findIndex((clip) => clip.id === clipId);
+	if (index < 0) return;
+	const [clip] = sourceTrack.clips.splice(index, 1);
+	targetTrack.clips.push(clip);
+}
+
+function timelineDuration(doc: TimelineDoc | null): number {
+	if (!doc) return 6000;
+	let end = 0;
+	for (const track of doc.tracks) end = Math.max(end, endOf(track));
+	return Math.max(6000, end);
+}
+
+function runTimelineAction(
+	record: boolean,
+	commit: (fn: (next: TimelineDoc) => void) => void,
+	mutate: (fn: (next: TimelineDoc) => void) => void,
+	fn: (next: TimelineDoc) => void,
+) {
+	if (record) commit(fn);
+	else mutate(fn);
+}
+
+function useTimelineHistory(
+	docRef: React.MutableRefObject<TimelineDoc | null>,
+	setDoc: (doc: TimelineDoc | null) => void,
+) {
 	const [undo, setUndo] = useState<TimelineDoc[]>([]);
 	const [redo, setRedo] = useState<TimelineDoc[]>([]);
-	const [branchName, setBranchName] = useState("");
-	const [clipboard, setClipboard] = useState<{
-		clip: TimelineClip;
-		trackKind: TimelineTrack["kind"];
-	} | null>(null);
-	const docRef = useRef<TimelineDoc | null>(null);
-	docRef.current = doc;
 
-	const branches = useQuery({
-		queryKey: ["branches", projectId],
-		enabled: !!projectId,
-		queryFn: () => branchesApi.list(projectId!),
-	});
-	const currentBranch = branches.data?.data.find((branch) => branch.is_current);
-	const branchId = currentBranch?.id;
-
-	const timeline = useQuery({
-		queryKey: ["timeline", projectId, branchId],
-		enabled: !!projectId && !!branchId,
-		queryFn: () => timelineApi.get(projectId!, branchId!),
-	});
-
-	useEffect(() => {
-		setDoc(null);
-		setUndo([]);
-		setRedo([]);
-	}, [projectId, branchId]);
-
-	useEffect(() => {
-		if (timeline.data) setDoc(cloneDoc(timeline.data.data.doc));
-	}, [timeline.data]);
-
-	const revision = timeline.data?.data.revision ?? 0;
-	const dirty =
-		!!doc &&
-		!!timeline.data &&
-		JSON.stringify(doc) !== JSON.stringify(timeline.data.data.doc);
-
-	const mutate = useCallback((fn: (next: TimelineDoc) => void) => {
-		const current = docRef.current;
-		if (!current) return;
-		const next = cloneDoc(current);
-		fn(next);
-		docRef.current = next;
-		setDoc(next);
-	}, []);
+	const mutate = useCallback(
+		(fn: (next: TimelineDoc) => void) => {
+			const current = docRef.current;
+			if (!current) return;
+			const next = cloneDoc(current);
+			fn(next);
+			docRef.current = next;
+			setDoc(next);
+		},
+		[docRef, setDoc],
+	);
 
 	const snapshot = useCallback(() => {
 		const current = docRef.current;
 		if (!current) return;
 		setUndo((stack) => [...stack.slice(-49), cloneDoc(current)]);
 		setRedo([]);
-	}, []);
+	}, [docRef]);
 
 	const commit = useCallback(
 		(fn: (next: TimelineDoc) => void) => {
@@ -170,63 +391,91 @@ export function useTimeline(projectId: string | null) {
 			if (stack.length === 0) return stack;
 			const previous = stack[stack.length - 1];
 			const current = docRef.current;
-			if (current)
+			if (current) {
 				setRedo((redoStack) => [...redoStack.slice(-49), cloneDoc(current)]);
+			}
 			docRef.current = cloneDoc(previous);
 			setDoc(docRef.current);
 			return stack.slice(0, -1);
 		});
-	}, []);
+	}, [docRef, setDoc]);
 
 	const redoOnce = useCallback(() => {
 		setRedo((stack) => {
 			if (stack.length === 0) return stack;
 			const next = stack[stack.length - 1];
 			const current = docRef.current;
-			if (current)
+			if (current) {
 				setUndo((undoStack) => [...undoStack.slice(-49), cloneDoc(current)]);
+			}
 			docRef.current = cloneDoc(next);
 			setDoc(docRef.current);
 			return stack.slice(0, -1);
 		});
-	}, []);
+	}, [docRef, setDoc]);
 
+	return {
+		undo,
+		redo,
+		setUndo,
+		setRedo,
+		mutate,
+		snapshot,
+		commit,
+		undoOnce,
+		redoOnce,
+	};
+}
+
+function useTimelineMutations({
+	projectId,
+	branchId,
+	branchName,
+	setBranchName,
+	setDoc,
+	doc,
+	revision,
+	dirty,
+	queryClient,
+}: {
+	projectId: string | null;
+	branchId?: string;
+	branchName: string;
+	setBranchName: (name: string) => void;
+	setDoc: (doc: TimelineDoc | null) => void;
+	doc: TimelineDoc | null;
+	revision: number;
+	dirty: boolean;
+	queryClient: ReturnType<typeof useQueryClient>;
+}) {
 	const save = useMutation({
 		mutationFn: () => {
-			if (!doc || !projectId || !branchId)
+			if (!doc || !projectId || !branchId) {
 				throw new Error("时间轴还没有加载完成");
-			return timelineApi.save(projectId, branchId, doc, revision);
+			}
+			return saveTimelineDoc(projectId, branchId, doc, revision);
 		},
 		onSuccess: (result) => {
 			setDoc(cloneDoc(result.data.doc));
-			void queryClient.invalidateQueries({
-				queryKey: ["timeline", projectId, branchId],
-			});
-			void queryClient.invalidateQueries({
-				queryKey: ["export-check", projectId],
-			});
+			if (projectId && branchId) {
+				invalidateSavedTimeline(queryClient, projectId, branchId);
+			}
 		},
 	});
-
 	const switchBranch = useMutation({
-		mutationFn: (target: string) => branchesApi.setCurrent(projectId!, target),
+		mutationFn: (target: string) =>
+			switchTimelineBranch(must(projectId), target),
 		onSuccess: () => {
 			setDoc(null);
-			void queryClient.invalidateQueries({ queryKey: ["branches", projectId] });
-			void queryClient.invalidateQueries({ queryKey: ["timeline", projectId] });
+			if (projectId) invalidateAfterBranchSwitch(queryClient, projectId);
 		},
 	});
-
 	const createBranch = useMutation({
 		mutationFn: () =>
-			branchesApi.create(projectId!, {
-				name: branchName.trim(),
-				parent_branch_id: branchId,
-				copy_timeline: true,
-			}),
+			createTimelineBranch(must(projectId), branchName, branchId),
 		onSuccess: () => {
 			setBranchName("");
-			void queryClient.invalidateQueries({ queryKey: ["branches", projectId] });
+			if (projectId) invalidateBranchList(queryClient, projectId);
 		},
 	});
 
@@ -243,161 +492,103 @@ export function useTimeline(projectId: string | null) {
 		}
 	};
 
+	return { save, switchBranch, createBranch, requestSwitch };
+}
+
+export function useTimeline(projectId: string | null) {
+	const queryClient = useQueryClient();
+	const [doc, setDoc] = useState<TimelineDoc | null>(null);
+	const [branchName, setBranchName] = useState("");
+	const [clipboard, setClipboard] = useState<ClipClipboard | null>(null);
+	const docRef = useRef<TimelineDoc | null>(null);
+	docRef.current = doc;
+
+	const branches = useQuery({
+		queryKey: ["branches", projectId],
+		enabled: !!projectId,
+		queryFn: () => branchesApi.list(must(projectId)),
+	});
+	const currentBranch = branches.data?.data.find((branch) => branch.is_current);
+	const branchId = currentBranch?.id;
+	const timeline = useQuery({
+		queryKey: ["timeline", projectId, branchId],
+		enabled: !!projectId && !!branchId,
+		queryFn: () => timelineApi.get(must(projectId), must(branchId)),
+	});
+
+	const history = useTimelineHistory(docRef, setDoc);
+	const { commit, mutate, snapshot } = history;
+
+	useEffect(() => {
+		void projectId;
+		void branchId;
+		setDoc(null);
+		history.setUndo([]);
+		history.setRedo([]);
+	}, [projectId, branchId, history.setUndo, history.setRedo]);
+
+	useEffect(() => {
+		if (timeline.data) setDoc(cloneDoc(timeline.data.data.doc));
+	}, [timeline.data]);
+
+	const revision = timeline.data?.data.revision ?? 0;
+	const dirty =
+		!!doc &&
+		!!timeline.data &&
+		JSON.stringify(doc) !== JSON.stringify(timeline.data.data.doc);
+
+	const mutations = useTimelineMutations({
+		projectId,
+		branchId,
+		branchName,
+		setBranchName,
+		setDoc,
+		doc,
+		revision,
+		dirty,
+		queryClient,
+	});
+
 	const addAsset = useCallback(
 		(asset: Asset, atMs: number, targetTrackId?: string) => {
-			if (
-				asset.kind !== "image" &&
-				asset.kind !== "video" &&
-				asset.kind !== "audio"
-			) {
-				return;
-			}
-			commit((next) => {
-				const kind = asset.kind === "audio" ? "audio" : "video";
-				const track =
-					kind === "video" && targetTrackId
-						? next.tracks.find(
-								(item) => item.kind === "video" && item.id === targetTrackId,
-							)
-						: undefined;
-				const lane = track ?? trackFor(next, kind);
-				if (lane.locked) return;
-				const start = overlaps(lane, atMs, DEFAULT_CLIP_MS)
-					? endOf(lane)
-					: atMs;
-				lane.clips.push({
-					id: newClipId(),
-					asset_id: asset.id,
-					start_ms: start,
-					duration_ms: DEFAULT_CLIP_MS,
-					label: asset.rel_path.split("/").pop() ?? asset.rel_path,
-					enabled: true,
-					speed: 1,
-					volume: 1,
-					fade_in_ms: 0,
-					fade_out_ms: 0,
-					source_in_ms: 0,
-				});
-			});
+			commit((next) => addAssetToDoc(next, asset, atMs, targetTrackId));
 		},
 		[commit],
 	);
 
 	const addText = useCallback(
 		(text: string, atMs: number) => {
-			const value = text.trim();
-			if (!value) return;
-			commit((next) => {
-				const lane = trackFor(next, "text");
-				if (lane.locked) return;
-				lane.clips.push({
-					id: newClipId(),
-					asset_id: null,
-					start_ms: atMs,
-					duration_ms: DEFAULT_CLIP_MS,
-					label: value,
-					text: value,
-					enabled: true,
-					speed: 1,
-					volume: 1,
-					fade_in_ms: 0,
-					fade_out_ms: 0,
-					source_in_ms: 0,
-				});
-			});
+			commit((next) => addTextToDoc(next, text, atMs));
 		},
 		[commit],
 	);
 
 	const addTrack = useCallback(
 		(kind: "video" | "audio") => {
-			commit((next) => {
-				const count = next.tracks.filter((track) => track.kind === kind).length;
-				const prefix = kind === "video" ? "v" : "a";
-				next.tracks.push({
-					id: `${prefix}${count + 1}`,
-					kind,
-					clips: [],
-					muted: false,
-					locked: false,
-					hidden: false,
-				});
-			});
+			commit((next) => addTrackToDoc(next, kind));
 		},
 		[commit],
 	);
 
 	const removeClip = useCallback(
 		(clipId: string) => {
-			commit((next) => {
-				for (const track of next.tracks) {
-					if (track.locked) continue;
-					track.clips = track.clips.filter((clip) => clip.id !== clipId);
-				}
-			});
+			commit((next) => removeClipFromDoc(next, clipId));
 		},
 		[commit],
 	);
 
 	const updateClip = useCallback(
 		(clipId: string, patch: Partial<TimelineClip>, record = true) => {
-			const apply = (next: TimelineDoc) => {
-				for (const track of next.tracks) {
-					const clip = track.clips.find((item) => item.id === clipId);
-					if (!clip) continue;
-					if (track.locked) return;
-					const nextStart = patch.start_ms ?? clip.start_ms;
-					const nextDuration = Math.max(100, patch.duration_ms ?? clip.duration_ms);
-					if (overlaps(track, nextStart, nextDuration, clipId)) return;
-					Object.assign(clip, patch);
-					clip.start_ms = Math.max(0, nextStart);
-					clip.duration_ms = nextDuration;
-					clampClipFields(clip);
-					return;
-				}
-			};
-			if (record) commit(apply);
-			else mutate(apply);
+			runTimelineAction(record, commit, mutate, (next) =>
+				updateClipInDoc(next, clipId, patch),
+			);
 		},
 		[commit, mutate],
 	);
 
 	const splitAt = useCallback(
 		(clipId: string, atMs: number) => {
-			commit((next) => {
-				for (const track of next.tracks) {
-					const index = track.clips.findIndex((clip) => clip.id === clipId);
-					if (index < 0) continue;
-						if (track.locked) return;
-					const clip = track.clips[index];
-					if (
-						atMs <= clip.start_ms + 100 ||
-						atMs >= clip.start_ms + clip.duration_ms - 100
-					) {
-						return;
-					}
-					const left = { ...clip, duration_ms: atMs - clip.start_ms };
-					clampClipFields(left);
-					const right = {
-						...clip,
-						id: newClipId(),
-						start_ms: atMs,
-						duration_ms: clip.start_ms + clip.duration_ms - atMs,
-						transition: undefined,
-						source_in_ms: Math.max(
-							0,
-							Math.round(
-								(clip.source_in_ms ?? 0) +
-									(atMs - clip.start_ms) * (clip.speed ?? 1),
-							),
-						),
-						fade_in_ms: 0,
-					};
-					clampClipFields(right);
-					track.clips.splice(index, 1, left, right);
-					return;
-				}
-			});
+			commit((next) => splitClipInDoc(next, clipId, atMs));
 		},
 		[commit],
 	);
@@ -408,30 +599,17 @@ export function useTimeline(projectId: string | null) {
 			patch: Partial<Pick<TimelineTrack, "muted" | "locked" | "hidden">>,
 			record = true,
 		) => {
-			const apply = (next: TimelineDoc) => {
-				const track = next.tracks.find((item) => item.id === trackId);
-				if (!track) return;
-				Object.assign(track, patch);
-			};
-			if (record) commit(apply);
-			else mutate(apply);
+			runTimelineAction(record, commit, mutate, (next) =>
+				updateTrackInDoc(next, trackId, patch),
+			);
 		},
 		[commit, mutate],
 	);
 
-	const copyClip = useCallback(
-		(clipId: string) => {
-			const current = docRef.current;
-			if (!current) return;
-			const found = findClipTrack(current, clipId);
-			if (!found) return;
-			setClipboard({
-				clip: cloneClip(found.clip),
-				trackKind: found.track.kind,
-			});
-		},
-		[],
-	);
+	const copyClip = useCallback((clipId: string) => {
+		const copied = copyClipFromDoc(docRef.current, clipId);
+		if (copied) setClipboard(copied);
+	}, []);
 
 	const pasteClip = useCallback(
 		(atMs: number, targetTrackId?: string): string | null => {
@@ -439,29 +617,7 @@ export function useTimeline(projectId: string | null) {
 			const id = newClipId();
 			let created = false;
 			commit((next) => {
-				let kind = clipboard.trackKind;
-				let lane = targetTrackId
-					? next.tracks.find(
-							(track) => track.id === targetTrackId && track.kind === kind,
-						)
-					: undefined;
-				if (!lane) {
-					lane = next.tracks.find((track) => track.kind === kind);
-				}
-				if (!lane) {
-					lane = trackFor(next, kind);
-				}
-				if (lane.locked) return;
-				kind = lane.kind;
-				const clip = cloneClip(clipboard.clip);
-				clip.id = id;
-				clip.start_ms = Math.max(0, atMs);
-				if (overlaps(lane, clip.start_ms, clip.duration_ms)) {
-					clip.start_ms = endOf(lane);
-				}
-				clampClipFields(clip);
-				lane.clips.push(clip);
-				created = true;
+				created = pasteClipIntoDoc(next, clipboard, atMs, targetTrackId, id);
 			});
 			return created ? id : null;
 		},
@@ -475,20 +631,7 @@ export function useTimeline(projectId: string | null) {
 			const found = findClipTrack(current, clipId);
 			if (!found || found.track.locked) return null;
 			const id = newClipId();
-			commit((next) => {
-				const track = next.tracks.find((item) => item.id === found.track.id);
-				if (!track || track.locked) return;
-				const original = track.clips.find((clip) => clip.id === clipId);
-				if (!original) return;
-				const copy = cloneClip(original);
-				copy.id = id;
-				copy.start_ms = original.start_ms + original.duration_ms;
-				if (overlaps(track, copy.start_ms, copy.duration_ms)) {
-					copy.start_ms = endOf(track);
-				}
-				clampClipFields(copy);
-				track.clips.push(copy);
-			});
+			commit((next) => duplicateClipInDoc(next, found.track.id, clipId, id));
 			return id;
 		},
 		[commit],
@@ -496,24 +639,7 @@ export function useTimeline(projectId: string | null) {
 
 	const rippleDelete = useCallback(
 		(clipId: string) => {
-			commit((next) => {
-				for (const track of next.tracks) {
-					if (track.locked) continue;
-					const index = track.clips.findIndex((clip) => clip.id === clipId);
-					if (index < 0) continue;
-					const [removed] = track.clips.splice(index, 1);
-					const end = removed.start_ms + removed.duration_ms;
-					track.clips = track.clips.map((clip) =>
-						clip.start_ms >= end
-							? {
-									...clip,
-									start_ms: Math.max(0, clip.start_ms - removed.duration_ms),
-								}
-							: clip,
-					);
-					return;
-				}
-			});
+			commit((next) => rippleDeleteInDoc(next, clipId));
 		},
 		[commit],
 	);
@@ -521,39 +647,18 @@ export function useTimeline(projectId: string | null) {
 	const moveClipToTrack = useCallback(
 		(clipId: string, targetTrackId: string): boolean => {
 			const current = docRef.current;
-			if (!current) return false;
-			const found = findClipTrack(current, clipId);
-			const target = current.tracks.find((track) => track.id === targetTrackId);
-			if (!found || !target || target.kind !== found.track.kind) return false;
-			if (found.track.locked || target.locked) return false;
-			if (found.track.id === target.id) return false;
-			if (overlaps(target, found.clip.start_ms, found.clip.duration_ms)) {
-				return false;
-			}
-			commit((next) => {
-				const sourceTrack = next.tracks.find(
-					(track) => track.id === found.track.id,
-				);
-				const targetTrack = next.tracks.find(
-					(track) => track.id === targetTrackId,
-				);
-				if (!sourceTrack || !targetTrack) return;
-				const index = sourceTrack.clips.findIndex((clip) => clip.id === clipId);
-				if (index < 0) return;
-				const [clip] = sourceTrack.clips.splice(index, 1);
-				targetTrack.clips.push(clip);
-			});
+			if (!canMoveClip(current, clipId, targetTrackId)) return false;
+			const found = current ? findClipTrack(current, clipId) : null;
+			if (!found) return false;
+			commit((next) =>
+				moveClipInDoc(next, found.track.id, clipId, targetTrackId),
+			);
 			return true;
 		},
 		[commit],
 	);
 
-	const durationMs = useMemo(() => {
-		if (!doc) return 6000;
-		let end = 0;
-		for (const track of doc.tracks) end = Math.max(end, endOf(track));
-		return Math.max(6000, end);
-	}, [doc]);
+	const durationMs = useMemo(() => timelineDuration(doc), [doc]);
 
 	return {
 		doc,
@@ -561,22 +666,22 @@ export function useTimeline(projectId: string | null) {
 		mutate,
 		snapshot,
 		commit,
-		undo: undoOnce,
-		redo: redoOnce,
-		canUndo: undo.length > 0,
-		canRedo: redo.length > 0,
+		undo: history.undoOnce,
+		redo: history.redoOnce,
+		canUndo: history.undo.length > 0,
+		canRedo: history.redo.length > 0,
 		branches: branches.data?.data ?? [],
 		currentBranch,
 		branchId,
 		branchName,
 		setBranchName,
-		requestSwitch,
-		createBranch,
-		switchBranch,
+		requestSwitch: mutations.requestSwitch,
+		createBranch: mutations.createBranch,
+		switchBranch: mutations.switchBranch,
 		timeline,
 		revision,
 		dirty,
-		save,
+		save: mutations.save,
 		addAsset,
 		addText,
 		addTrack,

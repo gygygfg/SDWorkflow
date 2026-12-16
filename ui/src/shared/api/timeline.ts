@@ -1,4 +1,4 @@
-import { api, queryString, type Data } from "./client";
+import { api, type Data, queryString } from "./client";
 import type { TimelineDoc, TimelineResponse } from "./types";
 
 export const timelineApi = {

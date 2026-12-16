@@ -1,9 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
-
+import { ApiError } from "../../shared/api/client";
 import { packsApi } from "../../shared/api/packs";
 import { projectsApi } from "../../shared/api/projects";
-import { ApiError } from "../../shared/api/client";
 import type { Project } from "../../shared/api/types";
 
 type Props = {
@@ -130,6 +129,7 @@ export function ProjectsSidebar({ selectedId, onSelect }: Props) {
 				{projects.data?.data.map((project: Project) => (
 					<li key={project.id}>
 						<button
+							type="button"
 							className={
 								project.id === selectedId ? "project active" : "project"
 							}

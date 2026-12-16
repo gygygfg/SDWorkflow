@@ -1,9 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useState } from "react";
-
+import { useEffect, useState } from "react";
 import { jobsApi } from "../../shared/api/jobs";
-import { projectsApi } from "../../shared/api/projects";
-import { workflowsApi } from "../../shared/api/workflows";
 import type {
 	Job,
 	JobKind,
@@ -11,6 +8,14 @@ import type {
 	Workflow,
 	WorkflowRun,
 } from "../../shared/api/types";
+import { workflowsApi } from "../../shared/api/workflows";
+import { must } from "../../shared/must";
+import { activePolling } from "../../shared/query";
+import {
+	groupJobsByProject,
+	useAllJobsQuery,
+	useProjectNames,
+} from "./jobsShared";
 
 type Props = {
 	projectId: string | null;
@@ -54,27 +59,13 @@ export function JobsDesk({ projectId }: Props) {
 	const [runWorkflowId, setRunWorkflowId] = useState<string | null>(null);
 	const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
 
-	const jobs = useQuery({
-		queryKey: ["jobs", "desk", projectId],
-		queryFn: () => jobsApi.list(undefined, 100),
-		refetchInterval: (query) => {
-			const rows = query.state.data?.data;
-			return rows?.some(
-				(job) => job.state === "queued" || job.state === "running",
-			)
-				? 3000
-				: false;
-		},
-	});
-	const projects = useQuery({
-		queryKey: ["projects"],
-		queryFn: () => projectsApi.list(100),
-	});
+	const jobs = useAllJobsQuery(["jobs", "desk", projectId]);
+	const { names } = useProjectNames();
 
 	const workflows = useQuery({
 		queryKey: ["workflows", projectId],
 		enabled: !!projectId && tab === "runs",
-		queryFn: () => workflowsApi.list(projectId!, 50),
+		queryFn: () => workflowsApi.list(must(projectId), 50),
 	});
 
 	const workflowList = workflows.data?.data ?? [];
@@ -94,22 +85,9 @@ export function JobsDesk({ projectId }: Props) {
 	const runs = useQuery({
 		queryKey: ["workflow-runs", runWorkflowId],
 		enabled: !!runWorkflowId && tab === "runs",
-		queryFn: () => workflowsApi.listRuns(runWorkflowId!, 50),
-		refetchInterval: (query) => {
-			const rows = query.state.data?.data;
-			return rows?.some(
-				(run) => run.state === "queued" || run.state === "running",
-			)
-				? 1500
-				: false;
-		},
+		queryFn: () => workflowsApi.listRuns(must(runWorkflowId), 50),
+		refetchInterval: activePolling<WorkflowRun>(1500),
 	});
-
-	const names = useMemo(() => {
-		const map = new Map<string, string>();
-		for (const item of projects.data?.data ?? []) map.set(item.id, item.name);
-		return map;
-	}, [projects.data]);
 
 	const rows = jobs.data?.data ?? [];
 	const visible = rows.filter((job) => state === "all" || job.state === state);
@@ -122,12 +100,7 @@ export function JobsDesk({ projectId }: Props) {
 	const activeWorkflow =
 		workflowList.find((item) => item.id === runWorkflowId) ?? null;
 
-	const groups = new Map<string, Job[]>();
-	for (const job of visible) {
-		const list = groups.get(job.project_id) ?? [];
-		list.push(job);
-		groups.set(job.project_id, list);
-	}
+	const groups = groupJobsByProject(visible);
 
 	const refresh = () =>
 		queryClient.invalidateQueries({ queryKey: ["jobs", "desk", projectId] });
@@ -135,7 +108,7 @@ export function JobsDesk({ projectId }: Props) {
 	const create = useMutation({
 		mutationFn: () =>
 			jobsApi.create({
-				project_id: projectId!,
+				project_id: must(projectId),
 				kind,
 				input: kind === "text" ? { prompt } : { prompt, description: prompt },
 			}),
@@ -220,6 +193,7 @@ export function JobsDesk({ projectId }: Props) {
 
 				<div className="job-tabs" role="tablist" aria-label="任务视图">
 					<button
+						type="button"
 						role="tab"
 						aria-selected={tab === "jobs"}
 						className={tab === "jobs" ? "on" : ""}
@@ -229,6 +203,7 @@ export function JobsDesk({ projectId }: Props) {
 						作业
 					</button>
 					<button
+						type="button"
 						role="tab"
 						aria-selected={tab === "runs"}
 						className={tab === "runs" ? "on" : ""}
@@ -295,6 +270,7 @@ export function JobsDesk({ projectId }: Props) {
 
 						{selectedIds.length > 0 ? (
 							<button
+								type="button"
 								className="ghost small jobs-batch"
 								onClick={() => batchCancel.mutate()}
 								disabled={batchCancel.isPending}
@@ -326,6 +302,7 @@ export function JobsDesk({ projectId }: Props) {
 													onChange={() => toggle(job.id)}
 												/>
 												<button
+													type="button"
 													className={`job-row ${active?.id === job.id ? "on" : ""}`}
 													onClick={() => setSelected(job.id)}
 												>
@@ -373,6 +350,7 @@ export function JobsDesk({ projectId }: Props) {
 						<div className="job-run-toolbar">
 							<span className="muted">{runRows.length} 次运行</span>
 							<button
+								type="button"
 								className="ghost small"
 								onClick={() => void refreshRuns()}
 								disabled={runs.isFetching}
@@ -385,6 +363,7 @@ export function JobsDesk({ projectId }: Props) {
 							{runRows.map((run) => (
 								<li key={run.id}>
 									<button
+										type="button"
 										className={`job-row ${activeRun?.id === run.id ? "on" : ""}`}
 										onClick={() => setSelectedRunId(run.id)}
 										title={run.id}
@@ -430,6 +409,7 @@ export function JobsDesk({ projectId }: Props) {
 									{activeRun.state === "queued" ||
 									activeRun.state === "running" ? (
 										<button
+											type="button"
 											className="ghost danger-text"
 											onClick={() => cancelRun.mutate(activeRun.id)}
 											disabled={cancelRun.isPending}
@@ -438,6 +418,7 @@ export function JobsDesk({ projectId }: Props) {
 										</button>
 									) : (
 										<button
+											type="button"
 											className="ghost"
 											onClick={() => retryRun.mutate(activeRun.id)}
 											disabled={retryRun.isPending}
@@ -511,6 +492,7 @@ export function JobsDesk({ projectId }: Props) {
 							<div className="desk-actions">
 								<span className={`state ${active.state}`}>{active.state}</span>
 								<button
+									type="button"
 									className="ghost"
 									onClick={() => claim.mutate(active.id)}
 									disabled={claim.isPending || active.state !== "queued"}
@@ -518,6 +500,7 @@ export function JobsDesk({ projectId }: Props) {
 									领取
 								</button>
 								<button
+									type="button"
 									className="ghost"
 									onClick={() => complete.mutate(active.id)}
 									disabled={complete.isPending || active.state !== "running"}
@@ -525,6 +508,7 @@ export function JobsDesk({ projectId }: Props) {
 									完成
 								</button>
 								<button
+									type="button"
 									className="ghost"
 									onClick={() => fail.mutate(active.id)}
 									disabled={fail.isPending || active.state !== "running"}
@@ -532,6 +516,7 @@ export function JobsDesk({ projectId }: Props) {
 									失败
 								</button>
 								<button
+									type="button"
 									className="ghost danger-text"
 									onClick={() => cancel.mutate(active.id)}
 									disabled={

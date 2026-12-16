@@ -1,10 +1,11 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
-
-import { AssetLabels } from "../assets/AssetLabels";
-import { ReviewActions } from "../assets/ReviewActions";
 import { assetsApi, projectsApi } from "../../shared/api/projects";
 import type { Asset, ReviewAction, ReviewState } from "../../shared/api/types";
+import { must } from "../../shared/must";
+import { AssetLabels } from "../assets/AssetLabels";
+import { ReviewActions } from "../assets/ReviewActions";
+import { promptReviewNote } from "../assets/reviewAction";
 
 type Props = {
 	projectId: string | null;
@@ -36,7 +37,7 @@ export function ReviewDesk({ projectId }: Props) {
 	const summary = useQuery({
 		queryKey: ["review-summary", projectId],
 		enabled: !!projectId,
-		queryFn: () => assetsApi.reviewSummary(projectId!),
+		queryFn: () => assetsApi.reviewSummary(must(projectId)),
 	});
 
 	const assets = useQuery({
@@ -44,12 +45,12 @@ export function ReviewDesk({ projectId }: Props) {
 		enabled: !!projectId,
 		queryFn: () =>
 			query.trim() || filter !== "all"
-				? assetsApi.search(projectId!, {
+				? assetsApi.search(must(projectId), {
 						q: query.trim() || undefined,
 						reviewState: filter === "all" ? undefined : filter,
 						limit: 100,
 					})
-				: projectsApi.assets(projectId!, 100),
+				: projectsApi.assets(must(projectId), 100),
 	});
 
 	const batch = useMutation({
@@ -58,7 +59,7 @@ export function ReviewDesk({ projectId }: Props) {
 				assetIds: selected,
 				action: input.action,
 				note: input.note,
-				projectId: projectId!,
+				projectId: must(projectId),
 			}),
 		onSuccess: () => {
 			setSelected([]);
@@ -127,15 +128,8 @@ export function ReviewDesk({ projectId }: Props) {
 		);
 
 	const act = (action: ReviewAction) => {
-		let note = "";
-		if (action !== "approve") {
-			const input = window.prompt(
-				action === "reject" ? "批量打回原因" : "批量返工要求",
-				"",
-			);
-			if (input === null || !input.trim()) return;
-			note = input.trim();
-		}
+		const note = promptReviewNote(action);
+		if (note === null) return;
 		batch.mutate({ action, note });
 	};
 
@@ -149,6 +143,7 @@ export function ReviewDesk({ projectId }: Props) {
 				<div className="review-filters">
 					{FILTERS.map((item) => (
 						<button
+							type="button"
 							key={item.id}
 							className={
 								filter === item.id ? "review-filter on" : "review-filter"
@@ -200,6 +195,7 @@ export function ReviewDesk({ projectId }: Props) {
 									onChange={(event) => setQuery(event.target.value)}
 								/>
 								<button
+									type="button"
 									className="ghost"
 									onClick={() => setSelected(rows.map((asset) => asset.id))}
 									disabled={rows.length === 0}
@@ -207,6 +203,7 @@ export function ReviewDesk({ projectId }: Props) {
 									全选
 								</button>
 								<button
+									type="button"
 									className="ghost"
 									onClick={() => setSelected([])}
 									disabled={selected.length === 0}
@@ -214,6 +211,7 @@ export function ReviewDesk({ projectId }: Props) {
 									清空
 								</button>
 								<button
+									type="button"
 									className="ghost"
 									onClick={() => act("approve")}
 									disabled={selected.length === 0 || batch.isPending}
@@ -221,6 +219,7 @@ export function ReviewDesk({ projectId }: Props) {
 									批量通过
 								</button>
 								<button
+									type="button"
 									className="ghost"
 									onClick={() => act("rework")}
 									disabled={selected.length === 0 || batch.isPending}
@@ -228,6 +227,7 @@ export function ReviewDesk({ projectId }: Props) {
 									批量返工
 								</button>
 								<button
+									type="button"
 									className="ghost danger-text"
 									onClick={() => act("reject")}
 									disabled={selected.length === 0 || batch.isPending}
@@ -272,6 +272,13 @@ export function ReviewDesk({ projectId }: Props) {
 												}
 												setDetailId(asset.id);
 											}}
+											onKeyDown={(event) => {
+												if (event.target !== event.currentTarget) return;
+												if (event.key === "Enter" || event.key === " ") {
+													event.preventDefault();
+													setDetailId(asset.id);
+												}
+											}}
 										>
 											<label className="review-check">
 												<input
@@ -315,6 +322,7 @@ export function ReviewDesk({ projectId }: Props) {
 											<AssetLabels assetId={asset.id} />
 											<div className="review-card-foot">
 												<button
+													type="button"
 													className="ghost small"
 													onClick={() => setDetailId(asset.id)}
 												>
@@ -383,7 +391,10 @@ function ReviewDetail({
 		onSuccess: onPurged,
 	});
 
-	useEffect(() => setArmed(false), [asset.id]);
+	useEffect(() => {
+		void asset.id;
+		setArmed(false);
+	}, [asset.id]);
 
 	const actionLabel: Record<ReviewAction, string> = {
 		approve: "通过",
@@ -402,7 +413,12 @@ function ReviewDetail({
 						{asset.review_state}
 					</span>
 				</div>
-				<button className="ghost small" aria-label="关闭详情" onClick={onClose}>
+				<button
+					type="button"
+					className="ghost small"
+					aria-label="关闭详情"
+					onClick={onClose}
+				>
 					×
 				</button>
 			</header>
@@ -418,12 +434,16 @@ function ReviewDetail({
 						controls
 						src={`/api/v1/assets/${encodeURIComponent(asset.id)}/file`}
 						poster={`/api/v1/assets/${encodeURIComponent(asset.id)}/thumb?w=900`}
-					/>
+					>
+						<track kind="captions" srcLang="zh" label="字幕" />
+					</video>
 				) : asset.kind === "audio" ? (
 					<audio
 						controls
 						src={`/api/v1/assets/${encodeURIComponent(asset.id)}/file`}
-					/>
+					>
+						<track kind="captions" srcLang="zh" label="字幕" />
+					</audio>
 				) : asset.kind === "text" ? (
 					<pre className="review-detail-text">
 						{text.isLoading
@@ -473,8 +493,8 @@ function ReviewDetail({
 					<p className="muted">还没有审阅记录。</p>
 				) : null}
 				<ul className="review-history">
-					{(reviews.data?.data ?? []).map((item, index) => (
-						<li key={`${item.created_at}-${index}`}>
+					{(reviews.data?.data ?? []).map((item) => (
+						<li key={`${item.created_at}-${item.action}-${item.note ?? ""}`}>
 							<span className={`review-history-action ${item.action}`}>
 								{actionLabel[item.action]}
 							</span>
@@ -494,6 +514,7 @@ function ReviewDetail({
 			{asset.review_state === "rejected" ? (
 				<div className="review-purge">
 					<button
+						type="button"
 						className={armed ? "danger" : "ghost danger-text"}
 						onClick={() => {
 							if (armed) purge.mutate();

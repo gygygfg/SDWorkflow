@@ -1,9 +1,9 @@
 import { api, type Data, type List } from "./client";
 import type {
 	Device,
+	P2pStatus,
 	PairDevice,
 	PairingCode,
-	P2pStatus,
 	RelayStatus,
 } from "./types";
 

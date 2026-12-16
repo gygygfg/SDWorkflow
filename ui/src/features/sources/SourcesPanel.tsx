@@ -248,6 +248,7 @@ function SourceHitCard({
 					直链
 				</a>
 				<button
+					type="button"
 					className="ghost small"
 					onClick={onImport}
 					disabled={!canImport || importing}

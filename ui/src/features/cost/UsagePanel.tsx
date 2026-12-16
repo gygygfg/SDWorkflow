@@ -2,12 +2,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 
 import { agentApi } from "../../shared/api/agent";
-
-const DAYS = [7, 30, 90];
-
-function money(value: number): string {
-	return value.toFixed(value >= 1 ? 2 : 4);
-}
+import { CostWindowControls, money } from "./costShared";
 
 function count(value: number): string {
 	return value >= 10000
@@ -48,24 +43,12 @@ export function UsagePanel() {
 				费用用量与对账
 				<span>{data ? `${data.days} 天 · ${data.calls} 次调用` : "…"}</span>
 			</div>
-			<div className="config-actions">
-				<select
-					value={days}
-					onChange={(event) => setDays(Number(event.target.value))}
-				>
-					{DAYS.map((value) => (
-						<option key={value} value={value}>
-							最近 {value} 天
-						</option>
-					))}
-				</select>
-				<button
-					className="ghost"
-					onClick={() => refresh()}
-					disabled={usage.isFetching}
-				>
-					{usage.isFetching ? "刷新中…" : "刷新"}
-				</button>
+			<CostWindowControls
+				days={days}
+				onDaysChange={setDays}
+				onRefresh={() => refresh()}
+				fetching={usage.isFetching}
+			>
 				{data ? (
 					<span className="muted">
 						估价 {data.currency} {money(data.estimated_total)} · 实际{" "}
@@ -75,7 +58,7 @@ export function UsagePanel() {
 							: ""}
 					</span>
 				) : null}
-			</div>
+			</CostWindowControls>
 			{usage.isLoading ? <p className="muted">加载用量…</p> : null}
 			{usage.isError ? <p className="form-error">用量加载失败</p> : null}
 			{data && data.rows.length === 0 ? (

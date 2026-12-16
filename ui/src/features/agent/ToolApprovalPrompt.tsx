@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { agentApi } from "../../shared/api/agent";
 import type { ToolDecision } from "../../shared/api/types";
+import { invalidateAgentSessions } from "../../shared/query";
 
 /**
  * 工具调用审批：只有配置 `agent/approval` 后才会出现。
@@ -22,8 +23,7 @@ export function ToolApprovalPrompt() {
 			void queryClient.invalidateQueries({
 				queryKey: ["tool-approval-pending"],
 			});
-			void queryClient.invalidateQueries({ queryKey: ["agent-session"] });
-			void queryClient.invalidateQueries({ queryKey: ["agent-sessions"] });
+			invalidateAgentSessions(queryClient);
 		},
 	});
 
@@ -50,12 +50,14 @@ export function ToolApprovalPrompt() {
 
 				<div className="cost-actions">
 					<button
+						type="button"
 						onClick={() => decide.mutate({ id: ask.id, decision: "approve" })}
 						disabled={decide.isPending}
 					>
 						{decide.isPending ? "处理中…" : "允许"}
 					</button>
 					<button
+						type="button"
 						className="ghost danger"
 						onClick={() => decide.mutate({ id: ask.id, decision: "reject" })}
 						disabled={decide.isPending}

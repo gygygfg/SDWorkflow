@@ -10,20 +10,173 @@ import type {
 	BlockoutVideoResponse,
 } from "../../shared/api/types";
 import {
-	BlockoutViewer,
-	type BlockoutChannel,
-	type BlockoutViewerHandle,
-} from "./BlockoutViewer";
-import {
 	animationDuration,
+	type CameraPose,
 	cameraAt,
 	hasAnimation,
 	keyframePoses,
 	sampleTimes,
-	type CameraPose,
 } from "./animation";
+import {
+	type BlockoutChannel,
+	BlockoutViewer,
+	type BlockoutViewerHandle,
+} from "./BlockoutViewer";
 
 type ExportMode = "current" | "keys" | "sequence";
+
+type FrameSpec = { pose?: CameraPose; time?: number; index: number };
+
+type ExportOptions = {
+	mode: ExportMode;
+	fps: number;
+	width: number;
+	height: number;
+	channel: BlockoutChannel;
+};
+
+type ExportResult = {
+	last: Asset;
+	count: number;
+	frames: Asset[];
+	options: ExportOptions;
+};
+
+type ExportContext = {
+	projectId: string;
+	viewer: BlockoutViewerHandle;
+	scene: BlockoutScene;
+	exportMode: ExportMode;
+	exportFps: number;
+	exportSize: string;
+	exportChannel: BlockoutChannel;
+	revision: number;
+	setProgress: (value: { done: number; total: number } | null) => void;
+};
+
+function buildExportFrames(
+	scene: BlockoutScene,
+	mode: ExportMode,
+	fps: number,
+): { frames: FrameSpec[]; videoFps: number } {
+	let videoFps = fps;
+	if (mode === "current") return { frames: [{ index: 0 }], videoFps };
+	const keyframes = keyframePoses(scene);
+	if (!keyframes.length) throw new Error("场景没有 anim 关键帧");
+	if (mode === "keys") {
+		const frames = keyframes.map((frame, index) => ({
+			pose: frame.pose,
+			time: frame.time,
+			index,
+		}));
+		return { frames, videoFps };
+	}
+	const times = sampleTimes(scene, fps, 72);
+	const span = (times[times.length - 1] ?? 0) - (times[0] ?? 0);
+	videoFps =
+		times.length > 1 && span > 0
+			? Math.min(60, Math.max(1, Math.round((times.length - 1) / span)))
+			: fps;
+	const frames = times.map((time, index) => ({
+		pose: cameraAt(scene, time) ?? undefined,
+		time,
+		index,
+	}));
+	return { frames, videoFps };
+}
+
+function frameTags(
+	frame: FrameSpec,
+	mode: ExportMode,
+	channel: BlockoutChannel,
+	revision: number,
+): Array<[string, string]> {
+	const tags: Array<[string, string]> = [
+		["origin", "blockout"],
+		["blockout_channel", channel],
+	];
+	if (revision > 0) tags.push(["blockout_revision", String(revision)]);
+	if (mode === "current") return tags;
+	tags.push(["blockout_anim", mode === "keys" ? "key" : "sequence"]);
+	tags.push([
+		mode === "keys" ? "blockout_key_index" : "blockout_frame_index",
+		String(frame.index),
+	]);
+	if (frame.time !== undefined) {
+		tags.push(["blockout_time_ms", String(Math.round(frame.time * 1000))]);
+	}
+	return tags;
+}
+
+async function exportOneFrame(
+	ctx: ExportContext,
+	frame: FrameSpec,
+	width: number,
+	height: number,
+): Promise<Asset> {
+	const blob = await ctx.viewer.renderPng({
+		width,
+		height,
+		channel: ctx.exportChannel,
+		pose: frame.pose,
+	});
+	const file = new File(
+		[blob],
+		`blockout-${ctx.exportMode}-${frame.index}.png`,
+		{
+			type: "image/png",
+		},
+	);
+	const uploaded = await projectsApi.uploadAsset(ctx.projectId, file);
+	const tags = frameTags(
+		frame,
+		ctx.exportMode,
+		ctx.exportChannel,
+		ctx.revision,
+	);
+	for (const [key, value] of tags) {
+		try {
+			await assetsApi.addLabel(uploaded.data.id, key, value);
+		} catch {
+			// 标签失败不影响图片已经入库。
+		}
+	}
+	return uploaded.data;
+}
+
+async function runBlockoutExport(
+	ctx: ExportContext,
+	scene: BlockoutScene,
+): Promise<ExportResult> {
+	const [width, height] = ctx.exportSize.split("x").map(Number);
+	const { frames, videoFps } = buildExportFrames(
+		scene,
+		ctx.exportMode,
+		ctx.exportFps,
+	);
+	ctx.setProgress({ done: 0, total: frames.length });
+	const saved: Asset[] = [];
+	let last: Asset | null = null;
+	for (const frame of frames) {
+		const asset = await exportOneFrame(ctx, frame, width, height);
+		saved.push(asset);
+		last = asset;
+		ctx.setProgress({ done: frame.index + 1, total: frames.length });
+	}
+	if (!last) throw new Error("没有生成任何图片");
+	return {
+		last,
+		count: frames.length,
+		frames: saved,
+		options: {
+			mode: ctx.exportMode,
+			fps: videoFps,
+			width,
+			height,
+			channel: ctx.exportChannel,
+		},
+	};
+}
 
 export function BlockoutPanel({ projectId }: { projectId: string | null }) {
 	const queryClient = useQueryClient();
@@ -143,106 +296,20 @@ export function BlockoutPanel({ projectId }: { projectId: string | null }) {
 			if (!projectId) throw new Error("先选择一个工程");
 			if (!viewerRef.current) throw new Error("预览还没准备好");
 			if (!parsed.scene) throw new Error("JSON 不能为空");
-			const scene = parsed.scene;
-			const [width, height] = exportSize.split("x").map(Number);
-			const frames: Array<{
-				pose?: CameraPose;
-				time?: number;
-				index: number;
-			}> = [];
-			// 序列被抽稀（超过 72 帧）时，按实际帧间隔算视频帧率，避免合成后变速。
-			let videoFps = exportFps;
-
-			if (exportMode === "current") {
-				frames.push({ index: 0 });
-			} else {
-				const keyframes = keyframePoses(scene);
-				if (!keyframes.length) throw new Error("场景没有 anim 关键帧");
-				if (exportMode === "keys") {
-					keyframes.forEach((frame, index) =>
-						frames.push({ pose: frame.pose, time: frame.time, index }),
-					);
-				} else {
-					const times = sampleTimes(scene, exportFps, 72);
-					const span = (times[times.length - 1] ?? 0) - (times[0] ?? 0);
-					videoFps =
-						times.length > 1 && span > 0
-							? Math.min(60, Math.max(1, Math.round((times.length - 1) / span)))
-							: exportFps;
-					times.forEach((time, index) =>
-						frames.push({
-							pose: cameraAt(scene, time) ?? undefined,
-							time,
-							index,
-						}),
-					);
-				}
-			}
-
-			setExportProgress({ done: 0, total: frames.length });
-			const saved: Asset[] = [];
-			let last: Asset | null = null;
-			for (const frame of frames) {
-				const blob = await viewerRef.current.renderPng({
-					width,
-					height,
-					channel: exportChannel,
-					pose: frame.pose,
-				});
-				const file = new File(
-					[blob],
-					`blockout-${exportMode}-${frame.index}.png`,
-					{ type: "image/png" },
-				);
-				const uploaded = await projectsApi.uploadAsset(projectId, file);
-				const asset = uploaded.data;
-				const tags: Array<[string, string]> = [
-					["origin", "blockout"],
-					["blockout_channel", exportChannel],
-				];
-				if (revision > 0) tags.push(["blockout_revision", String(revision)]);
-				if (exportMode !== "current") {
-					tags.push([
-						"blockout_anim",
-						exportMode === "keys" ? "key" : "sequence",
-					]);
-					tags.push([
-						exportMode === "keys"
-							? "blockout_key_index"
-							: "blockout_frame_index",
-						String(frame.index),
-					]);
-					if (frame.time !== undefined) {
-						tags.push([
-							"blockout_time_ms",
-							String(Math.round(frame.time * 1000)),
-						]);
-					}
-				}
-				for (const [key, value] of tags) {
-					try {
-						await assetsApi.addLabel(asset.id, key, value);
-					} catch {
-						// 标签失败不影响图片已经入库。
-					}
-				}
-				saved.push(asset);
-				last = asset;
-				setExportProgress({ done: frame.index + 1, total: frames.length });
-			}
-			if (!last) throw new Error("没有生成任何图片");
-			return {
-				last,
-				count: frames.length,
-				frames: saved,
-				options: {
-					mode: exportMode,
-					fps: videoFps,
-					width,
-					height,
-					channel: exportChannel,
+			return runBlockoutExport(
+				{
+					projectId,
+					viewer: viewerRef.current,
+					scene: parsed.scene,
+					exportMode,
+					exportFps,
+					exportSize,
+					exportChannel,
+					revision,
+					setProgress: setExportProgress,
 				},
-			};
+				parsed.scene,
+			);
 		},
 		onSuccess: ({ last, count, frames, options }) => {
 			setExported(last);
@@ -253,7 +320,6 @@ export function BlockoutPanel({ projectId }: { projectId: string | null }) {
 			setExportProgress(null);
 			void queryClient.invalidateQueries({ queryKey: ["assets", projectId] });
 		},
-		onError: () => setExportProgress(null),
 	});
 
 	const composeVideo = useMutation({

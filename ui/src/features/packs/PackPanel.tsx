@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { packsApi } from "../../shared/api/packs";
+import { formatBytes } from "../../shared/format";
 
 export function PackPanel({ projectId }: { projectId: string }) {
 	const queryClient = useQueryClient();
@@ -27,7 +28,11 @@ export function PackPanel({ projectId }: { projectId: string }) {
 				<span>{packs.data?.data.length ?? 0}</span>
 			</div>
 			<div className="pack-actions">
-				<button onClick={() => create.mutate()} disabled={create.isPending}>
+				<button
+					type="button"
+					onClick={() => create.mutate()}
+					disabled={create.isPending}
+				>
 					{create.isPending ? "打包中…" : "打包工程"}
 				</button>
 				<span className="muted">生成 .sdwpack（manifest + 素材文件）</span>
@@ -53,6 +58,7 @@ export function PackPanel({ projectId }: { projectId: string }) {
 							{new Date(pack.created_at).toLocaleString()}
 						</span>
 						<button
+							type="button"
 							className="ghost"
 							onClick={() => verify.mutate(pack.id)}
 							disabled={verify.isPending}
@@ -95,11 +101,4 @@ function verifyProblem(report: {
 	if (report.unlisted.length)
 		parts.push(`未登记文件 ${report.unlisted.length}`);
 	return parts.join("；") || "未知原因";
-}
-
-function formatBytes(bytes: number): string {
-	if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(1)}G`;
-	if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)}M`;
-	if (bytes >= 1024) return `${Math.round(bytes / 1024)}K`;
-	return `${bytes}B`;
 }

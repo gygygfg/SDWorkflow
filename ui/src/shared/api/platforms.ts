@@ -5,8 +5,8 @@ import type {
 	PlatformLoginStatus,
 	PlatformPublishRecord,
 	PlatformPublishStart,
-	PlatformsResponse,
 	PlatformSync,
+	PlatformsResponse,
 	PlatformWorks,
 } from "./types";
 

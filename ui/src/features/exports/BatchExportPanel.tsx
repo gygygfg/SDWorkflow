@@ -1,8 +1,6 @@
-import { useMutation, useQuery } from "@tanstack/react-query";
-import { useMemo } from "react";
-
-import { projectsApi } from "../../shared/api/projects";
+import { useMutation } from "@tanstack/react-query";
 import { exportsApi } from "../../shared/api/exports";
+import { useProjectNames } from "../jobs/jobsShared";
 
 type Props = {
 	projectId?: string | null;
@@ -12,22 +10,10 @@ type Props = {
 };
 
 export function BatchExportPanel({ selected, onSelectedChange }: Props) {
-	const projects = useQuery({
-		queryKey: ["projects"],
-		queryFn: () => projectsApi.list(100),
-	});
-
+	const { projects, names } = useProjectNames();
 	const batch = useMutation({
 		mutationFn: () => exportsApi.batch(selected),
 	});
-
-	const names = useMemo(() => {
-		const map = new Map<string, string>();
-		for (const project of projects.data?.data ?? []) {
-			map.set(project.id, project.name);
-		}
-		return map;
-	}, [projects.data]);
 
 	const report = batch.data?.data;
 	const all = (projects.data?.data ?? []).map((project) => project.id);

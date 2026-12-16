@@ -1,4 +1,6 @@
 import { expect, test } from "@playwright/test";
+import { must } from "../src/shared/must";
+import { createProject } from "./helpers";
 
 test("blockout template renders a png into assets", async ({
 	page,
@@ -6,17 +8,13 @@ test("blockout template renders a png into assets", async ({
 }) => {
 	await page.goto("/ui/");
 	const webgl = await page.evaluate(() => {
-		const canvas = document.createElement("canvas");
-		return Boolean(canvas.getContext("webgl2") || canvas.getContext("webgl"));
+		const probe = document.createElement("canvas");
+		return Boolean(probe.getContext("webgl2") || probe.getContext("webgl"));
 	});
 	test.skip(!webgl, "headless browser has no WebGL");
 
 	const name = `BLOCKOUT-${Date.now()}`;
-	await page.getByTestId("tab-files").click();
-	await page.getByLabel("新工程").fill(name);
-	await page.getByRole("button", { name: "创建工程" }).click();
-	await expect(page.getByTestId("project-select")).not.toHaveValue("");
-	await expect(page.locator(".editor-project")).toContainText(name);
+	await createProject(page, name);
 
 	await page.getByRole("button", { name: "3D" }).click();
 	await expect(page.getByRole("heading", { name: "3D 白模" })).toBeVisible();
@@ -42,7 +40,9 @@ test("blockout template renders a png into assets", async ({
 	};
 	const project = list.data.find((item) => item.name === name);
 	expect(project).toBeTruthy();
-	const assets = await request.get(`/api/v1/projects/${project!.id}/assets`);
+	const assets = await request.get(
+		`/api/v1/projects/${must(project).id}/assets`,
+	);
 	const assetList = (await assets.json()) as {
 		data: Array<{ id: string; kind: string }>;
 	};
@@ -72,17 +72,13 @@ test("blockout keyframe export writes animated frames", async ({
 }) => {
 	await page.goto("/ui/");
 	const webgl = await page.evaluate(() => {
-		const canvas = document.createElement("canvas");
-		return Boolean(canvas.getContext("webgl2") || canvas.getContext("webgl"));
+		const probe = document.createElement("canvas");
+		return Boolean(probe.getContext("webgl2") || probe.getContext("webgl"));
 	});
 	test.skip(!webgl, "headless browser has no WebGL");
 
 	const name = `SHAKE-${Date.now()}`;
-	await page.getByTestId("tab-files").click();
-	await page.getByLabel("新工程").fill(name);
-	await page.getByRole("button", { name: "创建工程" }).click();
-	await expect(page.getByTestId("project-select")).not.toHaveValue("");
-	await expect(page.locator(".editor-project")).toContainText(name);
+	await createProject(page, name);
 
 	await page.getByRole("button", { name: "3D" }).click();
 	await expect(page.getByRole("heading", { name: "3D 白模" })).toBeVisible();
@@ -103,7 +99,9 @@ test("blockout keyframe export writes animated frames", async ({
 	};
 	const project = list.data.find((item) => item.name === name);
 	expect(project).toBeTruthy();
-	const assets = await request.get(`/api/v1/projects/${project!.id}/assets`);
+	const assets = await request.get(
+		`/api/v1/projects/${must(project).id}/assets`,
+	);
 	const assetList = (await assets.json()) as {
 		data: Array<{ id: string; kind: string }>;
 	};
@@ -125,7 +123,7 @@ test("blockout keyframe export writes animated frames", async ({
 			(label) => label.key === "blockout_key_index",
 		);
 		expect(index).toBeTruthy();
-		indexTags.push(index!.value);
+		indexTags.push(must(index).value);
 		expect(
 			labelList.data.some((label) => label.key === "blockout_time_ms"),
 		).toBe(true);
@@ -137,17 +135,13 @@ test("blockout sequence composes a video asset", async ({ page, request }) => {
 	test.setTimeout(120000);
 	await page.goto("/ui/");
 	const webgl = await page.evaluate(() => {
-		const canvas = document.createElement("canvas");
-		return Boolean(canvas.getContext("webgl2") || canvas.getContext("webgl"));
+		const probe = document.createElement("canvas");
+		return Boolean(probe.getContext("webgl2") || probe.getContext("webgl"));
 	});
 	test.skip(!webgl, "headless browser has no WebGL");
 
 	const name = `BLOCKOUT-VIDEO-${Date.now()}`;
-	await page.getByTestId("tab-files").click();
-	await page.getByLabel("新工程").fill(name);
-	await page.getByRole("button", { name: "创建工程" }).click();
-	await expect(page.getByTestId("project-select")).not.toHaveValue("");
-	await expect(page.locator(".editor-project")).toContainText(name);
+	await createProject(page, name);
 
 	await page.getByRole("button", { name: "3D" }).click();
 	await expect(page.getByRole("heading", { name: "3D 白模" })).toBeVisible();
@@ -174,7 +168,9 @@ test("blockout sequence composes a video asset", async ({ page, request }) => {
 	};
 	const project = list.data.find((item) => item.name === name);
 	expect(project).toBeTruthy();
-	const assets = await request.get(`/api/v1/projects/${project!.id}/assets`);
+	const assets = await request.get(
+		`/api/v1/projects/${must(project).id}/assets`,
+	);
 	const assetList = (await assets.json()) as {
 		data: Array<{ id: string; kind: string }>;
 	};
@@ -185,12 +181,12 @@ test("blockout sequence composes a video asset", async ({ page, request }) => {
 	const labelList = (await labels.json()) as {
 		data: Array<{ key: string; value: string }>;
 	};
-	const valueOf = (key: string) =>
+	const labelValue = (key: string) =>
 		labelList.data.find((label) => label.key === key)?.value;
-	expect(valueOf("origin")).toBe("blockout");
-	expect(valueOf("blockout_anim")).toBe("sequence");
-	expect(valueOf("blockout_channel")).toBe("rgb");
-	expect(valueOf("blockout_fps")).toBe("6");
-	expect(valueOf("blockout_frames")).toBe("19");
-	expect(valueOf("blockout_duration_ms")).toBe("3166");
+	expect(labelValue("origin")).toBe("blockout");
+	expect(labelValue("blockout_anim")).toBe("sequence");
+	expect(labelValue("blockout_channel")).toBe("rgb");
+	expect(labelValue("blockout_fps")).toBe("6");
+	expect(labelValue("blockout_frames")).toBe("19");
+	expect(labelValue("blockout_duration_ms")).toBe("3166");
 });

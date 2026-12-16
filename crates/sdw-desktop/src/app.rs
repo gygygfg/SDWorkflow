@@ -1,6 +1,6 @@
 //! 原生 Rune 桌面应用状态与数据流。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rune::{AppSpec, Key, KeyEvent, Latest, TextEdit, Tx, Waker};
@@ -146,7 +146,7 @@ impl ConfigCat {
             ConfigCat::Prompts => "编译 / 风格 / 角色",
             ConfigCat::Workflows => "DAG、运行记录",
             ConfigCat::Characters => "人物一致性",
-            ConfigCat::Models => "地址 / 模型 / 开关",
+            ConfigCat::Models => "厂商 / 模型列表",
             ConfigCat::Cost => "花费 / 对账",
             ConfigCat::Devices => "手机 / 公网",
             ConfigCat::Desktop => "关窗行为 / 后台服务",
@@ -318,6 +318,7 @@ pub struct State {
     pub platform_publishes: Vec<PublishRecord>,
     pub providers: Option<ProviderStatusResponse>,
     pub provider_catalog: Option<ProviderCatalogResponse>,
+    pub provider_models_open: HashSet<String>,
     pub models: Option<ModelsResponse>,
     pub diagnostics: Option<Diagnostics>,
     pub agent_tools: Vec<AgentTool>,
@@ -498,6 +499,7 @@ impl State {
             platform_publishes: Vec::new(),
             providers: None,
             provider_catalog: None,
+            provider_models_open: HashSet::new(),
             models: None,
             diagnostics: None,
             agent_tools: Vec::new(),

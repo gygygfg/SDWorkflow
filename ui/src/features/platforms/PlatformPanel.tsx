@@ -1,6 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
-
 import { platformsApi } from "../../shared/api/platforms";
 import { projectsApi } from "../../shared/api/projects";
 import type {
@@ -9,6 +8,7 @@ import type {
 	PlatformPublishRecord,
 	PlatformWork,
 } from "../../shared/api/types";
+import { must } from "../../shared/must";
 
 const LOGIN_LABELS: Record<string, string> = {
 	waiting_user: "等待人工登录",
@@ -74,7 +74,7 @@ export function PlatformPanel({
 
 	const assets = useQuery({
 		queryKey: ["assets", projectId],
-		queryFn: () => projectsApi.assets(projectId!, 100),
+		queryFn: () => projectsApi.assets(must(projectId), 100),
 		enabled: Boolean(projectId),
 	});
 	const assetItems = assets.data?.data ?? [];
@@ -85,12 +85,12 @@ export function PlatformPanel({
 
 	const works = useQuery({
 		queryKey: ["platform-works", activeId],
-		queryFn: () => platformsApi.works(activeId!),
+		queryFn: () => platformsApi.works(must(activeId)),
 		enabled: Boolean(activeId),
 	});
 	const publishes = useQuery({
 		queryKey: ["platform-publishes", activeId],
-		queryFn: () => platformsApi.publishes(activeId!),
+		queryFn: () => platformsApi.publishes(must(activeId)),
 		enabled: Boolean(activeId),
 		refetchInterval: 4000,
 	});
@@ -109,7 +109,10 @@ export function PlatformPanel({
 			loginSession?.sessionId,
 		],
 		queryFn: () =>
-			platformsApi.loginStatus(loginSession!.platform, loginSession!.sessionId),
+			platformsApi.loginStatus(
+				must(loginSession).platform,
+				must(loginSession).sessionId,
+			),
 		enabled: Boolean(loginSession),
 		refetchInterval: (query) => {
 			const status = (
@@ -144,7 +147,7 @@ export function PlatformPanel({
 
 	const publish = useMutation({
 		mutationFn: () =>
-			platformsApi.publish(activeId!, {
+			platformsApi.publish(must(activeId), {
 				asset_id: assetId,
 				title: title.trim(),
 				desc: desc.trim(),

@@ -1,38 +1,39 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type AdobePsdLayerInput, adobeApi } from "../../shared/api/adobe";
 import { projectsApi } from "../../shared/api/projects";
-import { adobeApi, type AdobePsdLayerInput } from "../../shared/api/adobe";
+import { must } from "../../shared/must";
 import "./photo.css";
-import {
-	DEFAULT_ADJUST,
-	DEFAULT_TEXT,
-	loadPhotoState,
-	savePhotoState,
-	drawPhotoBase,
-	drawPhotoText,
-	drawPhotoPath,
-	canvasSize,
-	PhotoRaster,
-	PhotoText,
-	PhotoTextLayer,
-	PhotoPath,
-} from "./photoRender";
 import { setPhotoApi } from "./photoBridge";
 import {
-	Selection,
-	SelectionMode,
-	Rect,
-	Point,
+	canvasSize,
+	DEFAULT_ADJUST,
+	DEFAULT_TEXT,
+	drawPhotoBase,
+	drawPhotoPath,
+	drawPhotoText,
+	loadPhotoState,
+	type PhotoPath,
+	type PhotoRaster,
+	type PhotoText,
+	type PhotoTextLayer,
+	savePhotoState,
+} from "./photoRender";
+import {
+	blurStamp,
 	clampRect,
+	combineSelection,
+	dodgeStamp,
+	featherSelection,
+	healStamp,
+	invertSelection,
+	magicWandSelection,
+	type Point,
+	type Rect,
+	type Selection,
+	type SelectionMode,
 	selectionBounds,
 	selectionMaskCanvas,
 	strokeSelectionPath,
-	invertSelection,
-	combineSelection,
-	featherSelection,
-	magicWandSelection,
-	blurStamp,
-	healStamp,
-	dodgeStamp,
 } from "./photoTools";
 
 /**
@@ -151,6 +152,8 @@ type Tool =
 	| "shape"
 	| "hand"
 	| "zoom";
+
+type PhotoSay = (message: string) => void;
 
 type Raster = {
 	id: string;
@@ -354,7 +357,11 @@ function hexLuminance(color: string): number {
 	return 0.299 * r + 0.587 * g + 0.114 * b;
 }
 
-function toTextLayer(text: PhotoText, id = "text", name = "文字"): PhotoTextLayer {
+function toTextLayer(
+	text: PhotoText,
+	id = "text",
+	name = "文字",
+): PhotoTextLayer {
 	return {
 		...text,
 		id,
@@ -368,7 +375,10 @@ function cloneSelection(selection: Selection | null): Selection | null {
 	if (!selection) return null;
 	if (selection.kind === "rect") return { ...selection };
 	if (selection.kind === "poly") {
-		return { kind: "poly", points: selection.points.map((point) => ({ ...point })) };
+		return {
+			kind: "poly",
+			points: selection.points.map((point) => ({ ...point })),
+		};
 	}
 	return {
 		kind: "mask",
@@ -400,7 +410,7 @@ function fullMaskCanvas(width: number, height: number): HTMLCanvasElement {
 	const canvas = document.createElement("canvas");
 	canvas.width = width;
 	canvas.height = height;
-	const ctx = canvas.getContext("2d")!;
+	const ctx = must(canvas.getContext("2d"));
 	ctx.fillStyle = "#fff";
 	ctx.fillRect(0, 0, width, height);
 	return canvas;
@@ -423,17 +433,22 @@ function buildSelectionOverlay(
 	const overlay = document.createElement("canvas");
 	overlay.width = width;
 	overlay.height = height;
-	const ctx = overlay.getContext("2d")!;
+	const ctx = must(overlay.getContext("2d"));
 	const tinted = document.createElement("canvas");
 	tinted.width = width;
 	tinted.height = height;
-	const tctx = tinted.getContext("2d")!;
+	const tctx = must(tinted.getContext("2d"));
 	tctx.drawImage(mask, 0, 0);
 	tctx.globalCompositeOperation = "source-in";
 	tctx.fillStyle = "rgba(45,127,249,.18)";
 	tctx.fillRect(0, 0, width, height);
 	ctx.drawImage(tinted, 0, 0);
-	const source = mask.getContext("2d")!.getImageData(0, 0, width, height).data;
+	const source = must(mask.getContext("2d")).getImageData(
+		0,
+		0,
+		width,
+		height,
+	).data;
 	const out = ctx.getImageData(0, 0, width, height);
 	for (let y = 0; y < height; y += 1) {
 		for (let x = 0; x < width; x += 1) {
@@ -480,7 +495,10 @@ function distanceToSegment(p: Point, a: Point, b: Point): number {
 	const dy = b.y - a.y;
 	const lenSq = dx * dx + dy * dy;
 	if (lenSq <= 1e-6) return Math.hypot(p.x - a.x, p.y - a.y);
-	const t = Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq));
+	const t = Math.max(
+		0,
+		Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq),
+	);
 	return Math.hypot(p.x - (a.x + dx * t), p.y - (a.y + dy * t));
 }
 
@@ -530,7 +548,7 @@ function maskedRasterSource(
 ): HTMLCanvasElement {
 	if (!mask) return source;
 	const out = cloneCanvas(source);
-	const ctx = out.getContext("2d")!;
+	const ctx = must(out.getContext("2d"));
 	ctx.globalCompositeOperation = "destination-in";
 	ctx.drawImage(mask, 0, 0, out.width, out.height);
 	return out;
@@ -567,7 +585,7 @@ function bakeRasterLayer(
 	const out = document.createElement("canvas");
 	out.width = source.width;
 	out.height = source.height;
-	const ctx = out.getContext("2d")!;
+	const ctx = must(out.getContext("2d"));
 	ctx.save();
 	ctx.globalAlpha = 1;
 	ctx.globalCompositeOperation = "source-over";
@@ -608,14 +626,22 @@ function applyChannelIsolation(
 	ctx.putImageData(image, 0, 0);
 }
 
-function lensRemap(source: HTMLCanvasElement, strength: number): HTMLCanvasElement {
+function lensRemap(
+	source: HTMLCanvasElement,
+	strength: number,
+): HTMLCanvasElement {
 	const width = source.width;
 	const height = source.height;
-	const src = source.getContext("2d")!.getImageData(0, 0, width, height).data;
+	const src = must(source.getContext("2d")).getImageData(
+		0,
+		0,
+		width,
+		height,
+	).data;
 	const outCanvas = document.createElement("canvas");
 	outCanvas.width = width;
 	outCanvas.height = height;
-	const outCtx = outCanvas.getContext("2d")!;
+	const outCtx = must(outCanvas.getContext("2d"));
 	const outImage = outCtx.createImageData(width, height);
 	const out = outImage.data;
 	const cx = (width - 1) / 2;
@@ -660,7 +686,7 @@ async function renderSnapshotToCanvas(
 	const out = document.createElement("canvas");
 	out.width = width;
 	out.height = height;
-	const ctx = out.getContext("2d")!;
+	const ctx = must(out.getContext("2d"));
 	if (snap.baseOn) {
 		ctx.save();
 		ctx.filter = snap.colorOn
@@ -680,7 +706,13 @@ async function renderSnapshotToCanvas(
 			if (png) {
 				try {
 					const layerImg = await loadImageElement(png);
-					canvas.getContext("2d")!.drawImage(layerImg, 0, 0, width, height);
+					must(canvas.getContext("2d")).drawImage(
+						layerImg,
+						0,
+						0,
+						width,
+						height,
+					);
 				} catch {
 					// 损坏图层按空层处理
 				}
@@ -693,7 +725,7 @@ async function renderSnapshotToCanvas(
 					const mask = document.createElement("canvas");
 					mask.width = width;
 					mask.height = height;
-					mask.getContext("2d")!.drawImage(maskImg, 0, 0, width, height);
+					must(mask.getContext("2d")).drawImage(maskImg, 0, 0, width, height);
 					masks.set(raster.id, mask);
 				} catch {
 					// 损坏蒙版忽略
@@ -734,6 +766,312 @@ async function uploadPng(
 	return result.data.id;
 }
 
+type SavedPhotoState = NonNullable<ReturnType<typeof loadPhotoState>>;
+
+function parseBlendValue(value: unknown): GlobalCompositeOperation {
+	if (typeof value === "string" && BLENDS.some((b) => b.v === value)) {
+		return value as GlobalCompositeOperation;
+	}
+	return "source-over";
+}
+
+async function loadPsdLayerCanvas(
+	layer: PhotoPsdLayer,
+	index: number,
+	width: number,
+	height: number,
+	scale: number,
+	isCancelled: () => boolean,
+	onError: (name: string) => void,
+): Promise<{ id: string; canvas: HTMLCanvasElement; raster: Raster }> {
+	const canvas = document.createElement("canvas");
+	canvas.width = width;
+	canvas.height = height;
+	try {
+		const layerImg = await loadImageElement(layer.pngUrl);
+		must(canvas.getContext("2d")).drawImage(
+			layerImg,
+			layer.left * scale,
+			layer.top * scale,
+			layerImg.naturalWidth * scale,
+			layerImg.naturalHeight * scale,
+		);
+	} catch {
+		if (!isCancelled()) onError(layer.name);
+	}
+	const id = `psd_${index}`;
+	return {
+		id,
+		canvas,
+		raster: {
+			id,
+			name: layer.name,
+			visible: layer.visible,
+			opacity: Math.round((layer.opacity / 255) * 100),
+			blend: psdBlendToCss(layer.blend),
+			styleFx: "none",
+		},
+	};
+}
+
+async function loadPsdRasters(
+	psd: NonNullable<PhotoAsset["psd"]>,
+	width: number,
+	height: number,
+	isCancelled: () => boolean,
+	onError: (name: string) => void,
+): Promise<{ map: Map<string, HTMLCanvasElement>; metas: Raster[] }> {
+	const scale = width / Math.max(1, psd.docWidth);
+	const map = new Map<string, HTMLCanvasElement>();
+	const metas: Raster[] = [];
+	const items = await Promise.all(
+		psd.layers.map((layer, index) =>
+			loadPsdLayerCanvas(
+				layer,
+				index,
+				width,
+				height,
+				scale,
+				isCancelled,
+				onError,
+			),
+		),
+	);
+	for (const item of items) {
+		map.set(item.id, item.canvas);
+		metas.push(item.raster);
+	}
+	return { map, metas };
+}
+
+function rasterPngMap(
+	map: Map<string, HTMLCanvasElement>,
+): Record<string, string> {
+	const rasterPngs: Record<string, string> = {};
+	for (const [id, layerCanvas] of map) {
+		try {
+			rasterPngs[id] = layerCanvas.toDataURL("image/png");
+		} catch {
+			// 空图层或过大的 PSD 图层不参与恢复快照
+		}
+	}
+	return rasterPngs;
+}
+
+async function loadSavedRasterLayer(
+	savedRaster: PhotoRaster,
+	width: number,
+	height: number,
+): Promise<{
+	canvas: HTMLCanvasElement;
+	mask: HTMLCanvasElement | null;
+	meta: Raster;
+}> {
+	const canvas = document.createElement("canvas");
+	canvas.width = width;
+	canvas.height = height;
+	if (savedRaster.png) {
+		try {
+			const layerImg = await loadImageElement(savedRaster.png);
+			must(canvas.getContext("2d")).drawImage(layerImg, 0, 0, width, height);
+		} catch {
+			// 单层 PNG 损坏时保留空层，不阻塞整张文档
+		}
+	}
+	let mask: HTMLCanvasElement | null = null;
+	if (savedRaster.maskPng) {
+		const candidate = document.createElement("canvas");
+		candidate.width = width;
+		candidate.height = height;
+		try {
+			const maskImg = await loadImageElement(savedRaster.maskPng);
+			must(candidate.getContext("2d")).drawImage(maskImg, 0, 0, width, height);
+			mask = candidate;
+		} catch {
+			// 损坏的蒙版忽略
+		}
+	}
+	return {
+		canvas,
+		mask,
+		meta: {
+			id: savedRaster.id,
+			name: savedRaster.name,
+			visible: savedRaster.visible,
+			opacity: savedRaster.opacity,
+			blend: parseBlendValue(savedRaster.blend),
+			locked: savedRaster.locked,
+			styleFx: savedRaster.styleFx ?? "none",
+			group: savedRaster.group,
+			hasMask: mask !== null,
+		},
+	};
+}
+
+async function loadSavedRasters(
+	saved: SavedPhotoState,
+	width: number,
+	height: number,
+): Promise<{
+	map: Map<string, HTMLCanvasElement>;
+	masks: Map<string, HTMLCanvasElement>;
+	metas: Raster[];
+}> {
+	const map = new Map<string, HTMLCanvasElement>();
+	const masks = new Map<string, HTMLCanvasElement>();
+	const metas: Raster[] = [];
+	for (const savedRaster of saved.rasters ?? []) {
+		const loaded = await loadSavedRasterLayer(savedRaster, width, height);
+		map.set(savedRaster.id, loaded.canvas);
+		if (loaded.mask) masks.set(savedRaster.id, loaded.mask);
+		metas.push(loaded.meta);
+	}
+	return { map, masks, metas };
+}
+
+function quantize(value: number, levels: number): number {
+	return Math.round((Math.round((value / 255) * levels) / levels) * 255);
+}
+
+function moveTextStroke(p: Point, layer: PhotoTextLayer) {
+	return {
+		mode: "move" as const,
+		start: p,
+		last: p,
+		points: [p],
+		originalText: { id: layer.id, x: layer.x, y: layer.y },
+	};
+}
+
+function movePathStroke(p: Point, path: PhotoPath) {
+	return {
+		mode: "move" as const,
+		start: p,
+		last: p,
+		points: [p],
+		originalPath: {
+			id: path.id,
+			points: path.points.map((pt) => ({ ...pt })),
+		},
+	};
+}
+
+function buildPenPath(
+	points: Point[],
+	index: number,
+	fg: string,
+	size: number,
+): PhotoPath {
+	return {
+		id: `path_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+		name: `路径 ${index}`,
+		points: points.map((pt) => ({ ...pt })),
+		closed: false,
+		stroke: true,
+		fill: false,
+		color: fg,
+		width: Math.max(1, size / 5),
+		visible: true,
+	};
+}
+
+async function restoreRasterLayer(
+	snap: HistorySnapshot,
+	raster: Raster,
+	width: number,
+	height: number,
+) {
+	const canvas = document.createElement("canvas");
+	canvas.width = width;
+	canvas.height = height;
+	const png = snap.rasterPngs[raster.id];
+	if (png) {
+		try {
+			const img = await loadImageElement(png);
+			must(canvas.getContext("2d")).drawImage(img, 0, 0, width, height);
+		} catch {
+			// 损坏图层按空层恢复
+		}
+	}
+	let mask: HTMLCanvasElement | null = null;
+	const maskPng = snap.maskPngs[raster.id];
+	if (maskPng) {
+		const candidate = document.createElement("canvas");
+		candidate.width = width;
+		candidate.height = height;
+		try {
+			const maskImg = await loadImageElement(maskPng);
+			must(candidate.getContext("2d")).drawImage(maskImg, 0, 0, width, height);
+			mask = candidate;
+		} catch {
+			// 损坏蒙版忽略
+		}
+	}
+	return { canvas, mask };
+}
+
+function pixelateBlock(
+	d: Uint8ClampedArray,
+	src: Uint8ClampedArray,
+	width: number,
+	height: number,
+	x: number,
+	y: number,
+	block: number,
+) {
+	const cx = Math.min(width - 1, x + Math.floor(block / 2));
+	const cy = Math.min(height - 1, y + Math.floor(block / 2));
+	const i = (cy * width + cx) * 4;
+	for (let yy = y; yy < Math.min(height, y + block); yy += 1) {
+		for (let xx = x; xx < Math.min(width, x + block); xx += 1) {
+			const j = (yy * width + xx) * 4;
+			d[j] = src[i];
+			d[j + 1] = src[i + 1];
+			d[j + 2] = src[i + 2];
+			d[j + 3] = src[i + 3];
+		}
+	}
+}
+
+function pixelateData(
+	d: Uint8ClampedArray,
+	src: Uint8ClampedArray,
+	width: number,
+	height: number,
+) {
+	const block = Math.max(6, Math.round(Math.min(width, height) * 0.02));
+	for (let y = 0; y < height; y += block) {
+		for (let x = 0; x < width; x += block) {
+			pixelateBlock(d, src, width, height, x, y, block);
+		}
+	}
+}
+
+function applyKernelData(
+	d: Uint8ClampedArray,
+	src: Uint8ClampedArray,
+	width: number,
+	height: number,
+	kind: string,
+) {
+	const px = (x: number, y: number) => (y * width + x) * 4;
+	const lum = (i: number) =>
+		src[i] * 0.299 + src[i + 1] * 0.587 + src[i + 2] * 0.114;
+	for (let y = 1; y < height - 1; y += 1) {
+		for (let x = 1; x < width - 1; x += 1) {
+			const i = px(x, y);
+			const a = lum(px(x - 1, y - 1));
+			const dd = lum(px(x + 1, y + 1));
+			let v = 255 - Math.min(255, Math.abs(a - dd) * 3);
+			if (kind === "emboss") v = 128 + (a - dd) * 0.6;
+			else if (kind === "edges") {
+				v = 255 - Math.min(255, Math.abs(a - dd) * 2);
+			}
+			d[i] = d[i + 1] = d[i + 2] = Math.max(0, Math.min(255, v));
+		}
+	}
+}
+
 export function PhotoEditor({
 	projectId,
 	asset,
@@ -744,7 +1082,7 @@ export function PhotoEditor({
 	projectId: string | null;
 	asset: PhotoAsset | null;
 	onSaved: () => void;
-	say: (s: string) => void;
+	say: PhotoSay;
 	onBack?: () => void;
 }) {
 	const image = asset && (asset.kind === "image" || asset.psd) ? asset : null;
@@ -780,7 +1118,9 @@ export function PhotoEditor({
 	const [activePathId, setActivePathId] = useState<string | null>(
 		initial.paths?.[0]?.id ?? null,
 	);
-	const [channelView, setChannelView] = useState<"rgb" | "r" | "g" | "b">("rgb");
+	const [channelView, setChannelView] = useState<"rgb" | "r" | "g" | "b">(
+		"rgb",
+	);
 	const [baseOn, setBaseOn] = useState(true);
 	const [tool, setTool] = useState<Tool>("move");
 	const [fg, setFg] = useState("#ffffff");
@@ -792,7 +1132,9 @@ export function PhotoEditor({
 	const [protect, setProtect] = useState(true);
 	const [wandTolerance, setWandTolerance] = useState(20);
 	const [wandContiguous, setWandContiguous] = useState(true);
-	const [shapeKind, setShapeKind] = useState<"rect" | "round" | "ellipse">("rect");
+	const [shapeKind, setShapeKind] = useState<"rect" | "round" | "ellipse">(
+		"rect",
+	);
 	const [shapeFill, setShapeFill] = useState(false);
 	const [dodgeBurn, setDodgeBurn] = useState(false);
 	const [zoom, setZoom] = useState(0.4);
@@ -846,17 +1188,136 @@ export function PhotoEditor({
 	const activeTextIsSelected = textLayers.some(
 		(layer) => layer.id === activeLayer,
 	);
-	const activePathIsSelected = activePath !== null && activeLayer === activePath.id;
+	const activePathIsSelected =
+		activePath !== null && activeLayer === activePath.id;
 	const blend = activeRasterLayer?.blend ?? "source-over";
 	const activeOpacity = activeRasterLayer?.opacity ?? opacity;
 	const historySourceValue =
 		historySourceKey === "latest" || historySourceKey === "initial"
 			? historySourceKey
 			: Number.isInteger(Number(historySourceKey)) &&
-				  Number(historySourceKey) >= 0 &&
-				  Number(historySourceKey) < hist.length
+					Number(historySourceKey) >= 0 &&
+					Number(historySourceKey) < hist.length
 				? historySourceKey
 				: "latest";
+
+	const hydratePsd = useCallback(
+		async (
+			photo: PhotoAsset,
+			img: HTMLImageElement,
+			width: number,
+			height: number,
+			isCancelled: () => boolean,
+		) => {
+			if (!photo.psd) return;
+			const { map, metas } = await loadPsdRasters(
+				photo.psd,
+				width,
+				height,
+				isCancelled,
+				(name) => setLoadError(`图层「${name}」读不出来`),
+			);
+			if (isCancelled()) return;
+			rasterCanvases.current = map;
+			setRasters(metas);
+			const activeId = metas.length ? metas[metas.length - 1].id : "color";
+			setActiveLayer(activeId);
+			initialSnapRef.current = {
+				adjust: { ...DEFAULT_ADJUST },
+				colorOn: true,
+				baseOn: false,
+				textLayers: [toTextLayer(DEFAULT_TEXT)],
+				paths: [],
+				rasters: metas.map((layer) => ({ ...layer })),
+				rasterPngs: rasterPngMap(map),
+				maskPngs: {},
+				baseSrc: img.src,
+				selection: null,
+				activeLayer: activeId,
+				activeTextId: "text",
+				activePathId: null,
+				channelView: "rgb",
+			};
+			setPersistReady(true);
+			setTick((t) => t + 1);
+		},
+		[],
+	);
+
+	const hydrateSaved = useCallback(
+		async (
+			saved: SavedPhotoState,
+			width: number,
+			height: number,
+			assetSrc: string,
+			isCancelled: () => boolean,
+		) => {
+			setAdjust({ ...DEFAULT_ADJUST, ...saved.adjust });
+			setColorOn(saved.colorOn ?? true);
+			const layers = saved.texts?.length
+				? saved.texts.map((layer) => ({ ...layer }))
+				: [toTextLayer(saved.text ?? DEFAULT_TEXT)];
+			setTextLayers(layers);
+			setActiveTextId(
+				layers.find((layer) => layer.on || layer.visible)?.id ??
+					layers[0]?.id ??
+					"text",
+			);
+			const savedPaths = (saved.paths ?? []).map((path) => ({
+				...path,
+				points: path.points.map((point) => ({ ...point })),
+			}));
+			setPaths(savedPaths);
+			setActivePathId(savedPaths[0]?.id ?? null);
+			const loaded = await loadSavedRasters(saved, width, height);
+			if (isCancelled()) return;
+			rasterCanvases.current = loaded.map;
+			rasterMasks.current = loaded.masks;
+			setRasters(loaded.metas);
+			const activeId = loaded.metas.length
+				? loaded.metas[loaded.metas.length - 1].id
+				: "color";
+			setActiveLayer(activeId);
+			initialSnapRef.current = {
+				adjust: { ...DEFAULT_ADJUST },
+				colorOn: true,
+				baseOn: true,
+				textLayers: [toTextLayer(DEFAULT_TEXT)],
+				paths: [],
+				rasters: [],
+				rasterPngs: {},
+				maskPngs: {},
+				baseSrc: assetSrc,
+				selection: null,
+				activeLayer: "color",
+				activeTextId: "text",
+				activePathId: null,
+				channelView: "rgb",
+			};
+			setPersistReady(true);
+			setTick((t) => t + 1);
+		},
+		[],
+	);
+
+	const setBlankSnapshot = useCallback((assetSrc: string) => {
+		initialSnapRef.current = {
+			adjust: { ...DEFAULT_ADJUST },
+			colorOn: true,
+			baseOn: true,
+			textLayers: [toTextLayer(DEFAULT_TEXT)],
+			paths: [],
+			rasters: [],
+			rasterPngs: {},
+			maskPngs: {},
+			baseSrc: assetSrc,
+			selection: null,
+			activeLayer: "color",
+			activeTextId: "text",
+			activePathId: null,
+			channelView: "rgb",
+		};
+	}, []);
 
 	useEffect(() => {
 		let cancelled = false;
@@ -893,205 +1354,41 @@ export function PhotoEditor({
 			image.psd?.previewUrl ??
 			`/api/v1/assets/${encodeURIComponent(image.asset_id)}/file`;
 		const saved = image.psd ? null : loadPhotoState(image.asset_id);
-		const parseBlend = (value: unknown): GlobalCompositeOperation =>
-			typeof value === "string" && BLENDS.some((b) => b.v === value)
-				? (value as GlobalCompositeOperation)
-				: "source-over";
-
+		const isCancelled = () => cancelled;
 		const load = async () => {
 			try {
 				const img = await loadImageElement(saved?.basePng || assetSrc);
-				if (cancelled) return;
+				if (isCancelled()) return;
 				setBaseImg(img);
 				const width = img.naturalWidth || 1;
 				const height = img.naturalHeight || 1;
 				if (image.psd) {
 					setBaseOn(false);
-					const layers = image.psd.layers;
-					const scale = width / Math.max(1, image.psd.docWidth);
-					const map = new Map<string, HTMLCanvasElement>();
-					const metas: Raster[] = [];
-					await Promise.all(
-						layers.map(async (layer, index) => {
-							const canvas = document.createElement("canvas");
-							canvas.width = width;
-							canvas.height = height;
-							try {
-								const layerImg = await loadImageElement(layer.pngUrl);
-								canvas
-									.getContext("2d")!
-									.drawImage(
-										layerImg,
-										layer.left * scale,
-										layer.top * scale,
-										layerImg.naturalWidth * scale,
-										layerImg.naturalHeight * scale,
-									);
-							} catch {
-								if (!cancelled) setLoadError(`图层「${layer.name}」读不出来`);
-							}
-							const id = `psd_${index}`;
-							map.set(id, canvas);
-							metas[index] = {
-								id,
-								name: layer.name,
-								visible: layer.visible,
-								opacity: Math.round((layer.opacity / 255) * 100),
-								blend: psdBlendToCss(layer.blend),
-								styleFx: "none",
-							};
-						}),
-					);
-					if (cancelled) return;
-					rasterCanvases.current = map;
-					setRasters(metas);
-					setActiveLayer(metas.length ? metas[metas.length - 1].id : "color");
-					const rasterPngs: Record<string, string> = {};
-					for (const [id, layerCanvas] of map) {
-						try {
-							rasterPngs[id] = layerCanvas.toDataURL("image/png");
-						} catch {
-							// 空图层或过大的 PSD 图层不参与恢复快照
-						}
-					}
-					initialSnapRef.current = {
-						adjust: { ...DEFAULT_ADJUST },
-						colorOn: true,
-						baseOn: false,
-						textLayers: [toTextLayer(DEFAULT_TEXT)],
-						paths: [],
-						rasters: metas.map((layer) => ({ ...layer })),
-						rasterPngs,
-						maskPngs: {},
-						baseSrc: img.src,
-						selection: null,
-						activeLayer: metas.length ? metas[metas.length - 1].id : "color",
-						activeTextId: "text",
-						activePathId: null,
-						channelView: "rgb",
-					};
-					setPersistReady(true);
-					setTick((t) => t + 1);
+					await hydratePsd(image, img, width, height, isCancelled);
 					return;
 				}
 				if (saved) {
-					setAdjust({ ...DEFAULT_ADJUST, ...saved.adjust });
-					setColorOn(saved.colorOn ?? true);
-					const layers = saved.texts?.length
-						? saved.texts.map((layer) => ({ ...layer }))
-						: [toTextLayer(saved.text ?? DEFAULT_TEXT)];
-					setTextLayers(layers);
-					setActiveTextId(
-						layers.find((layer) => layer.on || layer.visible)?.id ??
-							layers[0]?.id ??
-							"text",
-					);
-					const savedPaths = (saved.paths ?? []).map((path) => ({
-						...path,
-						points: path.points.map((point) => ({ ...point })),
-					}));
-					setPaths(savedPaths);
-					setActivePathId(savedPaths[0]?.id ?? null);
-					const map = new Map<string, HTMLCanvasElement>();
-					const masks = new Map<string, HTMLCanvasElement>();
-					const metas: Raster[] = [];
-					for (const savedRaster of saved.rasters ?? []) {
-						const canvas = document.createElement("canvas");
-						canvas.width = width;
-						canvas.height = height;
-						if (savedRaster.png) {
-							try {
-								const layerImg = await loadImageElement(savedRaster.png);
-								canvas
-									.getContext("2d")!
-									.drawImage(layerImg, 0, 0, width, height);
-							} catch {
-								// 单层 PNG 损坏时保留空层，不阻塞整张文档
-							}
-						}
-						map.set(savedRaster.id, canvas);
-						if (savedRaster.maskPng) {
-							const mask = document.createElement("canvas");
-							mask.width = width;
-							mask.height = height;
-							try {
-								const maskImg = await loadImageElement(savedRaster.maskPng);
-								mask
-									.getContext("2d")!
-									.drawImage(maskImg, 0, 0, width, height);
-								masks.set(savedRaster.id, mask);
-							} catch {
-								// 损坏的蒙版忽略
-							}
-						}
-						metas.push({
-							id: savedRaster.id,
-							name: savedRaster.name,
-							visible: savedRaster.visible,
-							opacity: savedRaster.opacity,
-							blend: parseBlend(savedRaster.blend),
-							locked: savedRaster.locked,
-							styleFx: savedRaster.styleFx ?? "none",
-							group: savedRaster.group,
-							hasMask: masks.has(savedRaster.id),
-						});
-					}
-					if (cancelled) return;
-					rasterCanvases.current = map;
-					rasterMasks.current = masks;
-					setRasters(metas);
-					setActiveLayer(metas.length ? metas[metas.length - 1].id : "color");
-					initialSnapRef.current = {
-						adjust: { ...DEFAULT_ADJUST },
-						colorOn: true,
-						baseOn: true,
-						textLayers: [toTextLayer(DEFAULT_TEXT)],
-						paths: [],
-						rasters: [],
-						rasterPngs: {},
-						maskPngs: {},
-						baseSrc: assetSrc,
-						selection: null,
-						activeLayer: "color",
-						activeTextId: "text",
-						activePathId: null,
-						channelView: "rgb",
-					};
-					setPersistReady(true);
-					setTick((t) => t + 1);
+					await hydrateSaved(saved, width, height, assetSrc, isCancelled);
 					return;
 				}
-				initialSnapRef.current = {
-					adjust: { ...DEFAULT_ADJUST },
-					colorOn: true,
-					baseOn: true,
-					textLayers: [toTextLayer(DEFAULT_TEXT)],
-					paths: [],
-					rasters: [],
-					rasterPngs: {},
-					maskPngs: {},
-					baseSrc: assetSrc,
-					selection: null,
-					activeLayer: "color",
-					activeTextId: "text",
-					activePathId: null,
-					channelView: "rgb",
-				};
+				setBlankSnapshot(assetSrc);
 				setPersistReady(true);
 			} catch {
-				if (!cancelled) setLoadError("这张图读不出来（文件可能已被清理）");
+				if (!isCancelled()) {
+					setLoadError("这张图读不出来（文件可能已被清理）");
+				}
 			}
 		};
 		void load();
 		return () => {
 			cancelled = true;
 		};
-	}, [image?.asset_id, image?.psd?.previewUrl]);
+	}, [image, hydratePsd, hydrateSaved, setBlankSnapshot]);
 
 	useEffect(() => {
 		if (!maskEditId) return;
 		const layer = rasters.find((item) => item.id === maskEditId);
-		if (!layer || !layer.hasMask || activeLayer !== maskEditId) {
+		if (!layer?.hasMask || activeLayer !== maskEditId) {
 			setMaskEditId(null);
 		}
 	}, [maskEditId, rasters, activeLayer]);
@@ -1208,7 +1505,7 @@ export function PhotoEditor({
 					ctx.stroke();
 				}
 			}
-			if (activePath && activePath.visible && activePath.points.length) {
+			if (activePath?.visible && activePath.points.length) {
 				ctx.setLineDash([]);
 				ctx.strokeStyle = "#ffd479";
 				ctx.lineWidth = Math.max(1, 1.2 / Math.max(0.05, zoom));
@@ -1228,7 +1525,12 @@ export function PhotoEditor({
 				ctx.strokeRect(cropRect.x, cropRect.y, cropRect.w, cropRect.h);
 				ctx.fillStyle = "rgba(0,0,0,.45)";
 				ctx.fillRect(0, 0, w, cropRect.y);
-				ctx.fillRect(0, cropRect.y + cropRect.h, w, h - cropRect.y - cropRect.h);
+				ctx.fillRect(
+					0,
+					cropRect.y + cropRect.h,
+					w,
+					h - cropRect.y - cropRect.h,
+				);
 				ctx.fillRect(0, cropRect.y, cropRect.x, cropRect.h);
 				ctx.fillRect(
 					cropRect.x + cropRect.w,
@@ -1276,11 +1578,11 @@ export function PhotoEditor({
 			preview,
 			zoom,
 			channelView,
-			tick,
 		],
 	);
 
 	useEffect(() => {
+		void tick;
 		const c = canvasRef.current;
 		if (!c) return;
 		composite(c, true);
@@ -1293,6 +1595,7 @@ export function PhotoEditor({
 	}, [composite]);
 
 	const serializeRasters = useCallback((): PhotoRaster[] => {
+		void tick;
 		if (!baseImg) return [];
 		const { w, h } = canvasSize(baseImg, 1400);
 		const saved: PhotoRaster[] = [];
@@ -1302,7 +1605,7 @@ export function PhotoEditor({
 			const out = document.createElement("canvas");
 			out.width = w;
 			out.height = h;
-			out.getContext("2d")!.drawImage(c, 0, 0, w, h);
+			must(out.getContext("2d")).drawImage(c, 0, 0, w, h);
 			let png = "";
 			try {
 				png = out.toDataURL("image/png");
@@ -1315,7 +1618,7 @@ export function PhotoEditor({
 				const maskOut = document.createElement("canvas");
 				maskOut.width = w;
 				maskOut.height = h;
-				maskOut.getContext("2d")!.drawImage(mask, 0, 0, w, h);
+				must(maskOut.getContext("2d")).drawImage(mask, 0, 0, w, h);
 				try {
 					maskPng = maskOut.toDataURL("image/png");
 				} catch {
@@ -1359,7 +1662,7 @@ export function PhotoEditor({
 		}, 700);
 		return () => window.clearTimeout(t);
 	}, [
-		image?.asset_id,
+		image,
 		baseImg,
 		persistReady,
 		adjust,
@@ -1371,7 +1674,7 @@ export function PhotoEditor({
 	]);
 
 	function point(e: React.PointerEvent<HTMLCanvasElement>): Point {
-		const c = canvasRef.current!;
+		const c = must(canvasRef.current);
 		const r = c.getBoundingClientRect();
 		return {
 			x: ((e.clientX - r.left) / Math.max(1, r.width)) * (W || 1),
@@ -1380,7 +1683,9 @@ export function PhotoEditor({
 	}
 
 	function setText(
-		updater: PhotoText | ((current: PhotoTextLayer) => PhotoText | PhotoTextLayer),
+		updater:
+			| PhotoText
+			| ((current: PhotoTextLayer) => PhotoText | PhotoTextLayer),
 	) {
 		setTextLayers((layers) => {
 			const current =
@@ -1416,7 +1721,9 @@ export function PhotoEditor({
 
 	function updateTextLayer(id: string, patch: Partial<PhotoTextLayer>) {
 		setTextLayers((layers) =>
-			layers.map((layer) => (layer.id === id ? { ...layer, ...patch, id } : layer)),
+			layers.map((layer) =>
+				layer.id === id ? { ...layer, ...patch, id } : layer,
+			),
 		);
 	}
 
@@ -1540,36 +1847,16 @@ export function PhotoEditor({
 			const height = img.naturalHeight || 1;
 			const canvases = new Map<string, HTMLCanvasElement>();
 			const masks = new Map<string, HTMLCanvasElement>();
-			await Promise.all(
-				snap.rasters.map(async (r) => {
-					const canvas = document.createElement("canvas");
-					canvas.width = width;
-					canvas.height = height;
-					const png = snap.rasterPngs[r.id];
-					if (png) {
-						try {
-							const layerImg = await loadImageElement(png);
-							canvas.getContext("2d")!.drawImage(layerImg, 0, 0, width, height);
-						} catch {
-							// 损坏图层按空层恢复
-						}
-					}
-					canvases.set(r.id, canvas);
-					const maskPng = snap.maskPngs[r.id];
-					if (maskPng) {
-						try {
-							const maskImg = await loadImageElement(maskPng);
-							const mask = document.createElement("canvas");
-							mask.width = width;
-							mask.height = height;
-							mask.getContext("2d")!.drawImage(maskImg, 0, 0, width, height);
-							masks.set(r.id, mask);
-						} catch {
-							// 损坏蒙版忽略
-						}
-					}
-				}),
+			const layers = await Promise.all(
+				snap.rasters.map(async (raster) => ({
+					raster,
+					...(await restoreRasterLayer(snap, raster, width, height)),
+				})),
 			);
+			for (const layer of layers) {
+				canvases.set(layer.raster.id, layer.canvas);
+				if (layer.mask) masks.set(layer.raster.id, layer.mask);
+			}
 			if (token !== historyToken.current) return;
 			rasterCanvases.current = canvases;
 			rasterMasks.current = masks;
@@ -1582,7 +1869,7 @@ export function PhotoEditor({
 					points: path.points.map((point) => ({ ...point })),
 				})),
 			);
-			setAdjust({ ...snap.adjust });
+			setAdjust({ ...DEFAULT_ADJUST, ...snap.adjust });
 			setColorOn(snap.colorOn);
 			setBaseOn(snap.baseOn);
 			setSelection(cloneSelection(snap.selection));
@@ -1590,12 +1877,9 @@ export function PhotoEditor({
 			setActiveTextId(snap.activeTextId);
 			setActivePathId(snap.activePathId);
 			setChannelView(snap.channelView);
-			setCropRect(null);
-			setPreview(null);
-			maskOverlayCache.current = null;
 			setTick((t) => t + 1);
-		} catch (e) {
-			say(`恢复历史失败：${String((e as Error).message ?? e)}`);
+		} catch {
+			say("历史快照恢复失败");
 		}
 	}
 
@@ -1643,7 +1927,7 @@ export function PhotoEditor({
 		const scratch = document.createElement("canvas");
 		scratch.width = ctx.canvas.width;
 		scratch.height = ctx.canvas.height;
-		const sctx = scratch.getContext("2d")!;
+		const sctx = must(scratch.getContext("2d"));
 		draw(sctx);
 		sctx.save();
 		sctx.globalCompositeOperation = "destination-in";
@@ -1662,7 +1946,7 @@ export function PhotoEditor({
 	function selectedPixelsForSource(canvas: HTMLCanvasElement) {
 		if (!selection) return canvas;
 		const out = cloneCanvas(canvas);
-		const ctx = out.getContext("2d")!;
+		const ctx = must(out.getContext("2d"));
 		ctx.globalCompositeOperation = "destination-in";
 		ctx.drawImage(
 			selectionMaskCanvas(selection, canvas.width, canvas.height),
@@ -1674,7 +1958,7 @@ export function PhotoEditor({
 
 	function removeSelectionMask(canvas: HTMLCanvasElement) {
 		if (!selection) return;
-		const ctx = canvas.getContext("2d")!;
+		const ctx = must(canvas.getContext("2d"));
 		ctx.save();
 		ctx.globalCompositeOperation = "destination-out";
 		ctx.drawImage(
@@ -1720,31 +2004,27 @@ export function PhotoEditor({
 	) {
 		const strength = Math.max(0.02, opacity / 100);
 		const reveal = mode !== "eraser" && hexLuminance(fg) >= 128;
-		withSelection(
-			ctx,
-			reveal ? "source-over" : "destination-out",
-			(target) => {
-				target.save();
-				target.lineCap = "round";
-				target.lineJoin = "round";
-				target.globalAlpha = strength;
-				target.strokeStyle = "#ffffff";
-				target.fillStyle = "#ffffff";
-				target.lineWidth = Math.max(1, size);
-				const distance = Math.hypot(to.x - from.x, to.y - from.y);
-				if (distance < 0.01) {
-					target.beginPath();
-					target.arc(to.x, to.y, Math.max(0.5, size / 2), 0, Math.PI * 2);
-					target.fill();
-				} else {
-					target.beginPath();
-					target.moveTo(from.x, from.y);
-					target.lineTo(to.x, to.y);
-					target.stroke();
-				}
-				target.restore();
-			},
-		);
+		withSelection(ctx, reveal ? "source-over" : "destination-out", (target) => {
+			target.save();
+			target.lineCap = "round";
+			target.lineJoin = "round";
+			target.globalAlpha = strength;
+			target.strokeStyle = "#ffffff";
+			target.fillStyle = "#ffffff";
+			target.lineWidth = Math.max(1, size);
+			const distance = Math.hypot(to.x - from.x, to.y - from.y);
+			if (distance < 0.01) {
+				target.beginPath();
+				target.arc(to.x, to.y, Math.max(0.5, size / 2), 0, Math.PI * 2);
+				target.fill();
+			} else {
+				target.beginPath();
+				target.moveTo(from.x, from.y);
+				target.lineTo(to.x, to.y);
+				target.stroke();
+			}
+			target.restore();
+		});
 	}
 
 	function historyStampAt(
@@ -1792,9 +2072,23 @@ export function PhotoEditor({
 			if (!source) return;
 			withSelection(ctx, "source-over", (target) => {
 				if (mode === "blur") {
-					blurStamp(target, source, to.x, to.y, Math.max(2, size / 2), strength);
+					blurStamp(
+						target,
+						source,
+						to.x,
+						to.y,
+						Math.max(2, size / 2),
+						strength,
+					);
 				} else {
-					healStamp(target, source, to.x, to.y, Math.max(2, size / 2), strength);
+					healStamp(
+						target,
+						source,
+						to.x,
+						to.y,
+						Math.max(2, size / 2),
+						strength,
+					);
 				}
 			});
 			return;
@@ -1812,7 +2106,8 @@ export function PhotoEditor({
 			return;
 		}
 		if (mode === "brush" || mode === "eraser") {
-			const eraseWithBg = mode === "eraser" && Boolean(stroke.current?.eraseWithBg);
+			const eraseWithBg =
+				mode === "eraser" && Boolean(stroke.current?.eraseWithBg);
 			withSelection(
 				ctx,
 				mode === "eraser" && !eraseWithBg ? "destination-out" : "source-over",
@@ -1820,12 +2115,14 @@ export function PhotoEditor({
 					target.save();
 					target.lineCap = "round";
 					target.lineJoin = "round";
-					const paintColor = eraseWithBg ? bg : mode === "eraser" ? "#000000" : fg;
+					const paintColor = eraseWithBg
+						? bg
+						: mode === "eraser"
+							? "#000000"
+							: fg;
 					target.strokeStyle = paintColor;
 					target.fillStyle = paintColor;
-					target.globalAlpha = eraseWithBg
-						? 1
-						: Math.max(0.02, opacity / 100);
+					target.globalAlpha = eraseWithBg ? 1 : Math.max(0.02, opacity / 100);
 					target.lineWidth = Math.max(1, size);
 					const distance = Math.hypot(to.x - from.x, to.y - from.y);
 					if (distance < 0.01) {
@@ -1844,11 +2141,7 @@ export function PhotoEditor({
 		}
 	}
 
-	function cloneAt(
-		ctx: CanvasRenderingContext2D,
-		from: Point,
-		to: Point,
-	) {
+	function cloneAt(ctx: CanvasRenderingContext2D, from: Point, to: Point) {
 		const src = cloneSource.current;
 		const s = stroke.current;
 		if (!src || !s?.srcCanvas) return;
@@ -1891,14 +2184,19 @@ export function PhotoEditor({
 		for (const path of [...paths].reverse()) {
 			if (!path.visible || path.points.length < 2) continue;
 			for (let i = 0; i < path.points.length - 1; i += 1) {
-				if (distanceToSegment(p, path.points[i], path.points[i + 1]) <= threshold) {
+				if (
+					distanceToSegment(p, path.points[i], path.points[i + 1]) <= threshold
+				) {
 					return path;
 				}
 			}
 			if (
 				path.closed &&
-				distanceToSegment(p, path.points[path.points.length - 1], path.points[0]) <=
-					threshold
+				distanceToSegment(
+					p,
+					path.points[path.points.length - 1],
+					path.points[0],
+				) <= threshold
 			) {
 				return path;
 			}
@@ -1906,197 +2204,286 @@ export function PhotoEditor({
 		return null;
 	}
 
+	function beginEyedropper(p: Point) {
+		const c = flatten();
+		const ix = Math.max(0, Math.min(W - 1, Math.round(p.x)));
+		const iy = Math.max(0, Math.min(H - 1, Math.round(p.y)));
+		const px = c.getContext("2d")?.getImageData(ix, iy, 1, 1).data;
+		if (!px) return;
+		const hex = `#${[px[0], px[1], px[2]]
+			.map((v) => v.toString(16).padStart(2, "0"))
+			.join("")}`;
+		setFg(hex);
+		say(`已取样 ${hex}`);
+	}
+
+	function beginHand(p: Point) {
+		const stage = stageRef.current;
+		stroke.current = {
+			mode: "hand",
+			start: p,
+			last: p,
+			points: [p],
+			scroll: stage ? { l: stage.scrollLeft, t: stage.scrollTop } : undefined,
+		};
+	}
+
+	function beginText(p: Point) {
+		const selected = textLayers.find((layer) => layer.id === activeLayer);
+		if (selected?.locked) {
+			say("文字图层已锁定，先解锁");
+			return;
+		}
+		snapshot();
+		if (selected) {
+			updateTextLayer(selected.id, {
+				x: p.x / W,
+				y: p.y / H,
+				on: true,
+				visible: true,
+			});
+			setActiveTextId(selected.id);
+		} else {
+			const id = appendTextLayer({
+				x: p.x / W,
+				y: p.y / H,
+				value: "输入文字",
+				on: true,
+				visible: true,
+			});
+			setActiveTextId(id);
+		}
+		setPropTab("props");
+		setLayerTab("layers");
+	}
+
+	function beginMoveRaster(p: Point) {
+		if (!activeRasterLayer) {
+			say("先选中要移动的图层、路径或文字");
+			return;
+		}
+		if (activeRasterLayer.locked) {
+			say("图层已锁定，先解锁再移动");
+			return;
+		}
+		const canvas = rasterCanvases.current.get(activeRasterLayer.id);
+		if (!canvas) return;
+		snapshot();
+		stroke.current = {
+			mode: "move",
+			start: p,
+			last: p,
+			points: [p],
+			layerId: activeRasterLayer.id,
+			original: cloneCanvas(canvas),
+		};
+	}
+
+	function beginMove(p: Point) {
+		const textLayer = textLayers.find((layer) => layer.id === activeLayer);
+		if (textLayer) {
+			snapshot();
+			stroke.current = moveTextStroke(p, textLayer);
+			return;
+		}
+		const path = paths.find((item) => item.id === activeLayer);
+		if (path) {
+			snapshot();
+			setActivePathId(path.id);
+			stroke.current = movePathStroke(p, path);
+			return;
+		}
+		beginMoveRaster(p);
+	}
+
+	function beginHistory(p: Point) {
+		if (!historyBrushReady || !historyBrushCanvas.current) {
+			say("历史记录源正在准备，请稍候再落笔");
+			return;
+		}
+		const handle = beginRasterEdit("历史记录画笔");
+		if (!handle) return;
+		if (handle.created) {
+			must(handle.canvas.getContext("2d")).drawImage(flatten(), 0, 0);
+		}
+		stroke.current = {
+			mode: "history",
+			start: p,
+			last: p,
+			points: [p],
+			layerId: handle.id,
+			srcCanvas: historyBrushCanvas.current,
+		};
+		historyStampAt(must(handle.canvas.getContext("2d")), p, p);
+		setTick((t) => t + 1);
+	}
+
+	function beginClone(e: React.PointerEvent<HTMLCanvasElement>, p: Point) {
+		if (e.altKey) {
+			cloneSource.current = p;
+			say("仿制源已设置，拖动开始仿制");
+			return;
+		}
+		if (!cloneSource.current) {
+			say("按住 Alt 点击设置仿制源");
+			return;
+		}
+		const handle = beginRasterEdit();
+		if (!handle) return;
+		stroke.current = {
+			mode: "clone",
+			start: p,
+			last: p,
+			points: [p],
+			layerId: handle.id,
+			srcCanvas:
+				sampleAll || !activeRasterLayer
+					? flatten()
+					: cloneCanvas(handle.canvas),
+		};
+		const ctx = must(handle.canvas.getContext("2d"));
+		withSelection(ctx, "source-over", (target) => cloneAt(target, p, p));
+		setTick((t) => t + 1);
+	}
+
+	function beginPath(p: Point) {
+		const hit = findPathAt(p);
+		if (!hit) {
+			say("点击路径线段选中它");
+			return;
+		}
+		snapshot();
+		setActivePathId(hit.id);
+		setActiveLayer(hit.id);
+		setLayerTab("paths");
+		stroke.current = {
+			mode: "move",
+			start: p,
+			last: p,
+			points: [p],
+			originalPath: {
+				id: hit.id,
+				points: hit.points.map((pt) => ({ ...pt })),
+			},
+		};
+	}
+
+	function beginPaint(e: React.PointerEvent<HTMLCanvasElement>, p: Point) {
+		if (
+			maskEditId &&
+			activeRasterLayer &&
+			maskEditId === activeRasterLayer.id &&
+			(tool === "brush" || tool === "eraser")
+		) {
+			const mask = rasterMasks.current.get(maskEditId);
+			if (!mask) {
+				setMaskEditId(null);
+			} else if (activeRasterLayer.locked) {
+				say("图层已锁定，先解锁再编辑蒙版");
+				return;
+			} else {
+				snapshot();
+				stroke.current = {
+					mode: tool,
+					start: p,
+					last: p,
+					points: [p],
+					layerId: maskEditId,
+					maskEdit: true,
+				};
+				paintMaskAt(must(mask.getContext("2d")), tool, p, p);
+				setTick((t) => t + 1);
+				return;
+			}
+		}
+		const handle = beginRasterEdit();
+		if (!handle) return;
+		const needsSource = tool === "blur" || tool === "heal";
+		const srcCanvas = needsSource
+			? sampleAll || handle.created
+				? flatten()
+				: cloneCanvas(handle.canvas)
+			: undefined;
+		if (tool === "dodge" && handle.created) {
+			must(handle.canvas.getContext("2d")).drawImage(flatten(), 0, 0);
+		}
+		stroke.current = {
+			mode: tool,
+			start: p,
+			last: p,
+			points: [p],
+			layerId: handle.id,
+			srcCanvas,
+			burn: tool === "dodge" ? dodgeBurn || e.altKey : undefined,
+			eraseWithBg: tool === "eraser" && handle.created,
+		};
+		const ctx = must(handle.canvas.getContext("2d"));
+		paintAt(ctx, tool, p, p);
+		setTick((t) => t + 1);
+	}
+
+	function beginWand(e: React.PointerEvent<HTMLCanvasElement>, p: Point) {
+		const sourceCanvas =
+			sampleAll || !activeRasterLayer
+				? flatten()
+				: (rasterCanvases.current.get(activeRasterLayer.id) ?? flatten());
+		const imageData = must(sourceCanvas.getContext("2d")).getImageData(
+			0,
+			0,
+			sourceCanvas.width,
+			sourceCanvas.height,
+		);
+		const found = magicWandSelection(
+			imageData,
+			p.x,
+			p.y,
+			wandTolerance,
+			wandContiguous,
+		);
+		const mode = selectionModeForEvent(e);
+		const combined = combineSelection(
+			selection,
+			found,
+			mode,
+			W,
+			H,
+			selectionFeather,
+		);
+		if (combined !== selection) {
+			snapshot();
+			setSelection(combined);
+		}
+		if (!combined) {
+			say("魔棒：没有匹配到像素");
+			return;
+		}
+		say(
+			`魔棒选区 ${combined.kind === "mask" ? `${combined.bounds.w}×${combined.bounds.h}` : "已创建"}`,
+		);
+	}
+
 	function begin(e: React.PointerEvent<HTMLCanvasElement>) {
 		if (!baseImg) return;
 		const p = point(e);
 		e.currentTarget.setPointerCapture(e.pointerId);
-		if (tool === "eyedropper") {
-			const c = flatten();
-			const ix = Math.max(0, Math.min(W - 1, Math.round(p.x)));
-			const iy = Math.max(0, Math.min(H - 1, Math.round(p.y)));
-			const px = c.getContext("2d")?.getImageData(ix, iy, 1, 1).data;
-			if (px) {
-				const hex = `#${[px[0], px[1], px[2]]
-					.map((v) => v.toString(16).padStart(2, "0"))
-					.join("")}`;
-				setFg(hex);
-				say(`已取样 ${hex}`);
-			}
-			return;
-		}
+		if (tool === "eyedropper") return beginEyedropper(p);
 		if (tool === "zoom") {
 			setZoom((z) =>
 				Math.max(0.02, Math.min(8, e.altKey ? z / 1.25 : z * 1.25)),
 			);
 			return;
 		}
-		if (tool === "hand") {
-			const stage = stageRef.current;
-			stroke.current = {
-				mode: "hand",
-				start: p,
-				last: p,
-				points: [p],
-				scroll: stage ? { l: stage.scrollLeft, t: stage.scrollTop } : undefined,
-			};
-			return;
-		}
-		if (tool === "text") {
-			const selected = textLayers.find((layer) => layer.id === activeLayer);
-			if (selected?.locked) {
-				say("文字图层已锁定，先解锁");
-				return;
-			}
-			snapshot();
-			if (selected) {
-				updateTextLayer(selected.id, {
-					x: p.x / W,
-					y: p.y / H,
-					on: true,
-					visible: true,
-				});
-				setActiveTextId(selected.id);
-			} else {
-				const id = appendTextLayer({
-					x: p.x / W,
-					y: p.y / H,
-					value: "输入文字",
-					on: true,
-					visible: true,
-				});
-				setActiveTextId(id);
-			}
-			setPropTab("props");
-			setLayerTab("layers");
-			return;
-		}
-		if (tool === "move") {
-			const textLayer = textLayers.find((layer) => layer.id === activeLayer);
-			if (textLayer) {
-				snapshot();
-				stroke.current = {
-					mode: "move",
-					start: p,
-					last: p,
-					points: [p],
-					originalText: { id: textLayer.id, x: textLayer.x, y: textLayer.y },
-				};
-				return;
-			}
-			const path = paths.find((item) => item.id === activeLayer);
-			if (path) {
-				snapshot();
-				setActivePathId(path.id);
-				stroke.current = {
-					mode: "move",
-					start: p,
-					last: p,
-					points: [p],
-					originalPath: {
-						id: path.id,
-						points: path.points.map((pt) => ({ ...pt })),
-					},
-				};
-				return;
-			}
-			if (activeRasterLayer) {
-				if (activeRasterLayer.locked) {
-					say("图层已锁定，先解锁再移动");
-					return;
-				}
-				const canvas = rasterCanvases.current.get(activeRasterLayer.id);
-				if (!canvas) return;
-				snapshot();
-				stroke.current = {
-					mode: "move",
-					start: p,
-					last: p,
-					points: [p],
-					layerId: activeRasterLayer.id,
-					original: cloneCanvas(canvas),
-				};
-				return;
-			}
-			say("先选中要移动的图层、路径或文字");
-			return;
-		}
-		if (tool === "history") {
-			if (!historyBrushReady || !historyBrushCanvas.current) {
-				say("历史记录源正在准备，请稍候再落笔");
-				return;
-			}
-			const handle = beginRasterEdit("历史记录画笔");
-			if (!handle) return;
-			if (handle.created) {
-				handle.canvas.getContext("2d")!.drawImage(flatten(), 0, 0);
-			}
-			stroke.current = {
-				mode: "history",
-				start: p,
-				last: p,
-				points: [p],
-				layerId: handle.id,
-				srcCanvas: historyBrushCanvas.current,
-			};
-			historyStampAt(handle.canvas.getContext("2d")!, p, p);
-			setTick((t) => t + 1);
-			return;
-		}
-		if (tool === "clone") {
-			if (e.altKey) {
-				cloneSource.current = p;
-				say("仿制源已设置，拖动开始仿制");
-				return;
-			}
-			if (!cloneSource.current) {
-				say("按住 Alt 点击设置仿制源");
-				return;
-			}
-			const handle = beginRasterEdit();
-			if (!handle) return;
-			stroke.current = {
-				mode: "clone",
-				start: p,
-				last: p,
-				points: [p],
-				layerId: handle.id,
-				srcCanvas:
-					sampleAll || !activeRasterLayer
-						? flatten()
-						: cloneCanvas(handle.canvas),
-			};
-			const ctx = handle.canvas.getContext("2d")!;
-			withSelection(ctx, "source-over", (target) => cloneAt(target, p, p));
-			setTick((t) => t + 1);
-			return;
-		}
+		if (tool === "hand") return beginHand(p);
+		if (tool === "text") return beginText(p);
+		if (tool === "move") return beginMove(p);
+		if (tool === "history") return beginHistory(p);
+		if (tool === "clone") return beginClone(e, p);
 		if (tool === "pen") {
 			stroke.current = { mode: "pen", start: p, last: p, points: [p] };
 			setPreview({ kind: "line", points: [p] });
 			return;
 		}
-		if (tool === "path") {
-			const hit = findPathAt(p);
-			if (!hit) {
-				say("点击路径线段选中它");
-				return;
-			}
-			snapshot();
-			setActivePathId(hit.id);
-			setActiveLayer(hit.id);
-			setLayerTab("paths");
-			stroke.current = {
-				mode: "move",
-				start: p,
-				last: p,
-				points: [p],
-				originalPath: {
-					id: hit.id,
-					points: hit.points.map((pt) => ({ ...pt })),
-				},
-			};
-			return;
-		}
+		if (tool === "path") return beginPath(p);
 		if (
 			tool === "brush" ||
 			tool === "eraser" ||
@@ -2104,59 +2491,7 @@ export function PhotoEditor({
 			tool === "dodge" ||
 			tool === "heal"
 		) {
-			if (
-				maskEditId &&
-				activeRasterLayer &&
-				maskEditId === activeRasterLayer.id &&
-				(tool === "brush" || tool === "eraser")
-			) {
-				const mask = rasterMasks.current.get(maskEditId);
-				if (!mask) {
-					setMaskEditId(null);
-				} else if (activeRasterLayer.locked) {
-					say("图层已锁定，先解锁再编辑蒙版");
-					return;
-				} else {
-					snapshot();
-					stroke.current = {
-						mode: tool,
-						start: p,
-						last: p,
-						points: [p],
-						layerId: maskEditId,
-						maskEdit: true,
-					};
-					paintMaskAt(mask.getContext("2d")!, tool, p, p);
-					setTick((t) => t + 1);
-					return;
-				}
-			}
-			const handle = beginRasterEdit();
-			if (!handle) return;
-			const needsSource = tool === "blur" || tool === "heal";
-			let srcCanvas: HTMLCanvasElement | undefined;
-			if (needsSource) {
-				srcCanvas =
-					sampleAll || handle.created ? flatten() : cloneCanvas(handle.canvas);
-			}
-			if (tool === "dodge" && handle.created) {
-				// 减淡/加深修改已有像素；新图层先承载当前合成，避免在透明层上无效。
-				handle.canvas.getContext("2d")!.drawImage(flatten(), 0, 0);
-			}
-			stroke.current = {
-				mode: tool,
-				start: p,
-				last: p,
-				points: [p],
-				layerId: handle.id,
-				srcCanvas,
-				burn: tool === "dodge" ? dodgeBurn || e.altKey : undefined,
-				eraseWithBg: tool === "eraser" && handle.created,
-			};
-			const ctx = handle.canvas.getContext("2d")!;
-			paintAt(ctx, tool, p, p);
-			setTick((t) => t + 1);
-			return;
+			return beginPaint(e, p);
 		}
 		if (tool === "gradient") {
 			stroke.current = { mode: "gradient", start: p, last: p, points: [p] };
@@ -2177,171 +2512,150 @@ export function PhotoEditor({
 			setPreview({ kind: "rect", rect: { x: p.x, y: p.y, w: 0, h: 0 } });
 			return;
 		}
-		if (tool === "marquee") {
+		if (tool === "marquee" || tool === "lasso") {
 			stroke.current = {
-				mode: "marquee",
+				mode: tool,
 				start: p,
 				last: p,
 				points: [p],
 				selectionMode: selectionModeForEvent(e),
 			};
-			setPreview({ kind: "rect", rect: { x: p.x, y: p.y, w: 0, h: 0 } });
+			if (tool === "lasso") setPreview({ kind: "line", points: [p] });
+			else setPreview({ kind: "rect", rect: { x: p.x, y: p.y, w: 0, h: 0 } });
 			return;
 		}
-		if (tool === "lasso") {
-			stroke.current = {
-				mode: "lasso",
-				start: p,
-				last: p,
-				points: [p],
-				selectionMode: selectionModeForEvent(e),
-			};
-			setPreview({ kind: "line", points: [p] });
-			return;
+		if (tool === "wand") beginWand(e, p);
+	}
+
+	function moveHand(s: StrokeState, p: Point) {
+		const stage = stageRef.current;
+		if (!stage || !s.scroll) return;
+		stage.scrollLeft = s.scroll.l - (p.x - s.start.x) * zoom;
+		stage.scrollTop = s.scroll.t - (p.y - s.start.y) * zoom;
+	}
+
+	function moveOriginalText(s: StrokeState, p: Point): boolean {
+		if (!s.originalText) return false;
+		const dx = (p.x - s.start.x) / W;
+		const dy = (p.y - s.start.y) / H;
+		updateTextLayer(s.originalText.id, {
+			x: clamp01(s.originalText.x + dx),
+			y: clamp01(s.originalText.y + dy),
+		});
+		return true;
+	}
+
+	function moveOriginalPath(s: StrokeState, p: Point): boolean {
+		if (!s.originalPath) return false;
+		const original = s.originalPath;
+		const dx = p.x - s.start.x;
+		const dy = p.y - s.start.y;
+		setPaths((items) =>
+			items.map((path) =>
+				path.id === original.id
+					? {
+							...path,
+							points: original.points.map((pt) => ({
+								x: pt.x + dx,
+								y: pt.y + dy,
+							})),
+						}
+					: path,
+			),
+		);
+		return true;
+	}
+
+	function moveOriginalRaster(s: StrokeState, p: Point): boolean {
+		if (!s.layerId || !s.original) return false;
+		const canvas = rasterCanvases.current.get(s.layerId);
+		if (!canvas) return true;
+		const ctx = must(canvas.getContext("2d"));
+		const dx = p.x - s.start.x;
+		const dy = p.y - s.start.y;
+		ctx.clearRect(0, 0, canvas.width, canvas.height);
+		if (selection) {
+			const moved = selectedPixelsForSource(s.original);
+			const base = cloneCanvas(s.original);
+			removeSelectionMask(base);
+			ctx.drawImage(base, 0, 0);
+			ctx.drawImage(moved, dx, dy);
+		} else {
+			ctx.drawImage(s.original, dx, dy);
 		}
-		if (tool === "wand") {
-			let sourceCanvas: HTMLCanvasElement;
-			if (sampleAll || !activeRasterLayer) {
-				sourceCanvas = flatten();
-			} else {
-				sourceCanvas =
-					rasterCanvases.current.get(activeRasterLayer.id) ?? flatten();
-			}
-			const imageData = sourceCanvas
-				.getContext("2d")!
-				.getImageData(0, 0, sourceCanvas.width, sourceCanvas.height);
-			const found = magicWandSelection(
-				imageData,
-				p.x,
-				p.y,
-				wandTolerance,
-				wandContiguous,
-			);
-			const mode = selectionModeForEvent(e);
-			const combined = combineSelection(
-				selection,
-				found,
-				mode,
-				W,
-				H,
-				selectionFeather,
-			);
-			if (combined !== selection) {
-				snapshot();
-				setSelection(combined);
-			}
-			if (combined) {
-				say(
-					`魔棒选区 ${combined.kind === "mask" ? `${combined.bounds.w}×${combined.bounds.h}` : "已创建"}`,
-				);
-			} else {
-				say("魔棒：没有匹配到像素");
-			}
+		setTick((t) => t + 1);
+		return true;
+	}
+
+	function moveMove(s: StrokeState, p: Point) {
+		if (moveOriginalText(s, p)) return;
+		if (moveOriginalPath(s, p)) return;
+		moveOriginalRaster(s, p);
+	}
+
+	function moveHistoryStroke(s: StrokeState, p: Point) {
+		const c = s.layerId ? rasterCanvases.current.get(s.layerId) : null;
+		const ctx = c?.getContext("2d");
+		if (!ctx) return;
+		historyStampAt(ctx, s.last, p);
+		s.last = p;
+		setTick((t) => t + 1);
+	}
+
+	function moveMaskStroke(s: StrokeState, p: Point) {
+		const mask = s.layerId ? rasterMasks.current.get(s.layerId) : null;
+		const ctx = mask?.getContext("2d");
+		if (!ctx) return;
+		paintMaskAt(ctx, s.mode, s.last, p);
+		s.last = p;
+		setTick((t) => t + 1);
+	}
+
+	function moveCloneStroke(s: StrokeState, p: Point) {
+		const c = s.layerId ? rasterCanvases.current.get(s.layerId) : null;
+		const ctx = c?.getContext("2d");
+		if (!ctx) return;
+		withSelection(ctx, "source-over", (target) => cloneAt(target, s.last, p));
+		s.last = p;
+		setTick((t) => t + 1);
+	}
+
+	function moveFreehand(s: StrokeState, p: Point, updateLast: boolean) {
+		const last = s.points[s.points.length - 1];
+		if (Math.hypot(p.x - last.x, p.y - last.y) >= 1.2) {
+			s.points.push(p);
+			setPreview({ kind: "line", points: [...s.points] });
 		}
+		if (updateLast) s.last = p;
+	}
+
+	function movePaintStroke(s: StrokeState, p: Point) {
+		const c = s.layerId ? rasterCanvases.current.get(s.layerId) : null;
+		const ctx = c?.getContext("2d");
+		if (!ctx) return;
+		paintAt(ctx, s.mode, s.last, p);
+		s.last = p;
+		setTick((t) => t + 1);
+	}
+
+	function moveRectPreview(s: StrokeState, p: Point) {
+		setPreview({
+			kind: "rect",
+			rect: rectFrom(s.start, p),
+			shape: s.mode === "shape" ? shapeKind : "rect",
+		});
 	}
 
 	function move(e: React.PointerEvent<HTMLCanvasElement>) {
 		if (!stroke.current || !baseImg) return;
 		const s = stroke.current;
 		const p = point(e);
-		if (s.mode === "hand") {
-			const stage = stageRef.current;
-			if (stage && s.scroll) {
-				stage.scrollLeft = s.scroll.l - (p.x - s.start.x) * zoom;
-				stage.scrollTop = s.scroll.t - (p.y - s.start.y) * zoom;
-			}
-			return;
-		}
-		if (s.mode === "move") {
-			if (s.originalText) {
-				const dx = (p.x - s.start.x) / W;
-				const dy = (p.y - s.start.y) / H;
-				updateTextLayer(s.originalText.id, {
-					x: clamp01(s.originalText.x + dx),
-					y: clamp01(s.originalText.y + dy),
-				});
-				return;
-			}
-			if (s.originalPath) {
-				const dx = p.x - s.start.x;
-				const dy = p.y - s.start.y;
-				setPaths((items) =>
-					items.map((path) =>
-						path.id === s.originalPath!.id
-							? {
-									...path,
-									points: s.originalPath!.points.map((pt) => ({
-										x: pt.x + dx,
-										y: pt.y + dy,
-									})),
-								}
-							: path,
-					),
-				);
-				return;
-			}
-			if (s.layerId && s.original) {
-				const canvas = rasterCanvases.current.get(s.layerId);
-				if (!canvas) return;
-				const ctx = canvas.getContext("2d")!;
-				const dx = p.x - s.start.x;
-				const dy = p.y - s.start.y;
-				ctx.clearRect(0, 0, canvas.width, canvas.height);
-				if (selection) {
-					const moved = selectedPixelsForSource(s.original);
-					const base = cloneCanvas(s.original);
-					removeSelectionMask(base);
-					ctx.drawImage(base, 0, 0);
-					ctx.drawImage(moved, dx, dy);
-				} else {
-					ctx.drawImage(s.original, dx, dy);
-				}
-				setTick((t) => t + 1);
-				return;
-			}
-			return;
-		}
-		if (s.mode === "history") {
-			const c = s.layerId ? rasterCanvases.current.get(s.layerId) : null;
-			const ctx = c?.getContext("2d");
-			if (ctx) {
-				historyStampAt(ctx, s.last, p);
-				s.last = p;
-				setTick((t) => t + 1);
-			}
-			return;
-		}
-		if (s.maskEdit) {
-			const mask = s.layerId ? rasterMasks.current.get(s.layerId) : null;
-			const ctx = mask?.getContext("2d");
-			if (ctx) {
-				paintMaskAt(ctx, s.mode, s.last, p);
-				s.last = p;
-				setTick((t) => t + 1);
-			}
-			return;
-		}
-		if (s.mode === "clone") {
-			const c = s.layerId ? rasterCanvases.current.get(s.layerId) : null;
-			const ctx = c?.getContext("2d");
-			if (ctx) {
-				withSelection(ctx, "source-over", (target) =>
-					cloneAt(target, s.last, p),
-				);
-				s.last = p;
-				setTick((t) => t + 1);
-			}
-			return;
-		}
-		if (s.mode === "pen") {
-			const last = s.points[s.points.length - 1];
-			if (Math.hypot(p.x - last.x, p.y - last.y) >= 1.2) {
-				s.points.push(p);
-				setPreview({ kind: "line", points: [...s.points] });
-			}
-			s.last = p;
-			return;
-		}
+		if (s.mode === "hand") return moveHand(s, p);
+		if (s.mode === "move") return moveMove(s, p);
+		if (s.mode === "history") return moveHistoryStroke(s, p);
+		if (s.maskEdit) return moveMaskStroke(s, p);
+		if (s.mode === "clone") return moveCloneStroke(s, p);
+		if (s.mode === "pen") return moveFreehand(s, p, true);
 		if (
 			s.mode === "brush" ||
 			s.mode === "eraser" ||
@@ -2349,34 +2663,76 @@ export function PhotoEditor({
 			s.mode === "dodge" ||
 			s.mode === "heal"
 		) {
-			const c = s.layerId ? rasterCanvases.current.get(s.layerId) : null;
-			const ctx = c?.getContext("2d");
-			if (ctx) {
-				paintAt(ctx, s.mode, s.last, p);
-				s.last = p;
-				setTick((t) => t + 1);
-			}
-			return;
+			return movePaintStroke(s, p);
 		}
-		if (s.mode === "lasso") {
-			const last = s.points[s.points.length - 1];
-			if (Math.hypot(p.x - last.x, p.y - last.y) >= 1.2) {
-				s.points.push(p);
-				setPreview({ kind: "line", points: [...s.points] });
-			}
-			return;
-		}
+		if (s.mode === "lasso") return moveFreehand(s, p, false);
 		if (s.mode === "shape" || s.mode === "crop" || s.mode === "marquee") {
-			setPreview({
-				kind: "rect",
-				rect: rectFrom(s.start, p),
-				shape: s.mode === "shape" ? shapeKind : "rect",
-			});
-			return;
+			return moveRectPreview(s, p);
 		}
 		if (s.mode === "gradient") {
 			setPreview({ kind: "line", a: s.start, b: gradientEnd(s.start, p) });
 		}
+	}
+	function endShape(s: StrokeState, p: Point) {
+		const rect = rectFrom(s.start, p);
+		if (rect.w <= 1 || rect.h <= 1) return;
+		const handle = beginRasterEdit("形状");
+		if (!handle) return;
+		const ctx = must(handle.canvas.getContext("2d"));
+		withSelection(ctx, "source-over", (target) => {
+			target.save();
+			target.globalAlpha = Math.max(0.02, opacity / 100);
+			traceShapePath(target, rect, shapeKind);
+			if (shapeFill) {
+				target.fillStyle = fg;
+				target.fill();
+				target.strokeStyle = bg;
+				target.lineWidth = Math.max(1, size / 7);
+				target.stroke();
+			} else {
+				target.strokeStyle = fg;
+				target.lineWidth = Math.max(1, size / 3);
+				target.lineJoin = "round";
+				target.stroke();
+			}
+			target.restore();
+		});
+		setTick((t) => t + 1);
+	}
+
+	function endGradient(s: StrokeState, p: Point) {
+		const handle = beginRasterEdit("渐变");
+		if (!handle) return;
+		const endpoint = gradientEnd(s.start, p);
+		const ctx = must(handle.canvas.getContext("2d"));
+		const g = ctx.createLinearGradient(
+			s.start.x,
+			s.start.y,
+			endpoint.x,
+			endpoint.y,
+		);
+		g.addColorStop(0, fg);
+		g.addColorStop(1, bg);
+		withSelection(ctx, "source-over", (target) => {
+			target.save();
+			target.globalAlpha = Math.max(0.02, opacity / 100);
+			target.fillStyle = g;
+			target.fillRect(0, 0, W, H);
+			target.restore();
+		});
+		setTick((t) => t + 1);
+	}
+
+	function endPen(s: StrokeState) {
+		if (s.points.length < 2) return;
+		snapshot();
+		const newPath = buildPenPath(s.points, paths.length + 1, fg, size);
+		setPaths((items) => [...items, newPath]);
+		setActivePathId(newPath.id);
+		setActiveLayer(newPath.id);
+		setLayerTab("paths");
+		setPropTab("props");
+		say(`已创建${newPath.name}`);
 	}
 
 	function end(e: React.PointerEvent<HTMLCanvasElement>) {
@@ -2384,95 +2740,23 @@ export function PhotoEditor({
 		stroke.current = null;
 		if (!s || !baseImg) return;
 		const p = point(e);
-		if (s.mode === "shape") {
-			const rect = rectFrom(s.start, p);
-			if (rect.w > 1 && rect.h > 1) {
-				const handle = beginRasterEdit("形状");
-				if (handle) {
-					const ctx = handle.canvas.getContext("2d")!;
-					withSelection(ctx, "source-over", (target) => {
-						target.save();
-						target.globalAlpha = Math.max(0.02, opacity / 100);
-						traceShapePath(target, rect, shapeKind);
-						if (shapeFill) {
-							target.fillStyle = fg;
-							target.fill();
-							target.strokeStyle = bg;
-							target.lineWidth = Math.max(1, size / 7);
-							target.stroke();
-						} else {
-							target.strokeStyle = fg;
-							target.lineWidth = Math.max(1, size / 3);
-							target.lineJoin = "round";
-							target.stroke();
-						}
-						target.restore();
-					});
-					setTick((t) => t + 1);
-				}
-			}
-		} else if (s.mode === "gradient") {
-			const handle = beginRasterEdit("渐变");
-			if (handle) {
-				const endpoint = gradientEnd(s.start, p);
-				const ctx = handle.canvas.getContext("2d")!;
-				const g = ctx.createLinearGradient(
-					s.start.x,
-					s.start.y,
-					endpoint.x,
-					endpoint.y,
-				);
-				g.addColorStop(0, fg);
-				g.addColorStop(1, bg);
-				withSelection(ctx, "source-over", (target) => {
-					target.save();
-					target.globalAlpha = Math.max(0.02, opacity / 100);
-					target.fillStyle = g;
-					target.fillRect(0, 0, W, H);
-					target.restore();
-				});
-				setTick((t) => t + 1);
-			}
-		} else if (s.mode === "pen") {
-			if (s.points.length >= 2) {
-				snapshot();
-				const id = `path_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
-				const newPath: PhotoPath = {
-					id,
-					name: `路径 ${paths.length + 1}`,
-					points: s.points.map((pt) => ({ ...pt })),
-					closed: false,
-					stroke: true,
-					fill: false,
-					color: fg,
-					width: Math.max(1, size / 5),
-					visible: true,
-				};
-				setPaths((items) => [...items, newPath]);
-				setActivePathId(id);
-				setActiveLayer(id);
-				setLayerTab("paths");
-				setPropTab("props");
-				say(`已创建${newPath.name}`);
-			}
-		} else if (s.mode === "crop") {
+		if (s.mode === "shape") endShape(s, p);
+		else if (s.mode === "gradient") endGradient(s, p);
+		else if (s.mode === "pen") endPen(s);
+		else if (s.mode === "crop") {
 			const rect = rectFrom(s.start, p);
 			setCropRect(rect.w > 2 && rect.h > 2 ? clampRect(rect, W, H) : null);
 		} else if (s.mode === "marquee") {
 			const rect = rectFrom(s.start, p);
 			const mode = s.selectionMode ?? selectionMode;
-			if (rect.w > 2 && rect.h > 2) {
+			if (rect.w > 2 && rect.h > 2)
 				commitSelection({ kind: "rect", ...rect }, mode);
-			} else if (mode === "new") {
-				commitSelection(null, mode);
-			}
-		} else if (s.mode === "lasso") {
-			if (s.points.length > 4) {
-				commitSelection(
-					{ kind: "poly", points: s.points },
-					s.selectionMode ?? selectionMode,
-				);
-			}
+			else if (mode === "new") commitSelection(null, mode);
+		} else if (s.mode === "lasso" && s.points.length > 4) {
+			commitSelection(
+				{ kind: "poly", points: s.points },
+				s.selectionMode ?? selectionMode,
+			);
 		} else if (s.mode === "move") {
 			setTick((t) => t + 1);
 		}
@@ -2491,15 +2775,25 @@ export function PhotoEditor({
 		const baseCanvas = document.createElement("canvas");
 		baseCanvas.width = newW;
 		baseCanvas.height = newH;
-		baseCanvas
-			.getContext("2d")!
-			.drawImage(baseImg, -rect.x, -rect.y, oldW, oldH);
+		must(baseCanvas.getContext("2d")).drawImage(
+			baseImg,
+			-rect.x,
+			-rect.y,
+			oldW,
+			oldH,
+		);
 		const nextCanvases = new Map<string, HTMLCanvasElement>();
 		for (const [id, canvas] of rasterCanvases.current) {
 			const out = document.createElement("canvas");
 			out.width = newW;
 			out.height = newH;
-			out.getContext("2d")!.drawImage(canvas, -rect.x, -rect.y, oldW, oldH);
+			must(out.getContext("2d")).drawImage(
+				canvas,
+				-rect.x,
+				-rect.y,
+				oldW,
+				oldH,
+			);
 			nextCanvases.set(id, out);
 		}
 		const nextMasks = new Map<string, HTMLCanvasElement>();
@@ -2507,7 +2801,7 @@ export function PhotoEditor({
 			const out = document.createElement("canvas");
 			out.width = newW;
 			out.height = newH;
-			out.getContext("2d")!.drawImage(mask, -rect.x, -rect.y, oldW, oldH);
+			must(out.getContext("2d")).drawImage(mask, -rect.x, -rect.y, oldW, oldH);
 			nextMasks.set(id, out);
 		}
 		try {
@@ -2557,13 +2851,13 @@ export function PhotoEditor({
 		const baseCanvas = document.createElement("canvas");
 		baseCanvas.width = newW;
 		baseCanvas.height = newH;
-		baseCanvas.getContext("2d")!.drawImage(baseImg, 0, 0, newW, newH);
+		must(baseCanvas.getContext("2d")).drawImage(baseImg, 0, 0, newW, newH);
 		const nextCanvases = new Map<string, HTMLCanvasElement>();
 		for (const [id, canvas] of rasterCanvases.current) {
 			const out = document.createElement("canvas");
 			out.width = newW;
 			out.height = newH;
-			out.getContext("2d")!.drawImage(canvas, 0, 0, newW, newH);
+			must(out.getContext("2d")).drawImage(canvas, 0, 0, newW, newH);
 			nextCanvases.set(id, out);
 		}
 		const nextMasks = new Map<string, HTMLCanvasElement>();
@@ -2571,7 +2865,7 @@ export function PhotoEditor({
 			const out = document.createElement("canvas");
 			out.width = newW;
 			out.height = newH;
-			out.getContext("2d")!.drawImage(mask, 0, 0, newW, newH);
+			must(out.getContext("2d")).drawImage(mask, 0, 0, newW, newH);
 			nextMasks.set(id, out);
 		}
 		try {
@@ -2649,7 +2943,11 @@ export function PhotoEditor({
 		try {
 			const c = flatten();
 			const b64 = c.toDataURL("image/png").split(",")[1];
-			const assetId = await uploadPng(projectId, b64, `edited-${Date.now()}.png`);
+			const assetId = await uploadPng(
+				projectId,
+				b64,
+				`edited-${Date.now()}.png`,
+			);
 			say(`已导出为新素材 · ${assetId.slice(0, 14)}`);
 			onSaved();
 			return assetId;
@@ -2696,7 +2994,11 @@ export function PhotoEditor({
 			for (const r of rasters) {
 				const c = rasterCanvases.current.get(r.id);
 				if (!c) continue;
-				const baked = bakeRasterLayer(r, c, rasterMasks.current.get(r.id) ?? null);
+				const baked = bakeRasterLayer(
+					r,
+					c,
+					rasterMasks.current.get(r.id) ?? null,
+				);
 				layers.push({
 					name: r.name,
 					visible: r.visible,
@@ -2713,7 +3015,11 @@ export function PhotoEditor({
 				});
 			}
 			for (const path of paths) {
-				if (!path.visible || path.points.length < 2 || (!path.stroke && !path.fill))
+				if (
+					!path.visible ||
+					path.points.length < 2 ||
+					(!path.stroke && !path.fill)
+				)
 					continue;
 				const c = document.createElement("canvas");
 				c.width = W;
@@ -2736,7 +3042,7 @@ export function PhotoEditor({
 				const c = document.createElement("canvas");
 				c.width = W;
 				c.height = H;
-				const ctx = c.getContext("2d")!;
+				const ctx = must(c.getContext("2d"));
 				ctx.save();
 				ctx.globalAlpha = Math.max(0, Math.min(1, layer.opacity ?? 1));
 				drawPhotoText(c, W, H, { ...layer, on: true }, true);
@@ -2918,12 +3224,19 @@ export function PhotoEditor({
 		const layer = rasters.find((r) => r.id === id);
 		if (!layer) return;
 		const order: ("none" | "shadow" | "glow")[] = ["none", "shadow", "glow"];
-		const next = order[(order.indexOf(layer.styleFx ?? "none") + 1) % order.length];
+		const next =
+			order[(order.indexOf(layer.styleFx ?? "none") + 1) % order.length];
 		snapshot();
 		setRasters((rs) =>
 			rs.map((r) => (r.id === id ? { ...r, styleFx: next } : r)),
 		);
-		say(next === "none" ? "已关闭图层样式" : next === "shadow" ? "已添加投影" : "已添加外发光");
+		say(
+			next === "none"
+				? "已关闭图层样式"
+				: next === "shadow"
+					? "已添加投影"
+					: "已添加外发光",
+		);
 	}
 
 	function setLayerMask(id: string, enable: boolean) {
@@ -3044,7 +3357,7 @@ export function PhotoEditor({
 			hasMask: raster.hasMask,
 		});
 		if (!added) return null;
-		added.canvas.getContext("2d")!.drawImage(source, 0, 0);
+		must(added.canvas.getContext("2d")).drawImage(source, 0, 0);
 		const mask = rasterMasks.current.get(raster.id);
 		if (mask) rasterMasks.current.set(added.id, cloneCanvas(mask));
 		setTick((t) => t + 1);
@@ -3131,13 +3444,13 @@ export function PhotoEditor({
 		target: HTMLCanvasElement,
 		filtered: HTMLCanvasElement,
 	) {
-		const ctx = target.getContext("2d")!;
+		const ctx = must(target.getContext("2d"));
 		const original = cloneCanvas(target);
 		ctx.clearRect(0, 0, target.width, target.height);
 		ctx.drawImage(original, 0, 0);
 		if (selection) {
 			const masked = cloneCanvas(filtered);
-			const mctx = masked.getContext("2d")!;
+			const mctx = must(masked.getContext("2d"));
 			mctx.globalCompositeOperation = "destination-in";
 			mctx.drawImage(
 				selectionMaskCanvas(selection, target.width, target.height),
@@ -3157,34 +3470,53 @@ export function PhotoEditor({
 		if (!handle) return null;
 		if (handle.created) {
 			// 未选中栅格图层时，新滤镜图层从当前可见合成开始，避免只复制未调色底图。
-			handle.canvas.getContext("2d")!.drawImage(flatten(), 0, 0);
+			must(handle.canvas.getContext("2d")).drawImage(flatten(), 0, 0);
 		}
 		return { canvas: handle.canvas, id: handle.id };
 	}
 
 	function applyFilter(kind: string) {
-		const t = filterTarget();
-		if (!t) return;
-		const c = t.canvas;
-		const ctx = c.getContext("2d")!;
+		const target = filterTarget();
+		if (!target) return;
+		const c = target.canvas;
+		const ctx = must(c.getContext("2d"));
 		const img = ctx.getImageData(0, 0, c.width, c.height);
-		const d = img.data;
-		const src = new Uint8ClampedArray(d);
-		const px = (x: number, y: number) => (y * c.width + x) * 4;
 		if (kind === "blur" || kind === "sharpen") {
-			const filtered = document.createElement("canvas");
-			filtered.width = c.width;
-			filtered.height = c.height;
-			const fctx = filtered.getContext("2d")!;
-			fctx.filter = kind === "blur" ? "blur(3px)" : "contrast(1.25)";
-			fctx.drawImage(c, 0, 0);
-			fctx.filter = "none";
-			replaceCanvasRegion(c, filtered);
-			setTick((t2) => t2 + 1);
-			setMenu(null);
-			say(kind === "blur" ? "已应用：高斯模糊" : "已应用：锐化");
+			applyBlurFilter(kind, c);
 			return;
 		}
+		applyPixelFilter(kind, img.data, c.width, c.height);
+		const filtered = document.createElement("canvas");
+		filtered.width = c.width;
+		filtered.height = c.height;
+		must(filtered.getContext("2d")).putImageData(img, 0, 0);
+		replaceCanvasRegion(c, filtered);
+		setTick((t2) => t2 + 1);
+		dayLog(kind);
+		setMenu(null);
+	}
+
+	function applyBlurFilter(kind: string, c: HTMLCanvasElement) {
+		const filtered = document.createElement("canvas");
+		filtered.width = c.width;
+		filtered.height = c.height;
+		const fctx = must(filtered.getContext("2d"));
+		fctx.filter = kind === "blur" ? "blur(3px)" : "contrast(1.25)";
+		fctx.drawImage(c, 0, 0);
+		fctx.filter = "none";
+		replaceCanvasRegion(c, filtered);
+		setTick((t2) => t2 + 1);
+		setMenu(null);
+		say(kind === "blur" ? "已应用：高斯模糊" : "已应用：锐化");
+	}
+
+	function applyPixelFilter(
+		kind: string,
+		d: Uint8ClampedArray,
+		width: number,
+		height: number,
+	) {
+		const src = new Uint8ClampedArray(d);
 		if (kind === "gray") {
 			for (let i = 0; i < d.length; i += 4) {
 				const v = Math.round(
@@ -3199,59 +3531,17 @@ export function PhotoEditor({
 				d[i + 2] = 255 - d[i + 2];
 			}
 		} else if (kind === "pixelate") {
-			const b = Math.max(6, Math.round(Math.min(c.width, c.height) * 0.02));
-			for (let y = 0; y < c.height; y += b) {
-				for (let x = 0; x < c.width; x += b) {
-					const i = px(
-						Math.min(c.width - 1, x + Math.floor(b / 2)),
-						Math.min(c.height - 1, y + Math.floor(b / 2)),
-					);
-					for (let yy = y; yy < Math.min(c.height, y + b); yy += 1) {
-						for (let xx = x; xx < Math.min(c.width, x + b); xx += 1) {
-							const j = px(xx, yy);
-							d[j] = src[i];
-							d[j + 1] = src[i + 1];
-							d[j + 2] = src[i + 2];
-							d[j + 3] = src[i + 3];
-						}
-					}
-				}
-			}
+			pixelateData(d, src, width, height);
 		} else if (kind === "emboss" || kind === "edges" || kind === "sketch") {
-			const lum = (i: number) =>
-				src[i] * 0.299 + src[i + 1] * 0.587 + src[i + 2] * 0.114;
-			for (let y = 1; y < c.height - 1; y += 1) {
-				for (let x = 1; x < c.width - 1; x += 1) {
-					const i = px(x, y);
-					const a = lum(px(x - 1, y - 1));
-					const dd = lum(px(x + 1, y + 1));
-					let v: number;
-					if (kind === "emboss") v = 128 + (a - dd) * 0.6;
-					else if (kind === "edges") v = 255 - Math.min(255, Math.abs(a - dd) * 2);
-					else v = 255 - Math.min(255, Math.abs(a - dd) * 3);
-					d[i] = d[i + 1] = d[i + 2] = Math.max(0, Math.min(255, v));
-				}
-			}
+			applyKernelData(d, src, width, height, kind);
 		} else if (kind === "oil") {
 			const levels = 6;
 			for (let i = 0; i < d.length; i += 4) {
-				d[i] = Math.round((Math.round((d[i] / 255) * levels) / levels) * 255);
-				d[i + 1] = Math.round(
-					(Math.round((d[i + 1] / 255) * levels) / levels) * 255,
-				);
-				d[i + 2] = Math.round(
-					(Math.round((d[i + 2] / 255) * levels) / levels) * 255,
-				);
+				d[i] = quantize(d[i], levels);
+				d[i + 1] = quantize(d[i + 1], levels);
+				d[i + 2] = quantize(d[i + 2], levels);
 			}
 		}
-		const filtered = document.createElement("canvas");
-		filtered.width = c.width;
-		filtered.height = c.height;
-		filtered.getContext("2d")!.putImageData(img, 0, 0);
-		replaceCanvasRegion(c, filtered);
-		setTick((t2) => t2 + 1);
-		dayLog(kind);
-		setMenu(null);
 	}
 
 	function dayLog(kind: string) {
@@ -3273,8 +3563,11 @@ export function PhotoEditor({
 		const filtered = document.createElement("canvas");
 		filtered.width = t.canvas.width;
 		filtered.height = t.canvas.height;
-		const ctx = filtered.getContext("2d")!;
-		const depth = Math.max(8, Math.round(Math.min(t.canvas.width, t.canvas.height) * 0.025));
+		const ctx = must(filtered.getContext("2d"));
+		const depth = Math.max(
+			8,
+			Math.round(Math.min(t.canvas.width, t.canvas.height) * 0.025),
+		);
 		for (let i = depth; i > 0; i -= 1) {
 			ctx.globalAlpha = 0.1 + (1 - i / depth) * 0.12;
 			ctx.drawImage(t.canvas, i, i);
@@ -3293,7 +3586,7 @@ export function PhotoEditor({
 		const filtered = document.createElement("canvas");
 		filtered.width = t.canvas.width;
 		filtered.height = t.canvas.height;
-		const ctx = filtered.getContext("2d")!;
+		const ctx = must(filtered.getContext("2d"));
 		ctx.save();
 		ctx.translate(filtered.width / 2, filtered.height / 2);
 		ctx.rotate((deg * Math.PI) / 180);
@@ -3311,7 +3604,7 @@ export function PhotoEditor({
 		const c = document.createElement("canvas");
 		c.width = W;
 		c.height = H;
-		const ctx = c.getContext("2d")!;
+		const ctx = must(c.getContext("2d"));
 		if (baseOn) {
 			ctx.save();
 			ctx.filter = colorOn
@@ -3362,7 +3655,7 @@ export function PhotoEditor({
 		const out = document.createElement("canvas");
 		out.width = Math.max(1, Math.round(c.width * 0.5)) * 2;
 		out.height = Math.max(1, Math.round(c.height * 0.5)) * 2;
-		const ctx = out.getContext("2d")!;
+		const ctx = must(out.getContext("2d"));
 		const w = out.width / 2;
 		const h = out.height / 2;
 		ctx.drawImage(c, 0, 0, w, h);
@@ -3463,7 +3756,11 @@ export function PhotoEditor({
 							void savePsd();
 						},
 					},
-					{ label: "导出为新素材", run: () => void saveCopy(), disabled: !image },
+					{
+						label: "导出为新素材",
+						run: () => void saveCopy(),
+						disabled: !image,
+					},
 					{ label: "返回剪辑", run: () => onBack?.() },
 					{ label: "关闭", run: () => onBack?.(), sep: true },
 				];
@@ -3587,7 +3884,11 @@ export function PhotoEditor({
 							} else {
 								setMaskEditId(maskEditId ? null : activeRasterLayer.id);
 								setTool("brush");
-								say(maskEditId ? "已退出蒙版编辑" : "蒙版编辑：白色显示 / 黑色隐藏");
+								say(
+									maskEditId
+										? "已退出蒙版编辑"
+										: "蒙版编辑：白色显示 / 黑色隐藏",
+								);
 							}
 							setMenu(null);
 						},
@@ -3605,7 +3906,13 @@ export function PhotoEditor({
 				];
 			case "选择":
 				return [
-					{ label: "全选  Ctrl+A", run: () => { selectAll(); setMenu(null); } },
+					{
+						label: "全选  Ctrl+A",
+						run: () => {
+							selectAll();
+							setMenu(null);
+						},
+					},
 					{
 						label: "取消选择  Ctrl+D",
 						run: () => {
@@ -3685,16 +3992,40 @@ export function PhotoEditor({
 				];
 			case "视图":
 				return [
-					{ label: "放大  Ctrl++", run: () => setZoom((z) => Math.min(8, z * 1.25)) },
-					{ label: "缩小  Ctrl+-", run: () => setZoom((z) => Math.max(0.02, z / 1.25)) },
+					{
+						label: "放大  Ctrl++",
+						run: () => setZoom((z) => Math.min(8, z * 1.25)),
+					},
+					{
+						label: "缩小  Ctrl+-",
+						run: () => setZoom((z) => Math.max(0.02, z / 1.25)),
+					},
 					{ label: "适合窗口  Ctrl+0", run: fit },
 					{ label: "实际像素 100%", run: () => setZoom(1) },
 				];
 			case "窗口":
 				return [
-					{ label: "颜色/色板/渐变", run: () => { setColorTab("color"); setMenu(null); } },
-					{ label: "图层/通道/路径", run: () => { setLayerTab("layers"); setMenu(null); } },
-					{ label: "属性/调整/库", run: () => { setPropTab("adjust"); setMenu(null); } },
+					{
+						label: "颜色/色板/渐变",
+						run: () => {
+							setColorTab("color");
+							setMenu(null);
+						},
+					},
+					{
+						label: "图层/通道/路径",
+						run: () => {
+							setLayerTab("layers");
+							setMenu(null);
+						},
+					},
+					{
+						label: "属性/调整/库",
+						run: () => {
+							setPropTab("adjust");
+							setMenu(null);
+						},
+					},
 				];
 			case "文字":
 				return [
@@ -3719,11 +4050,13 @@ export function PhotoEditor({
 					{ label: "编辑文字内容…", run: editText },
 					{
 						label: "字号增大",
-						run: () => setText((t) => ({ ...t, size: Math.min(240, t.size + 4) })),
+						run: () =>
+							setText((t) => ({ ...t, size: Math.min(240, t.size + 4) })),
 					},
 					{
 						label: "字号减小",
-						run: () => setText((t) => ({ ...t, size: Math.max(8, t.size - 4) })),
+						run: () =>
+							setText((t) => ({ ...t, size: Math.max(8, t.size - 4) })),
 					},
 					{
 						label: "文字颜色：白",
@@ -3836,11 +4169,11 @@ export function PhotoEditor({
 			shape_kind: shapeKind,
 			shape_fill: shapeFill,
 			dodge_burn: dodgeBurn,
-				selection_mode: selectionMode,
-				selection_feather: selectionFeather,
-				mask_edit_layer: maskEditId,
-				history_source: historySourceValue,
-				history_ready: historyBrushReady,
+			selection_mode: selectionMode,
+			selection_feather: selectionFeather,
+			mask_edit_layer: maskEditId,
+			history_source: historySourceValue,
+			history_ready: historyBrushReady,
 		},
 		adjust,
 		color_on: colorOn,
@@ -3912,7 +4245,8 @@ export function PhotoEditor({
 				break;
 			case "photo_select_tool": {
 				const t = str(a.tool);
-				if (!TOOLS.some((x) => x.id === t)) throw new Error(`没有这个工具: ${t}`);
+				if (!TOOLS.some((x) => x.id === t))
+					throw new Error(`没有这个工具: ${t}`);
 				setTool(t as Tool);
 				break;
 			}
@@ -3959,7 +4293,9 @@ export function PhotoEditor({
 					setSelectionMode(a.selection_mode);
 				}
 				if (a.selection_feather != null) {
-					setSelectionFeather(clampN(a.selection_feather, selectionFeather, 0, 120));
+					setSelectionFeather(
+						clampN(a.selection_feather, selectionFeather, 0, 120),
+					);
 				}
 				if (typeof a.history_source === "string") {
 					setHistorySourceKey(a.history_source);
@@ -4010,7 +4346,9 @@ export function PhotoEditor({
 					if (!target) throw new Error("没有这个文字图层");
 					if (target.locked) throw new Error("文字图层已锁定");
 					snapshot();
-					setTextLayers((layers) => layers.filter((layer) => layer.id !== target.id));
+					setTextLayers((layers) =>
+						layers.filter((layer) => layer.id !== target.id),
+					);
 					if (activeLayer === target.id) setActiveLayer("color");
 					extra.deleted = target.id;
 				} else {
@@ -4039,12 +4377,9 @@ export function PhotoEditor({
 						const current =
 							textLayers.find((layer) => layer.id === requestedId) ?? text;
 						if (current.locked) throw new Error("文字图层已锁定");
-						const nextOn =
-							a.on != null ? bool(a.on, current.on) : current.on;
+						const nextOn = a.on != null ? bool(a.on, current.on) : current.on;
 						const nextVisible =
-							a.visible != null
-								? bool(a.visible, current.visible)
-								: nextOn;
+							a.visible != null ? bool(a.visible, current.visible) : nextOn;
 						setTextLayers((layers) =>
 							layers.map((layer) =>
 								layer.id === requestedId
@@ -4088,11 +4423,13 @@ export function PhotoEditor({
 					if (textLayer) {
 						if (textLayer.locked) throw new Error("文字图层已锁定");
 						snapshot();
-						setTextLayers((layers) => layers.filter((layer) => layer.id !== id));
+						setTextLayers((layers) =>
+							layers.filter((layer) => layer.id !== id),
+						);
 						if (activeLayer === id) setActiveLayer("color");
 						extra.deleted = id;
 					} else if (rasters.some((r) => r.id === id)) {
-						const layer = rasters.find((r) => r.id === id)!;
+						const layer = must(rasters.find((r) => r.id === id));
 						if (layer.locked) throw new Error("图层已锁定");
 						snapshot();
 						rasterCanvases.current.delete(id);
@@ -4115,7 +4452,8 @@ export function PhotoEditor({
 					const target = rasters.find((r) => r.id === id);
 					if (!target) throw new Error("只有栅格图层支持锁定");
 					snapshot();
-					const locked = a.locked == null ? !target.locked : bool(a.locked, true);
+					const locked =
+						a.locked == null ? !target.locked : bool(a.locked, true);
 					setRasters((rs) =>
 						rs.map((r) => (r.id === id ? { ...r, locked } : r)),
 					);
@@ -4143,7 +4481,8 @@ export function PhotoEditor({
 						if (edit) setTool("brush");
 						break;
 					}
-					const enable = a.enabled == null ? !target.hasMask : bool(a.enabled, true);
+					const enable =
+						a.enabled == null ? !target.hasMask : bool(a.enabled, true);
 					setLayerMask(id, enable);
 				} else if (action === "group") {
 					const target = rasters.find((r) => r.id === id);
@@ -4315,12 +4654,14 @@ export function PhotoEditor({
 						if (Array.isArray(item) && item.length >= 2) {
 							const x = Number(item[0]);
 							const y = Number(item[1]);
-							if (Number.isFinite(x) && Number.isFinite(y)) points.push({ x, y });
+							if (Number.isFinite(x) && Number.isFinite(y))
+								points.push({ x, y });
 						} else if (item && typeof item === "object") {
 							const obj = item as Record<string, unknown>;
 							const x = Number(obj.x);
 							const y = Number(obj.y);
-							if (Number.isFinite(x) && Number.isFinite(y)) points.push({ x, y });
+							if (Number.isFinite(x) && Number.isFinite(y))
+								points.push({ x, y });
 						}
 					}
 					if (points.length < 2) throw new Error("路径至少需要两个点");
@@ -4351,7 +4692,12 @@ export function PhotoEditor({
 				} else if (action === "visibility") {
 					const target = paths.find((p) => p.id === id);
 					if (!target) throw new Error("没有这个路径");
-					updatePath(id, { visible: a.visible == null ? !target.visible : bool(a.visible, !!target.visible) });
+					updatePath(id, {
+						visible:
+							a.visible == null
+								? !target.visible
+								: bool(a.visible, !!target.visible),
+					});
 				} else if (action === "stroke") {
 					updatePath(id, { stroke: bool(a.enabled, true) });
 				} else if (action === "fill") {
@@ -4384,7 +4730,8 @@ export function PhotoEditor({
 			}
 			case "photo_export_psd": {
 				const aid = await savePsd();
-				if (!aid) throw new Error("保存 PSD 失败：先确认 P 图里有一张能读的图片");
+				if (!aid)
+					throw new Error("保存 PSD 失败：先确认 P 图里有一张能读的图片");
 				extra.asset_id = aid;
 				break;
 			}
@@ -4410,80 +4757,91 @@ export function PhotoEditor({
 		return () => setPhotoApi(null);
 	});
 
+	function handlePhotoModKey(e: KeyboardEvent): boolean {
+		if (!(e.ctrlKey || e.metaKey)) return false;
+		const key = e.key.toLowerCase();
+		if (key === "z") {
+			e.preventDefault();
+			if (e.shiftKey) redoLast();
+			else undo();
+			return true;
+		}
+		if (key === "y") {
+			e.preventDefault();
+			redoLast();
+			return true;
+		}
+		if (key === "a") {
+			e.preventDefault();
+			selectAll();
+			return true;
+		}
+		if (key === "d") {
+			e.preventDefault();
+			clearSelection();
+			return true;
+		}
+		if (key === "i") {
+			e.preventDefault();
+			invertCurrentSelection();
+			return true;
+		}
+		if (e.key === "+" || e.key === "=") {
+			e.preventDefault();
+			setZoom((z) => Math.min(8, z * 1.25));
+			return true;
+		}
+		if (e.key === "-") {
+			e.preventDefault();
+			setZoom((z) => Math.max(0.02, z / 1.25));
+			return true;
+		}
+		if (e.key === "0") {
+			e.preventDefault();
+			fit();
+			return true;
+		}
+		return false;
+	}
+
+	function handlePhotoPlainKey(e: KeyboardEvent): boolean {
+		if (e.ctrlKey || e.metaKey || e.altKey) return false;
+		if (e.key.toLowerCase() === "x") {
+			setFg(bg);
+			setBg(fg);
+			return true;
+		}
+		if (e.key === "[") {
+			setSize((value) => Math.max(1, value - 2));
+			return true;
+		}
+		if (e.key === "]") {
+			setSize((value) => Math.min(200, value + 2));
+			return true;
+		}
+		if (e.key === "Enter" && cropRect) {
+			e.preventDefault();
+			void applyCrop();
+			return true;
+		}
+		if (e.key === "Escape") {
+			stroke.current = null;
+			setPreview(null);
+			setCropRect(null);
+			setMenu(null);
+			return true;
+		}
+		return false;
+	}
+
 	useEffect(() => {
 		const onKey = (e: KeyboardEvent) => {
 			const target = e.target as HTMLElement | null;
 			const tag = target?.tagName;
 			if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
 			if (target?.isContentEditable) return;
-			if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
-				e.preventDefault();
-				if (e.shiftKey) redoLast();
-				else undo();
-				return;
-			}
-			if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") {
-				e.preventDefault();
-				redoLast();
-				return;
-			}
-			if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a") {
-				e.preventDefault();
-				selectAll();
-				return;
-			}
-			if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "d") {
-				e.preventDefault();
-				clearSelection();
-				return;
-			}
-			if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "i") {
-				e.preventDefault();
-				invertCurrentSelection();
-				return;
-			}
-			if ((e.ctrlKey || e.metaKey) && (e.key === "+" || e.key === "=")) {
-				e.preventDefault();
-				setZoom((z) => Math.min(8, z * 1.25));
-				return;
-			}
-			if ((e.ctrlKey || e.metaKey) && e.key === "-") {
-				e.preventDefault();
-				setZoom((z) => Math.max(0.02, z / 1.25));
-				return;
-			}
-			if ((e.ctrlKey || e.metaKey) && e.key === "0") {
-				e.preventDefault();
-				fit();
-				return;
-			}
-			if (!e.ctrlKey && !e.metaKey && !e.altKey) {
-				if (e.key.toLowerCase() === "x") {
-					setFg(bg);
-					setBg(fg);
-					return;
-				}
-				if (e.key === "[") {
-					setSize((value) => Math.max(1, value - 2));
-					return;
-				}
-				if (e.key === "]") {
-					setSize((value) => Math.min(200, value + 2));
-					return;
-				}
-				if (e.key === "Enter" && cropRect) {
-					e.preventDefault();
-					void applyCrop();
-					return;
-				}
-				if (e.key === "Escape") {
-					stroke.current = null;
-					setPreview(null);
-					setCropRect(null);
-					setMenu(null);
-					return;
-				}
-			}
+			if (handlePhotoModKey(e)) return;
+			if (handlePhotoPlainKey(e)) return;
 			if (e.ctrlKey || e.metaKey || e.altKey) return;
 			const found = TOOLS.find(
 				(t) => t.key.toLowerCase() === e.key.toLowerCase(),
@@ -4517,6 +4875,7 @@ export function PhotoEditor({
 					<div className="pe-toolbar">
 						{TOOLS.map((t) => (
 							<button
+								type="button"
 								key={t.id}
 								className="pe-tool"
 								title={`${t.label} (${t.key})`}
@@ -4529,7 +4888,7 @@ export function PhotoEditor({
 					<div className="pe-stage" ref={stageRef}>
 						<div className="pe-empty-doc">
 							<div className="pe-empty-canvas">
-								<button className="pe-import" onClick={onBack}>
+								<button type="button" className="pe-import" onClick={onBack}>
 									导入图像
 								</button>
 							</div>
@@ -4555,12 +4914,17 @@ export function PhotoEditor({
 				: channelView === "g"
 					? "绿通道/8"
 					: "蓝通道/8";
+	const historyChoices = hist.map((_, index) => ({
+		value: String(index),
+		label: `快照 ${index + 1}`,
+	}));
 
 	return (
 		<div className="pe" data-testid="photo-editor">
 			<div className="pe-menubar">
 				{MENUS.map((m) => (
 					<button
+						type="button"
 						key={m}
 						className={`pe-menu-item ${menu === m ? "on" : ""}`}
 						data-guide-id={`photo.menu.${m.replace(/\(.*\)$/, "")}`}
@@ -4579,17 +4943,29 @@ export function PhotoEditor({
 			</div>
 			{menu ? (
 				<>
-					<div className="pe-menu-overlay" onClick={() => setMenu(null)} />
-					<div className="pe-menu" style={{ left: 8 + MENUS.indexOf(menu) * 52 }}>
+					<div
+						role="none"
+						className="pe-menu-overlay"
+						onClick={() => setMenu(null)}
+					/>
+					<div
+						className="pe-menu"
+						style={{ left: 8 + MENUS.indexOf(menu) * 52 }}
+					>
 						{menuItems(menu).map((it, i) => (
 							<button
-								key={i}
+								type="button"
+								key={it.label}
 								disabled={it.disabled}
 								className={it.sep ? "sep" : ""}
 								data-guide-id={`photo.menu.${menu.replace(/\(.*\)$/, "")}.${i}`}
 								onClick={() => {
 									it.run();
-									if (!["滤镜", "视图", "窗口", "文字"].includes(menu.replace(/\(.*\)$/, "")))
+									if (
+										!["滤镜", "视图", "窗口", "文字"].includes(
+											menu.replace(/\(.*\)$/, ""),
+										)
+									)
 										setMenu(null);
 								}}
 							>
@@ -4610,7 +4986,9 @@ export function PhotoEditor({
 						value={blend}
 						data-guide-id="photo.option.blend"
 						disabled={!activeRasterLayer}
-						onChange={(e) => setBlend(e.target.value as GlobalCompositeOperation)}
+						onChange={(e) =>
+							setBlend(e.target.value as GlobalCompositeOperation)
+						}
 					>
 						{BLENDS.map((b) => (
 							<option key={b.v} value={b.v}>
@@ -4704,9 +5082,9 @@ export function PhotoEditor({
 							>
 								<option value="latest">上一步</option>
 								<option value="initial">初始状态</option>
-								{hist.map((_, index) => (
-									<option key={index} value={String(index)}>
-										快照 {index + 1}
+								{historyChoices.map((choice) => (
+									<option key={choice.value} value={choice.value}>
+										{choice.label}
 									</option>
 								))}
 							</select>
@@ -4796,6 +5174,7 @@ export function PhotoEditor({
 				) : null}
 				{tool === "crop" && cropRect ? (
 					<button
+						type="button"
 						className="pe-btn"
 						data-guide-id="photo.crop.apply"
 						onClick={() => void applyCrop()}
@@ -4822,10 +5201,16 @@ export function PhotoEditor({
 					保护细节
 				</label>
 				<div className="pe-spacer" />
-				<button className="pe-btn" data-testid="photo-reset" onClick={reset}>
+				<button
+					type="button"
+					className="pe-btn"
+					data-testid="photo-reset"
+					onClick={reset}
+				>
 					重置
 				</button>
 				<button
+					type="button"
 					className="pe-btn"
 					data-testid="photo-save-psd"
 					onClick={() => void savePsd()}
@@ -4835,6 +5220,7 @@ export function PhotoEditor({
 					保存 PSD
 				</button>
 				<button
+					type="button"
 					className="pe-btn primary"
 					data-testid="photo-save"
 					onClick={() => void saveCopy()}
@@ -4847,9 +5233,12 @@ export function PhotoEditor({
 			<div className="pe-tabs">
 				<div className="pe-tab on">
 					<span>
-						{basename(image.rel_path)} @ {Math.round(zoom * 100)}% ({channelLabel}) *
+						{basename(image.rel_path)} @ {Math.round(zoom * 100)}% (
+						{channelLabel}) *
 					</span>
-					<i onClick={onBack}>×</i>
+					<button type="button" className="pe-close" onClick={onBack}>
+						×
+					</button>
 				</div>
 			</div>
 
@@ -4857,6 +5246,7 @@ export function PhotoEditor({
 				<div className="pe-toolbar">
 					{TOOLS.map((t) => (
 						<button
+							type="button"
 							key={t.id}
 							className={`pe-tool ${tool === t.id ? "on" : ""} ${t.sep ? "sep" : ""}`}
 							title={`${t.label} (${t.key})`}
@@ -4869,10 +5259,21 @@ export function PhotoEditor({
 					))}
 					<div className="pe-tool-fill" />
 					<div className="pe-colors" title="前景色 / 背景色">
-						<button className="pe-bg" style={{ background: bg }} onClick={() => setBg(fg)} />
-						<button className="pe-fg" style={{ background: fg }} onClick={() => setFg(bg)} />
+						<button
+							type="button"
+							className="pe-bg"
+							style={{ background: bg }}
+							onClick={() => setBg(fg)}
+						/>
+						<button
+							type="button"
+							className="pe-fg"
+							style={{ background: fg }}
+							onClick={() => setFg(bg)}
+						/>
 					</div>
 					<button
+						type="button"
 						className="pe-tool tiny"
 						title="交换前景/背景 (X)"
 						onClick={() => {
@@ -4921,14 +5322,19 @@ export function PhotoEditor({
 					{cropRect ? (
 						<div className="pe-crop-hint">
 							裁剪框 {Math.round(cropRect.w)} × {Math.round(cropRect.h)}
-							<button onClick={() => void applyCrop()}>回车应用</button>
-							<button onClick={() => setCropRect(null)}>取消</button>
+							<button type="button" onClick={() => void applyCrop()}>
+								回车应用
+							</button>
+							<button type="button" onClick={() => setCropRect(null)}>
+								取消
+							</button>
 						</div>
 					) : null}
 					{maskEditId ? (
 						<div className="pe-mask-hint" data-testid="mask-edit-hint">
 							正在编辑蒙版：白色显示 / 黑色隐藏
 							<button
+								type="button"
 								onClick={() => {
 									setFg(bg);
 									setBg(fg);
@@ -4936,7 +5342,9 @@ export function PhotoEditor({
 							>
 								切换黑白
 							</button>
-							<button onClick={() => setMaskEditId(null)}>退出</button>
+							<button type="button" onClick={() => setMaskEditId(null)}>
+								退出
+							</button>
 						</div>
 					) : null}
 				</div>
@@ -4946,6 +5354,7 @@ export function PhotoEditor({
 						<div className="pe-panel-tabs">
 							{(["color", "swatch", "gradient"] as const).map((k) => (
 								<button
+									type="button"
 									key={k}
 									className={colorTab === k ? "on" : ""}
 									onClick={() => setColorTab(k)}
@@ -4960,10 +5369,18 @@ export function PhotoEditor({
 								<div className="pe-hue" />
 								<div className="pe-color-row">
 									<label className="pe-swatch fg" style={{ background: fg }}>
-										<input type="color" value={fg} onChange={(e) => setFg(e.target.value)} />
+										<input
+											type="color"
+											value={fg}
+											onChange={(e) => setFg(e.target.value)}
+										/>
 									</label>
 									<label className="pe-swatch bg" style={{ background: bg }}>
-										<input type="color" value={bg} onChange={(e) => setBg(e.target.value)} />
+										<input
+											type="color"
+											value={bg}
+											onChange={(e) => setBg(e.target.value)}
+										/>
 									</label>
 									<input
 										className="pe-hex"
@@ -4977,6 +5394,7 @@ export function PhotoEditor({
 							<div className="pe-swatches">
 								{SWATCHES.map((c) => (
 									<button
+										type="button"
 										key={c}
 										style={{ background: c }}
 										title={c}
@@ -4987,30 +5405,41 @@ export function PhotoEditor({
 						) : (
 							<div className="pe-gradients">
 								<button
+									type="button"
 									onClick={() => {
 										setFg("#ffffff");
 										setBg("#000000");
 									}}
 								>
-									<i style={{ background: "linear-gradient(90deg,#fff,#000)" }} />
+									<i
+										style={{ background: "linear-gradient(90deg,#fff,#000)" }}
+									/>
 									前景到背景
 								</button>
 								<button
+									type="button"
 									onClick={() => {
 										setFg("#000000");
 										setBg("#ffffff");
 									}}
 								>
-									<i style={{ background: "linear-gradient(90deg,#000,#fff)" }} />
+									<i
+										style={{ background: "linear-gradient(90deg,#000,#fff)" }}
+									/>
 									背景到前景
 								</button>
 								<button
+									type="button"
 									onClick={() => {
 										setFg("#f7768e");
 										setBg("#7aa2f7");
 									}}
 								>
-									<i style={{ background: "linear-gradient(90deg,#f7768e,#7aa2f7)" }} />
+									<i
+										style={{
+											background: "linear-gradient(90deg,#f7768e,#7aa2f7)",
+										}}
+									/>
 									霓虹
 								</button>
 							</div>
@@ -5021,6 +5450,7 @@ export function PhotoEditor({
 						<div className="pe-panel-tabs">
 							{(["props", "adjust", "library"] as const).map((k) => (
 								<button
+									type="button"
 									key={k}
 									className={propTab === k ? "on" : ""}
 									data-guide-id={`photo.panel.${k}`}
@@ -5055,7 +5485,10 @@ export function PhotoEditor({
 											data-testid={`adjust-${k}`}
 											onPointerDown={() => snapshot()}
 											onChange={(e) =>
-												setAdjust((a) => ({ ...a, [k]: Number(e.target.value) }))
+												setAdjust((a) => ({
+													...a,
+													[k]: Number(e.target.value),
+												}))
 											}
 										/>
 									</label>
@@ -5085,7 +5518,10 @@ export function PhotoEditor({
 												max={200}
 												value={text.size}
 												onChange={(e) =>
-													setText((t) => ({ ...t, size: Number(e.target.value) }))
+													setText((t) => ({
+														...t,
+														size: Number(e.target.value),
+													}))
 												}
 											/>
 										</label>
@@ -5115,7 +5551,11 @@ export function PhotoEditor({
 												}
 											/>
 										</label>
-										<button className="pe-btn" onClick={deleteActiveText}>
+										<button
+											type="button"
+											className="pe-btn"
+											onClick={deleteActiveText}
+										>
 											删除文字图层
 										</button>
 										<p className="pe-help">
@@ -5164,7 +5604,9 @@ export function PhotoEditor({
 												type="checkbox"
 												checked={activePath.stroke}
 												onChange={(e) =>
-													updatePath(activePath.id, { stroke: e.target.checked })
+													updatePath(activePath.id, {
+														stroke: e.target.checked,
+													})
 												}
 											/>
 											描边
@@ -5184,12 +5626,18 @@ export function PhotoEditor({
 												type="checkbox"
 												checked={activePath.closed}
 												onChange={(e) =>
-													updatePath(activePath.id, { closed: e.target.checked })
+													updatePath(activePath.id, {
+														closed: e.target.checked,
+													})
 												}
 											/>
 											闭合路径
 										</label>
-										<button className="pe-btn" onClick={() => deletePath(activePath.id)}>
+										<button
+											type="button"
+											className="pe-btn"
+											onClick={() => deletePath(activePath.id)}
+										>
 											删除路径
 										</button>
 									</>
@@ -5199,10 +5647,12 @@ export function PhotoEditor({
 											当前工具：<b>{TOOLS.find((t) => t.id === tool)?.label}</b>
 										</p>
 										<p className="pe-help">
-											快捷键：V 移动 · M 选框 · L 套索 · W 魔棒 · B 画笔 · E 橡皮 · T 文字
+											快捷键：V 移动 · M 选框 · L 套索 · W 魔棒 · B 画笔 · E
+											橡皮 · T 文字
 										</p>
 										<p className="pe-help">
-											Ctrl+Z 撤销 · Ctrl+Shift+Z 重做 · Ctrl+A 全选 · Ctrl+D 取消选择
+											Ctrl+Z 撤销 · Ctrl+Shift+Z 重做 · Ctrl+A 全选 · Ctrl+D
+											取消选择
 										</p>
 									</>
 								)}
@@ -5211,6 +5661,7 @@ export function PhotoEditor({
 							<div className="pe-library">
 								<p className="pe-help">库：工作流 / 预设</p>
 								<button
+									type="button"
 									onClick={() => {
 										setFg("#e0b570");
 										setBg("#1b2434");
@@ -5219,6 +5670,7 @@ export function PhotoEditor({
 									雨夜霓虹
 								</button>
 								<button
+									type="button"
 									onClick={() => {
 										setFg("#9ece6a");
 										setBg("#182a20");
@@ -5227,6 +5679,7 @@ export function PhotoEditor({
 									冷调雨夜
 								</button>
 								<button
+									type="button"
 									onClick={() => {
 										setFg("#f7768e");
 										setBg("#2a1a21");
@@ -5242,6 +5695,7 @@ export function PhotoEditor({
 						<div className="pe-panel-tabs">
 							{(["layers", "channels", "paths"] as const).map((k) => (
 								<button
+									type="button"
 									key={k}
 									className={layerTab === k ? "on" : ""}
 									onClick={() => setLayerTab(k)}
@@ -5255,7 +5709,9 @@ export function PhotoEditor({
 								<div className="pe-layer-controls">
 									<select
 										value={blend}
-										onChange={(e) => setBlend(e.target.value as GlobalCompositeOperation)}
+										onChange={(e) =>
+											setBlend(e.target.value as GlobalCompositeOperation)
+										}
 										aria-label="混合模式"
 										disabled={!activeRasterLayer || activeRasterLayer.locked}
 									>
@@ -5284,6 +5740,7 @@ export function PhotoEditor({
 								<div className="pe-lock-row">
 									<span>锁定：</span>
 									<button
+										type="button"
 										className={`pe-lock-toggle ${activeRasterLayer?.locked ? "on" : ""}`}
 										disabled={!activeRasterLayer}
 										onClick={() => toggleLock()}
@@ -5294,6 +5751,7 @@ export function PhotoEditor({
 									{activeRasterLayer?.hasMask ? <span>蒙版</span> : null}
 									{activeRasterLayer?.hasMask ? (
 										<button
+											type="button"
 											className={`pe-lock-toggle ${
 												maskEditId === activeRasterLayer.id ? "on" : ""
 											}`}
@@ -5306,7 +5764,8 @@ export function PhotoEditor({
 														: activeRasterLayer.id;
 												setMaskEditId(next);
 												if (next) {
-													if (tool !== "brush" && tool !== "eraser") setTool("brush");
+													if (tool !== "brush" && tool !== "eraser")
+														setTool("brush");
 													say("蒙版编辑：白色显示 / 黑色隐藏");
 												}
 											}}
@@ -5317,7 +5776,8 @@ export function PhotoEditor({
 												: "✎ 编辑蒙版"}
 										</button>
 									) : null}
-									{activeRasterLayer?.styleFx && activeRasterLayer.styleFx !== "none" ? (
+									{activeRasterLayer?.styleFx &&
+									activeRasterLayer.styleFx !== "none" ? (
 										<span>fx:{activeRasterLayer.styleFx}</span>
 									) : null}
 									{activeRasterLayer?.group ? (
@@ -5328,6 +5788,7 @@ export function PhotoEditor({
 									{layerRows.map((r) => (
 										<div
 											key={r.id}
+											role="none"
 											className={`pe-layer ${activeLayer === r.id ? "on" : ""}`}
 											onClick={() => selectLayerRow(r)}
 											onDoubleClick={() => {
@@ -5346,6 +5807,7 @@ export function PhotoEditor({
 											}
 										>
 											<button
+												type="button"
 												className={`pe-eye ${r.visible ? "on" : ""}`}
 												data-guide-id={`photo.layer.${r.id}.eye`}
 												onClick={(e) => {
@@ -5358,8 +5820,12 @@ export function PhotoEditor({
 											</button>
 											<span className={`pe-layer-thumb ${r.kind}`} />
 											<span className="pe-layer-name">{r.name}</span>
-											{r.group ? <span className="pe-layer-tag">组</span> : null}
-											{r.locked ? <span className="pe-layer-tag">锁</span> : null}
+											{r.group ? (
+												<span className="pe-layer-tag">组</span>
+											) : null}
+											{r.locked ? (
+												<span className="pe-layer-tag">锁</span>
+											) : null}
 											{r.mask ? <span className="pe-layer-tag">蒙</span> : null}
 											{r.styleFx && r.styleFx !== "none" ? (
 												<span className="pe-layer-tag">fx</span>
@@ -5370,6 +5836,7 @@ export function PhotoEditor({
 								</div>
 								<div className="pe-layer-footer">
 									<button
+										type="button"
 										title="重命名图层"
 										disabled={!activeRasterLayer && !activeTextIsSelected}
 										onClick={() => {
@@ -5380,6 +5847,7 @@ export function PhotoEditor({
 										✎
 									</button>
 									<button
+										type="button"
 										title="复制图层"
 										disabled={!activeRasterLayer && !activeTextIsSelected}
 										onClick={() => duplicateLayer()}
@@ -5387,6 +5855,7 @@ export function PhotoEditor({
 										⧉
 									</button>
 									<button
+										type="button"
 										title="切换图层样式（投影/外发光）"
 										disabled={!activeRasterLayer}
 										onClick={() => cycleLayerFx()}
@@ -5394,6 +5863,7 @@ export function PhotoEditor({
 										fx
 									</button>
 									<button
+										type="button"
 										title="添加/移除图层蒙版"
 										data-testid="layer-mask-toggle"
 										disabled={!activeRasterLayer}
@@ -5402,6 +5872,7 @@ export function PhotoEditor({
 										▣
 									</button>
 									<button
+										type="button"
 										title="新建调整图层"
 										onClick={() => {
 											setColorOn(true);
@@ -5411,6 +5882,7 @@ export function PhotoEditor({
 										◐
 									</button>
 									<button
+										type="button"
 										title="设置图层组"
 										disabled={!activeRasterLayer}
 										onClick={promptLayerGroup}
@@ -5418,6 +5890,7 @@ export function PhotoEditor({
 										▤
 									</button>
 									<button
+										type="button"
 										title="新建图层"
 										data-testid="layer-add"
 										data-guide-id="photo.layer.add"
@@ -5426,6 +5899,7 @@ export function PhotoEditor({
 										＋
 									</button>
 									<button
+										type="button"
 										title="删除图层"
 										data-testid="layer-delete"
 										data-guide-id="photo.layer.delete"
@@ -5440,12 +5914,19 @@ export function PhotoEditor({
 								<div className="pe-channel-list">
 									{(["rgb", "r", "g", "b"] as const).map((ch) => (
 										<button
+											type="button"
 											key={ch}
 											className={`pe-channel ${channelView === ch ? "on" : ""}`}
 											onClick={() => setChannelView(ch)}
 										>
 											<span className={`pe-channel-thumb ${ch}`} />
-											{ch === "rgb" ? "RGB" : ch === "r" ? "红" : ch === "g" ? "绿" : "蓝"}
+											{ch === "rgb"
+												? "RGB"
+												: ch === "r"
+													? "红"
+													: ch === "g"
+														? "绿"
+														: "蓝"}
 										</button>
 									))}
 								</div>
@@ -5456,31 +5937,47 @@ export function PhotoEditor({
 						) : (
 							<div className="pe-props-body">
 								<div className="pe-path-actions">
-									<button className="pe-btn" onClick={() => setTool("pen")}>
+									<button
+										type="button"
+										className="pe-btn"
+										onClick={() => setTool("pen")}
+									>
 										钢笔绘制
 									</button>
 									<button
+										type="button"
 										className="pe-btn"
 										disabled={!activePath}
-										onClick={() => activePath && updatePath(activePath.id, { stroke: true })}
+										onClick={() =>
+											activePath && updatePath(activePath.id, { stroke: true })
+										}
 									>
 										描边
 									</button>
 									<button
+										type="button"
 										className="pe-btn"
 										disabled={!activePath}
-										onClick={() => activePath && updatePath(activePath.id, { fill: !activePath.fill })}
+										onClick={() =>
+											activePath &&
+											updatePath(activePath.id, { fill: !activePath.fill })
+										}
 									>
 										填充
 									</button>
 									<button
+										type="button"
 										className="pe-btn"
 										disabled={!activePath}
-										onClick={() => activePath && updatePath(activePath.id, { closed: !activePath.closed })}
+										onClick={() =>
+											activePath &&
+											updatePath(activePath.id, { closed: !activePath.closed })
+										}
 									>
 										闭合
 									</button>
 									<button
+										type="button"
 										className="pe-btn"
 										disabled={!activePath}
 										onClick={() => deletePath()}
@@ -5489,12 +5986,15 @@ export function PhotoEditor({
 									</button>
 								</div>
 								{paths.length === 0 ? (
-									<p className="pe-help">当前文档没有路径。选择钢笔工具在画布上绘制。</p>
+									<p className="pe-help">
+										当前文档没有路径。选择钢笔工具在画布上绘制。
+									</p>
 								) : (
 									<div className="pe-path-list">
 										{paths.map((path) => (
 											<div
 												key={path.id}
+												role="none"
 												className={`pe-path-row ${activePathId === path.id ? "on" : ""}`}
 												onClick={() => {
 													setActivePathId(path.id);
@@ -5503,6 +6003,7 @@ export function PhotoEditor({
 												}}
 											>
 												<button
+													type="button"
 													className={`pe-eye ${path.visible ? "on" : ""}`}
 													onClick={(e) => {
 														e.stopPropagation();
@@ -5512,7 +6013,9 @@ export function PhotoEditor({
 													{path.visible ? "◉" : "○"}
 												</button>
 												<span className="pe-layer-name">{path.name}</span>
-												<span className="pe-layer-pct">{path.points.length} 点</span>
+												<span className="pe-layer-pct">
+													{path.points.length} 点
+												</span>
 											</div>
 										))}
 									</div>

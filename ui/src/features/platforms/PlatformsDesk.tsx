@@ -1,8 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
-
-import { PlatformPanel } from "./PlatformPanel";
 import { platformsApi } from "../../shared/api/platforms";
+import { PlatformPanel } from "./PlatformPanel";
 
 type Props = {
 	projectId: string | null;
@@ -65,6 +64,7 @@ export function PlatformsDesk({ projectId }: Props) {
 					{visible.map((platform) => (
 						<li key={platform.id}>
 							<button
+								type="button"
 								className={
 									platform.id === active ? "platform-side on" : "platform-side"
 								}

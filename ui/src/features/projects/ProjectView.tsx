@@ -2,8 +2,8 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 
 import type { List } from "../../shared/api/client";
-import { assetsApi, projectsApi } from "../../shared/api/projects";
 import { jobsApi } from "../../shared/api/jobs";
+import { assetsApi, projectsApi } from "../../shared/api/projects";
 import type {
 	AssetKind,
 	Project,
@@ -12,8 +12,19 @@ import type {
 	ReviewState,
 	VideoShots,
 } from "../../shared/api/types";
+import { formatBytes } from "../../shared/format";
+import {
+	QualityFilterSelect,
+	ReviewFilterSelect,
+} from "../assets/AssetFilterSelects";
 import { AssetLabels } from "../assets/AssetLabels";
+import {
+	assetDragLeave,
+	assetDragOver,
+	assetDropFiles,
+} from "../assets/assetDrag";
 import { ReviewActions } from "../assets/ReviewActions";
+import { promptReviewNote } from "../assets/reviewAction";
 import { CharacterPanel } from "../characters/CharacterPanel";
 import { ExportPanel } from "../exports/ExportPanel";
 import { JobsPanel } from "../jobs/JobsPanel";
@@ -37,6 +48,7 @@ export function ProjectView({ projectId, onDeleted }: Props) {
 	const [showTrash, setShowTrash] = useState(false);
 
 	useEffect(() => {
+		void projectId;
 		setSelectedAssets([]);
 	}, [projectId]);
 
@@ -183,15 +195,8 @@ export function ProjectView({ projectId, onDeleted }: Props) {
 	});
 
 	const batchAct = (action: ReviewAction) => {
-		let note = "";
-		if (action !== "approve") {
-			const input = window.prompt(
-				action === "reject" ? "批量打回原因" : "批量返工要求",
-				"",
-			);
-			if (input === null || !input.trim()) return;
-			note = input.trim();
-		}
+		const note = promptReviewNote(action);
+		if (note === null) return;
 		batchReview.mutate({ action, note });
 	};
 
@@ -231,6 +236,7 @@ export function ProjectView({ projectId, onDeleted }: Props) {
 						{isArchived ? "已归档" : "进行中"}
 					</span>
 					<button
+						type="button"
 						className="ghost"
 						onClick={() =>
 							toggleArchive.mutate(isArchived ? "active" : "archived")
@@ -240,6 +246,7 @@ export function ProjectView({ projectId, onDeleted }: Props) {
 						{isArchived ? "取消归档" : "归档"}
 					</button>
 					<button
+						type="button"
 						className="danger"
 						onClick={() => {
 							if (window.confirm(`彻底删除工程「${p.name}」？`))
@@ -255,23 +262,13 @@ export function ProjectView({ projectId, onDeleted }: Props) {
 			<TimelinePanel projectId={projectId} />
 
 			<section
+				aria-label="工程素材"
 				className={`panel assets-panel${dragging ? " drop-active" : ""}`}
-				onDragOver={(event) => {
-					if (!Array.from(event.dataTransfer.types).includes("Files")) return;
-					event.preventDefault();
-					event.dataTransfer.dropEffect = "copy";
-					setDragging(true);
-				}}
-				onDragLeave={(event) => {
-					const next = event.relatedTarget as Node | null;
-					if (!next || !event.currentTarget.contains(next)) setDragging(false);
-				}}
-				onDrop={(event) => {
-					event.preventDefault();
-					setDragging(false);
-					const files = Array.from(event.dataTransfer.files ?? []);
-					if (files.length > 0) upload.mutate(files);
-				}}
+				onDragOver={(event) => assetDragOver(event, setDragging)}
+				onDragLeave={(event) => assetDragLeave(event, setDragging)}
+				onDrop={(event) =>
+					assetDropFiles(event, setDragging, (files) => upload.mutate(files))
+				}
 			>
 				<div className="section-title">
 					素材
@@ -295,6 +292,7 @@ export function ProjectView({ projectId, onDeleted }: Props) {
 						<span className="form-error">{upload.error.message}</span>
 					) : null}
 					<button
+						type="button"
 						className={showTrash ? "ghost small active" : "ghost small"}
 						onClick={() => {
 							setShowTrash((current) => !current);
@@ -324,34 +322,14 @@ export function ProjectView({ projectId, onDeleted }: Props) {
 						<option value="text">文本</option>
 						<option value="other">其他</option>
 					</select>
-					<select
-						aria-label="审阅状态"
-						value={reviewFilter}
-						onChange={(event) =>
-							setReviewFilter(event.target.value as "all" | ReviewState)
-						}
-					>
-						<option value="all">全部审阅</option>
-						<option value="pending">待审</option>
-						<option value="approved">通过</option>
-						<option value="rejected">打回</option>
-						<option value="rework">返工</option>
-					</select>
-					<select
-						aria-label="体检状态"
+					<ReviewFilterSelect value={reviewFilter} onChange={setReviewFilter} />
+					<QualityFilterSelect
 						value={qualityFilter}
-						onChange={(event) =>
-							setQualityFilter(event.target.value as "all" | Quality)
-						}
-					>
-						<option value="all">全部体检</option>
-						<option value="pass">通过</option>
-						<option value="warn">警告</option>
-						<option value="fail">不合格</option>
-						<option value="unchecked">未体检</option>
-					</select>
+						onChange={setQualityFilter}
+					/>
 					{filtering ? (
 						<button
+							type="button"
 							className="ghost small"
 							onClick={() => {
 								setQuery("");
@@ -376,6 +354,7 @@ export function ProjectView({ projectId, onDeleted }: Props) {
 					<div className="asset-batch">
 						<span className="muted">已选 {selectedAssets.length} 个</span>
 						<button
+							type="button"
 							className="ghost small"
 							onClick={() => batchAct("approve")}
 							disabled={batchReview.isPending}
@@ -383,6 +362,7 @@ export function ProjectView({ projectId, onDeleted }: Props) {
 							批量通过
 						</button>
 						<button
+							type="button"
 							className="ghost small"
 							onClick={() => batchAct("reject")}
 							disabled={batchReview.isPending}
@@ -390,6 +370,7 @@ export function ProjectView({ projectId, onDeleted }: Props) {
 							批量打回
 						</button>
 						<button
+							type="button"
 							className="ghost small"
 							onClick={() => batchAct("rework")}
 							disabled={batchReview.isPending}
@@ -397,6 +378,7 @@ export function ProjectView({ projectId, onDeleted }: Props) {
 							批量返工
 						</button>
 						<button
+							type="button"
 							className="ghost small"
 							onClick={() => setSelectedAssets([])}
 						>
@@ -472,6 +454,7 @@ export function ProjectView({ projectId, onDeleted }: Props) {
 								{asset.kind === "video" ? (
 									<>
 										<button
+											type="button"
 											className="ghost small"
 											onClick={() => analyze.mutate(asset.id)}
 											disabled={analyze.isPending}
@@ -479,6 +462,7 @@ export function ProjectView({ projectId, onDeleted }: Props) {
 											场景分析
 										</button>
 										<button
+											type="button"
 											className="ghost small"
 											onClick={() => describe.mutate(asset.id)}
 											disabled={describe.isPending}
@@ -490,6 +474,7 @@ export function ProjectView({ projectId, onDeleted }: Props) {
 								{showTrash ? (
 									<>
 										<button
+											type="button"
 											className="ghost small"
 											onClick={() => restoreAsset.mutate(asset.id)}
 											disabled={restoreAsset.isPending}
@@ -497,6 +482,7 @@ export function ProjectView({ projectId, onDeleted }: Props) {
 											恢复
 										</button>
 										<button
+											type="button"
 											className="danger-text small"
 											onClick={() => confirmPurge(asset.id)}
 											disabled={purgeAsset.isPending}
@@ -508,6 +494,7 @@ export function ProjectView({ projectId, onDeleted }: Props) {
 									<>
 										<ReviewActions assetId={asset.id} />
 										<button
+											type="button"
 											className="ghost small"
 											onClick={() => trashAsset.mutate(asset.id)}
 											disabled={trashAsset.isPending}
@@ -516,6 +503,7 @@ export function ProjectView({ projectId, onDeleted }: Props) {
 										</button>
 										{asset.review_state === "rejected" ? (
 											<button
+												type="button"
 												className="danger-text small"
 												onClick={() => confirmPurge(asset.id)}
 												disabled={purgeAsset.isPending}
@@ -569,11 +557,4 @@ export function ProjectView({ projectId, onDeleted }: Props) {
 			<ExportPanel projectId={projectId} />
 		</main>
 	);
-}
-
-function formatBytes(bytes: number): string {
-	if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(1)}G`;
-	if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)}M`;
-	if (bytes >= 1024) return `${Math.round(bytes / 1024)}K`;
-	return `${bytes}B`;
 }

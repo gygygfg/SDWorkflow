@@ -1,8 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
-
-import { ApiError } from "../../shared/api/client";
 import { branchesApi } from "../../shared/api/branches";
+import { ApiError } from "../../shared/api/client";
 import { projectsApi } from "../../shared/api/projects";
 import { timelineApi } from "../../shared/api/timeline";
 import type {
@@ -10,61 +9,26 @@ import type {
 	ClipTransform,
 	TimelineClip,
 	TimelineDoc,
-	TimelineTrack,
 	TransitionKind,
 } from "../../shared/api/types";
-
-const DEFAULT_CLIP_MS = 3000;
-const DEFAULT_TRANSITION_MS = 300;
-
-function trackFor(
-	doc: TimelineDoc,
-	kind: TimelineTrack["kind"],
-): TimelineTrack {
-	const existing = doc.tracks.find((track) => track.kind === kind);
-	if (existing) return existing;
-	const track: TimelineTrack = {
-		id: kind === "video" ? "v1" : kind === "audio" ? "a1" : "t1",
-		kind,
-		clips: [],
-	};
-	doc.tracks.push(track);
-	return track;
-}
-
-function videoTracksOf(doc: TimelineDoc): TimelineTrack[] {
-	return doc.tracks.filter((track) => track.kind === "video");
-}
-
-const DEFAULT_TRANSFORM: ClipTransform = {
-	x: 0,
-	y: 0,
-	scale: 0.5,
-	opacity: 1,
-};
-
-type ResolvedTransform = {
-	x: number;
-	y: number;
-	scale: number;
-	opacity: number;
-};
-
-function transformOf(clip: TimelineClip): ResolvedTransform {
-	return {
-		x: clip.transform?.x ?? 0,
-		y: clip.transform?.y ?? 0,
-		scale: clip.transform?.scale ?? 1,
-		opacity: clip.transform?.opacity ?? 1,
-	};
-}
-
-function endOf(track: TimelineTrack): number {
-	return track.clips.reduce(
-		(max, clip) => Math.max(max, clip.start_ms + clip.duration_ms),
-		0,
-	);
-}
+import { must } from "../../shared/must";
+import {
+	createTimelineBranch,
+	DEFAULT_CLIP_MS,
+	DEFAULT_TRANSITION_MS,
+	endOf,
+	invalidateAfterBranchSwitch,
+	invalidateBranchList,
+	invalidateSavedTimeline,
+	newTimelineClip,
+	saveTimelineDoc,
+	switchTimelineBranch,
+	TrackSelectOptions,
+	TransitionOptions,
+	trackFor,
+	transformOf,
+	videoTracksOf,
+} from "./timelineShared";
 
 export function TimelinePanel({ projectId }: { projectId: string }) {
 	const queryClient = useQueryClient();
@@ -82,7 +46,7 @@ export function TimelinePanel({ projectId }: { projectId: string }) {
 
 	const timeline = useQuery({
 		queryKey: ["timeline", projectId, branchId],
-		queryFn: () => timelineApi.get(projectId, branchId!),
+		queryFn: () => timelineApi.get(projectId, must(branchId)),
 		enabled: !!branchId,
 	});
 
@@ -93,6 +57,7 @@ export function TimelinePanel({ projectId }: { projectId: string }) {
 
 	// 切分支时先清空本地草稿，避免把上一个分支的文档画到新分支上。
 	useEffect(() => {
+		void branchId;
 		setDoc(null);
 	}, [branchId]);
 
@@ -105,7 +70,7 @@ export function TimelinePanel({ projectId }: { projectId: string }) {
 			if (!doc || !timeline.data || !branchId) {
 				throw new Error("时间轴还没有加载完成");
 			}
-			return timelineApi.save(
+			return saveTimelineDoc(
 				projectId,
 				branchId,
 				doc,
@@ -114,37 +79,23 @@ export function TimelinePanel({ projectId }: { projectId: string }) {
 		},
 		onSuccess: (result) => {
 			setDoc(result.data.doc);
-			void queryClient.invalidateQueries({
-				queryKey: ["timeline", projectId, branchId],
-			});
-			void queryClient.invalidateQueries({
-				queryKey: ["export-check", projectId],
-			});
+			if (branchId) invalidateSavedTimeline(queryClient, projectId, branchId);
 		},
 	});
 
 	const switchBranch = useMutation({
-		mutationFn: (target: string) => branchesApi.setCurrent(projectId, target),
+		mutationFn: (target: string) => switchTimelineBranch(projectId, target),
 		onSuccess: () => {
 			setDoc(null);
-			void queryClient.invalidateQueries({ queryKey: ["branches", projectId] });
-			void queryClient.invalidateQueries({ queryKey: ["timeline", projectId] });
-			void queryClient.invalidateQueries({
-				queryKey: ["export-check", projectId],
-			});
+			invalidateAfterBranchSwitch(queryClient, projectId);
 		},
 	});
 
 	const createBranch = useMutation({
-		mutationFn: () =>
-			branchesApi.create(projectId, {
-				name: branchName.trim(),
-				parent_branch_id: branchId,
-				copy_timeline: true,
-			}),
+		mutationFn: () => createTimelineBranch(projectId, branchName, branchId),
 		onSuccess: () => {
 			setBranchName("");
-			void queryClient.invalidateQueries({ queryKey: ["branches", projectId] });
+			invalidateBranchList(queryClient, projectId);
 		},
 	});
 
@@ -198,14 +149,7 @@ export function TimelinePanel({ projectId }: { projectId: string }) {
 					: undefined;
 			const track = target ?? trackFor(next, kind);
 			const overlay = kind === "video" && track !== videoTracksOf(next)[0];
-			track.clips.push({
-				id: `clip_${crypto.randomUUID()}`,
-				asset_id: asset.id,
-				start_ms: endOf(track),
-				duration_ms: DEFAULT_CLIP_MS,
-				label: asset.rel_path.split("/").pop() ?? asset.rel_path,
-				...(overlay ? { transform: { ...DEFAULT_TRANSFORM } } : {}),
-			});
+			track.clips.push(newTimelineClip(asset, endOf(track), overlay));
 		});
 	};
 
@@ -287,9 +231,7 @@ export function TimelinePanel({ projectId }: { projectId: string }) {
 						))}
 					</select>
 				</label>
-				<span className="badge active" aria-label="当前分支">
-					当前 {currentBranch?.name ?? "…"}
-				</span>
+				<span className="badge active">当前 {currentBranch?.name ?? "…"}</span>
 				<input
 					aria-label="新分支名"
 					value={branchName}
@@ -298,6 +240,7 @@ export function TimelinePanel({ projectId }: { projectId: string }) {
 					maxLength={64}
 				/>
 				<button
+					type="button"
 					className="ghost small"
 					onClick={() => createBranch.mutate()}
 					disabled={!branchId || !branchName.trim() || createBranch.isPending}
@@ -329,12 +272,10 @@ export function TimelinePanel({ projectId }: { projectId: string }) {
 						value={targetId}
 						onChange={(event) => setTargetTrackId(event.target.value)}
 					>
-						<option value={baseVideoId ?? ""}>主轨</option>
-						{videoTracks.slice(1).map((track, index) => (
-							<option key={track.id} value={track.id}>
-								叠加轨 {index + 1}
-							</option>
-						))}
+						<TrackSelectOptions
+							baseValue={baseVideoId ?? ""}
+							tracks={videoTracks}
+						/>
 					</select>
 				</label>
 				{assets.data?.data.length === 0 ? (
@@ -348,6 +289,7 @@ export function TimelinePanel({ projectId }: { projectId: string }) {
 						asset.kind === "audio";
 					return (
 						<button
+							type="button"
 							key={asset.id}
 							className="ghost small"
 							onClick={() => addAsset(asset)}
@@ -373,13 +315,14 @@ export function TimelinePanel({ projectId }: { projectId: string }) {
 					aria-label="字幕文本"
 				/>
 				<button
+					type="button"
 					className="ghost"
 					onClick={addSubtitle}
 					disabled={!subtitle.trim()}
 				>
 					添加字幕
 				</button>
-				<button className="ghost" onClick={addOverlayTrack}>
+				<button type="button" className="ghost" onClick={addOverlayTrack}>
 					添加叠加轨道
 				</button>
 			</div>
@@ -465,9 +408,7 @@ export function TimelinePanel({ projectId }: { projectId: string }) {
 														});
 													}}
 												>
-													<option value="cut">硬切</option>
-													<option value="fade">淡入淡出</option>
-													<option value="dissolve">叠化</option>
+													<TransitionOptions />
 												</select>
 												{clip.transition ? (
 													<label className="clip-duration">
@@ -483,7 +424,7 @@ export function TimelinePanel({ projectId }: { projectId: string }) {
 															onChange={(event) =>
 																updateClip(clip.id, {
 																	transition: {
-																		kind: clip.transition!.kind,
+																		kind: must(clip.transition).kind,
 																		duration_ms: Math.max(
 																			100,
 																			Math.min(
@@ -502,9 +443,8 @@ export function TimelinePanel({ projectId }: { projectId: string }) {
 												) : null}
 											</>
 										) : null}
-										{track.kind === "video" && !isBaseVideo ? (
-											<>
-												{(() => {
+										{track.kind === "video" && !isBaseVideo
+											? (() => {
 													const transform = transformOf(clip);
 													const set = (patch: Partial<ClipTransform>) =>
 														updateClip(clip.id, {
@@ -570,10 +510,10 @@ export function TimelinePanel({ projectId }: { projectId: string }) {
 															</label>
 														</>
 													);
-												})()}
-											</>
-										) : null}
+												})()
+											: null}
 										<button
+											type="button"
 											className="ghost small danger-text"
 											onClick={() => removeClip(clip.id)}
 										>
@@ -589,6 +529,7 @@ export function TimelinePanel({ projectId }: { projectId: string }) {
 
 			<div className="timeline-actions">
 				<button
+					type="button"
 					onClick={() => save.mutate()}
 					disabled={!doc || !branchId || save.isPending}
 				>

@@ -66,7 +66,7 @@ export function Splitter({
 		}
 	};
 
-	const onPointerDown = (event: PointerEvent<HTMLDivElement>) => {
+	const onPointerDown = (event: PointerEvent<HTMLElement>) => {
 		if (event.button !== 0) return;
 		event.preventDefault();
 		const startX = event.clientX;
@@ -91,7 +91,7 @@ export function Splitter({
 		window.addEventListener("pointercancel", up);
 	};
 
-	const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+	const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
 		if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
 		event.preventDefault();
 		const step = event.shiftKey ? 48 : 16;
@@ -101,11 +101,13 @@ export function Splitter({
 	};
 
 	return (
-		<div
+		<hr
 			className={`splitter ${side}`}
-			role="separator"
 			aria-orientation="vertical"
 			aria-label={label}
+			aria-valuenow={widthRef.current}
+			aria-valuemin={min}
+			aria-valuemax={max}
 			data-testid={`splitter-${side}`}
 			tabIndex={0}
 			title={`${label}：拖动调整宽度，双击复位，方向键微调`}

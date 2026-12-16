@@ -5326,73 +5326,6 @@ fn config_models(s: &State, p: &Palette) -> El {
     if providers.is_empty() {
         provider_panel = provider_panel.child(muted("还没有供应商状态。", p));
     }
-    for provider in &providers {
-        let mut card = inset_card(p);
-        card = card
-            .child(
-                row()
-                    .w_full()
-                    .justify_between()
-                    .center_y()
-                    .gap(8.0)
-                    .child(
-                        row()
-                            .gap(6.0)
-                            .center_y()
-                            .child(text(provider.role.clone()).font(theme::TITLE).color(p.text))
-                            .child(badge(
-                                if provider.provider.is_empty() { "未设置" } else { &provider.provider },
-                                p.accent,
-                                p,
-                            ))
-                            .child(if provider.local { badge("本地", p.ok, p) } else { badge("云端", p.accent_alt, p) }),
-                    )
-                    .child(if provider.enabled {
-                        badge("已启用", p.ok, p)
-                    } else {
-                        badge("未启用", p.muted, p)
-                    }),
-            )
-            .child(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .flex_wrap()
-                    .child(muted(format!("模型 {}", if provider.model.is_empty() { "—" } else { &provider.model }), p))
-                    .child(muted(
-                        format!(
-                            "地址 {}",
-                            provider.base_url.as_deref().unwrap_or("—")
-                        ),
-                        p,
-                    ))
-                    .child(muted(
-                        if provider.key_present {
-                            format!(
-                                "密钥 有{}",
-                                provider
-                                    .key_hint
-                                    .as_ref()
-                                    .map(|h| format!("（{h}）"))
-                                    .unwrap_or_default()
-                            )
-                        } else {
-                            "密钥 无".into()
-                        },
-                        p,
-                    ))
-                    .child(muted(
-                        format!("key 环境变量 {}", provider.key_env.as_deref().unwrap_or("—")),
-                        p,
-                    ))
-                    .child(match provider.workflow_ready {
-                        Some(true) => badge("工作流就绪", p.ok, p),
-                        Some(false) => badge("工作流未配置", p.warn, p),
-                        None => el(),
-                    }),
-            );
-        provider_panel = provider_panel.child(card);
-    }
     col_box = col_box.child(provider_panel);
     col_box = col_box.child(provider_catalog_panel(s, p));
 
@@ -5531,55 +5464,101 @@ fn provider_catalog_panel(s: &State, p: &Palette) -> El {
             .filter(|model| model.source == "remote")
             .count();
         let preset = provider.models.len() - remote;
-        card = card.child(muted(
-            format!(
-                "共 {} 个模型 · 在线 {} · 内置 {}{}",
-                provider.models.len(),
-                remote,
-                preset,
-                provider
-                    .models_fetched_at
-                    .map(|ts| format!(" · 更新于 {}", fmt_time(ts)))
-                    .unwrap_or_default()
-            ),
-            p,
-        ));
-        let models = &provider.models;
-        if models.is_empty() {
-            card = card.child(muted("没有可用模型。", p));
-        }
-        for model in models {
-            let mut row_el = row()
-                .w_full()
-                .gap(6.0)
-                .flex_wrap()
-                .center_y()
-                .child(
-                    text(model.id.clone())
-                        .font(theme::MONO)
-                        .color(p.text)
-                        .grow(1.0)
-                        .min_w(120.0),
-                )
-                .child(badge(model.model_type.clone(), p.accent, p))
-                .child(badge(model.call_method.clone(), p.accent_alt, p))
-                .child(if model.source == "remote" {
-                    badge("在线", p.ok, p)
-                } else {
-                    badge("内置（非在线）", p.warn, p)
-                })
-                .child(muted(format!("{}%", model.confidence), p));
-            if model.needs_review {
-                row_el = row_el.child(badge("需确认", p.warn, p));
-            }
-            if !model.capabilities.is_empty() {
-                row_el = row_el.child(muted(model.capabilities.join("/"), p));
-            }
-            card = card.child(
-                inset_card(p)
-                    .child(row_el)
-                    .child(muted(model.reason.clone(), p).wrap()),
+        let summary = format!(
+            "共 {} 个模型 · 在线 {} · 内置 {}{}",
+            provider.models.len(),
+            remote,
+            preset,
+            provider
+                .models_fetched_at
+                .map(|ts| format!(" · 更新于 {}", fmt_time(ts)))
+                .unwrap_or_default()
+        );
+        if provider.models.is_empty() {
+            card = card
+                .child(muted(summary, p))
+                .child(muted("没有可用模型。", p));
+        } else {
+            let is_open = s.provider_models_open.contains(&provider.id);
+            let provider_id = provider.id.clone();
+            let toggle_label = format!(
+                "{}模型列表：共 {} 个模型",
+                if is_open { "收起" } else { "展开" },
+                provider.models.len()
             );
+            card = card.child(
+                el()
+                    .key(format!("provider-models-toggle-{}", provider.id))
+                    .role("button")
+                    .label(toggle_label.clone())
+                    .help(toggle_label)
+                    .focusable(true)
+                    .press_on_return()
+                    .cursor(Cursor::Pointer)
+                    .w_full()
+                    .px(8.0)
+                    .py(6.0)
+                    .gap(8.0)
+                    .center_y()
+                    .justify_between()
+                    .radius(6.0)
+                    .fill(p.panel)
+                    .border(1.0, p.border)
+                    .hover_fill(p.hover)
+                    .press_fill(p.press)
+                    .on_press(move |s: &mut State| {
+                        if !s.provider_models_open.remove(&provider_id) {
+                            s.provider_models_open.insert(provider_id.clone());
+                        }
+                    })
+                    .child(
+                        row()
+                            .center_y()
+                            .gap(5.0)
+                            .child(
+                                text(if is_open { "▾" } else { "▸" })
+                                    .font(theme::LABEL)
+                                    .color(p.accent),
+                            )
+                            .child(text("模型列表").font(theme::LABEL).color(p.text)),
+                    )
+                    .child(muted(summary, p)),
+            );
+            if is_open {
+                for model in &provider.models {
+                    let mut row_el = row()
+                        .w_full()
+                        .gap(6.0)
+                        .flex_wrap()
+                        .center_y()
+                        .child(
+                            text(model.id.clone())
+                                .font(theme::MONO)
+                                .color(p.text)
+                                .grow(1.0)
+                                .min_w(120.0),
+                        )
+                        .child(badge(model.model_type.clone(), p.accent, p))
+                        .child(badge(model.call_method.clone(), p.accent_alt, p))
+                        .child(if model.source == "remote" {
+                            badge("在线", p.ok, p)
+                        } else {
+                            badge("内置（非在线）", p.warn, p)
+                        })
+                        .child(muted(format!("{}%", model.confidence), p));
+                    if model.needs_review {
+                        row_el = row_el.child(badge("需确认", p.warn, p));
+                    }
+                    if !model.capabilities.is_empty() {
+                        row_el = row_el.child(muted(model.capabilities.join("/"), p));
+                    }
+                    card = card.child(
+                        inset_card(p)
+                            .child(row_el)
+                            .child(muted(model.reason.clone(), p).wrap()),
+                    );
+                }
+            }
         }
         out = out.child(card);
     }

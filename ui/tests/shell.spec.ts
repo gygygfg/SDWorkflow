@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { createProject } from "./helpers";
 
 test("new shell: tabs, asset sidebar and editor workspace", async ({
 	page,
@@ -6,11 +7,7 @@ test("new shell: tabs, asset sidebar and editor workspace", async ({
 	await page.goto("/ui/");
 
 	const name = `SMOKE-${Date.now()}`;
-	await page.getByTestId("tab-files").click();
-	await page.getByLabel("新工程").fill(name);
-	await page.getByRole("button", { name: "创建工程" }).click();
-
-	await expect(page.getByTestId("project-select")).toHaveValue(/.+/);
+	await createProject(page, name);
 	await expect(page.locator(".asset-sidebar")).toBeVisible();
 	await expect(page.locator(".upload-button")).toBeVisible();
 	await expect(page.locator(".preview-stage")).toBeVisible();

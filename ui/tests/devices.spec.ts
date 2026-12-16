@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { must } from "../src/shared/must";
 
 test("pairing code, device list and revoke", async ({ page, request }) => {
 	await page.goto("/ui/");
@@ -21,7 +22,7 @@ test("pairing code, device list and revoke", async ({ page, request }) => {
 	await expect(panel).toContainText("/pair?code=");
 
 	// 用同一个码走公开的配对接口（等价于手机扫码后的兑换）。
-	const codeValue = (await code.textContent())!.trim();
+	const codeValue = must(await code.textContent()).trim();
 	const paired = await (
 		await request.post("/api/v1/devices/pair", {
 			data: { code: codeValue, name: "E2E 手机", platform: "android" },

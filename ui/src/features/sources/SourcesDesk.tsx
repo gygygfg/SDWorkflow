@@ -1,8 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
-
-import { SourcesPanel } from "./SourcesPanel";
 import { sourcesApi } from "../../shared/api/sources";
+import { SourcesPanel } from "./SourcesPanel";
 
 type Props = {
 	projectId: string | null;
@@ -58,6 +57,7 @@ export function SourcesDesk({ projectId }: Props) {
 					只看已实测
 				</label>
 				<button
+					type="button"
 					className={site === null ? "source-site on" : "source-site"}
 					onClick={() => setSite(null)}
 				>
@@ -68,6 +68,7 @@ export function SourcesDesk({ projectId }: Props) {
 					{visible.map((item) => (
 						<li key={item.id}>
 							<button
+								type="button"
 								className={site === item.id ? "source-site on" : "source-site"}
 								onClick={() => setSite(item.id)}
 								title={item.notes || item.name}

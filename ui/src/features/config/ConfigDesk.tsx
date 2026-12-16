@@ -1,16 +1,16 @@
 import { useState } from "react";
-
+import { must } from "../../shared/must";
 import { CharacterPanel } from "../characters/CharacterPanel";
 import { BillingPanel } from "../cost/BillingPanel";
 import { UsagePanel } from "../cost/UsagePanel";
 import { DiagnosticsPanel } from "../diagnostics/DiagnosticsPanel";
+import { PromptPanel } from "../prompts/PromptPanel";
 import { UpdatePanel } from "../update/UpdatePanel";
 import { WorkflowsPanel } from "../workflows/WorkflowsPanel";
 import { AgentSettingsPanel } from "./AgentSettingsPanel";
 import { DesktopSettingsPanel } from "./DesktopSettingsPanel";
 import { MobilePairingPanel } from "./MobilePairingPanel";
 import { ModelSettingsPanel } from "./ModelSettingsPanel";
-import { PromptPanel } from "../prompts/PromptPanel";
 
 type Props = {
 	projectId: string | null;
@@ -62,6 +62,7 @@ export function ConfigDesk({ projectId }: Props) {
 						<div className="config-group-label">{group}</div>
 						{CATS.filter((item) => item.group === group).map((item) => (
 							<button
+								type="button"
 								key={item.id}
 								className={cat === item.id ? "config-cat on" : "config-cat"}
 								data-testid={`config-cat-${item.id}`}
@@ -91,7 +92,7 @@ export function ConfigDesk({ projectId }: Props) {
 				) : cat === "workflows" ? (
 					<WorkflowsPanel projectId={projectId} />
 				) : cat === "characters" ? (
-					<CharacterPanel projectId={projectId!} />
+					<CharacterPanel projectId={must(projectId)} />
 				) : cat === "models" ? (
 					<ModelSettingsPanel />
 				) : cat === "cost" ? (

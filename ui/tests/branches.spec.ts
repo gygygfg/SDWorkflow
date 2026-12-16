@@ -1,4 +1,6 @@
 import { expect, test } from "@playwright/test";
+import { must } from "../src/shared/must";
+import { addAssetToTimeline, createProject } from "./helpers";
 
 const PNG = Buffer.from(
 	"iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAFElEQVR4nGP8z8Dwn4GBgYGJAQoAHxcCAk+Uzr4AAAAASUVORK5CYII=",
@@ -11,24 +13,13 @@ test("branches copy the timeline and keep revisions isolated", async ({
 }) => {
 	await page.goto("/ui/");
 	const name = `BRANCH-${Date.now()}`;
-	await page.getByTestId("tab-files").click();
-	await page.getByLabel("新工程").fill(name);
-	await page.getByRole("button", { name: "创建工程" }).click();
-	await expect(page.getByTestId("project-select")).not.toHaveValue("");
-	await expect(page.locator(".editor-project")).toContainText(name);
+	await createProject(page, name);
 
 	// 新工程默认有 main 分支，并且是 current。
 	await expect(page.getByLabel("当前分支")).toContainText("当前 main");
 	await expect(page.getByLabel("选择分支")).toHaveValue(/.+/);
 
-	await page.getByLabel("导入素材").setInputFiles({
-		name: "branch.png",
-		mimeType: "image/png",
-		buffer: PNG,
-	});
-	await expect(page.locator(".asset-list li")).toHaveCount(1);
-	await page.getByRole("button", { name: "加入时间轴" }).click();
-	await expect(page.locator(".timeline-clip")).toHaveCount(1);
+	await addAssetToTimeline(page, "branch.png", PNG, 1);
 	await page.getByTestId("editor-save").click();
 	await expect(page.locator(".editor-project")).toContainText("revision 1");
 
@@ -77,7 +68,9 @@ test("branches copy the timeline and keep revisions isolated", async ({
 	const project = projects.find((item) => item.name === name);
 	expect(project).toBeTruthy();
 	const branches = (
-		await (await request.get(`/api/v1/projects/${project!.id}/branches`)).json()
+		await (
+			await request.get(`/api/v1/projects/${must(project).id}/branches`)
+		).json()
 	).data as Array<{ name: string; is_current: boolean }>;
 	expect(branches.map((branch) => branch.name).sort()).toEqual(["alt", "main"]);
 	expect(branches.find((branch) => branch.is_current)?.name).toBe("main");

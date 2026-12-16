@@ -1,7 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-
 import { branchesApi } from "../../shared/api/branches";
 import { exportsApi } from "../../shared/api/exports";
+import { formatBytes } from "../../shared/format";
+import { must } from "../../shared/must";
 
 export function ExportPanel({ projectId }: { projectId: string }) {
 	const queryClient = useQueryClient();
@@ -18,7 +19,7 @@ export function ExportPanel({ projectId }: { projectId: string }) {
 
 	const check = useQuery({
 		queryKey: ["export-check", projectId, branchId],
-		queryFn: () => exportsApi.check(projectId, branchId!),
+		queryFn: () => exportsApi.check(projectId, must(branchId)),
 		enabled: !!branchId,
 	});
 	const report = check.data?.data;
@@ -38,12 +39,14 @@ export function ExportPanel({ projectId }: { projectId: string }) {
 			</div>
 			<div className="pack-actions">
 				<button
+					type="button"
 					onClick={() => create.mutate()}
 					disabled={!branchId || create.isPending || report?.ok === false}
 				>
 					{create.isPending ? "导出中…" : "导出 MP4"}
 				</button>
 				<button
+					type="button"
 					className="ghost"
 					onClick={() =>
 						void queryClient.invalidateQueries({
@@ -122,11 +125,4 @@ export function ExportPanel({ projectId }: { projectId: string }) {
 			) : null}
 		</section>
 	);
-}
-
-function formatBytes(bytes: number): string {
-	if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(1)}G`;
-	if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)}M`;
-	if (bytes >= 1024) return `${Math.round(bytes / 1024)}K`;
-	return `${bytes}B`;
 }
