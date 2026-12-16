@@ -9,6 +9,21 @@ pub const MAX_TRACKS: usize = 32;
 pub const MAX_CLIPS: usize = 2000;
 pub const MAX_TIMELINE_MS: u64 = 12 * 60 * 60 * 1000;
 pub const MAX_SUBTITLE_CHARS: usize = 2000;
+pub const MIN_CLIP_SPEED: f64 = 0.1;
+pub const MAX_CLIP_SPEED: f64 = 8.0;
+pub const MAX_CLIP_VOLUME: f64 = 2.0;
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_speed() -> f64 {
+    1.0
+}
+
+fn default_volume() -> f64 {
+    1.0
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -104,6 +119,22 @@ pub struct TimelineClip {
     /// 叠加轨画面的位置/缩放/不透明度；主轨忽略。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transform: Option<ClipTransform>,
+    /// 关闭后保留在时间轴上，但预览和导出会跳过。
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// 播放倍速；`duration_ms` 是时间轴上的显示时长。
+    #[serde(default = "default_speed")]
+    pub speed: f64,
+    /// 音频增益，1.0 为原始音量。
+    #[serde(default = "default_volume")]
+    pub volume: f64,
+    #[serde(default)]
+    pub fade_in_ms: u64,
+    #[serde(default)]
+    pub fade_out_ms: u64,
+    /// 素材入点（毫秒），修剪左边缘/分割时递进。
+    #[serde(default)]
+    pub source_in_ms: u64,
 }
 
 impl TimelineClip {
@@ -119,6 +150,12 @@ pub struct TimelineTrack {
     pub kind: TrackKind,
     #[serde(default)]
     pub clips: Vec<TimelineClip>,
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(default)]
+    pub hidden: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -147,6 +184,9 @@ impl TimelineDoc {
                 id: "v1".into(),
                 kind: TrackKind::Video,
                 clips: Vec::new(),
+                muted: false,
+                locked: false,
+                hidden: false,
             }],
         }
     }
@@ -201,6 +241,23 @@ impl TimelineDoc {
                 if let Some(transform) = &clip.transform {
                     transform.validate()?;
                 }
+                if !clip.speed.is_finite() || !(MIN_CLIP_SPEED..=MAX_CLIP_SPEED).contains(&clip.speed)
+                {
+                    return Err(DomainError::validation(format!(
+                        "片段速度必须在 {MIN_CLIP_SPEED}..={MAX_CLIP_SPEED}"
+                    )));
+                }
+                if !clip.volume.is_finite() || !(0.0..=MAX_CLIP_VOLUME).contains(&clip.volume) {
+                    return Err(DomainError::validation(format!(
+                        "片段音量必须在 0..={MAX_CLIP_VOLUME}"
+                    )));
+                }
+                if clip.fade_in_ms > clip.duration_ms || clip.fade_out_ms > clip.duration_ms {
+                    return Err(DomainError::validation("淡入/淡出时长不能超过片段时长"));
+                }
+                if clip.source_in_ms > MAX_TIMELINE_MS {
+                    return Err(DomainError::validation("素材入点超出上限"));
+                }
                 if clip.text.chars().count() > MAX_SUBTITLE_CHARS {
                     return Err(DomainError::validation(format!(
                         "字幕不能超过 {MAX_SUBTITLE_CHARS} 字"
@@ -249,6 +306,9 @@ impl TimelineDoc {
                     id: "v1".into(),
                     kind: TrackKind::Video,
                     clips: Vec::new(),
+                    muted: false,
+                    locked: false,
+                    hidden: false,
                 });
                 self.tracks.last_mut().expect("just pushed")
             }
@@ -269,6 +329,12 @@ impl TimelineDoc {
             transition: None,
             text: String::new(),
             transform: None,
+            enabled: true,
+            speed: 1.0,
+            volume: 1.0,
+            fade_in_ms: 0,
+            fade_out_ms: 0,
+            source_in_ms: 0,
         });
         self.validate()?;
         Ok(id)
@@ -292,6 +358,25 @@ mod tests {
 
     fn asset() -> AssetId {
         AssetId::from_uuid(Uuid::nil())
+    }
+
+    fn test_clip(id: &str, start_ms: u64, duration_ms: u64) -> TimelineClip {
+        TimelineClip {
+            id: id.into(),
+            asset_id: None,
+            start_ms,
+            duration_ms,
+            label: String::new(),
+            transition: None,
+            text: String::new(),
+            transform: None,
+            enabled: true,
+            speed: 1.0,
+            volume: 1.0,
+            fade_in_ms: 0,
+            fade_out_ms: 0,
+            source_in_ms: 0,
+        }
     }
 
     #[test]
@@ -319,52 +404,16 @@ mod tests {
     #[test]
     fn overlapping_clips_are_rejected() {
         let mut doc = TimelineDoc::empty();
-        doc.tracks[0].clips.push(TimelineClip {
-            id: "a".into(),
-            asset_id: None,
-            start_ms: 0,
-            duration_ms: 1000,
-            label: String::new(),
-            transition: None,
-            text: String::new(),
-            transform: None,
-        });
-        doc.tracks[0].clips.push(TimelineClip {
-            id: "b".into(),
-            asset_id: None,
-            start_ms: 500,
-            duration_ms: 1000,
-            label: String::new(),
-            transition: None,
-            text: String::new(),
-            transform: None,
-        });
+        doc.tracks[0].clips.push(test_clip("a", 0, 1000));
+        doc.tracks[0].clips.push(test_clip("b", 500, 1000));
         assert!(doc.validate().is_err());
     }
 
     #[test]
     fn duplicate_ids_are_rejected() {
         let mut doc = TimelineDoc::empty();
-        doc.tracks[0].clips.push(TimelineClip {
-            id: "same".into(),
-            asset_id: None,
-            start_ms: 0,
-            duration_ms: 1000,
-            label: String::new(),
-            transition: None,
-            text: String::new(),
-            transform: None,
-        });
-        doc.tracks[0].clips.push(TimelineClip {
-            id: "same".into(),
-            asset_id: None,
-            start_ms: 1000,
-            duration_ms: 1000,
-            label: String::new(),
-            transition: None,
-            text: String::new(),
-            transform: None,
-        });
+        doc.tracks[0].clips.push(test_clip("same", 0, 1000));
+        doc.tracks[0].clips.push(test_clip("same", 1000, 1000));
         assert!(doc.validate().is_err());
     }
 
@@ -391,20 +440,15 @@ mod tests {
     #[test]
     fn text_track_subtitles_are_validated() {
         let mut doc = TimelineDoc::empty();
-        let mut clip = TimelineClip {
-            id: "t1".into(),
-            asset_id: None,
-            start_ms: 0,
-            duration_ms: 1000,
-            label: String::new(),
-            transition: None,
-            text: "第一行".into(),
-            transform: None,
-        };
+        let mut clip = test_clip("t1", 0, 1000);
+        clip.text = "第一行".into();
         doc.tracks.push(TimelineTrack {
             id: "text1".into(),
             kind: TrackKind::Text,
             clips: vec![clip.clone()],
+            muted: false,
+            locked: false,
+            hidden: false,
         });
         doc.validate().unwrap();
 
@@ -416,24 +460,20 @@ mod tests {
     #[test]
     fn overlay_transform_is_validated() {
         let mut doc = TimelineDoc::empty();
+        let mut overlay = test_clip("ov", 0, 1000);
+        overlay.transform = Some(ClipTransform {
+            x: 0.5,
+            y: -0.5,
+            scale: 0.4,
+            opacity: 0.8,
+        });
         doc.tracks.push(TimelineTrack {
             id: "v2".into(),
             kind: TrackKind::Video,
-            clips: vec![TimelineClip {
-                id: "ov".into(),
-                asset_id: None,
-                start_ms: 0,
-                duration_ms: 1000,
-                label: String::new(),
-                transition: None,
-                text: String::new(),
-                transform: Some(ClipTransform {
-                    x: 0.5,
-                    y: -0.5,
-                    scale: 0.4,
-                    opacity: 0.8,
-                }),
-            }],
+            clips: vec![overlay],
+            muted: false,
+            locked: false,
+            hidden: false,
         });
         doc.validate().unwrap();
 
@@ -463,19 +503,52 @@ mod tests {
     #[test]
     fn transition_longer_than_clip_is_rejected() {
         let mut doc = TimelineDoc::empty();
-        doc.tracks[0].clips.push(TimelineClip {
-            id: "a".into(),
-            asset_id: None,
-            start_ms: 0,
-            duration_ms: 500,
-            label: String::new(),
-            transition: Some(Transition {
-                kind: TransitionKind::Fade,
-                duration_ms: 1000,
-            }),
-            text: String::new(),
-            transform: None,
+        let mut clip = test_clip("a", 0, 500);
+        clip.transition = Some(Transition {
+            kind: TransitionKind::Fade,
+            duration_ms: 1000,
         });
+        doc.tracks[0].clips.push(clip);
         assert!(doc.validate().is_err());
+    }
+
+    #[test]
+    fn clip_playback_fields_are_validated_and_default_when_missing() {
+        let legacy: TimelineDoc = serde_json::from_value(serde_json::json!({
+            "fps": 30,
+            "width": 1920,
+            "height": 1080,
+            "tracks": [{
+                "id": "v1",
+                "kind": "video",
+                "clips": [{
+                    "id": "c1",
+                    "start_ms": 0,
+                    "duration_ms": 1000
+                }]
+            }]
+        }))
+        .unwrap();
+        let clip = &legacy.tracks[0].clips[0];
+        assert!(clip.enabled);
+        assert_eq!(clip.speed, 1.0);
+        assert_eq!(clip.volume, 1.0);
+        assert_eq!(clip.fade_in_ms, 0);
+        assert_eq!(clip.fade_out_ms, 0);
+        assert_eq!(clip.source_in_ms, 0);
+        assert!(!legacy.tracks[0].muted);
+        assert!(!legacy.tracks[0].locked);
+        assert!(!legacy.tracks[0].hidden);
+        legacy.validate().unwrap();
+
+        let mut bad = legacy.clone();
+        bad.tracks[0].clips[0].speed = 0.0;
+        assert!(bad.validate().is_err());
+        let mut bad = legacy.clone();
+        bad.tracks[0].clips[0].volume = -0.1;
+        assert!(bad.validate().is_err());
+        let mut bad = legacy;
+        bad.tracks[0].clips[0].fade_out_ms = 2000;
+        assert!(bad.validate().is_err());
     }
 }

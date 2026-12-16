@@ -298,6 +298,32 @@ GET /api/v1/providers/status
 - `key_present` 只看环境变量有没有设置；`key_hint` 永远只给前 4 个字符 + `****`，不返回完整 key
 - `local` 由 `base_url` 是否 loopback 判断；`workflow_ready` 只对 ComfyUI 角色有意义
 
+### 云端供应商目录与自动缓存模型列表
+
+```http
+GET /api/v1/providers/catalog
+POST /api/v1/providers/discover
+```
+
+- 目录固定为四家：`bailian`（阿里百炼）、`ark`（火山引擎方舟）、`minimax`、`deepseek`；
+  返回官方 `base_url`、对应 key 环境变量、打码状态、已配置角色，以及自动获取并缓存的
+  `models`、`models_error`、`models_fetched_at`、`models_from_cache`。
+- 打开配置页调用 `GET /api/v1/providers/catalog` 时，服务端自动读取
+  `$SDW_HOME/state/provider-models.json`；成功结果缓存 24 小时，失败结果退避 5 分钟。
+  缓存缺失或过期且配置了 Key 时，服务端固定使用官方地址并发请求 `/models` 并回写缓存；
+  刷新失败时保留旧缓存并返回错误，不伪造在线结果。缓存不保存 Key 或明文 Key 前缀。
+- `POST /api/v1/providers/discover` 请求体为 `{"provider":"bailian"}`，用于强制刷新单家供应商，
+  服务端只允许四家内置供应商且不接受调用方传 URL。密钥只从环境变量或 `.env` 读取，响应只回显
+  `key_present` 与前 4 位打码 `key_hint`。
+- 每个模型返回 `model_type`（`text/vision/image/video/asr/audio/embedding/unknown`）、
+  `call_method`（如 `chat_completions`、`images_generations`、`images_edits`、
+  `ark_video_tasks`、`minimax_video_v2`、`audio_transcriptions`、`audio_speech`）、
+  `confidence`、`reason`、`capabilities`、`needs_review` 和 `source`（`remote`/`preset`）。
+  `embedding` 与 `unknown` 会标 `needs_review`；界面只展示列表，不提供搜索按钮、角色下拉、
+  应用按钮或手填服务地址/模型名。
+- 未设置 key 或在线拉取失败时如实返回 `error`，并仅列出 `source="preset"` 的内置已知模型，
+  不伪造在线结果。
+
 ## 本地模型清单
 
 ```http

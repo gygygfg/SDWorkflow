@@ -223,9 +223,13 @@ impl ExportService {
         let mut video_clips = 0usize;
         let mut overlay_clips = 0usize;
         if let Some(track) = base {
+            let visible = !track.hidden;
             for clip in &track.clips {
+                if !visible || !clip.enabled {
+                    continue;
+                }
                 video_clips += 1;
-                duration_ms = duration_ms.saturating_add(clip.duration_ms);
+                duration_ms = duration_ms.max(clip.end_ms());
                 self.check_clip(
                     project_id,
                     &clip.asset_id,
@@ -236,24 +240,6 @@ impl ExportService {
                     "video",
                 );
             }
-            // 导出按顺序拼接主轨，start_ms 的空隙不会被保留。
-            let mut expected = 0u64;
-            let mut gap_ms = 0u64;
-            for clip in &track.clips {
-                if clip.start_ms > expected {
-                    gap_ms = gap_ms.saturating_add(clip.start_ms - expected);
-                }
-                expected = expected.max(clip.end_ms());
-            }
-            if gap_ms > 0 {
-                warnings.push(issue(
-                    "main_track_gaps",
-                    &format!(
-                        "主轨片段之间有 {:.1}s 空隙；导出按顺序拼接，空隙不会保留",
-                        gap_ms as f64 / 1000.0
-                    ),
-                ));
-            }
         }
         if video_clips == 0 {
             blockers.push(issue("no_video_clips", "主轨没有视频片段"));
@@ -261,7 +247,13 @@ impl ExportService {
 
         let mut still_ms = 0u64;
         for track in video_tracks {
+            if track.hidden {
+                continue;
+            }
             for clip in &track.clips {
+                if !clip.enabled {
+                    continue;
+                }
                 overlay_clips += 1;
                 self.check_clip(
                     project_id,
@@ -281,7 +273,13 @@ impl ExportService {
             .iter()
             .filter(|track| track.kind == sdw_domain::timeline::TrackKind::Audio)
         {
+            if track.muted {
+                continue;
+            }
             for clip in &track.clips {
+                if !clip.enabled {
+                    continue;
+                }
                 audio_clips += 1;
                 self.check_clip(
                     project_id,
@@ -301,10 +299,13 @@ impl ExportService {
             .iter()
             .filter(|track| track.kind == sdw_domain::timeline::TrackKind::Text)
         {
+            if track.hidden {
+                continue;
+            }
             subtitles += track
                 .clips
                 .iter()
-                .filter(|clip| !clip.text.trim().is_empty())
+                .filter(|clip| clip.enabled && !clip.text.trim().is_empty())
                 .count();
         }
         if subtitles > 0 && !subtitle_font {
@@ -320,7 +321,13 @@ impl ExportService {
             .iter()
             .find(|track| track.kind == sdw_domain::timeline::TrackKind::Video)
         {
+            if track.hidden {
+                // 主轨隐藏时导出不会包含其中的静帧。
+            } else {
             for clip in &track.clips {
+                if !clip.enabled {
+                    continue;
+                }
                 let Some(asset_id) = clip.asset_id else {
                     continue;
                 };
@@ -329,6 +336,7 @@ impl ExportService {
                         still_ms = still_ms.saturating_add(clip.duration_ms);
                     }
                 }
+            }
             }
         }
         if still_ms > 0 {
@@ -481,6 +489,9 @@ impl ExportService {
 
         let mut clips = Vec::new();
         for clip in &video_track.clips {
+            if video_track.hidden || !clip.enabled {
+                continue;
+            }
             let asset_id = clip.asset_id.ok_or_else(|| {
                 AppError::Domain(sdw_domain::DomainError::validation(format!(
                     "片段 {} 没有素材",
@@ -499,6 +510,7 @@ impl ExportService {
             clips.push(ComposeClip {
                 rel_path: asset.rel_path,
                 kind: asset.kind,
+                start_ms: clip.start_ms,
                 duration_ms: clip.duration_ms,
                 transition: clip.transition.as_ref().and_then(|transition| {
                     let kind = match transition.kind {
@@ -510,6 +522,11 @@ impl ExportService {
                     };
                     (transition.duration_ms > 0).then_some((kind, transition.duration_ms))
                 }),
+                source_in_ms: clip.source_in_ms,
+                speed: clip.speed,
+                volume: clip.volume,
+                fade_in_ms: clip.fade_in_ms,
+                fade_out_ms: clip.fade_out_ms,
             });
         }
         if clips.is_empty() {
@@ -517,11 +534,18 @@ impl ExportService {
                 "时间轴没有可导出的片段",
             )));
         }
+        clips.sort_by_key(|clip| clip.start_ms);
 
         // 第二条及以后的视频轨都是叠加轨（画中画）；按轨道顺序从下往上叠。
         let mut overlays = Vec::new();
         for track in video_tracks {
+            if track.hidden {
+                continue;
+            }
             for clip in &track.clips {
+                if !clip.enabled {
+                    continue;
+                }
                 let Some(asset_id) = clip.asset_id else {
                     return Err(AppError::Domain(sdw_domain::DomainError::validation(
                         format!("叠加片段 {} 没有素材", clip.id),
@@ -542,6 +566,10 @@ impl ExportService {
                     kind: asset.kind,
                     start_ms: clip.start_ms,
                     duration_ms: clip.duration_ms,
+                    source_in_ms: clip.source_in_ms,
+                    speed: clip.speed,
+                    fade_in_ms: clip.fade_in_ms,
+                    fade_out_ms: clip.fade_out_ms,
                     x: transform.x,
                     y: transform.y,
                     scale: transform.scale,
@@ -558,7 +586,13 @@ impl ExportService {
             .iter()
             .filter(|track| track.kind == sdw_domain::timeline::TrackKind::Audio)
         {
+            if track.muted {
+                continue;
+            }
             for clip in &track.clips {
+                if !clip.enabled {
+                    continue;
+                }
                 let asset_id = clip.asset_id.ok_or_else(|| {
                     AppError::Domain(sdw_domain::DomainError::validation(format!(
                         "音频片段 {} 没有素材",
@@ -578,6 +612,11 @@ impl ExportService {
                     rel_path: asset.rel_path,
                     start_ms: clip.start_ms,
                     duration_ms: clip.duration_ms,
+                    source_in_ms: clip.source_in_ms,
+                    speed: clip.speed,
+                    volume: clip.volume,
+                    fade_in_ms: clip.fade_in_ms,
+                    fade_out_ms: clip.fade_out_ms,
                 });
             }
         }
@@ -588,8 +627,9 @@ impl ExportService {
             .tracks
             .iter()
             .filter(|track| track.kind == sdw_domain::timeline::TrackKind::Text)
+            .filter(|track| !track.hidden)
             .flat_map(|track| track.clips.iter())
-            .filter(|clip| !clip.text.trim().is_empty())
+            .filter(|clip| clip.enabled && !clip.text.trim().is_empty())
             .map(|clip| ComposeSubtitle {
                 start_ms: clip.start_ms,
                 end_ms: clip.end_ms(),

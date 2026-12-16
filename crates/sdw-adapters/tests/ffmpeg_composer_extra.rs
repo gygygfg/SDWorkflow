@@ -19,8 +19,14 @@ fn clip(rel_path: &str, duration_ms: u64) -> ComposeClip {
     ComposeClip {
         rel_path: rel_path.into(),
         kind: AssetKind::Image,
+        start_ms: 0,
         duration_ms,
         transition: None,
+        source_in_ms: 0,
+        speed: 1.0,
+        volume: 1.0,
+        fade_in_ms: 0,
+        fade_out_ms: 0,
     }
 }
 
@@ -101,6 +107,10 @@ fn compose_missing_overlay_errors_ffmpeg_rs_249() {
         kind: AssetKind::Image,
         start_ms: 0,
         duration_ms: 200,
+        source_in_ms: 0,
+        speed: 1.0,
+        fade_in_ms: 0,
+        fade_out_ms: 0,
         x: 0.0,
         y: 0.0,
         scale: 0.5,
@@ -121,6 +131,11 @@ fn compose_missing_audio_errors_ffmpeg_rs_269() {
         rel_path: "missing.wav".into(),
         start_ms: 0,
         duration_ms: 200,
+        source_in_ms: 0,
+        speed: 1.0,
+        volume: 1.0,
+        fade_in_ms: 0,
+        fade_out_ms: 0,
     }];
     let error = composer.compose(&s).unwrap_err();
     assert!(error.contains("音频文件不存在"), "{error}");

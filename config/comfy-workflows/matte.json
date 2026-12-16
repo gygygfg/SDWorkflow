@@ -1,32 +1,26 @@
 {
-  "_defaults": {
-    "width": 512,
-    "height": 512
-  },
-  "1": {
-    "class_type": "LoadImage",
-    "inputs": {
-      "image": "{{first_frame}}"
-    }
-  },
-  "2": {
-    "class_type": "ImageRemoveBackground",
-    "inputs": {
-      "image": [
-        "1",
-        0
-      ],
-      "model": "birefnet"
-    }
-  },
-  "3": {
-    "class_type": "SaveImage",
-    "inputs": {
-      "images": [
-        "2",
-        0
-      ],
-      "filename_prefix": "sdw/matte"
-    }
-  }
+	"_defaults": {
+		"width": 512,
+		"height": 512
+	},
+	"1": {
+		"class_type": "LoadImage",
+		"inputs": {
+			"image": "{{first_frame}}"
+		}
+	},
+	"2": {
+		"class_type": "ImageRemoveBackground",
+		"inputs": {
+			"image": ["1", 0],
+			"model": "birefnet"
+		}
+	},
+	"3": {
+		"class_type": "SaveImage",
+		"inputs": {
+			"images": ["2", 0],
+			"filename_prefix": "sdw/matte"
+		}
+	}
 }

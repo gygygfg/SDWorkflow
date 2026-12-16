@@ -9,36 +9,39 @@
 export type PhotoCommand = { command: string; args?: Record<string, unknown> };
 
 export type PhotoApi = {
-  assetId: string;
-  apply: (cmd: PhotoCommand) => Promise<unknown>;
+	assetId: string;
+	apply: (cmd: PhotoCommand) => Promise<unknown>;
 };
 
 let current: PhotoApi | null = null;
 
 export function setPhotoApi(api: PhotoApi | null) {
-  current = api;
+	current = api;
 }
 
 export function getPhotoApi(): PhotoApi | null {
-  return current;
+	return current;
 }
 
 /** 打开图片后等编辑器挂载并注册（不轮询：小步 setInterval，最多 4 秒）。 */
-export function waitForPhotoApi(assetId: string, timeoutMs = 4000): Promise<PhotoApi | null> {
-  return new Promise((resolve) => {
-    const started = Date.now();
-    const tick = () => {
-      const api = getPhotoApi();
-      if (api && api.assetId === assetId) {
-        resolve(api);
-        return;
-      }
-      if (Date.now() - started >= timeoutMs) {
-        resolve(null);
-        return;
-      }
-      window.setTimeout(tick, 80);
-    };
-    tick();
-  });
+export function waitForPhotoApi(
+	assetId: string,
+	timeoutMs = 4000,
+): Promise<PhotoApi | null> {
+	return new Promise((resolve) => {
+		const started = Date.now();
+		const tick = () => {
+			const api = getPhotoApi();
+			if (api && api.assetId === assetId) {
+				resolve(api);
+				return;
+			}
+			if (Date.now() - started >= timeoutMs) {
+				resolve(null);
+				return;
+			}
+			window.setTimeout(tick, 80);
+		};
+		tick();
+	});
 }

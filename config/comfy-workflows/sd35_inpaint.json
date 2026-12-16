@@ -1,136 +1,94 @@
 {
-  "_defaults": {
-    "width": 1024,
-    "height": 1024,
-    "steps": 20,
-    "cfg": 4.5,
-    "sampler": "euler",
-    "scheduler": "normal",
-    "denoise": 1.0,
-    "shift": 3.0
-  },
-  "1": {
-    "class_type": "CheckpointLoaderSimple",
-    "inputs": {
-      "ckpt_name": "sd3.5_medium_incl_clips_t5xxlfp8scaled.safetensors"
-    }
-  },
-  "2": {
-    "class_type": "ModelSamplingSD3",
-    "inputs": {
-      "shift": "{{shift}}",
-      "model": [
-        "1",
-        0
-      ]
-    }
-  },
-  "3": {
-    "class_type": "LoadImage",
-    "inputs": {
-      "image": "{{first_frame}}"
-    }
-  },
-  "4": {
-    "class_type": "LoadImage",
-    "inputs": {
-      "image": "{{mask}}"
-    }
-  },
-  "5": {
-    "class_type": "VAEEncode",
-    "inputs": {
-      "pixels": [
-        "3",
-        0
-      ],
-      "vae": [
-        "1",
-        2
-      ]
-    }
-  },
-  "11": {
-    "class_type": "SetLatentNoiseMask",
-    "inputs": {
-      "samples": [
-        "5",
-        0
-      ],
-      "mask": [
-        "4",
-        1
-      ]
-    }
-  },
-  "6": {
-    "class_type": "CLIPTextEncode",
-    "inputs": {
-      "text": "{{prompt}}",
-      "clip": [
-        "1",
-        1
-      ]
-    }
-  },
-  "7": {
-    "class_type": "CLIPTextEncode",
-    "inputs": {
-      "text": "{{negative}}",
-      "clip": [
-        "1",
-        1
-      ]
-    }
-  },
-  "8": {
-    "class_type": "KSampler",
-    "inputs": {
-      "seed": "{{seed}}",
-      "steps": "{{steps}}",
-      "cfg": "{{cfg}}",
-      "sampler_name": "{{sampler}}",
-      "scheduler": "{{scheduler}}",
-      "denoise": "{{denoise}}",
-      "model": [
-        "2",
-        0
-      ],
-      "positive": [
-        "6",
-        0
-      ],
-      "negative": [
-        "7",
-        0
-      ],
-      "latent_image": [
-        "11",
-        0
-      ]
-    }
-  },
-  "9": {
-    "class_type": "VAEDecode",
-    "inputs": {
-      "samples": [
-        "8",
-        0
-      ],
-      "vae": [
-        "1",
-        2
-      ]
-    }
-  },
-  "10": {
-    "class_type": "SaveImage",
-    "inputs": {
-      "filename_prefix": "sdw/inpaint",
-      "images": [
-        "9",
-        0
-      ]
-    }
-  }
+	"_defaults": {
+		"width": 1024,
+		"height": 1024,
+		"steps": 20,
+		"cfg": 4.5,
+		"sampler": "euler",
+		"scheduler": "normal",
+		"denoise": 1.0,
+		"shift": 3.0
+	},
+	"1": {
+		"class_type": "CheckpointLoaderSimple",
+		"inputs": {
+			"ckpt_name": "sd3.5_medium_incl_clips_t5xxlfp8scaled.safetensors"
+		}
+	},
+	"2": {
+		"class_type": "ModelSamplingSD3",
+		"inputs": {
+			"shift": "{{shift}}",
+			"model": ["1", 0]
+		}
+	},
+	"3": {
+		"class_type": "LoadImage",
+		"inputs": {
+			"image": "{{first_frame}}"
+		}
+	},
+	"4": {
+		"class_type": "LoadImage",
+		"inputs": {
+			"image": "{{mask}}"
+		}
+	},
+	"5": {
+		"class_type": "VAEEncode",
+		"inputs": {
+			"pixels": ["3", 0],
+			"vae": ["1", 2]
+		}
+	},
+	"11": {
+		"class_type": "SetLatentNoiseMask",
+		"inputs": {
+			"samples": ["5", 0],
+			"mask": ["4", 1]
+		}
+	},
+	"6": {
+		"class_type": "CLIPTextEncode",
+		"inputs": {
+			"text": "{{prompt}}",
+			"clip": ["1", 1]
+		}
+	},
+	"7": {
+		"class_type": "CLIPTextEncode",
+		"inputs": {
+			"text": "{{negative}}",
+			"clip": ["1", 1]
+		}
+	},
+	"8": {
+		"class_type": "KSampler",
+		"inputs": {
+			"seed": "{{seed}}",
+			"steps": "{{steps}}",
+			"cfg": "{{cfg}}",
+			"sampler_name": "{{sampler}}",
+			"scheduler": "{{scheduler}}",
+			"denoise": "{{denoise}}",
+			"model": ["2", 0],
+			"positive": ["6", 0],
+			"negative": ["7", 0],
+			"latent_image": ["11", 0]
+		}
+	},
+	"9": {
+		"class_type": "VAEDecode",
+		"inputs": {
+			"samples": ["8", 0],
+			"vae": ["1", 2]
+		}
+	},
+	"10": {
+		"class_type": "SaveImage",
+		"inputs": {
+			"filename_prefix": "sdw/inpaint",
+			"images": ["9", 0]
+		}
+	}
 }

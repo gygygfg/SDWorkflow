@@ -165,6 +165,8 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/comfy/workflows/:id", get(comfy::get))
         .route("/sync/snapshot", get(system::sync_snapshot))
         .route("/providers/status", get(providers::status))
+        .route("/providers/catalog", get(providers::catalog))
+        .route("/providers/discover", post(providers::discover))
         .route("/models", get(models::list))
         .route("/events", get(events::stream))
         .route(

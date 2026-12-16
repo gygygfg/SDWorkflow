@@ -254,6 +254,7 @@ pub fn build_state(
         started: std::time::Instant::now(),
         db,
         home: home.to_path_buf(),
+        provider_models_lock: tokio::sync::Mutex::new(()),
     }))
 }
 

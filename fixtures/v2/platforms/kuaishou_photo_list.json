@@ -1,16 +1,16 @@
 {
-  "_note": "解析器单测 fixture。按 v1 legacy/crates/sdwd/src/platforms/works.rs 读取的快手 photoList 字段名手工构造，不是真实账号抓包结果。",
-  "photoList": [
-    {
-      "photoId": "3x9abcDEF",
-      "caption": "快手示例作品",
-      "viewCount": 8700,
-      "likeCount": "1.2万",
-      "commentCount": 34,
-      "shareCount": 12,
-      "collectCount": 56,
-      "coverUrl": "https://p1.example.invalid/kuaishou-cover.jpg",
-      "createTime": 1760200000
-    }
-  ]
+	"_note": "解析器单测 fixture。按 v1 legacy/crates/sdwd/src/platforms/works.rs 读取的快手 photoList 字段名手工构造，不是真实账号抓包结果。",
+	"photoList": [
+		{
+			"photoId": "3x9abcDEF",
+			"caption": "快手示例作品",
+			"viewCount": 8700,
+			"likeCount": "1.2万",
+			"commentCount": 34,
+			"shareCount": 12,
+			"collectCount": 56,
+			"coverUrl": "https://p1.example.invalid/kuaishou-cover.jpg",
+			"createTime": 1760200000
+		}
+	]
 }

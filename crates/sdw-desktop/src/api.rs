@@ -51,6 +51,7 @@ pub struct Snapshot {
     pub platform_works: Option<PlatformWorks>,
     pub platform_publishes: Vec<PublishRecord>,
     pub providers: Option<ProviderStatusResponse>,
+    pub provider_catalog: Option<ProviderCatalogResponse>,
     pub models: Option<ModelsResponse>,
     pub diagnostics: Option<Diagnostics>,
     pub agent_tools: Vec<AgentTool>,
@@ -555,6 +556,11 @@ impl Client {
                     "models" => {
                         if let Ok(data) = self.get_data::<ModelsResponse>("/api/v1/models") {
                             snap.models = Some(data);
+                        }
+                        if let Ok(data) =
+                            self.get_data::<ProviderCatalogResponse>("/api/v1/providers/catalog")
+                        {
+                            snap.provider_catalog = Some(data);
                         }
                     }
                     "cost" => {

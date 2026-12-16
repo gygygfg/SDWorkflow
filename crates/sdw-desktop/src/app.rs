@@ -223,17 +223,27 @@ pub enum EditorView {
 pub enum PhotoTool {
     Brush,
     Eraser,
+    Line,
     Rect,
+    Ellipse,
+    Blur,
+    Fill,
+    Eyedropper,
     Text,
     Crop,
 }
 
-pub const PHOTO_TOOLS: [(&str, &str); 5] = [
-    ("画笔", "画笔"),
-    ("橡皮", "橡皮"),
-    ("矩形", "矩形"),
-    ("文字", "文字"),
-    ("裁剪", "裁剪"),
+pub const PHOTO_TOOLS: [(PhotoTool, &str, &str); 10] = [
+    (PhotoTool::Brush, "画笔", "B"),
+    (PhotoTool::Eraser, "橡皮", "E"),
+    (PhotoTool::Line, "直线", "L"),
+    (PhotoTool::Rect, "矩形", "R"),
+    (PhotoTool::Ellipse, "椭圆", "O"),
+    (PhotoTool::Blur, "模糊", "U"),
+    (PhotoTool::Fill, "填充", "G"),
+    (PhotoTool::Eyedropper, "吸管", "I"),
+    (PhotoTool::Text, "文字", "T"),
+    (PhotoTool::Crop, "裁剪", "C"),
 ];
 
 pub const PHOTO_COLORS: [&str; 7] = [
@@ -267,10 +277,17 @@ pub enum TimelineDragMode {
     TrimRight,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimelineTool {
+    Select,
+    Razor,
+}
+
 #[derive(Clone, Debug)]
 pub struct TimelineDrag {
     pub mode: TimelineDragMode,
     pub clip_id: String,
+    pub track: usize,
     pub start_ms: i64,
     pub duration_ms: i64,
     pub recorded: bool,
@@ -300,6 +317,7 @@ pub struct State {
     pub platform_works: Option<PlatformWorks>,
     pub platform_publishes: Vec<PublishRecord>,
     pub providers: Option<ProviderStatusResponse>,
+    pub provider_catalog: Option<ProviderCatalogResponse>,
     pub models: Option<ModelsResponse>,
     pub diagnostics: Option<Diagnostics>,
     pub agent_tools: Vec<AgentTool>,
@@ -370,6 +388,7 @@ pub struct State {
     pub editor_view: EditorView,
     pub photo_tool: PhotoTool,
     pub photo_color: usize,
+    pub photo_picked_color: Option<[u8; 4]>,
     pub photo_brush: usize,
     pub photo_text: TextEdit,
     pub photo_text_size: usize,
@@ -386,6 +405,8 @@ pub struct State {
     pub timeline_undo: Vec<Value>,
     pub timeline_redo: Vec<Value>,
     pub timeline_context: Option<(String, String)>,
+    pub timeline_tool: TimelineTool,
+    pub timeline_clipboard: Option<(String, Value)>,
     pub selected_clip_id: Option<String>,
     pub playhead_ms: i64,
     pub timeline_zoom: f32,
@@ -476,6 +497,7 @@ impl State {
             platform_works: None,
             platform_publishes: Vec::new(),
             providers: None,
+            provider_catalog: None,
             models: None,
             diagnostics: None,
             agent_tools: Vec::new(),
@@ -542,6 +564,7 @@ impl State {
             editor_view: EditorView::Timeline,
             photo_tool: PhotoTool::Brush,
             photo_color: 0,
+            photo_picked_color: None,
             photo_brush: 2,
             photo_text: TextEdit::default(),
             photo_text_size: 2,
@@ -556,6 +579,8 @@ impl State {
             timeline_undo: Vec::new(),
             timeline_redo: Vec::new(),
             timeline_context: None,
+            timeline_tool: TimelineTool::Select,
+            timeline_clipboard: None,
             selected_clip_id: None,
             playhead_ms: 0,
             timeline_zoom: 1.0,
@@ -760,6 +785,8 @@ impl State {
         self.timeline_undo.clear();
         self.timeline_redo.clear();
         self.timeline_context = None;
+        self.timeline_tool = TimelineTool::Select;
+        self.timeline_clipboard = None;
         self.selected_clip_id = None;
         self.playhead_ms = 0;
         self.timeline_message = None;
@@ -786,6 +813,7 @@ impl State {
         self.photo_loading = false;
         self.photo_error = None;
         self.photo_message = None;
+        self.photo_picked_color = None;
         self.publish_asset_id = None;
         self.publish_cover_id = None;
         self.publish_title = TextEdit::default();
@@ -862,8 +890,32 @@ impl State {
     }
 
     pub fn photo_current_color(&self) -> [u8; 4] {
+        if let Some(color) = self.photo_picked_color {
+            return color;
+        }
         crate::photo::parse_hex(PHOTO_COLORS[self.photo_color % PHOTO_COLORS.len()])
             .unwrap_or([122, 162, 247, 255])
+    }
+
+    pub fn photo_flip_horizontal(&mut self) {
+        if let Some(doc) = &mut self.photo_doc {
+            doc.flip_horizontal();
+            self.photo_message = Some("已水平翻转".into());
+        }
+    }
+
+    pub fn photo_flip_vertical(&mut self) {
+        if let Some(doc) = &mut self.photo_doc {
+            doc.flip_vertical();
+            self.photo_message = Some("已垂直翻转".into());
+        }
+    }
+
+    pub fn photo_rotate_cw(&mut self) {
+        if let Some(doc) = &mut self.photo_doc {
+            doc.rotate_cw();
+            self.photo_message = Some("已顺时针旋转 90°".into());
+        }
     }
 
     pub fn photo_apply_adjust(&mut self, adjust: Adjust) {
@@ -1219,6 +1271,280 @@ impl State {
         }
     }
 
+    pub fn timeline_toggle_tool(&mut self, tool: TimelineTool) {
+        self.timeline_tool = tool;
+        self.timeline_message = Some(match tool {
+            TimelineTool::Select => "选择工具：拖动片段移动/修剪".into(),
+            TimelineTool::Razor => "剃刀工具：点击片段在该位置切开".into(),
+        });
+    }
+
+    pub fn timeline_split_all(&mut self) {
+        let at = self.playhead_ms;
+        self.push_timeline_undo();
+        let count = self
+            .timeline_doc
+            .as_mut()
+            .map(|doc| timeline::split_all(doc, at))
+            .unwrap_or(0);
+        if count > 0 {
+            self.timeline_dirty = true;
+            self.timeline_message = Some(format!("已在播放头分割 {count} 个片段（未保存）"));
+        } else {
+            self.timeline_undo.pop();
+            self.timeline_message = Some("播放头处没有可分割的片段".into());
+        }
+    }
+
+    pub fn timeline_copy_selected(&mut self) {
+        let Some(id) = self.selected_clip_id.clone() else {
+            return;
+        };
+        let Some((kind, clip)) = self
+            .timeline_doc
+            .as_ref()
+            .and_then(|doc| timeline::copy_clip(doc, &id))
+        else {
+            return;
+        };
+        let label = timeline::clip_label(&clip);
+        self.timeline_clipboard = Some((kind, clip));
+        self.timeline_message = Some(format!("已复制片段「{label}」，Ctrl+V 粘贴"));
+    }
+
+    pub fn timeline_paste_clip(&mut self) {
+        let Some((kind, clip)) = self.timeline_clipboard.clone() else {
+            self.timeline_message = Some("剪贴板没有片段，先复制一个片段".into());
+            return;
+        };
+        let at = self.playhead_ms;
+        self.push_timeline_undo();
+        let result = self
+            .timeline_doc
+            .as_mut()
+            .map(|doc| timeline::paste_clip(doc, &kind, &clip, at, None));
+        match result {
+            Some(Ok(id)) => {
+                self.timeline_dirty = true;
+                self.select_clip(Some(id));
+                self.timeline_message = Some("已粘贴片段（未保存）".into());
+            }
+            Some(Err(err)) => {
+                self.timeline_undo.pop();
+                self.timeline_message = Some(err);
+            }
+            None => {
+                self.timeline_undo.pop();
+            }
+        }
+    }
+
+    pub fn timeline_duplicate_selected(&mut self) {
+        let Some(id) = self.selected_clip_id.clone() else {
+            return;
+        };
+        self.push_timeline_undo();
+        let result = self
+            .timeline_doc
+            .as_mut()
+            .map(|doc| timeline::duplicate_clip(doc, &id));
+        match result {
+            Some(Ok(new_id)) => {
+                self.timeline_dirty = true;
+                self.select_clip(Some(new_id));
+                self.timeline_message = Some("已复制片段到后方（未保存）".into());
+            }
+            Some(Err(err)) => {
+                self.timeline_undo.pop();
+                self.timeline_message = Some(err);
+            }
+            None => {
+                self.timeline_undo.pop();
+            }
+        }
+    }
+
+    pub fn timeline_ripple_delete_selected(&mut self) {
+        let Some(id) = self.selected_clip_id.clone() else {
+            return;
+        };
+        self.push_timeline_undo();
+        let removed = self
+            .timeline_doc
+            .as_mut()
+            .is_some_and(|doc| timeline::ripple_delete(doc, &id));
+        if removed {
+            self.timeline_dirty = true;
+            self.select_clip(None);
+            self.timeline_message = Some("已波纹删除并补齐空档（未保存）".into());
+        } else {
+            self.timeline_undo.pop();
+            self.timeline_message = Some("轨道已锁定或片段不存在".into());
+        }
+    }
+
+    pub fn timeline_toggle_track_flag(&mut self, track_id: &str, key: &str) {
+        let current = self
+            .timeline_doc
+            .as_ref()
+            .and_then(|doc| {
+                timeline::tracks(doc)
+                    .iter()
+                    .find(|track| track.get("id").and_then(Value::as_str) == Some(track_id))
+                    .map(|track| timeline::track_flag(track, key))
+            })
+            .unwrap_or(false);
+        self.push_timeline_undo();
+        let changed = self
+            .timeline_doc
+            .as_mut()
+            .is_some_and(|doc| timeline::set_track_flag(doc, track_id, key, !current));
+        if changed {
+            self.timeline_dirty = true;
+            let name = match key {
+                "muted" => "静音",
+                "locked" => "锁定",
+                "hidden" => "隐藏",
+                _ => "轨道",
+            };
+            self.timeline_message = Some(format!(
+                "轨道 {track_id} {name}{}（未保存）",
+                if current { "已关闭" } else { "已开启" }
+            ));
+        } else {
+            self.timeline_undo.pop();
+        }
+    }
+
+    fn timeline_apply_selected(&mut self, message: &str, f: impl FnOnce(&mut Value, &str) -> bool) {
+        let Some(id) = self.selected_clip_id.clone() else {
+            return;
+        };
+        self.push_timeline_undo();
+        let changed = self
+            .timeline_doc
+            .as_mut()
+            .is_some_and(|doc| f(doc, &id));
+        if changed {
+            self.timeline_dirty = true;
+            self.timeline_message = Some(message.into());
+        } else {
+            self.timeline_undo.pop();
+        }
+    }
+
+    pub fn timeline_adjust_speed(&mut self, delta: f64) {
+        let Some(id) = self.selected_clip_id.clone() else {
+            return;
+        };
+        let current = self
+            .timeline_doc
+            .as_ref()
+            .and_then(|doc| timeline::clip_value(doc, &id))
+            .map(|clip| timeline::clip_number(&clip, "speed", 1.0))
+            .unwrap_or(1.0);
+        let next = (current + delta).clamp(0.1, 8.0);
+        self.timeline_apply_selected(&format!("速度 {next:.2}x（未保存）"), move |doc, id| {
+            timeline::set_clip_speed(doc, id, next)
+        });
+    }
+
+    pub fn timeline_adjust_volume(&mut self, delta: f64) {
+        let Some(id) = self.selected_clip_id.clone() else {
+            return;
+        };
+        let current = self
+            .timeline_doc
+            .as_ref()
+            .and_then(|doc| timeline::clip_value(doc, &id))
+            .map(|clip| timeline::clip_number(&clip, "volume", 1.0))
+            .unwrap_or(1.0);
+        let next = (current + delta).clamp(0.0, 2.0);
+        self.timeline_apply_selected(&format!("音量 {next:.2}（未保存）"), move |doc, id| {
+            timeline::set_clip_volume(doc, id, next)
+        });
+    }
+
+    pub fn timeline_adjust_fade(&mut self, fade_in: bool, delta_ms: i64) {
+        let Some(id) = self.selected_clip_id.clone() else {
+            return;
+        };
+        let current = self
+            .timeline_doc
+            .as_ref()
+            .and_then(|doc| timeline::clip_value(doc, &id))
+            .map(|clip| {
+                let key = if fade_in { "fade_in_ms" } else { "fade_out_ms" };
+                clip.get(key).and_then(Value::as_i64).unwrap_or(0)
+            })
+            .unwrap_or(0);
+        let next = (current + delta_ms).max(0);
+        let label = if fade_in {
+            format!("淡入 {:.1}s（未保存）", next as f64 / 1000.0)
+        } else {
+            format!("淡出 {:.1}s（未保存）", next as f64 / 1000.0)
+        };
+        self.timeline_apply_selected(&label, move |doc, id| {
+            if fade_in {
+                timeline::set_clip_fade_in(doc, id, next)
+            } else {
+                timeline::set_clip_fade_out(doc, id, next)
+            }
+        });
+    }
+
+    pub fn timeline_toggle_selected_enabled(&mut self) {
+        let Some(id) = self.selected_clip_id.clone() else {
+            return;
+        };
+        let current = self
+            .timeline_doc
+            .as_ref()
+            .and_then(|doc| timeline::clip_value(doc, &id))
+            .is_some_and(|clip| timeline::clip_enabled(&clip));
+        let next = !current;
+        self.timeline_apply_selected(
+            if next { "已启用片段（未保存）" } else { "已停用片段（未保存）" },
+            move |doc, id| timeline::set_clip_enabled(doc, id, next),
+        );
+    }
+
+    pub fn timeline_move_selected_track(&mut self, delta: i32) {
+        let Some(id) = self.selected_clip_id.clone() else {
+            return;
+        };
+        let info = {
+            let Some(doc) = self.timeline_doc.as_ref() else {
+                return;
+            };
+            let Some(ti) = timeline::track_index_of_clip(doc, &id) else {
+                return;
+            };
+            let target = ti as i32 + delta;
+            if target < 0 || target as usize >= timeline::tracks(doc).len() {
+                self.timeline_message = Some("没有相邻轨道".into());
+                return;
+            }
+            let src_kind = timeline::track_kind_of_clip(doc, &id);
+            let dst_kind = timeline::tracks(doc)[target as usize]
+                .get("kind")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            if src_kind != dst_kind {
+                self.timeline_message = Some("目标轨道类型不同，不能移动".into());
+                return;
+            }
+            let start = timeline::clip_value(doc, &id)
+                .map(|clip| timeline::clip_start(&clip))
+                .unwrap_or(0);
+            (target as usize, start)
+        };
+        let (target, start) = info;
+        self.timeline_apply_selected("已移动到相邻轨道（未保存）", move |doc, id| {
+            timeline::move_clip_to_track(doc, id, target, start)
+        });
+    }
+
     pub fn workflow_node_pos(&self, id: &str) -> (f32, f32) {
         let doc = self.workflow_doc.clone().unwrap_or_else(|| json!({ "nodes": [] }));
         let layout = workflow::layout(&doc, &self.workflow_layout);
@@ -1561,6 +1887,9 @@ impl State {
         self.platform_works = snap.platform_works;
         self.platform_publishes = snap.platform_publishes;
         self.providers = snap.providers;
+        if snap.provider_catalog.is_some() {
+            self.provider_catalog = snap.provider_catalog;
+        }
         self.models = snap.models;
         self.diagnostics = snap.diagnostics;
         self.agent_tools = snap.agent_tools;
@@ -1957,12 +2286,25 @@ pub fn on_key(state: &mut State, event: &KeyEvent, _tx: &mut Tx) -> bool {
             return true;
         }
     }
+    let letter = match &event.key {
+        Key::Text(t) => t.chars().next().map(|c| c.to_ascii_lowercase()),
+        Key::Command(c) => Some(c.to_ascii_lowercase()),
+        _ => None,
+    };
+    if (event.mods.ctrl || event.mods.cmd)
+        && event.mods.shift
+        && !event.mods.alt
+        && state.tab == Tab::Editor
+    {
+        if letter == Some('z') {
+            match state.editor_view {
+                EditorView::Timeline => state.redo_timeline(),
+                EditorView::Photo => state.photo_redo(),
+            }
+            return true;
+        }
+    }
     if (event.mods.ctrl || event.mods.cmd) && !event.mods.alt && !event.mods.shift {
-        let letter = match &event.key {
-            Key::Text(t) => t.chars().next().map(|c| c.to_ascii_lowercase()),
-            Key::Command(c) => Some(c.to_ascii_lowercase()),
-            _ => None,
-        };
         match letter {
             Some('s') => {
                 match (state.tab, state.editor_view, state.config_cat) {
@@ -1974,11 +2316,108 @@ pub fn on_key(state: &mut State, event: &KeyEvent, _tx: &mut Tx) -> bool {
                 }
                 return true;
             }
-            Some('z') if state.tab == Tab::Editor && state.editor_view == EditorView::Timeline => {
-                state.undo_timeline();
+            Some('z') if state.tab == Tab::Editor => {
+                match state.editor_view {
+                    EditorView::Timeline => state.undo_timeline(),
+                    EditorView::Photo => state.photo_undo(),
+                }
+                return true;
+            }
+            Some('y') if state.tab == Tab::Editor => {
+                match state.editor_view {
+                    EditorView::Timeline => state.redo_timeline(),
+                    EditorView::Photo => state.photo_redo(),
+                }
+                return true;
+            }
+            Some('c') if state.tab == Tab::Editor && state.editor_view == EditorView::Timeline => {
+                state.timeline_copy_selected();
+                return true;
+            }
+            Some('v') if state.tab == Tab::Editor && state.editor_view == EditorView::Timeline => {
+                state.timeline_paste_clip();
+                return true;
+            }
+            Some('d') if state.tab == Tab::Editor && state.editor_view == EditorView::Timeline => {
+                state.timeline_duplicate_selected();
+                return true;
+            }
+            Some('k') if state.tab == Tab::Editor && state.editor_view == EditorView::Timeline => {
+                state.timeline_split_selected();
                 return true;
             }
             _ => {}
+        }
+    }
+    // 编辑器无修饰键快捷键：P 图工具与时间轴选择/剃刀/删除/播放头。
+    if !event.mods.ctrl
+        && !event.mods.cmd
+        && !event.mods.alt
+        && !event.mods.shift
+        && state.tab == Tab::Editor
+    {
+        match state.editor_view {
+            EditorView::Photo => {
+                if let Some(letter) = letter {
+                    if let Some((tool, _, _)) = PHOTO_TOOLS
+                        .iter()
+                        .find(|(_, _, shortcut)| shortcut.eq_ignore_ascii_case(&letter.to_string()))
+                    {
+                        state.choose_photo_tool(*tool);
+                        return true;
+                    }
+                }
+            }
+            EditorView::Timeline => {
+                if let Some(letter) = letter {
+                    match letter {
+                        'v' => {
+                            state.timeline_toggle_tool(TimelineTool::Select);
+                            return true;
+                        }
+                        'c' => {
+                            state.timeline_toggle_tool(TimelineTool::Razor);
+                            return true;
+                        }
+                        _ => {}
+                    }
+                }
+                match event.key {
+                    Key::Delete | Key::Backspace => {
+                        if state.selected_clip_id.is_some() {
+                            state.timeline_delete_selected();
+                            return true;
+                        }
+                    }
+                    Key::Left | Key::Right => {
+                        let direction = if event.key == Key::Left { -1 } else { 1 };
+                        if state.selected_clip_id.is_some() {
+                            state.timeline_nudge(direction * 100, 0);
+                        } else {
+                            let max = state
+                                .timeline_doc
+                                .as_ref()
+                                .map(timeline::duration_ms)
+                                .unwrap_or(0);
+                            state.playhead_ms = (state.playhead_ms + direction * 100).clamp(0, max);
+                        }
+                        return true;
+                    }
+                    Key::Home => {
+                        state.playhead_ms = 0;
+                        return true;
+                    }
+                    Key::End => {
+                        state.playhead_ms = state
+                            .timeline_doc
+                            .as_ref()
+                            .map(timeline::duration_ms)
+                            .unwrap_or(0);
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
         }
     }
     if !(event.mods.alt && !event.mods.ctrl && !event.mods.shift && !event.mods.cmd) {
@@ -2108,7 +2547,16 @@ pub(crate) mod tests {
                         duration_ms: 3000,
                         label: "镜头一".into(),
                         text: None,
+                        enabled: true,
+                        speed: 1.0,
+                        volume: 1.0,
+                        fade_in_ms: 0,
+                        fade_out_ms: 0,
+                        source_in_ms: 0,
                     }],
+                    muted: false,
+                    locked: false,
+                    hidden: false,
                 }],
             },
         });

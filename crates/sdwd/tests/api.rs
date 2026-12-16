@@ -5033,6 +5033,57 @@ async fn provider_status_lists_roles_and_masks_keys() {
 }
 
 #[tokio::test]
+async fn provider_catalog_auto_loads_cached_models_and_types() {
+    let (router, state) = app();
+    let path = sdw_adapters::provider_catalog::provider_model_cache_path(&state.home);
+    let now = sdw_domain::time::now_ms();
+    let mut cache = sdw_adapters::provider_catalog::ProviderModelCache::default();
+    cache.providers.insert(
+        "bailian".into(),
+        sdw_adapters::provider_catalog::CachedProviderModels {
+            provider: "bailian".into(),
+            name: "阿里百炼".into(),
+            base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1".into(),
+            key_env: "DASHSCOPE_API_KEY".into(),
+            models: vec![sdw_adapters::provider_catalog::DiscoveredModel {
+                id: "qwen-vl-max".into(),
+                model_type: "vision".into(),
+                call_method: "chat_completions".into(),
+                confidence: 93,
+                reason: "模型名/元数据表明支持图像理解，可走 Chat Completions".into(),
+                capabilities: vec!["text".into(), "vision".into()],
+                needs_review: false,
+                source: "remote".into(),
+            }],
+            error: None,
+            fetched_at: now,
+            last_attempt_at: now,
+        },
+    );
+    sdw_adapters::provider_catalog::save_provider_model_cache(&path, &cache).unwrap();
+
+    let resp = router
+        .oneshot(get("/api/v1/providers/catalog"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await["data"].clone();
+    let providers = body["providers"].as_array().unwrap();
+    assert_eq!(providers.len(), 4);
+    let bailian = providers
+        .iter()
+        .find(|item| item["id"] == "bailian")
+        .unwrap();
+    assert_eq!(bailian["models_from_cache"], true);
+    assert_eq!(bailian["models_fetched_at"], now);
+    let model = &bailian["models"][0];
+    assert_eq!(model["id"], "qwen-vl-max");
+    assert_eq!(model["model_type"], "vision");
+    assert_eq!(model["call_method"], "chat_completions");
+    assert_eq!(model["capabilities"], json!(["text", "vision"]));
+}
+
+#[tokio::test]
 async fn sync_snapshot_reports_events_counts_and_active_jobs() {
     let (router, _) = app();
     let project = create_project(&router, "snapshot").await;

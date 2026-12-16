@@ -66,6 +66,8 @@ pub struct AppState {
     pub events: Arc<EventBus>,
     pub db: Arc<Db>,
     pub home: PathBuf,
+    /// 串行化模型列表缓存刷新，避免并发打开页面重复请求和覆盖缓存。
+    pub provider_models_lock: tokio::sync::Mutex<()>,
     pub token: Option<String>,
     pub update: Arc<crate::update::UpdateService>,
     pub version: &'static str,

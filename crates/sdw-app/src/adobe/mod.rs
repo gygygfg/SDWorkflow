@@ -760,6 +760,12 @@ fn pr_sequence_to_timeline(
                 transition: None,
                 text: String::new(),
                 transform: None,
+                enabled: true,
+                speed: 1.0,
+                volume: 1.0,
+                fade_in_ms: 0,
+                fade_out_ms: 0,
+                source_in_ms: 0,
             });
         }
         source.sort_by_key(|clip| clip.start_ms);
@@ -775,6 +781,9 @@ fn pr_sequence_to_timeline(
                 id: track_id,
                 kind: track.kind,
                 clips,
+                muted: false,
+                locked: false,
+                hidden: false,
             });
         }
     }
@@ -834,6 +843,12 @@ fn xfl_to_timeline(
                 transition: None,
                 text: String::new(),
                 transform: None,
+                enabled: true,
+                speed: 1.0,
+                volume: 1.0,
+                fade_in_ms: 0,
+                fade_out_ms: 0,
+                source_in_ms: 0,
             });
         }
         source.sort_by_key(|clip| clip.start_ms);
@@ -846,6 +861,9 @@ fn xfl_to_timeline(
                 id: format!("b{track_index}"),
                 kind: TrackKind::Video,
                 clips,
+                muted: false,
+                locked: false,
+                hidden: false,
             });
             track_index += 1;
         }

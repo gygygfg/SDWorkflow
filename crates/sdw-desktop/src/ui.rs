@@ -13,7 +13,7 @@ use crate::api::Action;
 use crate::app::{
     ASSET_KINDS, ConfigCat, EditorView, JOB_FILTERS, PHOTO_BRUSHES, PHOTO_COLORS,
     PHOTO_TEXT_SIZES, PHOTO_TOOLS, PROMPT_LANGUAGES, PROMPT_PROVIDERS, PhotoTool, QUALITY_FILTERS,
-    REVIEW_FILTERS, SOURCE_KINDS, State, Tab, TimelineDrag, TimelineDragMode,
+    REVIEW_FILTERS, SOURCE_KINDS, State, Tab, TimelineDrag, TimelineDragMode, TimelineTool,
 };
 use crate::model::*;
 use crate::photo::Adjust;
@@ -2021,22 +2021,16 @@ fn photo_view(s: &State, p: &Palette) -> El {
 
     // 工具、颜色、调色
     let mut tools = row().w_full().center_y().gap(5.0).flex_wrap();
-    for (idx, (label, _)) in PHOTO_TOOLS.iter().enumerate() {
-        let tool = match idx {
-            0 => PhotoTool::Brush,
-            1 => PhotoTool::Eraser,
-            2 => PhotoTool::Rect,
-            3 => PhotoTool::Text,
-            _ => PhotoTool::Crop,
-        };
+    for (tool, label, shortcut) in PHOTO_TOOLS {
         let active = s.photo_tool == tool;
         tools = tools.child(
             button(
                 format!("photo-tool-{tool:?}"),
-                *label,
+                label,
                 p,
                 active,
             )
+            .help(format!("{label}（{shortcut}）"))
             .disabled(!has_doc)
             .on_press(move |s: &mut State| s.choose_photo_tool(tool)),
         );
@@ -2044,7 +2038,7 @@ fn photo_view(s: &State, p: &Palette) -> El {
     tools = tools.child(el().w(8.0));
     for (idx, hex) in PHOTO_COLORS.iter().enumerate() {
         let color = crate::photo::parse_hex(hex).unwrap_or([255, 255, 255, 255]);
-        let active = s.photo_color % PHOTO_COLORS.len() == idx;
+        let active = s.photo_picked_color.is_none() && s.photo_color % PHOTO_COLORS.len() == idx;
         tools = tools.child(
             el()
                 .key(format!("photo-color-{idx}"))
@@ -2057,7 +2051,27 @@ fn photo_view(s: &State, p: &Palette) -> El {
                 .radius(11.0)
                 .fill(Color::srgb_u8(color[0], color[1], color[2]))
                 .border(2.0, if active { p.text } else { p.border })
-                .on_press(move |s: &mut State| s.photo_color = idx),
+                .on_press(move |s: &mut State| {
+                    s.photo_color = idx;
+                    s.photo_picked_color = None;
+                }),
+        );
+    }
+    if let Some([r, g, b, _]) = s.photo_picked_color {
+        tools = tools.child(
+            el()
+                .key("photo-picked-color")
+                .role("button")
+                .label(format!("吸管取色 #{r:02x}{g:02x}{b:02x}"))
+                .help("当前使用吸管取到的颜色；点色板可切回预设色")
+                .focusable(true)
+                .press_on_return()
+                .cursor(Cursor::Pointer)
+                .size(22.0, 22.0)
+                .radius(11.0)
+                .fill(Color::srgb_u8(r, g, b))
+                .border(2.0, p.ok)
+                .on_press(|s: &mut State| s.photo_picked_color = None),
         );
     }
     tools = tools
@@ -2111,6 +2125,41 @@ fn photo_view(s: &State, p: &Palette) -> El {
             button("photo-adjust-invert", "反相", p, false)
                 .disabled(!has_doc)
                 .on_press(|s: &mut State| s.photo_apply_adjust(Adjust::Invert)),
+        )
+        .child(
+            button("photo-adjust-sat-plus", "饱和+", p, false)
+                .disabled(!has_doc)
+                .on_press(|s: &mut State| s.photo_apply_adjust(Adjust::Saturate(30))),
+        )
+        .child(
+            button("photo-adjust-sat-minus", "饱和-", p, false)
+                .disabled(!has_doc)
+                .on_press(|s: &mut State| s.photo_apply_adjust(Adjust::Saturate(-30))),
+        )
+        .child(
+            button("photo-adjust-sharpen", "锐化", p, false)
+                .disabled(!has_doc)
+                .on_press(|s: &mut State| s.photo_apply_adjust(Adjust::Sharpen)),
+        )
+        .child(
+            button("photo-adjust-blur", "柔化", p, false)
+                .disabled(!has_doc)
+                .on_press(|s: &mut State| s.photo_apply_adjust(Adjust::Blur)),
+        )
+        .child(
+            button("photo-rotate-cw", "旋转 90°", p, false)
+                .disabled(!has_doc)
+                .on_press(|s: &mut State| s.photo_rotate_cw()),
+        )
+        .child(
+            button("photo-flip-h", "水平翻转", p, false)
+                .disabled(!has_doc)
+                .on_press(|s: &mut State| s.photo_flip_horizontal()),
+        )
+        .child(
+            button("photo-flip-v", "垂直翻转", p, false)
+                .disabled(!has_doc)
+                .on_press(|s: &mut State| s.photo_flip_vertical()),
         );
     view = view.child(panel(p).key("photo-tools").child(tools));
 
@@ -2190,7 +2239,7 @@ fn photo_view(s: &State, p: &Palette) -> El {
             .center()
             .child(title("选择一张图片开始 P 图", p))
             .child(muted(
-                "左栏点图片素材或 PSD；画布支持画笔/橡皮/矩形/文字/裁剪、调色、撤销重做、导出 PNG 与分层 PSD。",
+                "左栏点图片素材或 PSD；画布支持画笔/橡皮/直线/矩形/椭圆/模糊/填充/吸管/文字/裁剪、调色与翻转、撤销重做、导出 PNG 与分层 PSD。",
                 p,
             ))
     };
@@ -2239,6 +2288,21 @@ fn photo_canvas_drag(s: &mut State, d: &mut rune::Drag) {
                 }
             }
         }
+        PhotoTool::Line => match d.phase {
+            Phase::Down => {
+                s.photo_shape_start = Some([px, py]);
+            }
+            Phase::Up => {
+                if let Some(start) = s.photo_shape_start.take() {
+                    if let Some(doc) = &mut s.photo_doc {
+                        doc.draw_line(start, [px, py], radius, color);
+                        s.photo_message = Some("已绘制直线".into());
+                        s.photo_error = None;
+                    }
+                }
+            }
+            Phase::Move => {}
+        },
         PhotoTool::Rect => match d.phase {
             Phase::Down => {
                 s.photo_shape_start = Some([px, py]);
@@ -2254,6 +2318,70 @@ fn photo_canvas_drag(s: &mut State, d: &mut rune::Drag) {
             }
             Phase::Move => {}
         },
+        PhotoTool::Ellipse => match d.phase {
+            Phase::Down => {
+                s.photo_shape_start = Some([px, py]);
+            }
+            Phase::Up => {
+                if let Some(start) = s.photo_shape_start.take() {
+                    if let Some(doc) = &mut s.photo_doc {
+                        doc.draw_ellipse(start, [px, py], color);
+                        s.photo_message = Some("已绘制椭圆".into());
+                        s.photo_error = None;
+                    }
+                }
+            }
+            Phase::Move => {}
+        },
+        PhotoTool::Blur => match d.phase {
+            Phase::Down => {
+                s.photo_last_point = Some([px, py]);
+                s.photo_error = None;
+                if let Some(doc) = &mut s.photo_doc {
+                    doc.blur_start([px, py], radius);
+                }
+                s.photo_message = Some("模糊中…".into());
+            }
+            Phase::Move => {
+                let from = s.photo_last_point.unwrap_or([px, py]);
+                s.photo_last_point = Some([px, py]);
+                if let Some(doc) = &mut s.photo_doc {
+                    doc.blur_continue(from, [px, py], radius);
+                }
+            }
+            Phase::Up => {
+                s.photo_last_point = None;
+                if let Some(doc) = &mut s.photo_doc {
+                    doc.blur_finish();
+                }
+                s.photo_message = Some("已模糊".into());
+            }
+        },
+        PhotoTool::Fill => {
+            if d.phase == Phase::Down {
+                if let Some(doc) = &mut s.photo_doc {
+                    doc.bucket_fill([px, py], color, 40);
+                    s.photo_message = Some("已填充".into());
+                    s.photo_error = None;
+                }
+            }
+        }
+        PhotoTool::Eyedropper => {
+            if d.phase == Phase::Down {
+                if let Some(rgba) = s
+                    .photo_doc
+                    .as_ref()
+                    .and_then(|doc| doc.pixel_at(px as u32, py as u32))
+                {
+                    s.photo_picked_color = Some(rgba);
+                    s.photo_message = Some(format!(
+                        "已取色 #{:02x}{:02x}{:02x}",
+                        rgba[0], rgba[1], rgba[2]
+                    ));
+                    s.photo_error = None;
+                }
+            }
+        }
         PhotoTool::Crop => match d.phase {
             Phase::Down => {
                 s.photo_shape_start = Some([px, py]);
@@ -2294,21 +2422,64 @@ fn clip_track_color(kind: &str, p: &Palette) -> Color {
     }
 }
 
+fn track_toggle(
+    key: String,
+    letter: &'static str,
+    tip: &'static str,
+    active: bool,
+    track_id: &str,
+    flag: &'static str,
+    p: &Palette,
+) -> El {
+    let tid = track_id.to_string();
+    el()
+        .key(key)
+        .role("button")
+        .label(tip)
+        .help(format!("{tip}轨道 {track_id}"))
+        .focusable(true)
+        .press_on_return()
+        .cursor(Cursor::Pointer)
+        .size(20.0, 20.0)
+        .center()
+        .radius(4.0)
+        .fill(if active { p.accent.alpha(0.24) } else { p.panel2 })
+        .border(1.0, if active { p.accent } else { p.border })
+        .hover_fill(p.hover)
+        .child(
+            text(letter)
+                .font(theme::small())
+                .color(if active { p.text } else { p.muted }),
+        )
+        .on_press(move |s: &mut State| s.timeline_toggle_track_flag(&tid, flag))
+}
+
 fn clip_drag_begin(s: &mut State, clip_id: String, mode: TimelineDragMode) {
     s.select_clip(Some(clip_id.clone()));
-    if let Some(clip) = s
-        .timeline_doc
-        .as_ref()
-        .and_then(|doc| timeline::clip_value(doc, &clip_id))
-    {
-        s.timeline_drag = Some(TimelineDrag {
-            mode,
-            clip_id,
-            start_ms: timeline::clip_start(&clip),
-            duration_ms: timeline::clip_duration(&clip),
-            recorded: false,
-        });
-    }
+    let info = s.timeline_doc.as_ref().and_then(|doc| {
+        if timeline::clip_locked(doc, &clip_id) {
+            return None;
+        }
+        let track = timeline::track_index_of_clip(doc, &clip_id)?;
+        let clip = timeline::clip_value(doc, &clip_id)?;
+        Some((
+            track,
+            timeline::clip_start(&clip),
+            timeline::clip_duration(&clip),
+        ))
+    });
+    let Some((track, start_ms, duration_ms)) = info else {
+        s.timeline_message = Some("轨道已锁定或片段不存在".into());
+        return;
+    };
+    s.timeline_drag = Some(TimelineDrag {
+        mode,
+        clip_id,
+        track,
+        start_ms,
+        duration_ms,
+        recorded: false,
+    });
 }
 
 fn clip_drag_move(
@@ -2318,6 +2489,34 @@ fn clip_drag_move(
     clip_id: String,
     pps: f32,
 ) {
+    if s.timeline_tool == TimelineTool::Razor && mode == TimelineDragMode::Move {
+        if d.phase == Phase::Down {
+            let at = s
+                .timeline_doc
+                .as_ref()
+                .and_then(|doc| timeline::clip_value(doc, &clip_id))
+                .map(|clip| {
+                    timeline::clip_start(&clip) + ((d.x / pps) * 1000.0).round() as i64
+                });
+            let Some(at) = at else {
+                return;
+            };
+            s.push_timeline_undo();
+            let right = s
+                .timeline_doc
+                .as_mut()
+                .and_then(|doc| timeline::split_clip(doc, &clip_id, at));
+            if let Some(right_id) = right {
+                s.timeline_dirty = true;
+                s.timeline_message = Some("剃刀已切开片段（未保存）".into());
+                s.select_clip(Some(right_id));
+            } else {
+                s.timeline_undo.pop();
+                s.timeline_message = Some("点击位置离片段两端太近，无法切开".into());
+            }
+        }
+        return;
+    }
     match d.phase {
         Phase::Down => clip_drag_begin(s, clip_id, mode),
         Phase::Move => {
@@ -2334,18 +2533,40 @@ fn clip_drag_move(
                     current.recorded = true;
                 }
             }
-            let delta_raw = ((d.dx / pps) * 1000.0).round() as i64;
-            let delta = (delta_raw / 100) * 100;
+            let delta = ((d.dx / pps) * 1000.0).round() as i64;
+            let round100 = |ms: i64| ((ms as f64 / 100.0).round() as i64) * 100;
             let changed = if let Some(doc) = &mut s.timeline_doc {
+                let candidates = timeline::snap_candidates(doc, Some(&clip_id), &[s.playhead_ms]);
                 match mode {
                     TimelineDragMode::Move => {
-                        timeline::move_clip(doc, &clip_id, drag.start_ms + delta)
+                        let target =
+                            timeline::snap_time(round100(drag.start_ms + delta), &candidates, 120);
+                        let track_delta = (d.dy / 60.0).round() as i32;
+                        if track_delta != 0 {
+                            let target_track = drag.track as i32 + track_delta;
+                            if target_track >= 0 {
+                                timeline::move_clip_to_track(
+                                    doc,
+                                    &clip_id,
+                                    target_track as usize,
+                                    target,
+                                )
+                            } else {
+                                timeline::move_clip(doc, &clip_id, target)
+                            }
+                        } else {
+                            timeline::move_clip(doc, &clip_id, target)
+                        }
                     }
                     TimelineDragMode::TrimLeft => {
-                        timeline::trim_left(doc, &clip_id, drag.start_ms + delta)
+                        let target =
+                            timeline::snap_time(round100(drag.start_ms + delta), &candidates, 120);
+                        timeline::trim_left(doc, &clip_id, target)
                     }
                     TimelineDragMode::TrimRight => {
-                        timeline::trim_right(doc, &clip_id, drag.duration_ms + delta)
+                        let end_raw = drag.start_ms + drag.duration_ms + delta;
+                        let target_end = timeline::snap_time(round100(end_raw), &candidates, 120);
+                        timeline::trim_right(doc, &clip_id, target_end - drag.start_ms)
                     }
                 }
             } else {
@@ -2394,6 +2615,24 @@ fn timeline_panel(s: &State, p: &Palette) -> El {
                 .on_press(|s: &mut State| s.redo_timeline()),
         )
         .child(
+            button(
+                "timeline-tool-select",
+                "选择 V",
+                p,
+                s.timeline_tool == TimelineTool::Select,
+            )
+            .on_press(|s: &mut State| s.timeline_toggle_tool(TimelineTool::Select)),
+        )
+        .child(
+            button(
+                "timeline-tool-razor",
+                "剃刀 C",
+                p,
+                s.timeline_tool == TimelineTool::Razor,
+            )
+            .on_press(|s: &mut State| s.timeline_toggle_tool(TimelineTool::Razor)),
+        )
+        .child(
             button("timeline-add-video", "+ 视频轨", p, false)
                 .disabled(s.timeline_doc.is_none())
                 .on_press(|s: &mut State| s.timeline_add_track("video")),
@@ -2402,6 +2641,21 @@ fn timeline_panel(s: &State, p: &Palette) -> El {
             button("timeline-add-audio", "+ 音频轨", p, false)
                 .disabled(s.timeline_doc.is_none())
                 .on_press(|s: &mut State| s.timeline_add_track("audio")),
+        )
+        .child(
+            button("timeline-split-all", "分割全部", p, false)
+                .disabled(s.timeline_doc.is_none())
+                .on_press(|s: &mut State| s.timeline_split_all()),
+        )
+        .child(
+            button("timeline-copy-clip", "复制", p, false)
+                .disabled(s.selected_clip_id.is_none())
+                .on_press(|s: &mut State| s.timeline_copy_selected()),
+        )
+        .child(
+            button("timeline-paste-clip", "粘贴", p, false)
+                .disabled(s.timeline_clipboard.is_none())
+                .on_press(|s: &mut State| s.timeline_paste_clip()),
         )
         .child(
             button("timeline-zoom-out", "缩小", p, false)
@@ -2440,7 +2694,10 @@ fn timeline_panel(s: &State, p: &Palette) -> El {
             muted(
                 s.timeline_message
                     .clone()
-                    .unwrap_or_else(|| "拖动片段移动 · 拖两端修剪 · 选中后按播放头分割".into()),
+                    .unwrap_or_else(|| {
+                        "拖动移动 · 拖两端修剪 · 剃刀点击切开 · 轨道头 M/L/H 静音/锁定/隐藏"
+                            .into()
+                    }),
                 p,
             )
             .truncate(),
@@ -2451,7 +2708,7 @@ fn timeline_panel(s: &State, p: &Palette) -> El {
         return panel_box.child(muted("时间轴还没有加载。", p).key("timeline-empty"));
     };
     let duration = timeline::duration_ms(doc).max(6000);
-    let width = ((duration as f32 / 1000.0) * pps + 140.0).max(680.0);
+    let width = ((duration as f32 / 1000.0) * pps + 220.0).max(760.0);
     let playhead_ms = s.playhead_ms;
     let playhead_x = (8.0 + (playhead_ms.max(0) as f32 / 1000.0) * pps).clamp(0.0, width - 2.0);
     let ruler = canvas_with(move |size, _| {
@@ -2510,14 +2767,17 @@ fn timeline_panel(s: &State, p: &Palette) -> El {
             "text" => "T",
             _ => "?",
         };
+        let is_muted = timeline::track_flag(track, "muted");
+        let locked = timeline::track_flag(track, "locked");
+        let hidden = timeline::track_flag(track, "hidden");
         let mut lane = el()
             .key(format!("timeline-lane-{track_id}"))
             .grow(1.0)
             .min_w(0.0)
             .h(54.0)
             .radius(6.0)
-            .fill(p.input)
-            .border(1.0, p.border)
+            .fill(if hidden { p.input.alpha(0.55) } else { p.input })
+            .border(1.0, if locked { p.warn.alpha(0.55) } else { p.border })
             .cursor(Cursor::Pointer)
             .on_drag(move |s: &mut State, d: &mut rune::Drag, _tx: &mut rune::Tx| {
                 if d.phase == Phase::Down {
@@ -2546,13 +2806,33 @@ fn timeline_panel(s: &State, p: &Palette) -> El {
             let dur = timeline::clip_duration(&clip);
             let left = 8.0 + (start as f32 / 1000.0) * pps;
             let cwidth = ((dur as f32 / 1000.0) * pps).max(24.0);
-            let label_text = timeline::clip_label(&clip);
+            let enabled = timeline::clip_enabled(&clip);
+            let speed = timeline::clip_number(&clip, "speed", 1.0);
+            let label_text = if enabled {
+                timeline::clip_label(&clip)
+            } else {
+                format!("停用 · {}", timeline::clip_label(&clip))
+            };
+            let time_text = if (speed - 1.0).abs() < 0.01 {
+                format!(
+                    "{:.1}s–{:.1}s",
+                    start as f64 / 1000.0,
+                    (start + dur) as f64 / 1000.0
+                )
+            } else {
+                format!(
+                    "{:.1}s–{:.1}s · {:.2}x",
+                    start as f64 / 1000.0,
+                    (start + dur) as f64 / 1000.0,
+                    speed
+                )
+            };
             let selected = s.selected_clip_id.as_deref() == Some(cid.as_str());
             let clip_id = cid.clone();
             let clip_id_move = cid.clone();
             let clip_id_l = cid.clone();
             let clip_id_r = cid.clone();
-            let clip_el = el()
+            let mut clip_el = el()
                 .key(format!("clip-{cid}"))
                 .role("button")
                 .label(label_text.clone())
@@ -2560,10 +2840,27 @@ fn timeline_panel(s: &State, p: &Palette) -> El {
                 .w(cwidth)
                 .h(46.0)
                 .radius(6.0)
-                .fill(if selected { c(0x24, 0x26, 0x44) } else { p.card2 })
-                .border(1.5, if selected { p.accent_alt } else { kind_color.alpha(0.65) })
+                .fill(if selected {
+                    c(0x24, 0x26, 0x44)
+                } else if hidden || !enabled {
+                    p.card2.alpha(0.55)
+                } else {
+                    p.card2
+                })
+                .border(
+                    1.5,
+                    if selected {
+                        p.accent_alt
+                    } else if locked {
+                        p.warn.alpha(0.8)
+                    } else if hidden {
+                        p.muted.alpha(0.5)
+                    } else {
+                        kind_color.alpha(0.65)
+                    },
+                )
                 .shadow(1.0, 4.0, p.shadow_alt)
-                .cursor(Cursor::Pointer)
+                .cursor(if locked { Cursor::NotAllowed } else { Cursor::Pointer })
                 .on_drag(move |s: &mut State, d: &mut rune::Drag, _tx: &mut rune::Tx| {
                     clip_drag_move(s, d, TimelineDragMode::Move, clip_id_move.clone(), pps);
                 })
@@ -2580,17 +2877,14 @@ fn timeline_panel(s: &State, p: &Palette) -> El {
                         )
                         .child(
                             muted(
-                                format!(
-                                    "{:.1}s–{:.1}s",
-                                    start as f64 / 1000.0,
-                                    (start + dur) as f64 / 1000.0
-                                ),
+                                time_text,
                                 p,
                             )
                             .truncate(),
                         ),
-                )
-                .child(
+                );
+            if s.timeline_tool == TimelineTool::Select && !locked {
+                clip_el = clip_el.child(
                     el()
                         .key(format!("clip-left-{clip_id}"))
                         .absolute(0.0, 0.0)
@@ -2601,8 +2895,8 @@ fn timeline_panel(s: &State, p: &Palette) -> El {
                         .on_drag(move |s: &mut State, d: &mut rune::Drag, _tx: &mut rune::Tx| {
                             clip_drag_move(s, d, TimelineDragMode::TrimLeft, clip_id_l.clone(), pps);
                         }),
-                )
-                .child(
+                );
+                clip_el = clip_el.child(
                     el()
                         .key(format!("clip-right-{clip_id}"))
                         .absolute((cwidth - 7.0).max(0.0), 0.0)
@@ -2614,6 +2908,7 @@ fn timeline_panel(s: &State, p: &Palette) -> El {
                             clip_drag_move(s, d, TimelineDragMode::TrimRight, clip_id_r.clone(), pps);
                         }),
                 );
+            }
             lane = lane.child(clip_el);
         }
         lane = lane.child(
@@ -2623,14 +2918,13 @@ fn timeline_panel(s: &State, p: &Palette) -> El {
                 .h(54.0)
                 .fill(p.danger),
         );
-        let row = row()
-            .key(format!("timeline-track-{track_id}"))
-            .w(width)
+        let header = row()
+            .w(118.0)
             .center_y()
-            .gap(6.0)
+            .gap(3.0)
             .child(
                 col()
-                    .w(44.0)
+                    .w(46.0)
                     .h(44.0)
                     .center()
                     .radius(6.0)
@@ -2639,6 +2933,39 @@ fn timeline_panel(s: &State, p: &Palette) -> El {
                     .child(text(letter).font(theme::LABEL).color(kind_color))
                     .child(muted(track_id.clone(), p).truncate()),
             )
+            .child(track_toggle(
+                format!("track-mute-{track_id}"),
+                "M",
+                "静音",
+                is_muted,
+                &track_id,
+                "muted",
+                p,
+            ))
+            .child(track_toggle(
+                format!("track-lock-{track_id}"),
+                "L",
+                "锁定",
+                locked,
+                &track_id,
+                "locked",
+                p,
+            ))
+            .child(track_toggle(
+                format!("track-hide-{track_id}"),
+                "H",
+                "隐藏",
+                hidden,
+                &track_id,
+                "hidden",
+                p,
+            ));
+        let row = row()
+            .key(format!("timeline-track-{track_id}"))
+            .w(width)
+            .center_y()
+            .gap(6.0)
+            .child(header)
             .child(lane);
         rows = rows.child(row);
     }
@@ -2663,15 +2990,26 @@ fn timeline_panel(s: &State, p: &Palette) -> El {
                 .and_then(|v| v.as_str())
                 .unwrap_or("cut")
                 .to_string();
+            let enabled = timeline::clip_enabled(&clip);
+            let speed = timeline::clip_number(&clip, "speed", 1.0);
+            let volume = timeline::clip_number(&clip, "volume", 1.0);
+            let fade_in = clip.get("fade_in_ms").and_then(Value::as_i64).unwrap_or(0);
+            let fade_out = clip.get("fade_out_ms").and_then(Value::as_i64).unwrap_or(0);
+            let locked = timeline::clip_locked(doc, sel_id);
             let mut inspector = row().key("timeline-inspector").w_full().center_y().gap(6.0).flex_wrap()
                 .child(mono(short_id(sel_id), p))
                 .child(muted(
                     format!(
-                        "{} · 起点 {:.1}s · 时长 {:.1}s · 转场 {}",
+                        "{} · 起点 {:.1}s · 时长 {:.1}s · 速度 {:.2}x · 音量 {:.2} · 淡入 {:.1}s · 淡出 {:.1}s · 转场 {}{}",
                         track_kind,
                         start as f64 / 1000.0,
                         dur as f64 / 1000.0,
-                        transition
+                        speed,
+                        volume,
+                        fade_in as f64 / 1000.0,
+                        fade_out as f64 / 1000.0,
+                        transition,
+                        if locked { " · 已锁定" } else { "" }
                     ),
                     p,
                 ))
@@ -2698,6 +3036,67 @@ fn timeline_panel(s: &State, p: &Palette) -> El {
                 .child(
                     button("clip-transition", "切换转场", p, false)
                         .on_press(|s: &mut State| s.timeline_cycle_selected_transition()),
+                )
+                .child(
+                    button(
+                        "clip-enabled",
+                        if enabled { "停用" } else { "启用" },
+                        p,
+                        !enabled,
+                    )
+                    .on_press(|s: &mut State| s.timeline_toggle_selected_enabled()),
+                )
+                .child(
+                    button("clip-speed-minus", "速-", p, false)
+                        .on_press(|s: &mut State| s.timeline_adjust_speed(-0.25)),
+                )
+                .child(
+                    button("clip-speed-plus", "速+", p, false)
+                        .on_press(|s: &mut State| s.timeline_adjust_speed(0.25)),
+                )
+                .child(
+                    button("clip-volume-minus", "音-", p, false)
+                        .on_press(|s: &mut State| s.timeline_adjust_volume(-0.1)),
+                )
+                .child(
+                    button("clip-volume-plus", "音+", p, false)
+                        .on_press(|s: &mut State| s.timeline_adjust_volume(0.1)),
+                )
+                .child(
+                    button("clip-fade-in-minus", "入-", p, false)
+                        .on_press(|s: &mut State| s.timeline_adjust_fade(true, -200)),
+                )
+                .child(
+                    button("clip-fade-in-plus", "入+", p, false)
+                        .on_press(|s: &mut State| s.timeline_adjust_fade(true, 200)),
+                )
+                .child(
+                    button("clip-fade-out-minus", "出-", p, false)
+                        .on_press(|s: &mut State| s.timeline_adjust_fade(false, -200)),
+                )
+                .child(
+                    button("clip-fade-out-plus", "出+", p, false)
+                        .on_press(|s: &mut State| s.timeline_adjust_fade(false, 200)),
+                )
+                .child(
+                    button("clip-track-up", "上移轨", p, false)
+                        .on_press(|s: &mut State| s.timeline_move_selected_track(-1)),
+                )
+                .child(
+                    button("clip-track-down", "下移轨", p, false)
+                        .on_press(|s: &mut State| s.timeline_move_selected_track(1)),
+                )
+                .child(
+                    button("clip-copy", "复制片段", p, false)
+                        .on_press(|s: &mut State| s.timeline_copy_selected()),
+                )
+                .child(
+                    button("clip-duplicate", "创建副本", p, false)
+                        .on_press(|s: &mut State| s.timeline_duplicate_selected()),
+                )
+                .child(
+                    button("clip-ripple-delete", "波纹删除", p, false)
+                        .on_press(|s: &mut State| s.timeline_ripple_delete_selected()),
                 )
                 .child(
                     danger_button("clip-delete", "删除片段", p)
@@ -4921,7 +5320,7 @@ fn config_models(s: &State, p: &Palette) -> El {
             )),
     );
     provider_panel = provider_panel.child(muted(
-        "填服务地址和模型名，打开开关即可；密钥只从系统环境变量读取。",
+        "模型列表自动读取并缓存，自动识别参数类型与调用方式；密钥只从系统环境变量读取。",
         p,
     ));
     if providers.is_empty() {
@@ -4995,6 +5394,7 @@ fn config_models(s: &State, p: &Palette) -> El {
         provider_panel = provider_panel.child(card);
     }
     col_box = col_box.child(provider_panel);
+    col_box = col_box.child(provider_catalog_panel(s, p));
 
     let mut models_panel = panel(p).child(section_title(
         "本地模型清单",
@@ -5035,6 +5435,155 @@ fn config_models(s: &State, p: &Palette) -> El {
         );
     }
     col_box.child(models_panel)
+}
+
+fn provider_catalog_panel(s: &State, p: &Palette) -> El {
+    let mut out = panel(p)
+        .child(section_title(
+            "云端模型供应商",
+            Some("阿里百炼 / 火山引擎方舟 / MiniMax / DeepSeek".into()),
+            p,
+        ))
+        .child(muted(
+            "进入页面自动读取并缓存模型列表，自动识别参数类型与调用方式；密钥只从系统环境变量读取。",
+            p,
+        ));
+    let providers = s
+        .provider_catalog
+        .as_ref()
+        .map(|catalog| catalog.providers.clone())
+        .unwrap_or_default();
+    if providers.is_empty() {
+        out = out.child(muted("供应商目录尚未加载。", p));
+    }
+    for provider in providers {
+        let mut card = inset_card(p);
+        let key_badge = if provider.key_present {
+            badge(
+                format!(
+                    "{} 已设置{}",
+                    provider.key_env,
+                    provider
+                        .key_hint
+                        .as_ref()
+                        .map(|hint| format!("（{hint}）"))
+                        .unwrap_or_default()
+                ),
+                p.ok,
+                p,
+            )
+        } else {
+            badge(format!("{} 未设置", provider.key_env), p.warn, p)
+        };
+        let mut tags = row()
+            .gap(5.0)
+            .flex_wrap()
+            .center_y()
+            .child(key_badge)
+            .child(badge(
+                format!("模型 {}", provider.models.len()),
+                p.muted,
+                p,
+            ));
+        if provider.models_from_cache {
+            tags = tags.child(badge("本地缓存", p.ok, p));
+        }
+        if !provider.configured_roles.is_empty() {
+            tags = tags.child(badge(
+                format!("已用于 {}", provider.configured_roles.join("/")),
+                p.accent_alt,
+                p,
+            ));
+        }
+        card = card
+            .child(
+                row()
+                    .center_y()
+                    .gap(8.0)
+                    .child(
+                        row()
+                            .gap(6.0)
+                            .center_y()
+                            .child(text(provider.name.clone()).font(theme::TITLE).color(p.text))
+                            .child(muted(provider.id.clone(), p)),
+                    ),
+            )
+            .child(body(provider.summary.clone(), p).wrap())
+            .child(tags)
+            .child(mono(provider.base_url.clone(), p).truncate())
+            .child(muted(format!("官方文档 {}", provider.docs_url), p).truncate());
+
+        if let Some(error) = &provider.models_error {
+            card = card.child(
+                el()
+                    .w_full()
+                    .px(8.0)
+                    .py(6.0)
+                    .radius(6.0)
+                    .fill(p.warn.alpha(0.1))
+                    .border(1.0, p.warn.alpha(0.45))
+                    .child(text(error.clone()).font(theme::LABEL).color(p.warn).wrap()),
+            );
+        }
+        let remote = provider
+            .models
+            .iter()
+            .filter(|model| model.source == "remote")
+            .count();
+        let preset = provider.models.len() - remote;
+        card = card.child(muted(
+            format!(
+                "共 {} 个模型 · 在线 {} · 内置 {}{}",
+                provider.models.len(),
+                remote,
+                preset,
+                provider
+                    .models_fetched_at
+                    .map(|ts| format!(" · 更新于 {}", fmt_time(ts)))
+                    .unwrap_or_default()
+            ),
+            p,
+        ));
+        let models = &provider.models;
+        if models.is_empty() {
+            card = card.child(muted("没有可用模型。", p));
+        }
+        for model in models {
+            let mut row_el = row()
+                .w_full()
+                .gap(6.0)
+                .flex_wrap()
+                .center_y()
+                .child(
+                    text(model.id.clone())
+                        .font(theme::MONO)
+                        .color(p.text)
+                        .grow(1.0)
+                        .min_w(120.0),
+                )
+                .child(badge(model.model_type.clone(), p.accent, p))
+                .child(badge(model.call_method.clone(), p.accent_alt, p))
+                .child(if model.source == "remote" {
+                    badge("在线", p.ok, p)
+                } else {
+                    badge("内置（非在线）", p.warn, p)
+                })
+                .child(muted(format!("{}%", model.confidence), p));
+            if model.needs_review {
+                row_el = row_el.child(badge("需确认", p.warn, p));
+            }
+            if !model.capabilities.is_empty() {
+                row_el = row_el.child(muted(model.capabilities.join("/"), p));
+            }
+            card = card.child(
+                inset_card(p)
+                    .child(row_el)
+                    .child(muted(model.reason.clone(), p).wrap()),
+            );
+        }
+        out = out.child(card);
+    }
+    out
 }
 
 fn config_diagnostics(s: &State, p: &Palette) -> El {

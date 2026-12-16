@@ -11,6 +11,8 @@ use sdw_app::ports::{AgentRouteResolver, ModelRoute, ModelRouteResolver};
 use sdw_domain::ids::ProjectId;
 use sdw_domain::job::JobKind;
 
+use crate::provider_catalog::canonical_route_provider;
+
 pub struct ConfigRouteResolver {
     config: Arc<ConfigService>,
 }
@@ -72,9 +74,7 @@ pub fn parse_route(value: &Value) -> Result<Option<ModelRoute>, String> {
         .get("provider")
         .and_then(Value::as_str)
         .unwrap_or("openai_compatible");
-    if !matches!(provider, "openai_compatible" | "comfyui" | "minimax") {
-        return Err(format!("暂不支持的模型 provider: {provider}"));
-    }
+    let provider = canonical_route_provider(provider)?;
 
     let base_url = required_string(object.get("base_url"), "base_url")?;
     let model = required_string(object.get("model"), "model")?;
@@ -92,7 +92,7 @@ pub fn parse_route(value: &Value) -> Result<Option<ModelRoute>, String> {
         .clamp(1, 3600);
 
     Ok(Some(ModelRoute {
-        provider: provider.to_string(),
+        provider,
         base_url,
         model,
         api_key_env,
@@ -154,6 +154,28 @@ mod tests {
         assert_eq!(route.provider, "minimax");
         assert_eq!(route.timeout_secs, 900);
         assert_eq!(route.api_key_env.as_deref(), Some("MINIMAX_API_KEY"));
+    }
+
+    #[test]
+    fn cloud_provider_aliases_are_canonicalized() {
+        for (configured, expected) in [
+            ("dashscope", "bailian"),
+            ("阿里百炼", "bailian"),
+            ("volcengine", "ark"),
+            ("doubao", "ark"),
+            ("MiniMax", "minimax"),
+            ("DeepSeek", "deepseek"),
+        ] {
+            let route = parse_route(&json!({
+                "enabled": true,
+                "provider": configured,
+                "base_url": "https://api.example.com/v1",
+                "model": "m"
+            }))
+            .unwrap()
+            .unwrap();
+            assert_eq!(route.provider, expected, "configured={configured}");
+        }
     }
 
     #[test]

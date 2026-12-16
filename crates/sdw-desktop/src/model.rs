@@ -114,6 +114,18 @@ pub struct TimelineClip {
     pub label: String,
     #[serde(default)]
     pub text: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_one")]
+    pub speed: f64,
+    #[serde(default = "default_one")]
+    pub volume: f64,
+    #[serde(default)]
+    pub fade_in_ms: i64,
+    #[serde(default)]
+    pub fade_out_ms: i64,
+    #[serde(default)]
+    pub source_in_ms: i64,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -124,6 +136,20 @@ pub struct TimelineTrack {
     pub kind: String,
     #[serde(default)]
     pub clips: Vec<TimelineClip>,
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(default)]
+    pub hidden: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_one() -> f64 {
+    1.0
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -549,6 +575,62 @@ pub struct ProviderStatusResponse {
     pub cloud_count: u32,
     #[serde(default)]
     pub local_count: u32,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ProviderCatalogItem {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub key_env: String,
+    #[serde(default)]
+    pub key_present: bool,
+    #[serde(default)]
+    pub key_hint: Option<String>,
+    #[serde(default)]
+    pub docs_url: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub models: Vec<DiscoveredModel>,
+    #[serde(default)]
+    pub models_error: Option<String>,
+    #[serde(default)]
+    pub models_fetched_at: Option<i64>,
+    #[serde(default)]
+    pub models_from_cache: bool,
+    #[serde(default)]
+    pub configured_roles: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ProviderCatalogResponse {
+    #[serde(default)]
+    pub providers: Vec<ProviderCatalogItem>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DiscoveredModel {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub model_type: String,
+    #[serde(default)]
+    pub call_method: String,
+    #[serde(default)]
+    pub confidence: u8,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub needs_review: bool,
+    #[serde(default)]
+    pub source: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

@@ -1,36 +1,36 @@
 {
-  "_defaults": {
-    "max_length": 8000,
-    "temperature": 0.0
-  },
-  "1": {
-    "class_type": "LoadImage",
-    "inputs": {
-      "image": "{{first_frame}}"
-    }
-  },
-  "2": {
-    "class_type": "UnlimitedSVGLoader",
-    "inputs": {
-      "model_name": "unlimited_svg.safetensors"
-    }
-  },
-  "3": {
-    "class_type": "UnlimitedSVGImageToSVG",
-    "inputs": {
-      "image": ["1", 0],
-      "clip": ["2", 0],
-      "mask": ["1", 1],
-      "max_length": "{{max_length}}",
-      "temperature": "{{temperature}}",
-      "seed": "{{seed}}"
-    }
-  },
-  "4": {
-    "class_type": "SaveSVGNode",
-    "inputs": {
-      "svg": ["3", 0],
-      "filename_prefix": "sdw/svg_{{job_id}}"
-    }
-  }
+	"_defaults": {
+		"max_length": 8000,
+		"temperature": 0.0
+	},
+	"1": {
+		"class_type": "LoadImage",
+		"inputs": {
+			"image": "{{first_frame}}"
+		}
+	},
+	"2": {
+		"class_type": "UnlimitedSVGLoader",
+		"inputs": {
+			"model_name": "unlimited_svg.safetensors"
+		}
+	},
+	"3": {
+		"class_type": "UnlimitedSVGImageToSVG",
+		"inputs": {
+			"image": ["1", 0],
+			"clip": ["2", 0],
+			"mask": ["1", 1],
+			"max_length": "{{max_length}}",
+			"temperature": "{{temperature}}",
+			"seed": "{{seed}}"
+		}
+	},
+	"4": {
+		"class_type": "SaveSVGNode",
+		"inputs": {
+			"svg": ["3", 0],
+			"filename_prefix": "sdw/svg_{{job_id}}"
+		}
+	}
 }

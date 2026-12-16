@@ -297,13 +297,20 @@ pub enum ComposeTransition {
     Dissolve,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ComposeClip {
     pub rel_path: String,
     pub kind: AssetKind,
+    /// 主轨上的起点；片段之间的空隙会在导出中保留为黑场。
+    pub start_ms: u64,
     pub duration_ms: u64,
     /// 与前一个片段之间的转场；`None`/0 表示硬切。
     pub transition: Option<(ComposeTransition, u64)>,
+    pub source_in_ms: u64,
+    pub speed: f64,
+    pub volume: f64,
+    pub fade_in_ms: u64,
+    pub fade_out_ms: u64,
 }
 
 /// 叠加轨片段：画中画/贴片，按时间窗口叠在主轨上。
@@ -313,6 +320,10 @@ pub struct ComposeOverlay {
     pub kind: AssetKind,
     pub start_ms: u64,
     pub duration_ms: u64,
+    pub source_in_ms: u64,
+    pub speed: f64,
+    pub fade_in_ms: u64,
+    pub fade_out_ms: u64,
     /// 相对画布中心的偏移（画布宽/高比例，-1..=1）。
     pub x: f64,
     pub y: f64,
@@ -322,11 +333,16 @@ pub struct ComposeOverlay {
     pub opacity: f64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ComposeAudioClip {
     pub rel_path: String,
     pub start_ms: u64,
     pub duration_ms: u64,
+    pub source_in_ms: u64,
+    pub speed: f64,
+    pub volume: f64,
+    pub fade_in_ms: u64,
+    pub fade_out_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

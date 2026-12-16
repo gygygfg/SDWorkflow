@@ -1,6 +1,7 @@
 //! SDWorkflow v2 基础设施适配器。
 
 pub mod adobe;
+pub mod ark;
 pub mod blobs;
 pub mod budget;
 pub mod comfy_workflows;
@@ -19,6 +20,7 @@ pub mod openai;
 pub mod pack;
 pub mod platform_cdp;
 pub mod pricing;
+pub mod provider_catalog;
 pub mod shots;
 pub mod source_download;
 pub mod source_search;

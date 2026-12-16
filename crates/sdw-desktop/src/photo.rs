@@ -13,7 +13,7 @@ use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::{FontRef, MetadataProvider, GlyphId};
 use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Transform};
 
-const MAX_UNDO: usize = 4;
+const MAX_UNDO: usize = 24;
 const MAX_EDIT_SIDE: u32 = 1280;
 
 #[derive(Clone)]
@@ -32,6 +32,7 @@ pub struct PhotoDoc {
     pixels: Pixels,
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
+    blur_source: Option<Vec<u8>>,
     pub dirty: bool,
     pub version: u64,
 }
@@ -51,6 +52,7 @@ impl PhotoDoc {
             pixels,
             undo: Vec::new(),
             redo: Vec::new(),
+            blur_source: None,
             dirty: false,
             version: 1,
         }
@@ -69,6 +71,7 @@ impl PhotoDoc {
     }
 
     fn push_undo(&mut self) {
+        self.blur_source = None;
         self.undo.push(Snapshot {
             base: self.base.clone(),
             ink: self.ink.clone(),
@@ -89,6 +92,7 @@ impl PhotoDoc {
         let Some(snap) = self.undo.pop() else {
             return false;
         };
+        self.blur_source = None;
         self.redo.push(Snapshot {
             base: self.base.clone(),
             ink: self.ink.clone(),
@@ -104,6 +108,7 @@ impl PhotoDoc {
         let Some(snap) = self.redo.pop() else {
             return false;
         };
+        self.blur_source = None;
         self.undo.push(Snapshot {
             base: self.base.clone(),
             ink: self.ink.clone(),
@@ -218,6 +223,219 @@ impl PhotoDoc {
         self.rebuild();
     }
 
+    /// 用当前颜色画直线（标注层）。
+    pub fn draw_line(&mut self, from: [f32; 2], to: [f32; 2], width: f32, color: [u8; 4]) {
+        self.push_undo();
+        self.stroke_segment(from, to, width.max(1.0), color, false);
+    }
+
+    /// 填充椭圆（标注层），边缘按距离做抗锯齿。
+    pub fn draw_ellipse(&mut self, a: [f32; 2], b: [f32; 2], color: [u8; 4]) {
+        let cx = (a[0] + b[0]) * 0.5;
+        let cy = (a[1] + b[1]) * 0.5;
+        let rx = ((a[0] - b[0]).abs() * 0.5).max(0.5);
+        let ry = ((a[1] - b[1]).abs() * 0.5).max(0.5);
+        self.push_undo();
+        let x0 = (cx - rx).floor().max(0.0) as i32;
+        let x1 = (cx + rx).ceil().min(self.width as f32) as i32;
+        let y0 = (cy - ry).floor().max(0.0) as i32;
+        let y1 = (cy + ry).ceil().min(self.height as f32) as i32;
+        let alpha = color[3] as f32 / 255.0;
+        let edge = rx.min(ry).max(1.0);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let nx = (x as f32 + 0.5 - cx) / rx;
+                let ny = (y as f32 + 0.5 - cy) / ry;
+                let dist = (nx * nx + ny * ny).sqrt();
+                if dist > 1.0 {
+                    continue;
+                }
+                let coverage = ((1.0 - dist) * edge).clamp(0.0, 1.0);
+                let idx = ((y as u32 * self.width + x as u32) * 4) as usize;
+                blend_over(
+                    &mut self.ink[idx..idx + 4],
+                    [color[0], color[1], color[2], 255],
+                    alpha * coverage,
+                );
+            }
+        }
+        self.rebuild();
+    }
+
+    /// 读取合成后的单个像素，供吸管取色。
+    pub fn pixel_at(&self, x: u32, y: u32) -> Option<[u8; 4]> {
+        if x >= self.width || y >= self.height {
+            return None;
+        }
+        let idx = ((y * self.width + x) * 4) as usize;
+        let mut px = [
+            self.base[idx],
+            self.base[idx + 1],
+            self.base[idx + 2],
+            self.base[idx + 3],
+        ];
+        let a = self.ink[idx + 3] as f32 / 255.0;
+        if a > 0.0 {
+            blend_over(
+                &mut px,
+                [self.ink[idx], self.ink[idx + 1], self.ink[idx + 2], 255],
+                a,
+            );
+        }
+        Some(px)
+    }
+
+    /// 模糊笔刷：一笔内只对起始底图做一次卷积，避免往复涂抹越涂越糊。
+    pub fn blur_start(&mut self, at: [f32; 2], radius: f32) {
+        self.push_undo();
+        let k = (radius * 0.25).round().clamp(1.0, 12.0) as usize;
+        self.blur_source = Some(box_blur_rgba(&self.base, self.width, self.height, k));
+        self.blur_stamp(at[0], at[1], radius);
+        self.rebuild();
+    }
+
+    pub fn blur_continue(&mut self, from: [f32; 2], to: [f32; 2], radius: f32) {
+        if self.blur_source.is_none() {
+            return;
+        }
+        let dx = to[0] - from[0];
+        let dy = to[1] - from[1];
+        let dist = (dx * dx + dy * dy).sqrt();
+        let step = (radius * 0.35).max(1.0);
+        let steps = ((dist / step).ceil() as usize).max(1);
+        for i in 0..=steps {
+            let t = i as f32 / steps as f32;
+            self.blur_stamp(from[0] + dx * t, from[1] + dy * t, radius);
+        }
+        self.rebuild();
+    }
+
+    pub fn blur_finish(&mut self) {
+        self.blur_source = None;
+    }
+
+    fn blur_stamp(&mut self, cx: f32, cy: f32, radius: f32) {
+        let w = self.width as i32;
+        let h = self.height as i32;
+        let r = radius.max(0.5);
+        let x0 = (cx - r).floor() as i32;
+        let x1 = (cx + r).ceil() as i32;
+        let y0 = (cy - r).floor() as i32;
+        let y1 = (cy + r).ceil() as i32;
+        let base = &mut self.base;
+        let width = self.width;
+        let Some(source) = self.blur_source.as_ref() else {
+            return;
+        };
+        for y in y0.max(0)..=y1.min(h - 1) {
+            for x in x0.max(0)..=x1.min(w - 1) {
+                let dx = x as f32 + 0.5 - cx;
+                let dy = y as f32 + 0.5 - cy;
+                let dist = (dx * dx + dy * dy).sqrt();
+                if dist > r {
+                    continue;
+                }
+                let coverage = (r - dist).clamp(0.0, 1.0);
+                let idx = ((y as u32 * width + x as u32) * 4) as usize;
+                for c in 0..3 {
+                    let src = source[idx + c] as f32;
+                    let dst = base[idx + c] as f32;
+                    base[idx + c] =
+                        (dst + (src - dst) * coverage).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+    }
+
+    /// 油漆桶：按容差填充底图里与落点连通的同色区域。
+    pub fn bucket_fill(&mut self, at: [f32; 2], color: [u8; 4], tolerance: u8) {
+        let fx = at[0].floor();
+        let fy = at[1].floor();
+        if fx < 0.0 || fy < 0.0 || fx >= self.width as f32 || fy >= self.height as f32 {
+            return;
+        }
+        let sx = fx as u32;
+        let sy = fy as u32;
+        let w = self.width;
+        let h = self.height;
+        let snapshot = self.composite();
+        let start = ((sy * w + sx) * 4) as usize;
+        let target = [
+            snapshot[start],
+            snapshot[start + 1],
+            snapshot[start + 2],
+            snapshot[start + 3],
+        ];
+        if target == color {
+            return;
+        }
+        let tol = tolerance as i32;
+        let matches = |px: &[u8]| {
+            (px[0] as i32 - target[0] as i32).abs() <= tol
+                && (px[1] as i32 - target[1] as i32).abs() <= tol
+                && (px[2] as i32 - target[2] as i32).abs() <= tol
+                && (px[3] as i32 - target[3] as i32).abs() <= tol
+        };
+        self.push_undo();
+        let mut seen = vec![false; (w * h) as usize];
+        let mut stack = vec![(sx, sy)];
+        let alpha = color[3] as f32 / 255.0;
+        while let Some((x, y)) = stack.pop() {
+            let key = (y * w + x) as usize;
+            if seen[key] {
+                continue;
+            }
+            seen[key] = true;
+            let idx = key * 4;
+            if !matches(&snapshot[idx..idx + 4]) {
+                continue;
+            }
+            blend_over(
+                &mut self.ink[idx..idx + 4],
+                [color[0], color[1], color[2], 255],
+                alpha,
+            );
+            if x > 0 {
+                stack.push((x - 1, y));
+            }
+            if x + 1 < w {
+                stack.push((x + 1, y));
+            }
+            if y > 0 {
+                stack.push((x, y - 1));
+            }
+            if y + 1 < h {
+                stack.push((x, y + 1));
+            }
+        }
+        self.rebuild();
+    }
+
+    pub fn flip_horizontal(&mut self) {
+        self.push_undo();
+        flip_layer_horizontal(&mut self.base, self.width, self.height);
+        flip_layer_horizontal(&mut self.ink, self.width, self.height);
+        self.rebuild();
+    }
+
+    pub fn flip_vertical(&mut self) {
+        self.push_undo();
+        flip_layer_vertical(&mut self.base, self.width, self.height);
+        flip_layer_vertical(&mut self.ink, self.width, self.height);
+        self.rebuild();
+    }
+
+    pub fn rotate_cw(&mut self) {
+        self.push_undo();
+        let nw = self.height;
+        let nh = self.width;
+        self.base = rotate_layer_cw(&self.base, self.width, self.height);
+        self.ink = rotate_layer_cw(&self.ink, self.width, self.height);
+        self.width = nw;
+        self.height = nh;
+        self.rebuild();
+    }
+
     /// 把文字栅格化进标注层；坐标为图片像素坐标。
     pub fn draw_text(
         &mut self,
@@ -299,6 +517,15 @@ impl PhotoDoc {
                     }
                 }
             }
+            Adjust::Saturate(amount) => {
+                let f = 1.0 + amount as f32 / 100.0;
+                for px in self.base.chunks_exact_mut(4) {
+                    let l = 0.299 * px[0] as f32 + 0.587 * px[1] as f32 + 0.114 * px[2] as f32;
+                    for c in &mut px[..3] {
+                        *c = (l + (*c as f32 - l) * f).round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
             Adjust::Grayscale => {
                 for px in self.base.chunks_exact_mut(4) {
                     let v = (0.299 * px[0] as f32 + 0.587 * px[1] as f32 + 0.114 * px[2] as f32)
@@ -313,6 +540,30 @@ impl PhotoDoc {
                     px[0] = 255 - px[0];
                     px[1] = 255 - px[1];
                     px[2] = 255 - px[2];
+                }
+            }
+            Adjust::Blur => {
+                self.base = box_blur_rgba(&self.base, self.width, self.height, 1);
+            }
+            Adjust::Sharpen => {
+                let (w, h) = (self.width as usize, self.height as usize);
+                if w >= 3 && h >= 3 {
+                    let src = self.base.clone();
+                    for y in 1..h - 1 {
+                        for x in 1..w - 1 {
+                            let idx = (y * w + x) * 4;
+                            for c in 0..3 {
+                                let at = |dx: isize, dy: isize| -> i32 {
+                                    let xi = (x as isize + dx) as usize;
+                                    let yi = (y as isize + dy) as usize;
+                                    src[(yi * w + xi) * 4 + c] as i32
+                                };
+                                let neighbors = at(-1, 0) + at(1, 0) + at(0, -1) + at(0, 1);
+                                let v = at(0, 0) * 5 - neighbors;
+                                self.base[idx + c] = v.clamp(0, 255) as u8;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -350,8 +601,11 @@ impl PhotoDoc {
 pub enum Adjust {
     Brighten(i32),
     Contrast(i32),
+    Saturate(i32),
     Grayscale,
     Invert,
+    Blur,
+    Sharpen,
 }
 
 /// 后台线程解码图片并限制最大边，返回 RGBA。
@@ -398,6 +652,108 @@ fn blend_over(dst: &mut [u8], color: [u8; 4], alpha: f32) {
         dst[i] = out.round().clamp(0.0, 255.0) as u8;
     }
     dst[3] = (oa * 255.0).round().clamp(0.0, 255.0) as u8;
+}
+
+fn flip_layer_horizontal(data: &mut [u8], width: u32, height: u32) {
+    let w = width as usize;
+    for y in 0..height as usize {
+        for x in 0..w / 2 {
+            let a = (y * w + x) * 4;
+            let b = (y * w + (w - 1 - x)) * 4;
+            for c in 0..4 {
+                data.swap(a + c, b + c);
+            }
+        }
+    }
+}
+
+fn flip_layer_vertical(data: &mut [u8], width: u32, height: u32) {
+    let row = width as usize * 4;
+    let h = height as usize;
+    for y in 0..h / 2 {
+        let top = y * row;
+        let bottom = (h - 1 - y) * row;
+        for i in 0..row {
+            data.swap(top + i, bottom + i);
+        }
+    }
+}
+
+fn rotate_layer_cw(data: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let (w, h) = (width as usize, height as usize);
+    let mut out = vec![0u8; data.len()];
+    for y in 0..h {
+        for x in 0..w {
+            let nx = h - 1 - y;
+            let ny = x;
+            let src = (y * w + x) * 4;
+            let dst = (ny * h + nx) * 4;
+            out[dst..dst + 4].copy_from_slice(&data[src..src + 4]);
+        }
+    }
+    out
+}
+
+/// 可分离盒式模糊（前缀和实现 O(N)）；保留原始 alpha，只平滑 RGB。
+fn box_blur_rgba(data: &[u8], width: u32, height: u32, radius: usize) -> Vec<u8> {
+    let w = width as usize;
+    let h = height as usize;
+    if w == 0 || h == 0 || radius == 0 || data.len() != w * h * 4 {
+        return data.to_vec();
+    }
+    let k = radius.min(w.max(h)) as i32;
+    let mut horizontal = data.to_vec();
+    let mut pr = vec![0u32; w + 1];
+    let mut pg = vec![0u32; w + 1];
+    let mut pb = vec![0u32; w + 1];
+    for y in 0..h {
+        let row = y * w * 4;
+        pr.fill(0);
+        pg.fill(0);
+        pb.fill(0);
+        for x in 0..w {
+            let idx = row + x * 4;
+            pr[x + 1] = pr[x] + data[idx] as u32;
+            pg[x + 1] = pg[x] + data[idx + 1] as u32;
+            pb[x + 1] = pb[x] + data[idx + 2] as u32;
+        }
+        for x in 0..w {
+            let lo = (x as i32 - k).max(0) as usize;
+            let hi = (x as i32 + k).min(w as i32 - 1) as usize;
+            let count = (hi - lo + 1) as u32;
+            let idx = row + x * 4;
+            horizontal[idx] = ((pr[hi + 1] - pr[lo]) / count) as u8;
+            horizontal[idx + 1] = ((pg[hi + 1] - pg[lo]) / count) as u8;
+            horizontal[idx + 2] = ((pb[hi + 1] - pb[lo]) / count) as u8;
+            horizontal[idx + 3] = data[idx + 3];
+        }
+    }
+    let mut out = horizontal.clone();
+    let mut pr = vec![0u32; h + 1];
+    let mut pg = vec![0u32; h + 1];
+    let mut pb = vec![0u32; h + 1];
+    for x in 0..w {
+        pr.fill(0);
+        pg.fill(0);
+        pb.fill(0);
+        for y in 0..h {
+            let idx = (y * w + x) * 4;
+            pr[y + 1] = pr[y] + horizontal[idx] as u32;
+            pg[y + 1] = pg[y] + horizontal[idx + 1] as u32;
+            pb[y + 1] = pb[y] + horizontal[idx + 2] as u32;
+        }
+        for y in 0..h {
+            let lo = (y as i32 - k).max(0) as usize;
+            let hi = (y as i32 + k).min(h as i32 - 1) as usize;
+            let count = (hi - lo + 1) as u32;
+            let idx = (y * w + x) * 4;
+            out[idx] = ((pr[hi + 1] - pr[lo]) / count) as u8;
+            out[idx + 1] = ((pg[hi + 1] - pg[lo]) / count) as u8;
+            out[idx + 2] = ((pb[hi + 1] - pb[lo]) / count) as u8;
+            out[idx + 3] = data[idx + 3];
+        }
+    }
+    out
 }
 
 fn encode_png(width: u32, height: u32, raw: &[u8]) -> Result<Vec<u8>, String> {
@@ -633,5 +989,66 @@ mod tests {
         let out = doc.composite();
         assert_eq!(out[0], out[1]);
         assert_eq!(out[1], out[2]);
+    }
+
+    #[test]
+    fn line_ellipse_and_bucket_fill_work_on_composite() {
+        let base = vec![0u8, 0, 0, 255].repeat(32 * 32);
+        let mut doc = PhotoDoc::from_rgba("a1".into(), "t".into(), 32, 32, base);
+        doc.draw_line([2.0, 2.0], [28.0, 2.0], 2.0, [255, 0, 0, 255]);
+        assert_eq!(doc.pixel_at(15, 2).unwrap()[..3], [255, 0, 0]);
+        doc.draw_ellipse([6.0, 10.0], [22.0, 26.0], [0, 255, 0, 255]);
+        assert_eq!(doc.pixel_at(14, 18).unwrap()[..3], [0, 255, 0]);
+        // 油漆桶按合成画面填充，不会覆盖已经画好的椭圆。
+        doc.bucket_fill([30.0, 30.0], [0, 0, 255, 255], 10);
+        assert_eq!(doc.pixel_at(30, 30).unwrap()[..3], [0, 0, 255]);
+        assert_eq!(doc.pixel_at(14, 18).unwrap()[..3], [0, 255, 0]);
+        doc.undo();
+        assert_ne!(doc.pixel_at(30, 30).unwrap()[..3], [0, 0, 255]);
+    }
+
+    #[test]
+    fn blur_softens_edges_and_finish_resets_stroke() {
+        let mut base = Vec::new();
+        for _y in 0..16 {
+            for x in 0..32 {
+                let v = if x < 16 { 255 } else { 0 };
+                base.extend_from_slice(&[v, v, v, 255]);
+            }
+        }
+        let mut doc = PhotoDoc::from_rgba("a1".into(), "t".into(), 32, 16, base);
+        doc.blur_start([16.0, 8.0], 6.0);
+        doc.blur_continue([16.0, 8.0], [18.0, 8.0], 6.0);
+        doc.blur_finish();
+        let edge = doc.pixel_at(16, 3).unwrap()[0];
+        assert!(edge > 0 && edge < 255, "edge should be blended, got {edge}");
+        assert!(doc.has_undo());
+    }
+
+    #[test]
+    fn flip_rotate_and_saturation_change_dimensions_and_colors() {
+        let mut base = Vec::new();
+        for _y in 0..4 {
+            for x in 0..8 {
+                if x < 4 {
+                    base.extend_from_slice(&[200, 100, 50, 255]);
+                } else {
+                    base.extend_from_slice(&[10, 20, 30, 255]);
+                }
+            }
+        }
+        let mut doc = PhotoDoc::from_rgba("a1".into(), "t".into(), 8, 4, base);
+        doc.flip_horizontal();
+        assert_eq!(doc.pixel_at(0, 0).unwrap()[..3], [10, 20, 30]);
+        doc.flip_vertical();
+        assert_eq!(doc.pixel_at(0, 3).unwrap()[..3], [10, 20, 30]);
+        doc.rotate_cw();
+        assert_eq!((doc.width, doc.height), (4, 8));
+        doc.adjust(Adjust::Saturate(-100));
+        let px = doc.pixel_at(0, 0).unwrap();
+        assert!((px[0] as i32 - px[1] as i32).abs() <= 1);
+        assert!((px[1] as i32 - px[2] as i32).abs() <= 1);
+        doc.adjust(Adjust::Sharpen);
+        doc.adjust(Adjust::Blur);
     }
 }

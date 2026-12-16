@@ -1,9 +1,9 @@
 {
-  "listen": "0.0.0.0:443",
-  "default_backend": "127.0.0.1:4443",
-  "control_sni": "t-9f3c2a.invalid",
-  "control_backend": "127.0.0.1:7000",
-  "backends": {
-    "<链路ID>.sdw.example.com": "127.0.0.1:5560"
-  }
+	"listen": "0.0.0.0:443",
+	"default_backend": "127.0.0.1:4443",
+	"control_sni": "t-9f3c2a.invalid",
+	"control_backend": "127.0.0.1:7000",
+	"backends": {
+		"<链路ID>.sdw.example.com": "127.0.0.1:5560"
+	}
 }

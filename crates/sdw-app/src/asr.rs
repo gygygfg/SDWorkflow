@@ -118,6 +118,12 @@ impl AsrService {
                 transition: None,
                 text: text.chars().take(2000).collect(),
                 transform: None,
+                enabled: true,
+                speed: 1.0,
+                volume: 1.0,
+                fade_in_ms: 0,
+                fade_out_ms: 0,
+                source_in_ms: 0,
             });
             last_end = start_ms + duration_ms;
             inserted += 1;
@@ -151,6 +157,9 @@ fn ensure_text_track(doc: &mut TimelineDoc) -> usize {
         id,
         kind: TrackKind::Text,
         clips: Vec::new(),
+        muted: false,
+        locked: false,
+        hidden: false,
     });
     doc.tracks.len() - 1
 }

@@ -612,11 +612,14 @@ impl CostEstimator for PricingEstimator {
 }
 
 fn normalize_provider(provider: &str) -> String {
-    provider
+    let trimmed = provider
         .trim()
         .trim_start_matches("api:")
         .trim_start_matches("cloud:")
-        .to_ascii_lowercase()
+        .to_ascii_lowercase();
+    crate::provider_catalog::normalize_provider_alias(&trimmed)
+        .unwrap_or(&trimmed)
+        .to_string()
 }
 
 fn is_exact_provider(configured: &str, matched: &str) -> bool {

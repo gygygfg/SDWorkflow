@@ -1672,6 +1672,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/providers/catalog": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET /api/v1/providers/catalog */
+        get: operations["get_api_v1_providers_catalog"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/providers/discover": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** POST /api/v1/providers/discover */
+        post: operations["post_api_v1_providers_discover"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/providers/status": {
         parameters: {
             query?: never;
@@ -2742,6 +2776,21 @@ export interface components {
             uptime_ms: number;
             version: string;
         };
+        DiscoverProviderModelsRequest: {
+            provider: string;
+        };
+        DiscoveredModelResponse: {
+            call_method: string;
+            capabilities: string[];
+            /** Format: int32 */
+            confidence: number;
+            id: string;
+            model_type: string;
+            needs_review: boolean;
+            reason: string;
+            /** @description `remote` 为在线 `/models` 返回；`preset` 为仓库价格表里的已知默认模型。 */
+            source: string;
+        };
         DiscussionSpec: {
             /** @description 参与者角色名（2..=6 个），按顺序发言。 */
             participants?: string[];
@@ -3127,6 +3176,48 @@ export interface components {
             key: components["schemas"]["PromptSectionKey"];
             text: string;
         };
+        /** @description 四家内置云端供应商的展示信息。这里只给环境变量名和打码状态，绝不返回 key。 */
+        ProviderCatalogItem: {
+            base_url: string;
+            /** @description 当前 `models/<role>` 里已经使用该供应商的角色。 */
+            configured_roles: string[];
+            default_models: components["schemas"]["ProviderDefaultModelResponse"][];
+            docs_url: string;
+            id: string;
+            key_env: string;
+            key_hint?: string | null;
+            key_present: boolean;
+            /** @description 自动获取并缓存的模型列表；每项都带识别后的参数类型与调用方式。 */
+            models: components["schemas"]["DiscoveredModelResponse"][];
+            models_error?: string | null;
+            /** Format: int64 */
+            models_fetched_at?: number | null;
+            /** @description 当前列表是否直接来自本地持久化缓存。 */
+            models_from_cache: boolean;
+            name: string;
+            summary: string;
+        };
+        ProviderCatalogResponse: {
+            providers: components["schemas"]["ProviderCatalogItem"][];
+        };
+        ProviderDefaultModelResponse: {
+            call_method: string;
+            id: string;
+            model_type: string;
+            note: string;
+        };
+        ProviderDiscoveryResponse: {
+            base_url: string;
+            error?: string | null;
+            /** Format: int64 */
+            fetched_at: number;
+            key_env: string;
+            key_hint?: string | null;
+            key_present: boolean;
+            models: components["schemas"]["DiscoveredModelResponse"][];
+            name: string;
+            provider: string;
+        };
         /** @description 单个模型角色的供应商状态（只读；key 只给是否有 + 打码前缀）。 */
         ProviderStatus: {
             base_url?: string | null;
@@ -3480,14 +3571,35 @@ export interface components {
             asset_id?: null | components["schemas"]["AssetId"];
             /** Format: int64 */
             duration_ms: number;
+            /** @description 关闭后保留在时间轴上，但预览和导出会跳过。 */
+            enabled?: boolean;
+            /** Format: int64 */
+            fade_in_ms?: number;
+            /** Format: int64 */
+            fade_out_ms?: number;
             id: string;
             label?: string;
+            /**
+             * Format: int64
+             * @description 素材入点（毫秒），修剪左边缘/分割时递进。
+             */
+            source_in_ms?: number;
+            /**
+             * Format: double
+             * @description 播放倍速；`duration_ms` 是时间轴上的显示时长。
+             */
+            speed?: number;
             /** Format: int64 */
             start_ms: number;
             /** @description 字幕文本（`TrackKind::Text` 轨道）；视频/音频片段忽略。 */
             text?: string;
             transform?: null | components["schemas"]["ClipTransform"];
             transition?: null | components["schemas"]["Transition"];
+            /**
+             * Format: double
+             * @description 音频增益，1.0 为原始音量。
+             */
+            volume?: number;
         };
         TimelineDoc: {
             /** Format: int32 */
@@ -3509,8 +3621,11 @@ export interface components {
         };
         TimelineTrack: {
             clips?: components["schemas"]["TimelineClip"][];
+            hidden?: boolean;
             id: string;
             kind: components["schemas"]["TrackKind"];
+            locked?: boolean;
+            muted?: boolean;
         };
         ToolAskResponse: {
             arguments: Record<string, never>;
@@ -10657,6 +10772,126 @@ export interface operations {
         };
     };
     post_api_v1_prompts_compile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    get_api_v1_providers_catalog: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    post_api_v1_providers_discover: {
         parameters: {
             query?: never;
             header?: never;

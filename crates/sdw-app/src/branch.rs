@@ -441,7 +441,16 @@ mod tests {
                     transition: None,
                     text: String::new(),
                     transform: None,
+                    enabled: true,
+                    speed: 1.0,
+                    volume: 1.0,
+                    fade_in_ms: 0,
+                    fade_out_ms: 0,
+                    source_in_ms: 0,
                 }],
+                muted: false,
+                locked: false,
+                hidden: false,
             }],
         };
         for (branch_id, asset_id) in [(main.id, a), (alt.id, b)] {

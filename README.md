@@ -15,10 +15,10 @@ Windows 单机 AI 短剧生产工具的 **v2 全量重写分支**。
 - 设备 token 鉴权（`SDW_TOKEN`，Bearer 或 `sdw_token` Cookie）
 - 工程 CRUD、素材列表/导入/文件读取（哈希去重、本地存储）、作业创建/领取/完成/失败
 - 统一配置：全局/工程作用域、revision、版本历史
-- 时间轴：视频/音频/文本三轨、素材落位、时长/转场编辑、revision 乐观并发、保存/重载
+- 时间轴（仿 Premiere Pro）：选择/剃刀工具、吸附、跨轨移动、拖曳修剪、分割、复制/粘贴/副本、波纹删除、轨道锁定/静音/显隐、片段启用/停用、倍速/音量/淡入淡出/转场/叠加变换、撤销重做与 PR 快捷键；revision 乐观并发、保存/重载
 - 提示词编译：`PromptPlan` IR、provider renderer、确定性输出、前端预览；角色卡/20 张风格卡注入
 - 作业 worker：原子领取、执行器端口、成功/失败/取消回写；全局任务队列按工程分组 + 批量取消；默认不启用真实模型
-- 模型路由：配置优先级（默认 → 全局 → 工程）+ 供应商状态（key 只回显有无/打码前缀）+ 内置 ComfyUI 工作流目录（v1 迁入）+ 本地 OpenAI-compatible text/image/video（同步 + 异步 Sora）/TTS/ASR 转写/字幕回填、VLM 视觉分析/视频逐镜头描述/图片局部重绘、素材源目录/搜索、3D 白模（含 AI 生成）+ ComfyUI workflow（image/video/audio）；云端作业/Agent 调用统一走花费与预算门禁
+- 模型路由：配置优先级（默认 → 全局 → 工程）+ 供应商状态（key 只回显有无/打码前缀）+ 阿里百炼/火山引擎方舟/MiniMax/DeepSeek 四家供应商目录、自动拉取并缓存模型列表与类型/调用方式识别 + 内置 ComfyUI 工作流目录（v1 迁入）+ 本地 OpenAI-compatible text/image/video（同步 + 异步 Sora）/TTS/ASR 转写/字幕回填、VLM 视觉分析/视频逐镜头描述/图片局部重绘、素材源目录/搜索、3D 白模（含 AI 生成）+ ComfyUI workflow（image/video/audio）；云端作业/Agent 调用统一走花费与预算门禁
 - 本地模型部署：`config/models.lock.yaml` 清单；`sdwd models list/status/plan/install/verify`；ModelScope 优先 → hf-mirror 回落、`.part` 续传、size+sha256 校验、离线 `--file` 导入；HTTP 只读 `/api/v1/models` + 配置页只读面板
 - 素材：上传/入库体检/缩略图、原文件名 `name` 标签、按名称/类型/审阅/体检/缺失搜索筛选、回收站/恢复/彻底删除（用户确认）；标签追加/移除（removed_at）、前端 chips
 - 审阅：通过/打回/返工写入 `review=...` 标签 + review_note 记录 + 批量审阅/汇总计数 + 前端操作
@@ -34,8 +34,9 @@ Windows 单机 AI 短剧生产工具的 **v2 全量重写分支**。
   `sdwd.exe` 保留为服务/CLI/WebView2 回退入口
 - Rune 原生桌面端（`crates/sdw-desktop`）：Windows 安装包默认入口 `SDWorkflow.exe`；
   原生 GPU 渲染九个工作台、V1 色板 + 紫色副强调、品牌徽标/字标 S 蓝 D 紫、右侧 Agent 栏、
-  状态栏版本号；直接连接 `sdwd --service` 的 `/api/v1`；原生 P 图画布（画笔/橡皮/矩形/文字/
-  裁剪/调色/导出 PNG 与分层 PSD）、时间轴拖拽/修剪/分割/字幕/保存、原生 3D 白模投影视口、
+  状态栏版本号；直接连接 `sdwd --service` 的 `/api/v1`；原生 P 图画布（画笔/橡皮/直线/矩形/
+  椭圆/模糊/填充/吸管/文字/裁剪、调色/翻转/旋转、导出 PNG 与分层 PSD）、时间轴剃刀/吸附/
+  波纹删除/轨道锁定静音显隐/复制粘贴/速度音量淡入淡出/转场/保存、原生 3D 白模投影视口、
   工作流 DAG 画布、提示词编译表单、平台发布表单、Adobe 导入/导出对话框；使用 Rune headless
   `Runtime` 与真实服务测试（`cargo test -p sdw-desktop`），见
   [docs/v2/rune-desktop.md](docs/v2/rune-desktop.md)

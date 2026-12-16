@@ -1,20 +1,20 @@
 {
-  "_note": "解析器单测 fixture。按 v1 legacy/crates/sdwd/src/platforms/works.rs 读取的小红书 notes 字段名手工构造，不是真实账号抓包结果。",
-  "data": {
-    "notes": [
-      {
-        "note_id": "66aa11bb22cc33dd44ee55ff",
-        "display_title": "小红书示例笔记",
-        "view_count": 3600,
-        "liked_count": 210,
-        "comment_count": 9,
-        "share_count": 3,
-        "collected_count": 41,
-        "create_time": 1760300000,
-        "cover": {
-          "url": "https://sns.example.invalid/xhs-cover.jpg"
-        }
-      }
-    ]
-  }
+	"_note": "解析器单测 fixture。按 v1 legacy/crates/sdwd/src/platforms/works.rs 读取的小红书 notes 字段名手工构造，不是真实账号抓包结果。",
+	"data": {
+		"notes": [
+			{
+				"note_id": "66aa11bb22cc33dd44ee55ff",
+				"display_title": "小红书示例笔记",
+				"view_count": 3600,
+				"liked_count": 210,
+				"comment_count": 9,
+				"share_count": 3,
+				"collected_count": 41,
+				"create_time": 1760300000,
+				"cover": {
+					"url": "https://sns.example.invalid/xhs-cover.jpg"
+				}
+			}
+		]
+	}
 }

@@ -1,0 +1,13 @@
+.drawer-backdrop {
+  border: 0;
+  border-radius: 0;
+  padding: 0;
+  box-shadow: none;
+}
+
+.drawer-backdrop:hover:not(:disabled),
+.drawer-backdrop:active:not(:disabled) {
+  border-color: transparent;
+  box-shadow: none;
+  transform: none;
+}

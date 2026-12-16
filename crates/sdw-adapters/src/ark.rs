@@ -1,0 +1,480 @@
+//! 火山引擎方舟（Ark）Seedance 视频任务网关。
+//!
+//! - 提交：`POST {base}/contents/generations/tasks`
+//! - 轮询：`GET  {base}/contents/generations/tasks/{id}`
+//! - 成功：从 `content.video_url` 下载视频字节
+//!
+//! 密钥只从 `api_key_env` 指向的环境变量读取，不落库、不回显。
+
+use std::time::Duration;
+
+use async_trait::async_trait;
+use serde_json::{json, Value};
+
+use sdw_app::ports::{
+    GatewayError, GeneratedMedia, MediaRequest, ModelGateway, ModelRoute, UsageStats,
+};
+use sdw_domain::job::JobKind;
+
+const MAX_MEDIA_BYTES: usize = 256 * 1024 * 1024;
+
+pub struct ArkGateway {
+    http: reqwest::Client,
+}
+
+impl Default for ArkGateway {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ArkGateway {
+    pub fn new() -> Self {
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::limited(3))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self { http }
+    }
+
+    fn key(route: &ModelRoute) -> Result<String, GatewayError> {
+        let Some(env_name) = route.api_key_env.as_deref() else {
+            return Err(GatewayError::Unavailable(
+                "火山方舟需要配置 api_key_env（环境变量名，不要填 key 本身）".into(),
+            ));
+        };
+        let key = std::env::var(env_name)
+            .map_err(|_| GatewayError::Unavailable(format!("缺少模型密钥环境变量 {env_name}")))?;
+        if key.trim().is_empty() {
+            return Err(GatewayError::Unavailable(format!(
+                "环境变量 {env_name} 为空"
+            )));
+        }
+        Ok(key)
+    }
+
+    fn request_body(route: &ModelRoute, request: &MediaRequest) -> Value {
+        let mut content = vec![json!({"type": "text", "text": request.prompt})];
+        if let Some(url) = option_string(route, request, "first_frame_image") {
+            content.push(json!({
+                "type": "image_url",
+                "image_url": {"url": url},
+                "role": "first_frame"
+            }));
+        }
+        if let Some(url) = option_string(route, request, "last_frame_image") {
+            content.push(json!({
+                "type": "image_url",
+                "image_url": {"url": url},
+                "role": "last_frame"
+            }));
+        }
+        let resolution = option_string(route, request, "resolution")
+            .unwrap_or_else(|| resolution_for(request.height).to_string());
+        let ratio = option_string(route, request, "ratio").unwrap_or_else(|| {
+            if option_string(route, request, "first_frame_image").is_some() {
+                "adaptive".to_string()
+            } else {
+                ratio_for(request.width, request.height).to_string()
+            }
+        });
+        let duration = route
+            .options
+            .get("duration")
+            .and_then(Value::as_u64)
+            .unwrap_or_else(|| request.duration_s.round().max(1.0) as u64)
+            .clamp(1, 15);
+        let mut body = json!({
+            "model": route.model,
+            "content": content,
+            "resolution": resolution,
+            "ratio": ratio,
+            "duration": duration
+        });
+        if let Some(generate_audio) = request
+            .options
+            .get("generate_audio")
+            .and_then(Value::as_bool)
+            .or_else(|| {
+                route
+                    .options
+                    .get("generate_audio")
+                    .and_then(Value::as_bool)
+            })
+        {
+            body["generate_audio"] = json!(generate_audio);
+        }
+        body
+    }
+
+    async fn download(&self, url: &str, timeout_secs: u64) -> Result<Vec<u8>, GatewayError> {
+        let parsed = reqwest::Url::parse(url)
+            .map_err(|e| GatewayError::Failed(format!("方舟返回的视频地址不合法: {e}")))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(GatewayError::Failed(format!(
+                "方舟返回的视频地址不允许: {}",
+                parsed.scheme()
+            )));
+        }
+        let response = self
+            .http
+            .get(parsed)
+            .timeout(Duration::from_secs(timeout_secs.max(1)))
+            .send()
+            .await
+            .map_err(|e| GatewayError::Unavailable(format!("方舟视频下载失败: {e}")))?;
+        let status = response.status().as_u16();
+        if !(200..300).contains(&status) {
+            return Err(GatewayError::Failed(format!(
+                "方舟视频下载 HTTP {status}"
+            )));
+        }
+        if response
+            .content_length()
+            .is_some_and(|len| len > MAX_MEDIA_BYTES as u64)
+        {
+            return Err(GatewayError::Failed("方舟视频超过 256MB 上限".into()));
+        }
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|e| GatewayError::Unavailable(format!("读取方舟视频失败: {e}")))?;
+        if bytes.is_empty() {
+            return Err(GatewayError::Failed("方舟视频为空".into()));
+        }
+        Ok(bytes.to_vec())
+    }
+}
+
+fn option_string(route: &ModelRoute, request: &MediaRequest, key: &str) -> Option<String> {
+    request
+        .options
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| {
+            route
+                .options
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn resolution_for(height: u32) -> &'static str {
+    if height >= 1080 {
+        "1080p"
+    } else if height >= 720 {
+        "720p"
+    } else {
+        "480p"
+    }
+}
+
+fn ratio_for(width: u32, height: u32) -> &'static str {
+    let ratio = width.max(1) as f64 / height.max(1) as f64;
+    let candidates = [
+        ("21:9", 21.0 / 9.0),
+        ("16:9", 16.0 / 9.0),
+        ("4:3", 4.0 / 3.0),
+        ("1:1", 1.0),
+        ("3:4", 3.0 / 4.0),
+        ("9:16", 9.0 / 16.0),
+    ];
+    candidates
+        .into_iter()
+        .min_by(|a, b| {
+            (a.1 - ratio)
+                .abs()
+                .partial_cmp(&(b.1 - ratio).abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|(name, _)| name)
+        .unwrap_or("16:9")
+}
+
+fn brief(text: &str) -> String {
+    let trimmed = text.trim();
+    let cut: String = trimmed.chars().take(300).collect();
+    if trimmed.chars().count() > 300 {
+        format!("{cut}…")
+    } else {
+        cut
+    }
+}
+
+fn error_detail(error: &Value) -> String {
+    let code = error.get("code").and_then(Value::as_str).unwrap_or("");
+    let message = error
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("未知错误");
+    if code.is_empty() {
+        message.to_string()
+    } else {
+        format!("{message}（{code}）")
+    }
+}
+
+fn video_url(task: &Value) -> Option<&str> {
+    task.get("content")
+        .and_then(|content| content.get("video_url"))
+        .and_then(Value::as_str)
+        .or_else(|| task.get("video_url").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+}
+
+fn mime_for(url: &str) -> &'static str {
+    let lower = url.to_ascii_lowercase();
+    let path = lower.split('?').next().unwrap_or(&lower);
+    if path.ends_with(".webm") {
+        "video/webm"
+    } else if path.ends_with(".mov") {
+        "video/quicktime"
+    } else {
+        "video/mp4"
+    }
+}
+
+#[async_trait]
+impl ModelGateway for ArkGateway {
+    async fn chat(
+        &self,
+        _route: &ModelRoute,
+        _prompt: &str,
+        _max_tokens: u64,
+    ) -> Result<String, GatewayError> {
+        Err(GatewayError::Unavailable(
+            "火山方舟视频网关只做视频生成；文本/图片请走 OpenAI-compatible 分发".into(),
+        ))
+    }
+
+    async fn media(
+        &self,
+        route: &ModelRoute,
+        request: &MediaRequest,
+    ) -> Result<GeneratedMedia, GatewayError> {
+        if request.kind != JobKind::Video {
+            return Err(GatewayError::Unavailable(
+                "火山方舟视频网关只支持视频作业".into(),
+            ));
+        }
+        let key = Self::key(route)?;
+        let base = route.base_url.trim_end_matches('/');
+        let body = Self::request_body(route, request);
+        let response = self
+            .http
+            .post(format!("{base}/contents/generations/tasks"))
+            .timeout(Duration::from_secs(route.timeout_secs))
+            .bearer_auth(&key)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| GatewayError::Unavailable(format!("方舟视频提交失败: {e}")))?;
+        let status = response.status().as_u16();
+        let text = response
+            .text()
+            .await
+            .map_err(|e| GatewayError::Unavailable(format!("读取方舟响应失败: {e}")))?;
+        if !(200..300).contains(&status) {
+            return Err(GatewayError::Failed(format!(
+                "方舟视频提交 HTTP {status}: {}",
+                brief(&text)
+            )));
+        }
+        let created: Value = serde_json::from_str(&text)
+            .map_err(|e| GatewayError::Failed(format!("方舟提交响应不是 JSON: {e}")))?;
+        let task_id = created
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| GatewayError::Failed("方舟提交响应缺少任务 id".into()))?
+            .to_string();
+
+        let poll_ms = route
+            .options
+            .get("video_poll_interval_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(3000)
+            .clamp(250, 30_000);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(route.timeout_secs.max(1));
+        loop {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(GatewayError::Failed(format!(
+                    "方舟视频生成超时（{} 秒）：{task_id}",
+                    route.timeout_secs
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(poll_ms)).await;
+            let response = self
+                .http
+                .get(format!("{base}/contents/generations/tasks/{task_id}"))
+                .timeout(Duration::from_secs(route.timeout_secs))
+                .bearer_auth(&key)
+                .send()
+                .await
+                .map_err(|e| GatewayError::Unavailable(format!("方舟轮询失败: {e}")))?;
+            let status = response.status().as_u16();
+            let text = response
+                .text()
+                .await
+                .map_err(|e| GatewayError::Unavailable(format!("读取方舟状态失败: {e}")))?;
+            if !(200..300).contains(&status) {
+                return Err(GatewayError::Failed(format!(
+                    "方舟状态查询 HTTP {status}: {}",
+                    brief(&text)
+                )));
+            }
+            let task: Value = serde_json::from_str(&text)
+                .map_err(|e| GatewayError::Failed(format!("方舟状态响应不是 JSON: {e}")))?;
+            let state = task
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            match state.as_str() {
+                "succeeded" | "success" | "completed" => {
+                    let url = video_url(&task)
+                        .ok_or_else(|| {
+                            GatewayError::Failed("方舟任务成功但没有返回 content.video_url".into())
+                        })?
+                        .to_string();
+                    let bytes = self.download(&url, route.timeout_secs).await?;
+                    let seconds = task
+                        .get("duration")
+                        .and_then(Value::as_f64)
+                        .or_else(|| {
+                            task.get("usage")
+                                .and_then(|usage| usage.get("output_seconds"))
+                                .and_then(Value::as_f64)
+                        })
+                        .unwrap_or(request.duration_s)
+                        .max(0.0);
+                    return Ok(GeneratedMedia {
+                        bytes,
+                        mime: mime_for(&url).to_string(),
+                        usage: UsageStats {
+                            media_seconds: seconds,
+                            ..UsageStats::default()
+                        },
+                    });
+                }
+                "failed" | "cancelled" | "canceled" | "error" => {
+                    let detail = task
+                        .get("error")
+                        .map(error_detail)
+                        .unwrap_or_else(|| state.clone());
+                    return Err(GatewayError::Failed(format!(
+                        "方舟视频生成失败: {detail}"
+                    )));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use axum::extract::State;
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+
+    use super::*;
+
+    #[derive(Clone, Default)]
+    struct Mock {
+        submitted: Arc<Mutex<Vec<Value>>>,
+        polls: Arc<Mutex<u32>>,
+        base: Arc<Mutex<String>>,
+    }
+
+    async fn create(State(mock): State<Mock>, Json(body): Json<Value>) -> Json<Value> {
+        mock.submitted.lock().unwrap().push(body);
+        Json(json!({"id": "cgt-1"}))
+    }
+
+    async fn query(State(mock): State<Mock>) -> Json<Value> {
+        let mut polls = mock.polls.lock().unwrap();
+        *polls += 1;
+        if *polls < 2 {
+            return Json(json!({"id": "cgt-1", "status": "running"}));
+        }
+        let base = mock.base.lock().unwrap().clone();
+        Json(json!({
+            "id": "cgt-1",
+            "status": "succeeded",
+            "content": {"video_url": format!("{base}/out.mp4")},
+            "duration": 5
+        }))
+    }
+
+    async fn video() -> Vec<u8> {
+        b"ark-mp4".to_vec()
+    }
+
+    async fn server() -> (String, Arc<Mock>) {
+        let mock = Arc::new(Mock::default());
+        let app = Router::new()
+            .route("/api/v3/contents/generations/tasks", post(create))
+            .route("/api/v3/contents/generations/tasks/:id", get(query))
+            .route("/out.mp4", get(video))
+            .with_state((*mock).clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        *mock.base.lock().unwrap() = base.clone();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("{base}/api/v3"), mock)
+    }
+
+    fn route(base: &str, env: &str) -> ModelRoute {
+        ModelRoute {
+            provider: "ark".into(),
+            base_url: base.into(),
+            model: "doubao-seedance-2-0-fast-260128".into(),
+            api_key_env: Some(env.into()),
+            timeout_secs: 30,
+            options: json!({"video_poll_interval_ms": 10}),
+        }
+    }
+
+    #[tokio::test]
+    async fn submits_polls_and_downloads_video() {
+        std::env::set_var("SDW_TEST_ARK_KEY", "ark-test");
+        let (base, mock) = server().await;
+        let request = MediaRequest {
+            kind: JobKind::Video,
+            prompt: "海浪拍打礁石".into(),
+            count: 1,
+            width: 1280,
+            height: 720,
+            fps: 24,
+            duration_s: 5.0,
+            options: json!({}),
+        };
+        let media = ArkGateway::new()
+            .media(&route(&base, "SDW_TEST_ARK_KEY"), &request)
+            .await
+            .unwrap();
+        assert_eq!(media.bytes, b"ark-mp4");
+        assert_eq!(media.mime, "video/mp4");
+        assert_eq!(media.usage.media_seconds, 5.0);
+        let submitted = mock.submitted.lock().unwrap();
+        let body = &submitted[0];
+        assert_eq!(body["model"], "doubao-seedance-2-0-fast-260128");
+        assert_eq!(body["resolution"], "720p");
+        assert_eq!(body["ratio"], "16:9");
+        assert_eq!(body["duration"], 5);
+        assert_eq!(body["content"][0]["text"], "海浪拍打礁石");
+    }
+}

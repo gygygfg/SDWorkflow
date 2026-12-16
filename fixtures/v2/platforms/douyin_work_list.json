@@ -1,34 +1,34 @@
 {
-  "_note": "解析器单测 fixture。按 v1 legacy/crates/sdwd/src/platforms/works.rs 读取的抖音 aweme_list 字段名手工构造，不是真实账号抓包结果，也不能当作真实指标展示。",
-  "aweme_list": [
-    {
-      "aweme_id": "7412345678901234567",
-      "desc": "雨夜重逢 #短剧",
-      "create_time": 1760000000,
-      "statistics": {
-        "play_count": 125000,
-        "digg_count": 3456,
-        "comment_count": 128,
-        "share_count": 77,
-        "collect_count": 901
-      },
-      "cover": {
-        "url_list": ["https://p3-sign.example.invalid/cover-1.jpg"]
-      }
-    },
-    {
-      "aweme_id": "7412345678901234568",
-      "desc": "第二集",
-      "create_time": 1760100000000,
-      "statistics": {
-        "play_count": 2300,
-        "digg_count": 0
-      },
-      "cover": {
-        "url_list": ["https://p3-sign.example.invalid/cover-2.jpg"]
-      }
-    }
-  ],
-  "max_cursor": 0,
-  "has_more": false
+	"_note": "解析器单测 fixture。按 v1 legacy/crates/sdwd/src/platforms/works.rs 读取的抖音 aweme_list 字段名手工构造，不是真实账号抓包结果，也不能当作真实指标展示。",
+	"aweme_list": [
+		{
+			"aweme_id": "7412345678901234567",
+			"desc": "雨夜重逢 #短剧",
+			"create_time": 1760000000,
+			"statistics": {
+				"play_count": 125000,
+				"digg_count": 3456,
+				"comment_count": 128,
+				"share_count": 77,
+				"collect_count": 901
+			},
+			"cover": {
+				"url_list": ["https://p3-sign.example.invalid/cover-1.jpg"]
+			}
+		},
+		{
+			"aweme_id": "7412345678901234568",
+			"desc": "第二集",
+			"create_time": 1760100000000,
+			"statistics": {
+				"play_count": 2300,
+				"digg_count": 0
+			},
+			"cover": {
+				"url_list": ["https://p3-sign.example.invalid/cover-2.jpg"]
+			}
+		}
+	],
+	"max_cursor": 0,
+	"has_more": false
 }

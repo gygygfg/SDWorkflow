@@ -351,4 +351,83 @@ mod tests {
         assert!(rt.state.review_detail_id.is_none());
     }
 
+    #[test]
+    fn native_editor_shortcuts_and_timeline_tools_work() {
+        use crate::app::{EditorView, PhotoTool, TimelineTool};
+        let app = App::new(app_spec()).with_state(fixture());
+        let mut rt = app.headless_runtime_with_on_ready((1440.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.click("tab-editor");
+        rt.click("editor-mode-photo");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.editor_view, EditorView::Photo);
+
+        // P 图工具快捷键与撤销/重做。
+        rt.key(KeyEvent::from(Key::Text("l".into())));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.photo_tool, PhotoTool::Line);
+        rt.key(KeyEvent::from(Key::Text("c".into())));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.photo_tool, PhotoTool::Crop);
+        rt.key(KeyEvent::from(Key::Text("b".into())));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.photo_tool, PhotoTool::Brush);
+        if let Some((x, y)) = rt.find("photo-canvas") {
+            rt.pointer_down(x, y);
+            rt.pointer_move(x + 20.0, y + 8.0);
+            rt.pointer_up(x + 20.0, y + 8.0);
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.state.photo_doc.as_ref().is_some_and(|d| d.has_undo()));
+        let primary = Mods { cmd: true, ctrl: !cfg!(target_os = "macos"), ..Mods::default() };
+        rt.key(KeyEvent { key: Key::Command('z'), mods: primary });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.photo_doc.as_ref().is_some_and(|d| d.has_redo()));
+        rt.key(KeyEvent { key: Key::Command('z'), mods: Mods { shift: true, ..primary } });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.photo_doc.as_ref().is_some_and(|d| d.has_undo()));
+
+        // 时间轴：V/C 工具、轨道开关、删除与撤销、播放头快捷键。
+        rt.click("editor-mode-timeline");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.editor_view, EditorView::Timeline);
+        assert!(rt.find("track-mute-v1").is_some());
+        assert!(rt.find("track-lock-v1").is_some());
+        assert!(rt.find("track-hide-v1").is_some());
+        rt.click("track-mute-v1");
+        assert_eq!(
+            rt.state.timeline_doc.as_ref().unwrap()["tracks"][0]["muted"],
+            serde_json::json!(true)
+        );
+        rt.key(KeyEvent::from(Key::Text("c".into())));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.timeline_tool, TimelineTool::Razor);
+        rt.key(KeyEvent::from(Key::Text("v".into())));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.timeline_tool, TimelineTool::Select);
+        rt.click("clip-c1");
+        assert_eq!(rt.state.selected_clip_id.as_deref(), Some("c1"));
+        rt.key(KeyEvent::from(Key::Delete));
+        rt.frame(1.0 / 60.0);
+        assert!(crate::timeline::clip_value(rt.state.timeline_doc.as_ref().unwrap(), "c1").is_none());
+        rt.key(KeyEvent {
+            key: Key::Command('z'),
+            mods: primary,
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(crate::timeline::clip_value(rt.state.timeline_doc.as_ref().unwrap(), "c1").is_some());
+        rt.key(KeyEvent::from(Key::Right));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.playhead_ms, 100);
+        rt.key(KeyEvent::from(Key::Home));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.playhead_ms, 0);
+        rt.key(KeyEvent::from(Key::End));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.playhead_ms,
+            crate::timeline::duration_ms(rt.state.timeline_doc.as_ref().unwrap())
+        );
+    }
+
 }

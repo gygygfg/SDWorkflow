@@ -343,6 +343,18 @@ pub const ROUTES: &[RouteInfo] = &[
     },
     RouteInfo {
         method: "GET",
+        path: "/api/v1/providers/catalog",
+        feature: "providers",
+        auth: true,
+    },
+    RouteInfo {
+        method: "POST",
+        path: "/api/v1/providers/discover",
+        feature: "providers",
+        auth: true,
+    },
+    RouteInfo {
+        method: "GET",
         path: "/api/v1/sync/snapshot",
         feature: "sync",
         auth: true,

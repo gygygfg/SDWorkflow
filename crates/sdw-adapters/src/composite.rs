@@ -6,15 +6,41 @@ use sdw_app::ports::{
     AgentModel, AgentReply, GatewayError, GeneratedMedia, MediaRequest, ModelGateway, ModelRoute,
 };
 use sdw_domain::agent::{AgentMessage, ToolSpec};
+use sdw_domain::job::JobKind;
 
+use crate::ark::ArkGateway;
 use crate::comfyui::ComfyUiGateway;
 use crate::minimax::MiniMaxGateway;
 use crate::openai::OpenAiGateway;
+
+fn call_mode(route: &ModelRoute) -> Option<&str> {
+    route
+        .options
+        .get("call_mode")
+        .or_else(|| route.options.get("call_method"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+fn ensure_call_mode(route: &ModelRoute, allowed: &[&str], feature: &str) -> Result<(), GatewayError> {
+    let Some(mode) = call_mode(route) else {
+        return Ok(());
+    };
+    if allowed.contains(&mode) {
+        return Ok(());
+    }
+    Err(GatewayError::Unavailable(format!(
+        "模型调用方式 {mode} 不支持{feature}（需要 {}）",
+        allowed.join(" / ")
+    )))
+}
 
 pub struct CompositeGateway {
     openai: OpenAiGateway,
     comfy: ComfyUiGateway,
     minimax: MiniMaxGateway,
+    ark: ArkGateway,
 }
 
 impl Default for CompositeGateway {
@@ -29,6 +55,7 @@ impl CompositeGateway {
             openai: OpenAiGateway::new(),
             comfy: ComfyUiGateway::new(),
             minimax: MiniMaxGateway::new(),
+            ark: ArkGateway::new(),
         }
     }
 }
@@ -42,14 +69,14 @@ impl AgentModel for CompositeGateway {
         tools: &[ToolSpec],
         max_output_tokens: u64,
     ) -> Result<AgentReply, GatewayError> {
+        ensure_call_mode(route, &["chat_completions"], "Agent 对话")?;
         match route.provider.as_str() {
-            "openai_compatible" => {
+            "openai_compatible" | "bailian" | "ark" | "minimax" | "deepseek" => {
                 AgentModel::chat(&self.openai, route, messages, tools, max_output_tokens).await
             }
             "comfyui" => Err(GatewayError::Unavailable(
                 "ComfyUI 不支持对话工具调用".into(),
             )),
-            "minimax" => Err(GatewayError::Unavailable("MiniMax 网关只做视频生成".into())),
             other => Err(GatewayError::Unavailable(format!(
                 "未知模型 provider: {other}"
             ))),
@@ -65,10 +92,10 @@ impl ModelGateway for CompositeGateway {
         prompt: &str,
         max_tokens: u64,
     ) -> Result<String, GatewayError> {
+        ensure_call_mode(route, &["chat_completions"], "文本对话")?;
         match route.provider.as_str() {
             "comfyui" => self.comfy.chat(route, prompt, max_tokens).await,
-            "minimax" => self.minimax.chat(route, prompt, max_tokens).await,
-            "openai_compatible" => {
+            "openai_compatible" | "bailian" | "ark" | "minimax" | "deepseek" => {
                 ModelGateway::chat(&self.openai, route, prompt, max_tokens).await
             }
             other => Err(GatewayError::Unavailable(format!(
@@ -83,16 +110,14 @@ impl ModelGateway for CompositeGateway {
         prompt: &str,
         max_tokens: u64,
     ) -> Result<(String, sdw_app::ports::UsageStats), GatewayError> {
+        ensure_call_mode(route, &["chat_completions"], "文本对话")?;
         match route.provider.as_str() {
             "comfyui" => Ok((
                 self.comfy.chat(route, prompt, max_tokens).await?,
                 sdw_app::ports::UsageStats::default(),
             )),
-            "openai_compatible" => self.openai.chat_with_usage(route, prompt, max_tokens).await,
-            "minimax" => {
-                self.minimax
-                    .chat_with_usage(route, prompt, max_tokens)
-                    .await
+            "openai_compatible" | "bailian" | "ark" | "minimax" | "deepseek" => {
+                self.openai.chat_with_usage(route, prompt, max_tokens).await
             }
             other => Err(GatewayError::Unavailable(format!(
                 "未知模型 provider: {other}"
@@ -105,10 +130,12 @@ impl ModelGateway for CompositeGateway {
         route: &ModelRoute,
         request: &sdw_app::ports::VisionRequest,
     ) -> Result<sdw_app::ports::VisionResult, GatewayError> {
+        ensure_call_mode(route, &["chat_completions"], "视觉分析")?;
         match route.provider.as_str() {
-            "openai_compatible" => self.openai.vision(route, request).await,
+            "openai_compatible" | "bailian" | "ark" | "minimax" | "deepseek" => {
+                self.openai.vision(route, request).await
+            }
             "comfyui" => Err(GatewayError::Unavailable("ComfyUI 不支持视觉分析".into())),
-            "minimax" => Err(GatewayError::Unavailable("MiniMax 网关只做视频生成".into())),
             other => Err(GatewayError::Unavailable(format!(
                 "未知模型 provider: {other}"
             ))),
@@ -120,10 +147,12 @@ impl ModelGateway for CompositeGateway {
         route: &ModelRoute,
         request: &sdw_app::ports::TranscriptionRequest,
     ) -> Result<sdw_app::ports::Transcription, GatewayError> {
+        ensure_call_mode(route, &["audio_transcriptions"], "语音转写")?;
         match route.provider.as_str() {
-            "openai_compatible" => self.openai.transcribe(route, request).await,
+            "openai_compatible" | "bailian" | "ark" | "minimax" | "deepseek" => {
+                self.openai.transcribe(route, request).await
+            }
             "comfyui" => Err(GatewayError::Unavailable("ComfyUI 不支持语音转写".into())),
-            "minimax" => Err(GatewayError::Unavailable("MiniMax 网关只做视频生成".into())),
             other => Err(GatewayError::Unavailable(format!(
                 "未知模型 provider: {other}"
             ))),
@@ -135,13 +164,54 @@ impl ModelGateway for CompositeGateway {
         route: &ModelRoute,
         request: &MediaRequest,
     ) -> Result<GeneratedMedia, GatewayError> {
-        match route.provider.as_str() {
-            "comfyui" => self.comfy.media(route, request).await,
-            "openai_compatible" => self.openai.media(route, request).await,
-            "minimax" => self.minimax.media(route, request).await,
-            other => Err(GatewayError::Unavailable(format!(
-                "未知模型 provider: {other}"
-            ))),
+        let mode = call_mode(route);
+        match request.kind {
+            JobKind::Video => match mode {
+                Some("ark_video_tasks") => self.ark.media(route, request).await,
+                Some("minimax_video_v2") => self.minimax.media(route, request).await,
+                Some("video_async" | "video_sync") => self.openai.media(route, request).await,
+                Some(other) => Err(GatewayError::Unavailable(format!(
+                    "模型调用方式 {other} 不支持视频生成"
+                ))),
+                None => match route.provider.as_str() {
+                    "comfyui" => self.comfy.media(route, request).await,
+                    "ark" => self.ark.media(route, request).await,
+                    "minimax" => self.minimax.media(route, request).await,
+                    "openai_compatible" | "bailian" | "deepseek" => {
+                        self.openai.media(route, request).await
+                    }
+                    other => Err(GatewayError::Unavailable(format!(
+                        "未知模型 provider: {other}"
+                    ))),
+                },
+            },
+            JobKind::Image => {
+                ensure_call_mode(route, &["images_generations", "images_edits"], "图片生成")?;
+                match route.provider.as_str() {
+                    "comfyui" => self.comfy.media(route, request).await,
+                    "openai_compatible" | "bailian" | "ark" | "minimax" | "deepseek" => {
+                        self.openai.media(route, request).await
+                    }
+                    other => Err(GatewayError::Unavailable(format!(
+                        "未知模型 provider: {other}"
+                    ))),
+                }
+            }
+            JobKind::Audio => {
+                ensure_call_mode(route, &["audio_speech"], "音频生成")?;
+                match route.provider.as_str() {
+                    "comfyui" => self.comfy.media(route, request).await,
+                    "openai_compatible" | "bailian" | "ark" | "minimax" | "deepseek" => {
+                        self.openai.media(route, request).await
+                    }
+                    other => Err(GatewayError::Unavailable(format!(
+                        "未知模型 provider: {other}"
+                    ))),
+                }
+            }
+            _ => Err(GatewayError::Unavailable(
+                "模型网关只支持 image/video/audio 生成".into(),
+            )),
         }
     }
 
@@ -150,10 +220,12 @@ impl ModelGateway for CompositeGateway {
         route: &ModelRoute,
         request: &sdw_app::ports::ImageEditRequest,
     ) -> Result<GeneratedMedia, GatewayError> {
+        ensure_call_mode(route, &["images_edits", "images_generations"], "图片局部重绘")?;
         match route.provider.as_str() {
             "comfyui" => self.comfy.edit_image(route, request).await,
-            "openai_compatible" => self.openai.edit_image(route, request).await,
-            "minimax" => Err(GatewayError::Unavailable("MiniMax 网关只做视频生成".into())),
+            "openai_compatible" | "bailian" | "ark" | "minimax" | "deepseek" => {
+                self.openai.edit_image(route, request).await
+            }
             other => Err(GatewayError::Unavailable(format!(
                 "未知模型 provider: {other}"
             ))),
@@ -216,6 +288,32 @@ mod tests {
             .edit_image(&route("nope"), &edit())
             .await
             .unwrap_err();
+        assert!(matches!(error, GatewayError::Unavailable(_)));
+    }
+
+    #[tokio::test]
+    async fn call_mode_rejects_incompatible_embedding_route_before_network() {
+        let gateway = CompositeGateway::new();
+        let mut route = route("bailian");
+        route.options = json!({"call_mode": "embeddings"});
+        let error = ModelGateway::chat(&gateway, &route, "hello", 16)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, GatewayError::Unavailable(ref message) if message.contains("embeddings")),
+            "unexpected: {error:?}"
+        );
+        let request = MediaRequest {
+            kind: JobKind::Video,
+            prompt: "hello".into(),
+            count: 1,
+            width: 1280,
+            height: 720,
+            fps: 24,
+            duration_s: 5.0,
+            options: json!({}),
+        };
+        let error = gateway.media(&route, &request).await.unwrap_err();
         assert!(matches!(error, GatewayError::Unavailable(_)));
     }
 }

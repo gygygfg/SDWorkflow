@@ -153,6 +153,7 @@ fn compose_frames_in(
 
 fn run_ffmpeg(args: &[String]) -> Result<(), String> {
     let output = Command::new("ffmpeg")
+        .arg("-xerror")
         .args(args)
         .output()
         .map_err(|e| format!("ffmpeg 启动失败: {e}"))?;
@@ -178,29 +179,43 @@ impl TimelineMap {
     fn new(clips: &[ComposeClip]) -> Self {
         let mut starts = Vec::with_capacity(clips.len());
         let mut shifts = Vec::with_capacity(clips.len());
-        let mut start = 0u64;
         let mut shift = 0u64;
         for (index, clip) in clips.iter().enumerate() {
             if index > 0 {
-                if let Some((_, duration)) = clip.transition {
-                    shift = shift.saturating_add(duration);
+                let previous = &clips[index - 1];
+                let previous_end = previous.start_ms.saturating_add(previous.duration_ms);
+                // 只有首尾相接的片段才应用转场；有空隙时不跨空隙叠化。
+                if clip.start_ms <= previous_end {
+                    if let Some((_, duration)) = clip.transition {
+                        let duration = duration
+                            .min(previous.duration_ms)
+                            .min(clip.duration_ms);
+                        shift = shift.saturating_add(duration);
+                    }
                 }
             }
-            starts.push(start);
+            starts.push(clip.start_ms);
             shifts.push(shift);
-            start = start.saturating_add(clip.duration_ms);
         }
-        let overlaps: u64 = clips
+        let total_overlaps = shifts.last().copied().unwrap_or(0);
+        let last_end = clips
             .iter()
-            .skip(1)
-            .filter_map(|clip| clip.transition.map(|(_, duration)| duration))
-            .sum();
-        let total_ms = start.saturating_sub(overlaps);
+            .map(|clip| clip.start_ms.saturating_add(clip.duration_ms))
+            .max()
+            .unwrap_or(0);
+        let total_ms = last_end.saturating_sub(total_overlaps);
         Self {
             starts,
             shifts,
             total_ms,
         }
+    }
+
+    fn extend_to(&mut self, original_end_ms: u64) {
+        let total_overlaps = self.shifts.last().copied().unwrap_or(0);
+        self.total_ms = self
+            .total_ms
+            .max(original_end_ms.saturating_sub(total_overlaps));
     }
 
     fn map_ms(&self, t: u64) -> u64 {
@@ -212,6 +227,9 @@ impl TimelineMap {
             Err(0) => 0,
             Err(index) => index - 1,
         };
+        if t < self.starts[0] {
+            return t;
+        }
         t.saturating_sub(self.shifts[index])
     }
 }
@@ -221,7 +239,21 @@ fn build_args(
     spec: &ComposeSpec,
     target: &Path,
 ) -> Result<(Vec<String>, Vec<PathBuf>), String> {
-    let map = TimelineMap::new(&spec.clips);
+    let mut ordered = spec.clone();
+    ordered.clips.sort_by_key(|clip| clip.start_ms);
+    let spec = &ordered;
+    let mut map = TimelineMap::new(&spec.clips);
+    let mut extra_end = 0u64;
+    for overlay in &spec.overlays {
+        extra_end = extra_end.max(overlay.start_ms.saturating_add(overlay.duration_ms));
+    }
+    for audio in &spec.audio {
+        extra_end = extra_end.max(audio.start_ms.saturating_add(audio.duration_ms));
+    }
+    for subtitle in &spec.subtitles {
+        extra_end = extra_end.max(subtitle.end_ms);
+    }
+    map.extend_to(extra_end);
     let mut args = vec!["-y".to_string()];
 
     // 输入顺序：主轨片段 → 叠加片段 → 音频片段。滤镜里用索引引用。
@@ -230,7 +262,12 @@ fn build_args(
         if !source.exists() {
             return Err(format!("素材文件不存在: {}", source.display()));
         }
-        let seconds = ms_to_secs(clip.duration_ms);
+        let source_ms = source_duration_ms(clip.kind, clip.duration_ms, clip.speed);
+        let seconds = ms_to_secs(if clip.kind == AssetKind::Image {
+            clip.duration_ms
+        } else {
+            source_ms
+        });
         if clip.kind == AssetKind::Image {
             args.extend([
                 "-loop".to_string(),
@@ -238,6 +275,9 @@ fn build_args(
                 "-framerate".to_string(),
                 spec.fps.to_string(),
             ]);
+        }
+        if clip.source_in_ms > 0 {
+            args.extend(["-ss".to_string(), ms_to_secs(clip.source_in_ms)]);
         }
         args.extend(["-t".to_string(), seconds, "-i".to_string()]);
         args.push(source.to_string_lossy().to_string());
@@ -256,9 +296,17 @@ fn build_args(
                 spec.fps.to_string(),
             ]);
         }
+        let source_ms = source_duration_ms(overlay.kind, overlay.duration_ms, overlay.speed);
+        if overlay.source_in_ms > 0 {
+            args.extend(["-ss".to_string(), ms_to_secs(overlay.source_in_ms)]);
+        }
         args.extend([
             "-t".to_string(),
-            ms_to_secs(overlay.duration_ms),
+            ms_to_secs(if overlay.kind == AssetKind::Image {
+                overlay.duration_ms
+            } else {
+                source_ms
+            }),
             "-i".to_string(),
         ]);
         args.push(source.to_string_lossy().to_string());
@@ -268,9 +316,13 @@ fn build_args(
         if !source.exists() {
             return Err(format!("音频文件不存在: {}", source.display()));
         }
+        let source_ms = source_duration_ms(AssetKind::Audio, audio.duration_ms, audio.speed);
+        if audio.source_in_ms > 0 {
+            args.extend(["-ss".to_string(), ms_to_secs(audio.source_in_ms)]);
+        }
         args.extend([
             "-t".to_string(),
-            ms_to_secs(audio.duration_ms),
+            ms_to_secs(source_ms),
             "-i".to_string(),
             source.to_string_lossy().to_string(),
         ]);
@@ -278,18 +330,34 @@ fn build_args(
 
     let mut filters = Vec::new();
     for (index, clip) in spec.clips.iter().enumerate() {
-        filters.push(format!(
-            "[{index}:v]scale={w}:{h}:force_original_aspect_ratio=decrease,\
-             pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,settb=AVTB,format=yuv420p,\
-             trim=duration={sec},setpts=PTS-STARTPTS,fps={fps}[v{index}]",
-            w = spec.width,
-            h = spec.height,
-            fps = spec.fps,
-            sec = ms_to_secs(clip.duration_ms),
-        ));
+        let speed = sanitize(clip.speed, 0.1, 8.0);
+        let plain_speed = clip.kind == AssetKind::Image || (speed - 1.0).abs() < 0.0005;
+        if plain_speed {
+            filters.push(format!(
+                "[{index}:v]scale={w}:{h}:force_original_aspect_ratio=decrease,\
+                 pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,settb=AVTB,format=yuv420p,\
+                 trim=duration={sec},setpts=PTS-STARTPTS,fps={fps}[v{index}]",
+                w = spec.width,
+                h = spec.height,
+                fps = spec.fps,
+                sec = ms_to_secs(clip.duration_ms),
+            ));
+        } else {
+            let source_sec = ms_to_secs(source_duration_ms(clip.kind, clip.duration_ms, speed));
+            let timeline_sec = ms_to_secs(clip.duration_ms);
+            filters.push(format!(
+                "[{index}:v]scale={w}:{h}:force_original_aspect_ratio=decrease,\
+                 pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,settb=AVTB,format=yuv420p,\
+                 trim=duration={source_sec},setpts=(PTS-STARTPTS)/{speed},fps={fps},\
+                 trim=duration={timeline_sec}[v{index}]",
+                w = spec.width,
+                h = spec.height,
+                fps = spec.fps,
+            ));
+        }
     }
 
-    let video_label = build_video_chain(&spec.clips, &mut filters)?;
+    let video_label = build_video_chain(spec, &map, &mut filters)?;
     let video_label = build_overlay_chain(spec, &map, overlay_base, &mut filters, video_label)?;
 
     let mut audio_label = None;
@@ -298,13 +366,38 @@ fn build_args(
         for (index, audio) in spec.audio.iter().enumerate() {
             let input = base + index;
             let start = map.map_ms(audio.start_ms);
-            filters.push(format!(
-                "[{input}:a]atrim=duration={},asetpts=PTS-STARTPTS,\
-                 adelay={}|{},volume=1[a{index}]",
-                ms_to_secs(audio.duration_ms),
-                start,
-                start,
+            let speed = sanitize(audio.speed, 0.1, 8.0);
+            let source_sec = ms_to_secs(source_duration_ms(
+                AssetKind::Audio,
+                audio.duration_ms,
+                speed,
             ));
+            let mut chain = format!("[{input}:a]atrim=duration={source_sec},asetpts=PTS-STARTPTS");
+            let atempo = atempo_chain(speed);
+            if !atempo.is_empty() {
+                chain.push(',');
+                chain.push_str(&atempo);
+            }
+            let volume = sanitize(audio.volume, 0.0, 2.0);
+            chain.push_str(&format!(",adelay={start}|{start},volume={volume}"));
+            let fade_in = audio.fade_in_ms.min(audio.duration_ms);
+            let fade_out = audio.fade_out_ms.min(audio.duration_ms);
+            if fade_in > 0 {
+                chain.push_str(&format!(
+                    ",afade=t=in:st=0:d={}",
+                    ms_to_secs(fade_in)
+                ));
+            }
+            if fade_out > 0 {
+                let start_fade = audio.duration_ms.saturating_sub(fade_out);
+                chain.push_str(&format!(
+                    ",afade=t=out:st={}:d={}",
+                    ms_to_secs(start_fade),
+                    ms_to_secs(fade_out)
+                ));
+            }
+            chain.push_str(&format!("[a{index}]"));
+            filters.push(chain);
         }
         let inputs: String = (0..spec.audio.len())
             .map(|index| format!("[a{index}]"))
@@ -387,61 +480,114 @@ fn build_args(
     Ok((args, temp_files))
 }
 
-/// 无转场边界用 concat，连续转场用 xfade；返回最终视频标签。
-fn build_video_chain(clips: &[ComposeClip], filters: &mut Vec<String>) -> Result<String, String> {
-    let mut groups: Vec<(usize, usize)> = Vec::new();
-    let mut start = 0usize;
-    for index in 1..clips.len() {
-        if clips[index].transition.is_none() {
-            groups.push((start, index - 1));
-            start = index;
+/// 保留主轨空隙（黑场），无转场边界用 concat，连续转场用 xfade；返回最终视频标签。
+fn build_video_chain(
+    spec: &ComposeSpec,
+    map: &TimelineMap,
+    filters: &mut Vec<String>,
+) -> Result<String, String> {
+    let clips = &spec.clips;
+    if clips.is_empty() {
+        return Err("没有可合成片段".into());
+    }
+    let mut labels = Vec::new();
+    let mut gap_count = 0usize;
+    let mut push_gap = |duration_ms: u64,
+                        labels: &mut Vec<String>,
+                        filters: &mut Vec<String>| {
+        if duration_ms == 0 {
+            return;
         }
-    }
-    groups.push((start, clips.len() - 1));
+        let label = format!("gap{gap_count}");
+        gap_count += 1;
+        filters.push(format!(
+            "color=c=black:s={w}x{h}:r={fps}:d={duration},setsar=1,format=yuv420p[{label}]",
+            w = spec.width,
+            h = spec.height,
+            fps = spec.fps,
+            duration = ms_to_secs(duration_ms),
+        ));
+        labels.push(label);
+    };
 
-    let mut group_label =
-        |group_index: usize, (from, to): (usize, usize)| -> Result<String, String> {
-            if from == to {
-                return Ok(format!("v{from}"));
-            }
-            let mut label = format!("v{from}");
-            let mut elapsed = clips[from].duration_ms;
-            for index in from + 1..=to {
-                let (kind, duration) = clips[index]
-                    .transition
-                    .ok_or_else(|| "转场分组内部缺少转场".to_string())?;
-                let previous = clips[index - 1].duration_ms;
-                let duration = duration.min(previous).min(clips[index].duration_ms);
-                if duration == 0 {
-                    return Err("转场时长必须大于 0".into());
-                }
-                let offset = elapsed.saturating_sub(duration);
-                let next = format!("x{group_index}_{index}");
-                let transition = match kind {
-                    ComposeTransition::Fade => "fade",
-                    ComposeTransition::Dissolve => "dissolve",
-                };
-                filters.push(format!(
-                "[{label}][v{index}]xfade=transition={transition}:duration={}:offset={}[{next}]",
-                ms_to_secs(duration),
-                ms_to_secs(offset)
-            ));
-                elapsed = offset.saturating_add(clips[index].duration_ms);
-                label = next;
-            }
-            Ok(label)
-        };
+    let mut index = 0usize;
+    let mut previous_end = 0u64;
+    while index < clips.len() {
+        let clip = &clips[index];
+        if index == 0 {
+            push_gap(clip.start_ms, &mut labels, filters);
+        } else if clip.start_ms > previous_end {
+            push_gap(clip.start_ms - previous_end, &mut labels, filters);
+        }
 
-    let mut labels = Vec::with_capacity(groups.len());
-    for (index, group) in groups.iter().enumerate() {
-        labels.push(group_label(index, *group)?);
+        let from = index;
+        let mut to = index;
+        while to + 1 < clips.len() {
+            let current = &clips[to];
+            let next = &clips[to + 1];
+            let current_end = current.start_ms.saturating_add(current.duration_ms);
+            if next.start_ms == current_end && next.transition.is_some() {
+                to += 1;
+            } else {
+                break;
+            }
+        }
+        labels.push(build_video_group(clips, from, to, filters)?);
+        previous_end = clips[to].start_ms.saturating_add(clips[to].duration_ms);
+        index = to + 1;
     }
+
+    let base_end = map.map_ms(previous_end);
+    if map.total_ms > base_end {
+        push_gap(map.total_ms - base_end, &mut labels, filters);
+    }
+
     if labels.len() == 1 {
         return Ok(labels.remove(0));
     }
     let inputs: String = labels.iter().map(|label| format!("[{label}]")).collect();
-    filters.push(format!("{inputs}concat=n={}:v=1:a=0[vcat]", labels.len()));
+    filters.push(format!(
+        "{inputs}concat=n={}:v=1:a=0[vcat]",
+        labels.len()
+    ));
     Ok("vcat".to_string())
+}
+
+fn build_video_group(
+    clips: &[ComposeClip],
+    from: usize,
+    to: usize,
+    filters: &mut Vec<String>,
+) -> Result<String, String> {
+    if from == to {
+        return Ok(format!("v{from}"));
+    }
+    let mut label = format!("v{from}");
+    let mut elapsed = clips[from].duration_ms;
+    for index in from + 1..=to {
+        let (kind, duration) = clips[index]
+            .transition
+            .ok_or_else(|| "转场分组内部缺少转场".to_string())?;
+        let previous = clips[index - 1].duration_ms;
+        let duration = duration.min(previous).min(clips[index].duration_ms);
+        if duration == 0 {
+            return Err("转场时长必须大于 0".into());
+        }
+        let offset = elapsed.saturating_sub(duration);
+        let next = format!("x{from}_{index}");
+        let transition = match kind {
+            ComposeTransition::Fade => "fade",
+            ComposeTransition::Dissolve => "dissolve",
+        };
+        filters.push(format!(
+            "[{label}][v{index}]xfade=transition={transition}:duration={}:offset={}[{next}]",
+            ms_to_secs(duration),
+            ms_to_secs(offset)
+        ));
+        elapsed = offset.saturating_add(clips[index].duration_ms);
+        label = next;
+    }
+    Ok(label)
 }
 
 /// 叠加轨：缩放 + 透明度 + 时间窗口，从下往上依次 overlay。
@@ -468,15 +614,45 @@ fn build_overlay_chain(
         let width = ((spec.width as f64 * scale).round() as u32).max(2);
         let height = ((spec.height as f64 * scale).round() as u32).max(2);
         let seconds = ms_to_secs(overlay.duration_ms);
+        let speed = sanitize(overlay.speed, 0.1, 8.0);
+        let plain_speed = overlay.kind == AssetKind::Image || (speed - 1.0).abs() < 0.0005;
         let start_s = ms_to_secs(start);
         let end_s = ms_to_secs(end.min(total));
-        filters.push(format!(
-            "[{input}:v]scale={width}:{height}:force_original_aspect_ratio=decrease,setsar=1,\
-             trim=duration={seconds},setpts=PTS-STARTPTS+{start_s}/TB,fps={fps},\
-             format=rgba,colorchannelmixer=aa={opacity}[ov{index}]",
-            input = input_base + index,
-            fps = spec.fps,
-        ));
+        let mut chain = if plain_speed {
+            format!(
+                "[{input}:v]scale={width}:{height}:force_original_aspect_ratio=decrease,setsar=1,\
+                 trim=duration={seconds},setpts=PTS-STARTPTS+{start_s}/TB,fps={fps},format=rgba",
+                input = input_base + index,
+                fps = spec.fps,
+            )
+        } else {
+            let source_sec = ms_to_secs(source_duration_ms(overlay.kind, overlay.duration_ms, speed));
+            format!(
+                "[{input}:v]scale={width}:{height}:force_original_aspect_ratio=decrease,setsar=1,\
+                 trim=duration={source_sec},setpts=(PTS-STARTPTS)/{speed}+{start_s}/TB,\
+                 fps={fps},format=rgba",
+                input = input_base + index,
+                fps = spec.fps,
+            )
+        };
+        let fade_in = overlay.fade_in_ms.min(overlay.duration_ms);
+        let fade_out = overlay.fade_out_ms.min(overlay.duration_ms);
+        if fade_in > 0 {
+            chain.push_str(&format!(
+                ",fade=t=in:st=0:d={}:alpha=1",
+                ms_to_secs(fade_in)
+            ));
+        }
+        if fade_out > 0 {
+            let fade_start = overlay.duration_ms.saturating_sub(fade_out);
+            chain.push_str(&format!(
+                ",fade=t=out:st={}:d={}:alpha=1",
+                ms_to_secs(fade_start),
+                ms_to_secs(fade_out)
+            ));
+        }
+        chain.push_str(&format!(",colorchannelmixer=aa={opacity}[ov{index}]"));
+        filters.push(chain);
         let next = format!("vov{index}");
         filters.push(format!(
             "[{current}][ov{index}]overlay=x='(W-w)/2+{x}*(W/2)':y='(H-h)/2+{y}*(H/2)':\
@@ -493,6 +669,36 @@ fn sanitize(value: f64, min: f64, max: f64) -> f64 {
     } else {
         0.0
     }
+}
+
+/// 时间轴显示时长对应的源素材时长：倍速越高，需要的源片段越长。
+fn source_duration_ms(kind: AssetKind, duration_ms: u64, speed: f64) -> u64 {
+    if kind == AssetKind::Image {
+        return duration_ms.max(1);
+    }
+    let speed = sanitize(speed, 0.1, 8.0);
+    ((duration_ms as f64) * speed).round().max(1.0) as u64
+}
+
+/// ffmpeg 的 atempo 单次只接受 0.5..=2.0，超出范围时串联多级。
+fn atempo_chain(speed: f64) -> String {
+    let mut speed = sanitize(speed, 0.1, 8.0);
+    if (speed - 1.0).abs() < 0.0005 {
+        return String::new();
+    }
+    let mut parts = Vec::new();
+    while speed > 2.0 {
+        parts.push("atempo=2.0".to_string());
+        speed /= 2.0;
+    }
+    while speed < 0.5 {
+        parts.push("atempo=0.5".to_string());
+        speed /= 0.5;
+    }
+    if (speed - 1.0).abs() >= 0.0005 {
+        parts.push(format!("atempo={speed:.6}"));
+    }
+    parts.join(",")
 }
 
 fn subtitle_font() -> Option<PathBuf> {
@@ -569,11 +775,21 @@ mod tests {
     }
 
     fn clip(rel_path: &str, duration_ms: u64) -> ComposeClip {
+        clip_at(rel_path, 0, duration_ms)
+    }
+
+    fn clip_at(rel_path: &str, start_ms: u64, duration_ms: u64) -> ComposeClip {
         ComposeClip {
             rel_path: rel_path.into(),
             kind: AssetKind::Image,
+            start_ms,
             duration_ms,
             transition: None,
+            source_in_ms: 0,
+            speed: 1.0,
+            volume: 1.0,
+            fade_in_ms: 0,
+            fade_out_ms: 0,
         }
     }
 
@@ -613,7 +829,7 @@ mod tests {
         let root = std::env::temp_dir();
         let mut spec = spec(&root);
         spec.clips = vec![clip("a.png", 1000), {
-            let mut clip = clip("a.png", 1000);
+            let mut clip = clip_at("a.png", 1000, 1000);
             clip.transition = Some((ComposeTransition::Fade, 400));
             clip
         }];
@@ -637,11 +853,11 @@ mod tests {
         spec.clips = vec![
             clip("a.png", 1000),
             {
-                let mut clip = clip("a.png", 1000);
+                let mut clip = clip_at("a.png", 1000, 1000);
                 clip.transition = Some((ComposeTransition::Dissolve, 200));
                 clip
             },
-            clip("a.png", 1000),
+            clip_at("a.png", 2000, 1000),
         ];
         let (args, _) = build_args(&root, &spec, &root.join("out.mp4")).unwrap();
         let joined = args.join(" ");
@@ -660,7 +876,7 @@ mod tests {
         }
         let mut spec = spec(&root);
         spec.clips = vec![clip("a.png", 1000), {
-            let mut clip = clip("a.png", 1000);
+            let mut clip = clip_at("a.png", 1000, 1000);
             clip.transition = Some((ComposeTransition::Fade, 400));
             clip
         }];
@@ -679,9 +895,45 @@ mod tests {
 
     #[test]
     fn map_clamps_past_the_end() {
-        let map = TimelineMap::new(&[clip("a", 1000), clip("b", 1000)]);
+        let map = TimelineMap::new(&[clip_at("a", 0, 1000), clip_at("b", 1000, 1000)]);
         assert_eq!(map.total_ms, 2000);
         assert_eq!(map.map_ms(5000), 5000);
+    }
+
+    #[test]
+    fn main_gaps_source_in_speed_and_audio_controls_are_rendered() {
+        let root = std::env::temp_dir().join(format!("sdw-ctrl-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.png"), png(8, 8)).unwrap();
+        std::fs::write(root.join("audio.wav"), b"placeholder").unwrap();
+        let mut spec = spec(&root);
+        let mut first = clip_at("a.png", 0, 1000);
+        first.kind = AssetKind::Video;
+        first.source_in_ms = 500;
+        first.speed = 2.0;
+        spec.clips = vec![first, clip_at("a.png", 1500, 1000)];
+        spec.audio = vec![ComposeAudioClip {
+            rel_path: "audio.wav".into(),
+            start_ms: 0,
+            duration_ms: 1000,
+            source_in_ms: 250,
+            speed: 1.0,
+            volume: 0.5,
+            fade_in_ms: 100,
+            fade_out_ms: 200,
+        }];
+        let (args, _) = build_args(&root, &spec, &root.join("out.mp4")).unwrap();
+        let joined = args.join(" ");
+        assert!(joined.contains("-ss 0.500"), "{joined}");
+        assert!(joined.contains("trim=duration=2.000,setpts=(PTS-STARTPTS)/2"), "{joined}");
+        assert!(joined.contains("color=c=black:s=64x36:r=10:d=0.500"), "{joined}");
+        assert!(joined.contains("-ss 0.250"), "{joined}");
+        assert!(
+            joined.contains("adelay=0|0,volume=0.5,afade=t=in:st=0:d=0.100,afade=t=out:st=0.800:d=0.200"),
+            "{joined}"
+        );
+        assert!(joined.contains("-t 2.500"), "{joined}");
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -693,6 +945,10 @@ mod tests {
             kind: AssetKind::Image,
             start_ms: 100,
             duration_ms: 300,
+            source_in_ms: 0,
+            speed: 1.0,
+            fade_in_ms: 0,
+            fade_out_ms: 0,
             x: 0.5,
             y: -0.25,
             scale: 0.4,
@@ -704,8 +960,9 @@ mod tests {
         assert!(joined.contains("[1:v]scale=26:14:force_original_aspect_ratio=decrease"));
         assert!(joined.contains("colorchannelmixer=aa=0.6[ov0]"));
         assert!(joined.contains("overlay=x='(W-w)/2+0.5*(W/2)'"));
-        assert!(joined.contains("enable='between(t,0.100,0.300)'"));
-        assert!(joined.contains("[v0][ov0]overlay="));
+        // 叠加轨比主轨长时，输出时长会扩展到叠加轨末尾。
+        assert!(joined.contains("enable='between(t,0.100,0.400)'"));
+        assert!(joined.contains("[vcat][ov0]overlay="));
     }
 
     #[test]
@@ -727,6 +984,10 @@ mod tests {
             kind: AssetKind::Image,
             start_ms: 100,
             duration_ms: 500,
+            source_in_ms: 0,
+            speed: 1.0,
+            fade_in_ms: 0,
+            fade_out_ms: 0,
             x: 0.0,
             y: 0.0,
             scale: 0.5,
@@ -807,7 +1068,7 @@ mod tests {
         assert!(status.success());
         let mut spec = spec(&root);
         spec.clips = vec![clip("a.png", 1000), {
-            let mut clip = clip("a.png", 1000);
+            let mut clip = clip_at("a.png", 1000, 1000);
             clip.transition = Some((ComposeTransition::Fade, 400));
             clip
         }];
@@ -815,6 +1076,11 @@ mod tests {
             rel_path: "audio.wav".into(),
             start_ms: 0,
             duration_ms: 1200,
+            source_in_ms: 0,
+            speed: 1.0,
+            volume: 1.0,
+            fade_in_ms: 0,
+            fade_out_ms: 0,
         }];
         let composer = FfmpegComposer::new(&root);
         let (rel, size, _) = composer.compose(&spec).unwrap();

@@ -152,3 +152,74 @@ pub struct ProviderStatusResponse {
     pub local_count: usize,
     pub cloud_count: usize,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct ProviderDefaultModelResponse {
+    pub id: String,
+    pub model_type: String,
+    pub call_method: String,
+    pub note: String,
+}
+
+/// 四家内置云端供应商的展示信息。这里只给环境变量名和打码状态，绝不返回 key。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct ProviderCatalogItem {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    pub key_env: String,
+    pub key_present: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_hint: Option<String>,
+    pub docs_url: String,
+    pub summary: String,
+    pub default_models: Vec<ProviderDefaultModelResponse>,
+    /// 自动获取并缓存的模型列表；每项都带识别后的参数类型与调用方式。
+    pub models: Vec<DiscoveredModelResponse>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models_fetched_at: Option<i64>,
+    /// 当前列表是否直接来自本地持久化缓存。
+    pub models_from_cache: bool,
+    /// 当前 `models/<role>` 里已经使用该供应商的角色。
+    pub configured_roles: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct ProviderCatalogResponse {
+    pub providers: Vec<ProviderCatalogItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct DiscoverProviderModelsRequest {
+    pub provider: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct DiscoveredModelResponse {
+    pub id: String,
+    pub model_type: String,
+    pub call_method: String,
+    pub confidence: u8,
+    pub reason: String,
+    pub capabilities: Vec<String>,
+    pub needs_review: bool,
+    /// `remote` 为在线 `/models` 返回；`preset` 为仓库价格表里的已知默认模型。
+    pub source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct ProviderDiscoveryResponse {
+    pub provider: String,
+    pub name: String,
+    pub base_url: String,
+    pub key_env: String,
+    pub key_present: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_hint: Option<String>,
+    pub models: Vec<DiscoveredModelResponse>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub fetched_at: i64,
+}

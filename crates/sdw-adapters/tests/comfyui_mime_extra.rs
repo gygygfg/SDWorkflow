@@ -3,7 +3,6 @@
 
 use std::sync::{Arc, Mutex};
 
-use axum::extract::State;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
