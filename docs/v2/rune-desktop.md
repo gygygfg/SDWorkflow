@@ -26,8 +26,11 @@ WebView2Loader.dll
   `sdwd.exe --service`。
 - 回退命令：`sdwd.exe --desktop`（WebView2/React 完整壳），或 `sdwd.exe --service`
   仅启动后台服务。
-- 原生端尚未接管单实例、托盘、WinRT 通知/任务栏进度和关闭行为；这些系统集成
-  目前仍只在 `sdwd.exe --desktop` 回退路径提供。
+- 原生端已支持单实例、系统托盘（图标 + 右键菜单「显示主窗口 / 退出」）、配置页的关闭行为
+  （默认收进托盘，可切换为退出进程）以及再次启动恢复窗口；WinRT 通知/任务栏进度目前仍由
+  `sdwd.exe --desktop` 回退路径提供。
+- 配置页和各列表/审阅/Agent 滚动区在右侧显示常显滚动条（内容溢出时），支持鼠标滚轮与拖动；
+  `ffmpeg` / `ffprobe` 等后台子进程统一使用 `CREATE_NO_WINDOW`，操作界面时不再闪命令行窗口。
 
 环境变量：
 
@@ -86,8 +89,8 @@ WebView2Loader.dll
   后台每 8 秒刷新一次。
 
 原生端现已覆盖此前占位的编辑器，并作为 Windows 安装包默认入口；Web `/ui/` 与
-`sdwd --desktop`（WebView2）仍保留为完整功能回退。单实例/托盘/系统通知/WinRT
-仍只在回退路径提供。
+`sdwd --desktop`（WebView2）仍保留为完整功能回退。原生端已接入单实例、托盘与关闭行为；
+WinRT 系统通知/任务栏进度仍只在回退路径提供。
 
 ## 测试（Rune headless 测试框架）
 
@@ -121,4 +124,5 @@ SDW_TEST_API=http://127.0.0.1:8899 cargo test -p sdw-desktop -- --ignored --noca
 `sdwd.exe --service`、`/api/v1/health` 正常并截图确认；回退 `sdwd.exe --desktop` 的单实例/托盘/
 关窗恢复、CDP/React、真实上传/拖放/P 图、`SDW_TOKEN` Cookie、65MB 413、自签 CA、运行中覆盖安装
 （两个 exe 探针都被替换）和运行中卸载全部通过。
-Windows 托盘/单实例/系统通知仍由 `sdwd.exe --desktop` 回退路径提供。
+原生入口现在也带系统托盘、单实例与关闭到托盘；WinRT 系统通知/任务栏进度仍由
+`sdwd.exe --desktop` 回退路径提供。

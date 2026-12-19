@@ -2210,6 +2210,84 @@ async fn agent_chat_runs_tool_calls_and_persists_conversation() {
 }
 
 #[tokio::test]
+async fn agent_identities_are_builtin_and_session_can_switch() {
+    let (router, _) = app();
+
+    let resp = router
+        .clone()
+        .oneshot(get("/api/v1/agent/identities"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let identities = json_body(resp).await;
+    let items = identities["data"].as_array().unwrap();
+    assert!(items.len() >= 4);
+    let ids: Vec<&str> = items
+        .iter()
+        .map(|item| item["id"].as_str().unwrap())
+        .collect();
+    assert!(ids.contains(&"assistant"));
+    assert!(ids.contains(&"screenwriter"));
+    assert!(items
+        .iter()
+        .all(|item| !item["name"].as_str().unwrap().is_empty()
+            && !item["system_prompt"].as_str().unwrap().is_empty()
+            && item["suggestions"]
+                .as_array()
+                .is_some_and(|list| !list.is_empty())));
+
+    let resp = router
+        .clone()
+        .oneshot(post_json(
+            "/api/v1/agent/sessions",
+            json!({"identity": "screenwriter"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let session = json_body(resp).await["data"].clone();
+    assert_eq!(session["identity"], "screenwriter");
+    let session_id = session["id"].as_str().unwrap();
+
+    let resp = router
+        .clone()
+        .oneshot(post_json("/api/v1/agent/sessions", json!({})))
+        .await
+        .unwrap();
+    assert_eq!(json_body(resp).await["data"]["identity"], "assistant");
+
+    let resp = router
+        .clone()
+        .oneshot(patch_json(
+            &format!("/api/v1/agent/sessions/{session_id}"),
+            json!({"identity": "director"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(json_body(resp).await["data"]["identity"], "director");
+
+    let resp = router
+        .clone()
+        .oneshot(get(&format!("/api/v1/agent/sessions/{session_id}")))
+        .await
+        .unwrap();
+    assert_eq!(
+        json_body(resp).await["data"]["session"]["identity"],
+        "director"
+    );
+
+    let resp = router
+        .oneshot(patch_json(
+            &format!("/api/v1/agent/sessions/{session_id}"),
+            json!({"identity": "unknown"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
 async fn agent_chat_without_model_is_503_and_missing_session_is_404() {
     let (router, _) = app();
     let resp = router

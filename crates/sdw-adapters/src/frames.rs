@@ -1,9 +1,10 @@
 //! 用 ffmpeg 从视频里抽一帧（镜头分析用），纯本地计算、不调用模型。
 
 use std::path::PathBuf;
-use std::process::Command;
 
 use sdw_app::ports::{AssetBytes, FrameExtractor};
+
+use crate::hidden_command;
 
 /// 抽帧最长边；过大的帧会浪费带宽和 token，统一缩到 1280。
 const MAX_WIDTH: u32 = 1280;
@@ -67,7 +68,7 @@ fn extract_one(
     scale: &str,
     at_s: f64,
 ) -> Result<AssetBytes, String> {
-    let status = Command::new("ffmpeg")
+    let status = hidden_command("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-y"])
         .arg("-ss")
         .arg(format!("{at_s:.3}"))
@@ -124,7 +125,7 @@ mod tests {
 
     fn make_video(dir: &Path) -> PathBuf {
         let path = dir.join("clip.mp4");
-        let status = Command::new("ffmpeg")
+        let status = hidden_command("ffmpeg")
             .args([
                 "-y",
                 "-f",
@@ -143,7 +144,7 @@ mod tests {
 
     #[test]
     fn extracts_jpeg_frame_at_requested_time() {
-        if Command::new("ffmpeg").arg("-version").output().is_err() {
+        if hidden_command("ffmpeg").arg("-version").output().is_err() {
             return;
         }
         let dir = std::env::temp_dir().join(format!("sdw-frame-test-{}", uuid::Uuid::new_v4()));

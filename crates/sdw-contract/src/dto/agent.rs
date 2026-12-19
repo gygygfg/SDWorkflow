@@ -11,6 +11,45 @@ pub struct CreateAgentSessionRequest {
     pub project_id: Option<ProjectId>,
     #[serde(default)]
     pub title: Option<String>,
+    /// 内置身份 ID；省略时使用默认身份 assistant。
+    #[serde(default)]
+    pub identity: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct UpdateAgentSessionRequest {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub identity: Option<String>,
+}
+
+/// 内置 Agent 身份（开箱即用，无需用户配置）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct AgentIdentityResponse {
+    pub id: String,
+    pub name: String,
+    pub summary: String,
+    pub greeting: String,
+    pub suggestions: Vec<String>,
+    pub system_prompt: String,
+}
+
+impl From<&sdw_domain::agent::AgentIdentity> for AgentIdentityResponse {
+    fn from(identity: &sdw_domain::agent::AgentIdentity) -> Self {
+        Self {
+            id: identity.id.to_string(),
+            name: identity.name.to_string(),
+            summary: identity.summary.to_string(),
+            greeting: identity.greeting.to_string(),
+            suggestions: identity
+                .suggestions
+                .iter()
+                .map(|item| (*item).to_string())
+                .collect(),
+            system_prompt: identity.prompt.to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -43,6 +82,7 @@ pub struct AgentSessionResponse {
     pub id: AgentSessionId,
     pub project_id: Option<ProjectId>,
     pub title: String,
+    pub identity: String,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -53,6 +93,7 @@ impl From<&AgentSession> for AgentSessionResponse {
             id: session.id,
             project_id: session.project_id,
             title: session.title.clone(),
+            identity: session.identity.clone(),
             created_at: session.created_at,
             updated_at: session.updated_at,
         }

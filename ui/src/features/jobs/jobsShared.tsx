@@ -47,13 +47,7 @@ export function summarizeJob(value: unknown): string {
 	return JSON.stringify(value);
 }
 
-export function JobSummaryFields({
-	job,
-	time,
-}: {
-	job: Job;
-	time: string;
-}) {
+export function JobSummaryFields({ job, time }: { job: Job; time: string }) {
 	return (
 		<>
 			<span className={`state ${job.state}`}>{job.state}</span>

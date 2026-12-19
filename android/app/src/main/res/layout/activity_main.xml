@@ -95,7 +95,7 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="10dp"
                 android:lineSpacingExtra="3dp"
-                android:text="输入电脑上生成的配对码即可从任何网络连接（优先 P2P 直连，打不通自动走公网中转）。也可以直接填电脑地址：同 Wi-Fi 用局域网地址，外网用 https://<你的公网域名>。"
+                android:text="输入电脑上生成的配对码即可从任何网络连接（优先 P2P 直连，打不通自动走公网中转）。也可以直接填电脑地址：同 Wi-Fi 用局域网地址，外网用 https://&lt;你的公网域名&gt;。"
                 android:textColor="@color/muted"
                 android:textSize="12sp" />
 
@@ -119,7 +119,7 @@
                 android:layout_height="50dp"
                 android:layout_marginTop="12dp"
                 android:backgroundTint="@color/accent"
-                android:hint="http://192.168.1.10:8801 或 https://<你的公网域名>"
+                android:hint="http://192.168.1.10:8801 或 https://&lt;你的公网域名&gt;"
                 android:inputType="textUri"
                 android:maxLines="1"
                 android:textColor="@color/text"

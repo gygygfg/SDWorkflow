@@ -1,9 +1,10 @@
 //! 用 ffmpeg 做本地镜头切分（场景变化检测），不调用模型、不产生费用。
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use sdw_app::ports::{DetectedShots, ShotDetector};
+
+use crate::hidden_command;
 
 const SCENE_THRESHOLD: f64 = 0.3;
 const MIN_SHOT_S: f64 = 0.1;
@@ -62,7 +63,7 @@ impl Drop for TempFile {
 }
 
 fn probe_duration(path: &Path) -> Result<f64, String> {
-    let output = Command::new("ffprobe")
+    let output = hidden_command("ffprobe")
         .args([
             "-v",
             "error",
@@ -91,7 +92,7 @@ fn probe_duration(path: &Path) -> Result<f64, String> {
 
 fn detect_cuts(path: &Path) -> Result<Vec<f64>, String> {
     let filter = format!("select='gt(scene,{SCENE_THRESHOLD})',showinfo");
-    let output = Command::new("ffmpeg")
+    let output = hidden_command("ffmpeg")
         .args(["-hide_banner", "-nostats", "-i"])
         .arg(path)
         .args(["-filter:v", &filter, "-an", "-f", "null", "-"])
@@ -179,13 +180,13 @@ mod tests {
 
     #[test]
     fn detects_shots_in_generated_video() {
-        if Command::new("ffmpeg").arg("-version").output().is_err() {
+        if hidden_command("ffmpeg").arg("-version").output().is_err() {
             return;
         }
         let dir = std::env::temp_dir().join(format!("sdw-shot-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("test.mp4");
-        let status = Command::new("ffmpeg")
+        let status = hidden_command("ffmpeg")
             .args([
                 "-y",
                 "-f",

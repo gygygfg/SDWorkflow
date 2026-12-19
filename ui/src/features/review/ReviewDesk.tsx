@@ -3,6 +3,7 @@ import { useEffect, useMemo, useState } from "react";
 import { assetsApi, projectsApi } from "../../shared/api/projects";
 import type { Asset, ReviewAction, ReviewState } from "../../shared/api/types";
 import { must } from "../../shared/must";
+import { invalidateProjectAssets } from "../../shared/query";
 import { AssetLabels } from "../assets/AssetLabels";
 import { ReviewActions } from "../assets/ReviewActions";
 import { promptReviewNote } from "../assets/reviewAction";
@@ -66,13 +67,7 @@ export function ReviewDesk({ projectId }: Props) {
 			void queryClient.invalidateQueries({
 				queryKey: ["review-assets", projectId],
 			});
-			void queryClient.invalidateQueries({
-				queryKey: ["review-summary", projectId],
-			});
-			void queryClient.invalidateQueries({ queryKey: ["assets", projectId] });
-			void queryClient.invalidateQueries({
-				queryKey: ["branch-assets", projectId],
-			});
+			invalidateProjectAssets(queryClient, projectId);
 		},
 	});
 
@@ -347,15 +342,7 @@ export function ReviewDesk({ projectId }: Props) {
 										void queryClient.invalidateQueries({
 											queryKey: ["review-assets", projectId],
 										});
-										void queryClient.invalidateQueries({
-											queryKey: ["review-summary", projectId],
-										});
-										void queryClient.invalidateQueries({
-											queryKey: ["assets", projectId],
-										});
-										void queryClient.invalidateQueries({
-											queryKey: ["branch-assets", projectId],
-										});
+										invalidateProjectAssets(queryClient, projectId);
 									}}
 								/>
 							) : null}

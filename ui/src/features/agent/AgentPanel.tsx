@@ -2,7 +2,12 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 
 import { agentApi } from "../../shared/api/agent";
-import type { AgentMessage, AgentToolCall } from "../../shared/api/types";
+import type {
+	AgentIdentity,
+	AgentMessage,
+	AgentToolCall,
+} from "../../shared/api/types";
+import { invalidateAgentSessions } from "../../shared/query";
 
 const ROUND_LABEL: Record<AgentMessage["role"], string> = {
 	system: "系统",
@@ -10,6 +15,13 @@ const ROUND_LABEL: Record<AgentMessage["role"], string> = {
 	assistant: "助手",
 	tool: "工具",
 };
+
+const DEFAULT_IDENTITY = "assistant";
+const EMPTY_SUGGESTIONS = [
+	"列出当前工程和素材",
+	"帮我为工程 X 建一个图像作业",
+	"读一下时间轴并告诉我还缺什么",
+];
 
 type Props = {
 	/** 右侧常驻的窄栏模式：会话用下拉选择，消息区自己滚动。 */
@@ -19,6 +31,80 @@ type Props = {
 	onToggle?: () => void;
 };
 
+function identityLabel(identities: AgentIdentity[], id: string) {
+	return identities.find((item) => item.id === id)?.name ?? id;
+}
+
+function IdentityBar({
+	identities,
+	value,
+	summary,
+	disabled,
+	onChange,
+}: {
+	identities: AgentIdentity[];
+	value: string;
+	summary?: string;
+	disabled: boolean;
+	onChange: (next: string) => void;
+}) {
+	const listed = identities.some((item) => item.id === value);
+	return (
+		<div className="agent-identity">
+			<label className="agent-identity-label">
+				<span>身份</span>
+				<select
+					aria-label="Agent 身份"
+					value={value}
+					disabled={disabled || identities.length === 0}
+					onChange={(event) => onChange(event.target.value)}
+				>
+					{identities.map((item) => (
+						<option key={item.id} value={item.id} title={item.summary}>
+							{item.name}
+						</option>
+					))}
+					{!listed ? <option value={value}>加载中…</option> : null}
+				</select>
+			</label>
+			{summary ? (
+				<span className="agent-identity-summary muted">{summary}</span>
+			) : null}
+		</div>
+	);
+}
+
+function AgentEmpty({
+	identity,
+	onPick,
+}: {
+	identity?: AgentIdentity;
+	onPick: (text: string) => void;
+}) {
+	const suggestions = identity?.suggestions.length
+		? identity.suggestions
+		: EMPTY_SUGGESTIONS;
+	return (
+		<div className="agent-empty">
+			{identity ? <p>{identity.greeting}</p> : null}
+			<p>可以直接说：</p>
+			<ul className="muted">
+				{suggestions.map((item) => (
+					<li key={item}>
+						<button
+							type="button"
+							className="agent-suggestion"
+							onClick={() => onPick(item)}
+						>
+							{item}
+						</button>
+					</li>
+				))}
+			</ul>
+		</div>
+	);
+}
+
 export function AgentPanel({
 	compact = false,
 	collapsed = false,
@@ -26,6 +112,7 @@ export function AgentPanel({
 }: Props) {
 	const queryClient = useQueryClient();
 	const [selectedId, setSelectedId] = useState<string | null>(null);
+	const [identityDraft, setIdentityDraft] = useState(DEFAULT_IDENTITY);
 	const [draft, setDraft] = useState("");
 	const bottom = useRef<HTMLDivElement | null>(null);
 
@@ -33,6 +120,13 @@ export function AgentPanel({
 		queryKey: ["agent-sessions"],
 		queryFn: () => agentApi.sessions(),
 	});
+
+	const identitiesQuery = useQuery({
+		queryKey: ["agent-identities"],
+		queryFn: () => agentApi.identities(),
+		staleTime: 5 * 60_000,
+	});
+	const identities = identitiesQuery.data?.data ?? [];
 
 	useEffect(() => {
 		const list = sessions.data?.data ?? [];
@@ -50,11 +144,34 @@ export function AgentPanel({
 		queryFn: () => agentApi.tools(),
 	});
 
+	const selectedSession =
+		detail.data?.data.session ??
+		sessions.data?.data.find((session) => session.id === selectedId);
+	const sessionIdentity = selectedSession?.identity;
+
+	useEffect(() => {
+		if (sessionIdentity) setIdentityDraft(sessionIdentity);
+	}, [sessionIdentity]);
+
 	const create = useMutation({
-		mutationFn: () => agentApi.createSession({}),
+		mutationFn: () =>
+			agentApi.createSession({ identity: identityDraft || DEFAULT_IDENTITY }),
 		onSuccess: (result) => {
 			setSelectedId(result.data.id);
+			setIdentityDraft(result.data.identity || DEFAULT_IDENTITY);
 			void queryClient.invalidateQueries({ queryKey: ["agent-sessions"] });
+		},
+	});
+
+	const switchIdentity = useMutation({
+		mutationFn: (input: { id: string; identity: string }) =>
+			agentApi.updateSession(input.id, { identity: input.identity }),
+		onSuccess: (result) => {
+			setIdentityDraft(result.data.identity);
+			invalidateAgentSessions(queryClient);
+		},
+		onError: () => {
+			if (sessionIdentity) setIdentityDraft(sessionIdentity);
 		},
 	});
 
@@ -85,6 +202,29 @@ export function AgentPanel({
 		chat.mutate(content);
 	};
 
+	const changeIdentity = (next: string) => {
+		setIdentityDraft(next);
+		if (selectedId) switchIdentity.mutate({ id: selectedId, identity: next });
+	};
+
+	const currentIdentity =
+		identities.find((item) => item.id === identityDraft) ?? identities[0];
+	const identityBar = (
+		<IdentityBar
+			identities={identities}
+			value={currentIdentity?.id ?? identityDraft}
+			summary={currentIdentity?.summary}
+			disabled={
+				identitiesQuery.isLoading ||
+				switchIdentity.isPending ||
+				create.isPending
+			}
+			onChange={changeIdentity}
+		/>
+	);
+	const identityError =
+		switchIdentity.error instanceof Error ? switchIdentity.error.message : null;
+
 	const conversation = (
 		<>
 			{!selectedId ? (
@@ -94,14 +234,7 @@ export function AgentPanel({
 			) : detail.isError ? (
 				<p className="form-error">会话加载失败</p>
 			) : messages.length === 0 ? (
-				<div className="agent-empty">
-					<p>可以直接说：</p>
-					<ul className="muted">
-						<li>列出当前工程和素材</li>
-						<li>帮我为工程 X 建一个图像作业</li>
-						<li>读一下时间轴并告诉我还缺什么</li>
-					</ul>
-				</div>
+				<AgentEmpty identity={currentIdentity} onPick={setDraft} />
 			) : (
 				<ul className="agent-messages">
 					{messages.map((message) => (
@@ -222,7 +355,11 @@ export function AgentPanel({
 				{create.error instanceof Error ? (
 					<p className="form-error agent-dock-error">{create.error.message}</p>
 				) : null}
+				{identityError ? (
+					<p className="form-error agent-dock-error">{identityError}</p>
+				) : null}
 				<div className="agent-dock-body">
+					{identityBar}
 					{conversation}
 					{composer}
 				</div>
@@ -273,6 +410,7 @@ export function AgentPanel({
 								>
 									<span className="agent-session-title">{session.title}</span>
 									<span className="muted">
+										{identityLabel(identities, session.identity)} ·{" "}
 										{new Date(session.updated_at).toLocaleString()}
 									</span>
 								</button>
@@ -285,6 +423,10 @@ export function AgentPanel({
 				</section>
 
 				<section className="panel agent-conversation">
+					{identityBar}
+					{identityError ? (
+						<p className="form-error">{identityError}</p>
+					) : null}
 					{conversation}
 					{composer}
 				</section>

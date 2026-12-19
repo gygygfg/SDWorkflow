@@ -5246,6 +5246,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-headless"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=a62478cae0c205a4cf28b81a6b234e56e10c5cb6#a62478cae0c205a4cf28b81a6b234e56e10c5cb6"
+dependencies = [
+ "rune",
+]
+
+[[package]]
 name = "rune-image"
 version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=a62478cae0c205a4cf28b81a6b234e56e10c5cb6#a62478cae0c205a4cf28b81a6b234e56e10c5cb6"
@@ -5271,6 +5279,18 @@ dependencies = [
 name = "rune-justify"
 version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=a62478cae0c205a4cf28b81a6b234e56e10c5cb6#a62478cae0c205a4cf28b81a6b234e56e10c5cb6"
+
+[[package]]
+name = "rune-kit-core"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=a62478cae0c205a4cf28b81a6b234e56e10c5cb6#a62478cae0c205a4cf28b81a6b234e56e10c5cb6"
+dependencies = [
+ "icu_normalizer",
+ "procwatch",
+ "rune",
+ "rune-headless",
+ "rune-motion",
+]
 
 [[package]]
 name = "rune-media"
@@ -5768,6 +5788,7 @@ dependencies = [
  "image",
  "reqwest 0.12.28",
  "rune",
+ "rune-kit-core",
  "serde",
  "serde_json",
  "skrifa",

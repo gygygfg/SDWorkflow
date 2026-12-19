@@ -420,6 +420,12 @@ pub const ROUTES: &[RouteInfo] = &[
         auth: true,
     },
     RouteInfo {
+        method: "PATCH",
+        path: "/api/v1/agent/sessions/:id",
+        feature: "agent",
+        auth: true,
+    },
+    RouteInfo {
         method: "GET",
         path: "/api/v1/agent/sessions/:id/messages",
         feature: "agent",
@@ -428,6 +434,12 @@ pub const ROUTES: &[RouteInfo] = &[
     RouteInfo {
         method: "POST",
         path: "/api/v1/agent/sessions/:id/messages",
+        feature: "agent",
+        auth: true,
+    },
+    RouteInfo {
+        method: "GET",
+        path: "/api/v1/agent/identities",
         feature: "agent",
         auth: true,
     },

@@ -5,11 +5,13 @@ use axum::http::StatusCode;
 use axum::Json;
 
 use sdw_contract::dto::{
-    AgentChatRequest, AgentChatResponse, AgentMessageResponse, AgentSessionDetailResponse,
-    AgentSessionResponse, AgentToolResponse, CreateAgentSessionRequest, ListAgentMessagesQuery,
-    ListAgentSessionsQuery, ToolAskResponse, ToolDecisionRequest, ToolDecisionResponse,
+    AgentChatRequest, AgentChatResponse, AgentIdentityResponse, AgentMessageResponse,
+    AgentSessionDetailResponse, AgentSessionResponse, AgentToolResponse, CreateAgentSessionRequest,
+    ListAgentMessagesQuery, ListAgentSessionsQuery, ToolAskResponse, ToolDecisionRequest,
+    ToolDecisionResponse, UpdateAgentSessionRequest,
 };
 use sdw_contract::envelope::{Data, List};
+use sdw_domain::agent::AGENT_IDENTITIES;
 use sdw_domain::ids::AgentSessionId;
 
 use crate::http::error::{from_app, HttpError};
@@ -51,6 +53,7 @@ pub async fn create_session(
         .create_session(sdw_app::agent::NewAgentSession {
             project_id: body.project_id,
             title: body.title,
+            identity: body.identity,
         })
         .map_err(|e| from_app(e, &req.0))?;
     Ok((
@@ -60,6 +63,22 @@ pub async fn create_session(
             req.0,
         )),
     ))
+}
+
+pub async fn update_session(
+    State(state): State<Arc<AppState>>,
+    IdPath(id): IdPath<AgentSessionId>,
+    req: ReqId,
+    ApiJson(body): ApiJson<UpdateAgentSessionRequest>,
+) -> Result<Json<Data<AgentSessionResponse>>, HttpError> {
+    let session = state
+        .agent
+        .update_session(id, body.title.as_deref(), body.identity.as_deref())
+        .map_err(|e| from_app(e, &req.0))?;
+    Ok(Json(Data::with_request_id(
+        AgentSessionResponse::from(session),
+        req.0,
+    )))
 }
 
 pub async fn get_session(
@@ -155,6 +174,15 @@ pub async fn decide_tool_approval(
         ToolDecisionResponse { accepted },
         req.0,
     ))
+}
+
+/// 内置 Agent 身份清单：直接来自程序内置配置，开箱即用。
+pub async fn identities(req: ReqId) -> Json<List<AgentIdentityResponse>> {
+    let items = AGENT_IDENTITIES
+        .iter()
+        .map(AgentIdentityResponse::from)
+        .collect();
+    Json(List::new(items, None).with_request_id(req.0))
 }
 
 pub async fn tools(

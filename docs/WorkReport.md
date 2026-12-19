@@ -63,3 +63,16 @@
   - 本地直接运行 codeReviewer 适配器：biome 0 diagnostics、complexity 0 findings、duplication 0 findings、leak-audit `pass {hits:0}`。
   - `cd ui && npm run build` 通过；Playwright `branches.spec.ts`、`projects.spec.ts`（28 项）、`photo.spec.ts`、`photo-tools.spec.ts`、`timeline-tools.spec.ts`、`desk-polish.spec.ts`、`providers.spec.ts`、`native-theme.spec.ts` 全部通过。
 - **未完成/限制**：环境 rustc 1.85.1 无法满足 `uuid@1.29.3`（要求 1.89），`cargo test`、`npm run gen:api`、`scripts/check-api.sh` 无法本地执行；`openapi.{json,d.ts}` 已手工格式化为 Biome 输出，升级工具链后需重跑 `gen:api` 确认生成物与提交一致。
+
+### 本轮：commit `0b73979` 阻塞项修复
+
+- **Biome formatter（3 处 warn → 0）**：按仓库实际检查配置（Biome 默认格式化规则）重排了 `ui/src/features/assets/AssetFilterSelects.tsx`、`ui/src/features/jobs/jobsShared.tsx`、`ui/src/shared/must.ts`；全仓复查 `ui/src`、`ui/tests` 下 117 个受检查的 TS/TSX/JS/JSON 文件（排除构建产物、依赖、生成目录与 lockfile），无其他格式差异。
+- **Duplication（2 处 warn → 0）**：
+  - 将 `ui/src/features/editor/AssetSidebar.tsx` 中重复的资产/分支素材/审阅摘要缓存失效逻辑改为复用 `ui/src/shared/query.ts` 的 `invalidateProjectAssets`；同步排查全仓，将 `ProjectView.tsx`、`ReviewDesk.tsx`、`EditorDesk.tsx` 中相同模式的缓存失效也统一改用该共享 helper，同时保留各自额外的 `export-check` / `asset-reviews` / `review-assets` 失效逻辑。
+  - 将 `ui/tests/projects.spec.ts` 中手写的建工程流程（全局任务队列 2 处、工作流测试 2 处）全部替换为 `ui/tests/helpers.ts` 的 `createProject` helper。
+  - 用检查器同源 `detectDuplicates` 扫描全仓 `ui/src` + `ui/tests` 共 117 个源码文件：重复块 0。
+- **验证**：
+  - `cd ui && npm run typecheck` 与 `npm run build` 通过；
+  - Biome `format` 全量 117 个受检文件通过，改动文件 `biome check` 0 诊断；
+  - Playwright `tests/projects.spec.ts` 28 项全部通过。
+- **未修项及原因**：无。所有本轮 5 条阻塞 findings 及全仓同类问题均已修复；未修改任何检查脚本或门禁阈值。

@@ -7,6 +7,7 @@ use rune::{
     Color, Cursor, Cx, El, Family, LineCap, Phase, ScrollSpec, Shape, SurfaceFit, TextEdit, TextStyle,
     canvas_with, col, el, row, text, text_input,
 };
+use rune_kit_core::{ScrollBar, ScrollBarStyle};
 use serde_json::Value;
 
 use crate::api::Action;
@@ -39,6 +40,25 @@ fn brand_word_style(size: f32, weight: f32) -> TextStyle {
 
 fn scroll_col() -> El {
     col().scroll(ScrollSpec { stick_bottom: false })
+}
+
+/// 原生滚动条：始终显示（内容溢出时），右侧预留独立槽位，不压在卡片文字上。
+fn scroll_bar_style(p: &Palette) -> ScrollBarStyle {
+    ScrollBarStyle::neutral(true)
+        .inside()
+        .always_visible()
+        .width(8.0)
+        .hover_width(10.0)
+        .min_thumb(28.0)
+        .thumb(p.muted)
+        .thumb_hover(p.text)
+        .thumb_press(p.accent)
+        .track(p.panel2.alpha(0.75))
+        .track_hover(p.hover)
+}
+
+fn with_scroll_bar(el: El, p: &Palette) -> El {
+    el.scroll_bar_styled(scroll_bar_style(p))
 }
 
 fn muted(text_value: impl Into<String>, p: &Palette) -> El {
@@ -308,7 +328,7 @@ pub fn view(s: &State, _cx: &mut Cx<State>) -> El {
     };
     let parts = desk(s, &p);
     let sidebar = parts.sidebar.key(format!("desk-sidebar-{}", s.tab.id()));
-    let main = parts.main.key(format!("desk-main-{}", s.tab.id()));
+    let main = parts.main;
     let body = row()
         .key("root-body")
         .w_full()
@@ -339,6 +359,19 @@ pub fn view(s: &State, _cx: &mut Cx<State>) -> El {
 pub struct DeskParts {
     pub sidebar: El,
     pub main: El,
+}
+
+/// 统一给主区挂 key；可滚动主区在 key 之外追加常显滚动条，key 仍留在滚动视口上。
+fn desk_parts(
+    s: &State,
+    p: &Palette,
+    sidebar: El,
+    main: El,
+    scrollable: bool,
+) -> DeskParts {
+    let main = main.key(format!("desk-main-{}", s.tab.id()));
+    let main = if scrollable { with_scroll_bar(main, p) } else { main };
+    DeskParts { sidebar, main }
 }
 
 // ================================================================
@@ -692,6 +725,71 @@ fn agent_dock(s: &State, p: &Palette) -> El {
         .map(|x| x.title.clone())
         .unwrap_or_else(|| "选择或新建会话".into());
     let session_count = s.agent_sessions.len();
+    let current_identity = s
+        .agent_identities
+        .iter()
+        .find(|item| item.id == s.agent_identity);
+    let identity_name = current_identity
+        .map(|item| item.name.clone())
+        .unwrap_or_else(|| "通用助手".into());
+    let identity_help = current_identity
+        .map(|item| format!("{}（点击切换）", item.summary))
+        .unwrap_or_else(|| "点击切换 Agent 身份".into());
+    let identity_button = el()
+        .key("agent-identity")
+        .role("button")
+        .label(format!("切换 Agent 身份：{identity_name}"))
+        .help(identity_help)
+        .focusable(true)
+        .press_on_return()
+        .cursor(Cursor::Pointer)
+        .h(26.0)
+        .grow(1.0)
+        .min_w(0.0)
+        .px(8.0)
+        .center_y()
+        .radius(6.0)
+        .fill(p.input)
+        .border(1.0, p.border)
+        .hover_fill(p.hover)
+        .on_press(|s: &mut State| {
+            let ids: Vec<String> = s
+                .agent_identities
+                .iter()
+                .map(|item| item.id.clone())
+                .collect();
+            if ids.is_empty() {
+                return;
+            }
+            let current = s.agent_identity.clone();
+            let next = ids
+                .iter()
+                .position(|id| id == &current)
+                .map(|index| (index + 1) % ids.len())
+                .unwrap_or(0);
+            let next_id = ids[next].clone();
+            if let Some(session_id) = s.agent_session_id.clone() {
+                s.request_action(Action::UpdateAgentSession {
+                    session_id,
+                    identity: next_id,
+                });
+            } else {
+                s.agent_identity = next_id;
+            }
+        })
+        .child(
+            text(format!("身份 · {identity_name}（点击切换）"))
+                .font(theme::small())
+                .color(p.accent_alt_strong)
+                .truncate(),
+        );
+    let identity_bar = row()
+        .w_full()
+        .px(10.0)
+        .py(6.0)
+        .center_y()
+        .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
+        .child(identity_button);
     let cycle_session = el()
         .key("agent-session-select")
         .role("button")
@@ -739,7 +837,11 @@ fn agent_dock(s: &State, p: &Palette) -> El {
         .help("新建 Agent 会话")
         .on_press(|s: &mut State| {
             let project_id = s.project_id.clone();
-            s.request_action(Action::CreateAgentSession { project_id });
+            let identity = Some(s.agent_identity.clone());
+            s.request_action(Action::CreateAgentSession {
+                project_id,
+                identity,
+            });
         });
     let header = row()
         .w_full()
@@ -758,6 +860,7 @@ fn agent_dock(s: &State, p: &Palette) -> El {
         );
 
     let mut messages = scroll_col()
+        .key("agent-messages")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
@@ -765,13 +868,27 @@ fn agent_dock(s: &State, p: &Palette) -> El {
         .gap(8.0);
     if let Some(detail) = &s.agent_detail {
         if detail.messages.is_empty() {
-            messages = messages.child(
-                inset_card(p)
-                    .child(label("可以直接说：", p))
-                    .child(muted("• 列出当前工程和素材", p))
-                    .child(muted("• 帮我为工程建一个图像作业", p))
-                    .child(muted("• 读一下时间轴并告诉我还缺什么", p)),
-            );
+            let mut card = inset_card(p);
+            if let Some(identity) = current_identity {
+                if !identity.greeting.is_empty() {
+                    card = card.child(label(&identity.greeting, p));
+                }
+            }
+            card = card.child(label("可以直接说：", p));
+            let suggestions: Vec<String> = current_identity
+                .map(|identity| identity.suggestions.clone())
+                .filter(|items| !items.is_empty())
+                .unwrap_or_else(|| {
+                    vec![
+                        "列出当前工程和素材".into(),
+                        "帮我为工程建一个图像作业".into(),
+                        "读一下时间轴并告诉我还缺什么".into(),
+                    ]
+                });
+            for suggestion in suggestions {
+                card = card.child(muted(format!("• {suggestion}"), p));
+            }
+            messages = messages.child(card);
         }
         for message in &detail.messages {
             let role_label = match message.role.as_str() {
@@ -865,7 +982,8 @@ fn agent_dock(s: &State, p: &Palette) -> El {
         .border(1.0, p.accent_alt.alpha(0.42))
         .shadow(2.0, 10.0, p.shadow_alt)
         .child(header)
-        .child(messages)
+        .child(identity_bar)
+        .child(with_scroll_bar(messages, p))
         .child(composer)
 }
 
@@ -947,7 +1065,7 @@ fn files_desk(s: &State, p: &Palette) -> DeskParts {
             }),
         );
     side = side.child(form);
-    let mut list = scroll_col().w_full().grow(1.0).min_h(0.0).gap(4.0);
+    let mut list = scroll_col().key("project-list").w_full().grow(1.0).min_h(0.0).gap(4.0);
     for project in &s.projects {
         let id = project.id.clone();
         let active = s.project_id.as_deref() == Some(project.id.as_str());
@@ -986,18 +1104,21 @@ fn files_desk(s: &State, p: &Palette) -> DeskParts {
     if s.projects.is_empty() {
         list = list.child(muted("还没有工程", p));
     }
-    side = side.child(list);
+    side = side.child(with_scroll_bar(list, p));
 
     let mut main = scroll_col().w_full().grow(1.0).min_w(0.0).h_full().min_h(0.0).padding(12.0).gap(8.0);
     let Some(project) = s.project() else {
-        return DeskParts {
-            sidebar: side,
-            main: main.child(empty_panel(
+        return desk_parts(
+            s,
+            p,
+            side,
+            main.child(empty_panel(
                 "从一个工程开始",
                 "在左侧新建工程，再进入剪辑。",
                 p,
             )),
-        };
+            true,
+        );
     };
     let project_id = project.id.clone();
     let header = panel(p).child(
@@ -1160,10 +1281,7 @@ fn files_desk(s: &State, p: &Palette) -> DeskParts {
     main = main.child(pack_panel(s, p));
     main = main.child(export_panel(s, p));
 
-    DeskParts {
-        sidebar: side,
-        main,
-    }
+    desk_parts(s, p, side, main, true)
 }
 
 fn adobe_panel(s: &State, p: &Palette) -> El {
@@ -1670,7 +1788,7 @@ fn editor_desk(s: &State, p: &Palette) -> DeskParts {
                 "在「文件」页新建或选择工程；进入后左栏会变成素材库，中间是预览和时间轴或 P 图。",
                 p,
             ));
-        return DeskParts { sidebar: side, main };
+        return desk_parts(s, p, side, main, false);
     };
 
     let visible = s.filtered_assets();
@@ -1713,7 +1831,7 @@ fn editor_desk(s: &State, p: &Palette) -> DeskParts {
             ),
     );
 
-    let mut asset_list = scroll_col().w_full().grow(1.0).min_h(0.0).gap(6.0);
+    let mut asset_list = scroll_col().key("asset-list").w_full().grow(1.0).min_h(0.0).gap(6.0);
     for asset in &visible {
         let id = asset.id.clone();
         let fname = asset.file_name().to_string();
@@ -1763,7 +1881,7 @@ fn editor_desk(s: &State, p: &Palette) -> DeskParts {
     if visible.is_empty() {
         asset_list = asset_list.child(muted("没有匹配的素材。", p));
     }
-    side = side.child(asset_list);
+    side = side.child(with_scroll_bar(asset_list, p));
 
     let mut main = col()
         .w_full()
@@ -1828,7 +1946,7 @@ fn editor_desk(s: &State, p: &Palette) -> DeskParts {
 
     if photo_mode {
         main = main.child(photo_view(s, p));
-        return DeskParts { sidebar: side, main };
+        return desk_parts(s, p, side, main, false);
     }
 
     let selected = s.selected_asset();
@@ -1948,7 +2066,7 @@ fn editor_desk(s: &State, p: &Palette) -> DeskParts {
     main = main.child(preview);
     main = main.child(timeline_panel(s, p));
 
-    DeskParts { sidebar: side, main }
+    desk_parts(s, p, side, main, false)
 }
 
 fn photo_view(s: &State, p: &Palette) -> El {
@@ -3177,14 +3295,17 @@ fn review_desk(s: &State, p: &Palette) -> DeskParts {
         .padding(12.0)
         .gap(8.0);
     if s.project_id.is_none() {
-        return DeskParts {
-            sidebar: side,
-            main: main.child(empty_panel(
+        return desk_parts(
+            s,
+            p,
+            side,
+            main.child(empty_panel(
                 "先选一个工程",
                 "审阅按工程隔离；去「文件」新建或打开工程。",
                 p,
             )),
-        };
+            false,
+        );
     }
 
     let rows = s.review_assets();
@@ -3264,7 +3385,7 @@ fn review_desk(s: &State, p: &Palette) -> DeskParts {
         .grow(1.0)
         .min_h(0.0)
         .gap(8.0);
-    let mut grid = scroll_col().grow(1.0).min_w(0.0).min_h(0.0).gap(8.0);
+    let mut grid = scroll_col().key("review-grid").grow(1.0).min_w(0.0).min_h(0.0).gap(8.0);
     if rows.is_empty() {
         grid = grid.child(panel(p).key("review-empty").child(title("这里还没有素材", p)).child(muted(
             if s.review_filter == 1 {
@@ -3415,7 +3536,7 @@ fn review_desk(s: &State, p: &Palette) -> DeskParts {
             );
         grid = grid.child(card);
     }
-    body = body.child(grid);
+    body = body.child(with_scroll_bar(grid, p));
 
     if let Some(detail) = s.review_detail() {
         let mut pane = scroll_col().key("review-detail-pane").w(276.0).shrink().min_h(0.0).padding(12.0).gap(7.0).radius(10.0).fill(p.card2).border(1.0, p.accent_alt).shadow(2.0, 10.0, p.shadow_alt);
@@ -3501,10 +3622,10 @@ fn review_desk(s: &State, p: &Palette) -> DeskParts {
                     }),
             )
             .child(muted("顶部原因栏的内容会作为返工/打回说明提交。", p).wrap());
-        body = body.child(pane);
+        body = body.child(with_scroll_bar(pane, p));
     }
     main = main.child(body);
-    DeskParts { sidebar: side, main }
+    desk_parts(s, p, side, main, false)
 }
 
 fn toggle_review_pick(s: &mut State, id: &str) {
@@ -3767,7 +3888,7 @@ fn jobs_desk(s: &State, p: &Palette) -> DeskParts {
                 }),
         );
     }
-    DeskParts { sidebar: side, main }
+    desk_parts(s, p, side, main, true)
 }
 
 // ================================================================
@@ -3902,10 +4023,13 @@ fn blockout_desk(s: &State, p: &Palette) -> DeskParts {
         .padding(12.0)
         .gap(8.0);
     if s.project_id.is_none() {
-        return DeskParts {
-            sidebar: side,
-            main: main.child(empty_panel("先选一个工程", "3D 白模按工程保存。", p)),
-        };
+        return desk_parts(
+            s,
+            p,
+            side,
+            main.child(empty_panel("先选一个工程", "3D 白模按工程保存。", p)),
+            true,
+        );
     }
     let blockout = s.blockout.as_ref();
     let revision = blockout.map(|b| b.revision).unwrap_or(0);
@@ -4174,7 +4298,7 @@ fn blockout_desk(s: &State, p: &Palette) -> DeskParts {
         }
         main = main.child(env);
     }
-    DeskParts { sidebar: side, main }
+    desk_parts(s, p, side, main, true)
 }
 
 // ================================================================
@@ -4229,7 +4353,7 @@ fn sources_desk(s: &State, p: &Palette) -> DeskParts {
                     .color(p.text),
             ),
     );
-    let mut site_list = scroll_col().w_full().grow(1.0).min_h(0.0).gap(4.0);
+    let mut site_list = scroll_col().key("source-site-list").w_full().grow(1.0).min_h(0.0).gap(4.0);
     for site in &visible {
         let id = site.id.clone();
         let active = s.source_site.as_deref() == Some(site.id.as_str());
@@ -4278,7 +4402,7 @@ fn sources_desk(s: &State, p: &Palette) -> DeskParts {
     if visible.is_empty() {
         site_list = site_list.child(muted("没有匹配的站点。", p));
     }
-    side = side.child(site_list);
+    side = side.child(with_scroll_bar(site_list, p));
     let counts_text = s
         .sources
         .as_ref()
@@ -4558,7 +4682,7 @@ fn sources_desk(s: &State, p: &Palette) -> DeskParts {
         p,
     ).wrap());
 
-    DeskParts { sidebar: side, main }
+    desk_parts(s, p, side, main, true)
 }
 
 // ================================================================
@@ -4587,7 +4711,7 @@ fn platforms_desk(s: &State, p: &Palette) -> DeskParts {
         .w_full()
         .on_press(|s: &mut State| s.platforms_connected_only = !s.platforms_connected_only),
     );
-    let mut list = scroll_col().w_full().grow(1.0).min_h(0.0).gap(4.0);
+    let mut list = scroll_col().key("platform-list").w_full().grow(1.0).min_h(0.0).gap(4.0);
     for platform in &visible {
         let id = platform.id.clone();
         let active = s.platform_id.as_deref() == Some(platform.id.as_str());
@@ -4640,7 +4764,7 @@ fn platforms_desk(s: &State, p: &Palette) -> DeskParts {
     if s.platforms.is_empty() {
         list = list.child(muted("还没有平台配置。", p));
     }
-    side = side.child(list);
+    side = side.child(with_scroll_bar(list, p));
 
     let mut main = scroll_col()
         .w_full()
@@ -5086,7 +5210,7 @@ fn platforms_desk(s: &State, p: &Palette) -> DeskParts {
         main = main.child(pubs_panel);
     }
 
-    DeskParts { sidebar: side, main }
+    desk_parts(s, p, side, main, true)
 }
 
 // ================================================================
@@ -5126,7 +5250,7 @@ fn exports_desk(s: &State, p: &Palette) -> DeskParts {
                     .on_press(|s: &mut State| s.export_picked.clear()),
             ),
     );
-    let mut list = scroll_col().w_full().grow(1.0).min_h(0.0).gap(4.0);
+    let mut list = scroll_col().key("export-project-list").w_full().grow(1.0).min_h(0.0).gap(4.0);
     for project in &visible {
         let id = project.id.clone();
         let picked = s.export_picked.contains(&project.id);
@@ -5168,7 +5292,7 @@ fn exports_desk(s: &State, p: &Palette) -> DeskParts {
     if visible.is_empty() {
         list = list.child(muted("没有匹配的工程。", p));
     }
-    side = side.child(list);
+    side = side.child(with_scroll_bar(list, p));
 
     let mut main = scroll_col()
         .w_full()
@@ -5220,7 +5344,7 @@ fn exports_desk(s: &State, p: &Palette) -> DeskParts {
         main = main.child(export_panel(s, p));
         main = main.child(pack_panel(s, p));
     }
-    DeskParts { sidebar: side, main }
+    desk_parts(s, p, side, main, true)
 }
 
 // ================================================================
@@ -5266,7 +5390,7 @@ fn config_desk(s: &State, p: &Palette) -> DeskParts {
     }
     side = side.child(muted("常用配置按「制作 / 模型 / 系统」分开；原生版不再提供通用 JSON 编辑器。", p).wrap());
 
-    let mut main = col()
+    let mut main = scroll_col()
         .w_full()
         .grow(1.0)
         .min_w(0.0)
@@ -5275,14 +5399,17 @@ fn config_desk(s: &State, p: &Palette) -> DeskParts {
         .padding(12.0)
         .gap(8.0);
     if s.config_cat.needs_project() && s.project_id.is_none() {
-        return DeskParts {
-            sidebar: side,
-            main: main.child(empty_panel(
+        return desk_parts(
+            s,
+            p,
+            side,
+            main.child(empty_panel(
                 "先选一个工程",
                 "提示词、工作流和角色卡都按工程保存。",
                 p,
             )),
-        };
+            true,
+        );
     }
     let content = match s.config_cat {
         ConfigCat::Models => config_models(s, p),
@@ -5297,7 +5424,7 @@ fn config_desk(s: &State, p: &Palette) -> DeskParts {
         ConfigCat::Characters => config_characters(s, p),
     };
     main = main.child(content);
-    DeskParts { sidebar: side, main }
+    desk_parts(s, p, side, main, true)
 }
 
 fn config_models(s: &State, p: &Palette) -> El {
@@ -6014,23 +6141,54 @@ fn config_devices(s: &State, p: &Palette) -> El {
 }
 
 fn config_update(s: &State, p: &Palette) -> El {
+    let available = s
+        .update
+        .as_ref()
+        .and_then(|update| update.get("available"))
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false);
+    let latest = s
+        .update
+        .as_ref()
+        .and_then(|update| update.get("latest_version"))
+        .and_then(|value| value.as_str())
+        .unwrap_or("—")
+        .to_string();
+    let mut actions = row()
+        .gap(6.0)
+        .center_y()
+        .child(
+            button("update-check", "检查更新", p, true)
+                .disabled(s.action_pending)
+                .on_press(|s: &mut State| s.request_action(Action::CheckUpdate)),
+        );
+    if available {
+        actions = actions.child(
+            purple_button(
+                "update-apply",
+                if s.action_pending {
+                    "下载中…".to_string()
+                } else {
+                    format!("下载并安装 v{latest}")
+                },
+                p,
+            )
+            .disabled(s.action_pending)
+            .on_press(|s: &mut State| s.request_action(Action::ApplyUpdate)),
+        );
+    }
     let mut panel_box = panel(p).child(
         row()
             .w_full()
             .justify_between()
             .center_y()
+            .gap(8.0)
             .child(title("自动更新", p))
-            .child(
-                button("update-check", "检查更新", p, true)
-                    .disabled(s.action_pending)
-                    .on_press(|s: &mut State| s.request_action(Action::CheckUpdate)),
-            ),
+            .child(actions),
     );
     if let Some(update) = &s.update {
         let current = update.get("current_version").and_then(|v| v.as_str()).unwrap_or("—");
         let configured = update.get("configured").and_then(|v| v.as_bool()).unwrap_or(false);
-        let available = update.get("available").and_then(|v| v.as_bool()).unwrap_or(false);
-        let latest = update.get("latest_version").and_then(|v| v.as_str()).unwrap_or("—");
         let error = update.get("error").and_then(|v| v.as_str());
         panel_box = panel_box
             .child(

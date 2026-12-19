@@ -232,6 +232,26 @@
 				"required": ["session", "messages"],
 				"type": "object"
 			},
+			"AgentIdentityResponse": {
+				"description": "内置 Agent 身份（开箱即用，无需用户配置）。",
+				"properties": {
+					"greeting": { "type": "string" },
+					"id": { "type": "string" },
+					"name": { "type": "string" },
+					"suggestions": { "items": { "type": "string" }, "type": "array" },
+					"summary": { "type": "string" },
+					"system_prompt": { "type": "string" }
+				},
+				"required": [
+					"id",
+					"name",
+					"summary",
+					"greeting",
+					"suggestions",
+					"system_prompt"
+				],
+				"type": "object"
+			},
 			"AgentMessageId": { "type": "string" },
 			"AgentMessageResponse": {
 				"properties": {
@@ -276,6 +296,7 @@
 				"properties": {
 					"created_at": { "format": "int64", "type": "integer" },
 					"id": { "$ref": "#/components/schemas/AgentSessionId" },
+					"identity": { "type": "string" },
 					"project_id": {
 						"oneOf": [
 							{ "type": "null" },
@@ -285,7 +306,7 @@
 					"title": { "type": "string" },
 					"updated_at": { "format": "int64", "type": "integer" }
 				},
-				"required": ["id", "title", "created_at", "updated_at"],
+				"required": ["id", "title", "identity", "created_at", "updated_at"],
 				"type": "object"
 			},
 			"AgentToolCallResponse": {
@@ -1091,6 +1112,10 @@
 			},
 			"CreateAgentSessionRequest": {
 				"properties": {
+					"identity": {
+						"description": "内置身份 ID；省略时使用默认身份 assistant。",
+						"type": ["string", "null"]
+					},
 					"project_id": {
 						"oneOf": [
 							{ "type": "null" },
@@ -3034,6 +3059,13 @@
 				"enum": ["cut", "fade", "dissolve"],
 				"type": "string"
 			},
+			"UpdateAgentSessionRequest": {
+				"properties": {
+					"identity": { "type": ["string", "null"] },
+					"title": { "type": ["string", "null"] }
+				},
+				"type": "object"
+			},
 			"UpdateApplyResponse": {
 				"properties": {
 					"dry_run": { "type": "boolean" },
@@ -3502,6 +3534,22 @@
 				"tags": ["adobe"]
 			}
 		},
+		"/api/v1/agent/identities": {
+			"get": {
+				"operationId": "get_api_v1_agent_identities",
+				"responses": {
+					"200": { "description": "OK" },
+					"400": { "description": "Bad Request" },
+					"401": { "description": "Unauthorized" },
+					"404": { "description": "Not Found" },
+					"409": { "description": "Conflict" },
+					"422": { "description": "Unprocessable Entity" },
+					"500": { "description": "Internal Server Error" }
+				},
+				"summary": "GET /api/v1/agent/identities",
+				"tags": ["agent"]
+			}
+		},
 		"/api/v1/agent/sessions": {
 			"get": {
 				"operationId": "get_api_v1_agent_sessions",
@@ -3545,6 +3593,20 @@
 					"500": { "description": "Internal Server Error" }
 				},
 				"summary": "GET /api/v1/agent/sessions/:id",
+				"tags": ["agent"]
+			},
+			"patch": {
+				"operationId": "patch_api_v1_agent_sessions__id",
+				"responses": {
+					"200": { "description": "OK" },
+					"400": { "description": "Bad Request" },
+					"401": { "description": "Unauthorized" },
+					"404": { "description": "Not Found" },
+					"409": { "description": "Conflict" },
+					"422": { "description": "Unprocessable Entity" },
+					"500": { "description": "Internal Server Error" }
+				},
+				"summary": "PATCH /api/v1/agent/sessions/:id",
 				"tags": ["agent"]
 			}
 		},

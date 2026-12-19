@@ -89,6 +89,23 @@ export interface paths {
 		patch?: never;
 		trace?: never;
 	};
+	"/api/v1/agent/identities": {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		/** GET /api/v1/agent/identities */
+		get: operations["get_api_v1_agent_identities"];
+		put?: never;
+		post?: never;
+		delete?: never;
+		options?: never;
+		head?: never;
+		patch?: never;
+		trace?: never;
+	};
 	"/api/v1/agent/sessions": {
 		parameters: {
 			query?: never;
@@ -121,7 +138,8 @@ export interface paths {
 		delete?: never;
 		options?: never;
 		head?: never;
-		patch?: never;
+		/** PATCH /api/v1/agent/sessions/:id */
+		patch: operations["patch_api_v1_agent_sessions__id"];
 		trace?: never;
 	};
 	"/api/v1/agent/sessions/{id}/messages": {
@@ -2243,6 +2261,15 @@ export interface components {
 			messages: components["schemas"]["AgentMessageResponse"][];
 			session: components["schemas"]["AgentSessionResponse"];
 		};
+		/** @description 内置 Agent 身份（开箱即用，无需用户配置）。 */
+		AgentIdentityResponse: {
+			greeting: string;
+			id: string;
+			name: string;
+			suggestions: string[];
+			summary: string;
+			system_prompt: string;
+		};
 		AgentMessageId: string;
 		AgentMessageResponse: {
 			content: string;
@@ -2265,6 +2292,7 @@ export interface components {
 			/** Format: int64 */
 			created_at: number;
 			id: components["schemas"]["AgentSessionId"];
+			identity: string;
 			project_id?: null | components["schemas"]["ProjectId"];
 			title: string;
 			/** Format: int64 */
@@ -2684,6 +2712,8 @@ export interface components {
 			unit_price: number;
 		};
 		CreateAgentSessionRequest: {
+			/** @description 内置身份 ID；省略时使用默认身份 assistant。 */
+			identity?: string | null;
 			project_id?: null | components["schemas"]["ProjectId"];
 			title?: string | null;
 		};
@@ -3674,6 +3704,10 @@ export interface components {
 		};
 		/** @enum {string} */
 		TransitionKind: "cut" | "fade" | "dissolve";
+		UpdateAgentSessionRequest: {
+			identity?: string | null;
+			title?: string | null;
+		};
 		UpdateApplyResponse: {
 			dry_run: boolean;
 			/** @description 安装包 Authenticode 状态：valid / unsigned / not_checked。 */
@@ -4197,6 +4231,66 @@ export interface operations {
 			};
 		};
 	};
+	get_api_v1_agent_identities: {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		requestBody?: never;
+		responses: {
+			/** @description OK */
+			200: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Bad Request */
+			400: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unauthorized */
+			401: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Not Found */
+			404: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Conflict */
+			409: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unprocessable Entity */
+			422: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Internal Server Error */
+			500: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+		};
+	};
 	get_api_v1_agent_sessions: {
 		parameters: {
 			query?: never;
@@ -4318,6 +4412,66 @@ export interface operations {
 		};
 	};
 	get_api_v1_agent_sessions__id: {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		requestBody?: never;
+		responses: {
+			/** @description OK */
+			200: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Bad Request */
+			400: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unauthorized */
+			401: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Not Found */
+			404: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Conflict */
+			409: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unprocessable Entity */
+			422: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Internal Server Error */
+			500: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+		};
+	};
+	patch_api_v1_agent_sessions__id: {
 		parameters: {
 			query?: never;
 			header?: never;

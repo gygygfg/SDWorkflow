@@ -706,6 +706,22 @@ pub struct Diagnostics {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+pub struct AgentIdentity {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub greeting: String,
+    #[serde(default)]
+    pub suggestions: Vec<String>,
+    #[serde(default)]
+    pub system_prompt: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct AgentSession {
     #[serde(default)]
     pub id: String,
@@ -713,6 +729,8 @@ pub struct AgentSession {
     pub project_id: Option<String>,
     #[serde(default)]
     pub title: String,
+    #[serde(default)]
+    pub identity: String,
     #[serde(default)]
     pub created_at: i64,
     #[serde(default)]

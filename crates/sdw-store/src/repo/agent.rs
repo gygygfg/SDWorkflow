@@ -11,12 +11,14 @@ impl AgentRepo for Db {
     fn insert_session(&self, session: &AgentSession) -> RepoResult<()> {
         self.with_conn(|conn| {
             conn.execute(
-                "INSERT INTO agent_session (id, project_id, title, created_at, updated_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT INTO agent_session \
+                 (id, project_id, title, identity, created_at, updated_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![
                     session.id.to_string(),
                     session.project_id.map(|p| p.to_string()),
                     session.title,
+                    session.identity,
                     session.created_at,
                     session.updated_at
                 ],
@@ -29,12 +31,13 @@ impl AgentRepo for Db {
     fn update_session(&self, session: &AgentSession) -> RepoResult<()> {
         self.with_conn(|conn| {
             let changed = conn.execute(
-                "UPDATE agent_session SET project_id = ?2, title = ?3, updated_at = ?4 \
-                 WHERE id = ?1",
+                "UPDATE agent_session SET project_id = ?2, title = ?3, identity = ?4, \
+                 updated_at = ?5 WHERE id = ?1",
                 params![
                     session.id.to_string(),
                     session.project_id.map(|p| p.to_string()),
                     session.title,
+                    session.identity,
                     session.updated_at
                 ],
             )?;
@@ -49,7 +52,7 @@ impl AgentRepo for Db {
     fn get_session(&self, id: &AgentSessionId) -> RepoResult<Option<AgentSession>> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, project_id, title, created_at, updated_at \
+                "SELECT id, project_id, title, created_at, updated_at, identity \
                  FROM agent_session WHERE id = ?1",
             )?;
             let mut rows = stmt.query_map(params![id.to_string()], session_from_row)?;
@@ -66,7 +69,7 @@ impl AgentRepo for Db {
     ) -> RepoResult<Vec<AgentSession>> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, project_id, title, created_at, updated_at \
+                "SELECT id, project_id, title, created_at, updated_at, identity \
                  FROM agent_session \
                  WHERE (?1 IS NULL OR project_id = ?1) \
                    AND (?2 IS NULL OR id < ?2) \
@@ -143,6 +146,7 @@ fn session_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentSession> {
         id: parse_id::<AgentSessionId>(row.get(0)?)?,
         project_id,
         title: row.get(2)?,
+        identity: row.get(5)?,
         created_at: row.get(3)?,
         updated_at: row.get(4)?,
     })

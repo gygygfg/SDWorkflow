@@ -173,11 +173,15 @@ pub fn router() -> Router<Arc<AppState>> {
             "/agent/sessions",
             get(agent::list_sessions).post(agent::create_session),
         )
-        .route("/agent/sessions/:id", get(agent::get_session))
+        .route(
+            "/agent/sessions/:id",
+            get(agent::get_session).patch(agent::update_session),
+        )
         .route(
             "/agent/sessions/:id/messages",
             get(agent::messages).post(agent::chat),
         )
+        .route("/agent/identities", get(agent::identities))
         .route("/agent/tools", get(agent::tools))
         .route(
             "/agent/tool-approvals/pending",

@@ -11,6 +11,7 @@ import type {
 	ReviewState,
 } from "../../shared/api/types";
 import { formatBytes } from "../../shared/format";
+import { invalidateProjectAssets } from "../../shared/query";
 import {
 	QualityFilterSelect,
 	ReviewFilterSelect,
@@ -102,41 +103,26 @@ export function AssetSidebar({
 		},
 		onSuccess: (first) => {
 			if (first) onSelect(first);
-			void queryClient.invalidateQueries({ queryKey: ["assets", projectId] });
-			void queryClient.invalidateQueries({
-				queryKey: ["branch-assets", projectId],
-			});
-			void queryClient.invalidateQueries({
-				queryKey: ["review-summary", projectId],
-			});
+			invalidateProjectAssets(queryClient, projectId);
 		},
 	});
 
 	const trash = useMutation({
 		mutationFn: (id: string) => assetsApi.trash(id),
 		onSuccess: () => {
-			void queryClient.invalidateQueries({ queryKey: ["assets", projectId] });
-			void queryClient.invalidateQueries({
-				queryKey: ["review-summary", projectId],
-			});
+			invalidateProjectAssets(queryClient, projectId);
 		},
 	});
 	const restore = useMutation({
 		mutationFn: (id: string) => assetsApi.restore(id),
 		onSuccess: () => {
-			void queryClient.invalidateQueries({ queryKey: ["assets", projectId] });
-			void queryClient.invalidateQueries({
-				queryKey: ["review-summary", projectId],
-			});
+			invalidateProjectAssets(queryClient, projectId);
 		},
 	});
 	const purge = useMutation({
 		mutationFn: (id: string) => assetsApi.purge(id),
 		onSuccess: () => {
-			void queryClient.invalidateQueries({ queryKey: ["assets", projectId] });
-			void queryClient.invalidateQueries({
-				queryKey: ["review-summary", projectId],
-			});
+			invalidateProjectAssets(queryClient, projectId);
 		},
 	});
 
@@ -153,10 +139,7 @@ export function AssetSidebar({
 				`已更新 ${result.data.ok_count} · 失败 ${result.data.failed_count}`,
 			);
 			setSelectedIds([]);
-			void queryClient.invalidateQueries({ queryKey: ["assets", projectId] });
-			void queryClient.invalidateQueries({
-				queryKey: ["review-summary", projectId],
-			});
+			invalidateProjectAssets(queryClient, projectId);
 		},
 	});
 

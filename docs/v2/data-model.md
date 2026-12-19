@@ -193,7 +193,7 @@ rel_path, size_bytes, sha256, created_at
 ```sql
 agent_session(
   id TEXT PK, project_id → project NULL,
-  title, created_at, updated_at
+  title, identity DEFAULT 'assistant', created_at, updated_at
 )
 agent_message(
   id TEXT PK, session_id → agent_session,
@@ -203,6 +203,7 @@ agent_message(
 ```
 
 - 会话可以绑定工程；`project_id` 为空表示全局会话。
+- `identity` 是内置身份 ID（0020 迁移）；旧会话默认 `assistant`，切换身份不影响已有消息。
 - 消息只追加；`tool_calls_json` 保存模型的工具请求，`tool_call_id` 关联工具结果。
 - 工程删除级联删除其会话和消息。
 - 会话标题默认由第一条用户消息生成，之后可由用户重命名。

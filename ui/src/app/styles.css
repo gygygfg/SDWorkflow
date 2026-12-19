@@ -1378,6 +1378,47 @@ textarea:focus {
   padding-left: 18px;
 }
 
+.agent-identity {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+
+.agent-identity-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.agent-identity-label select {
+  width: auto;
+  min-width: 96px;
+  padding: 3px 6px;
+  font-size: 12px;
+}
+
+.agent-identity-summary {
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.agent-suggestion {
+  background: transparent;
+  border: 0;
+  padding: 1px 0;
+  color: var(--accent);
+  font: inherit;
+  text-align: left;
+}
+
+.agent-suggestion:hover {
+  text-decoration: underline;
+}
+
 @media (max-width: 900px) {
   .agent-layout {
     grid-template-columns: 1fr;
@@ -2281,6 +2322,17 @@ button.ghost.danger {
 .agent-dock .agent-empty ul {
   margin: 4px 0 0;
   padding-left: 16px;
+}
+
+.agent-dock .agent-identity {
+  gap: 4px;
+  padding: 0 2px;
+}
+
+.agent-dock .agent-identity-label select {
+  min-width: 82px;
+  padding: 2px 4px;
+  font-size: 11px;
 }
 
 .agent-dock .agent-composer {

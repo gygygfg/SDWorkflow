@@ -11,9 +11,7 @@ export function ReviewFilterSelect({
 		<select
 			aria-label="审阅状态"
 			value={value}
-			onChange={(event) =>
-				onChange(event.target.value as "all" | ReviewState)
-			}
+			onChange={(event) => onChange(event.target.value as "all" | ReviewState)}
 		>
 			<option value="all">全部审阅</option>
 			<option value="pending">待审</option>

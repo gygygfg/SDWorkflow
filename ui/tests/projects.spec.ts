@@ -63,11 +63,7 @@ test("global task queue groups by project and batch cancels", async ({
 }) => {
 	await page.goto("/ui/");
 	const first = `QUEUE-A-${Date.now()}`;
-	await page.getByTestId("tab-files").click();
-	await page.getByLabel("新工程").fill(first);
-	await page.getByRole("button", { name: "创建工程" }).click();
-	await expect(page.getByTestId("project-select")).not.toHaveValue("");
-	await expect(page.locator(".editor-project")).toContainText(first);
+	await createProject(page, first);
 	await page.getByTestId("tab-jobs").click();
 	await page.getByPlaceholder("提示词 / 说明").fill("A 作业");
 	await page.getByRole("button", { name: "创建作业" }).click();
@@ -76,12 +72,7 @@ test("global task queue groups by project and batch cancels", async ({
 	);
 
 	const second = `QUEUE-B-${Date.now()}`;
-	await page.getByTestId("tab-files").click();
-	await page.getByTestId("tab-files").click();
-	await page.getByLabel("新工程").fill(second);
-	await page.getByRole("button", { name: "创建工程" }).click();
-	await expect(page.getByTestId("project-select")).not.toHaveValue("");
-	await expect(page.locator(".editor-project")).toContainText(second);
+	await createProject(page, second);
 	await page.getByTestId("tab-jobs").click();
 	await page.getByPlaceholder("提示词 / 说明").fill("B 作业");
 	await page.getByRole("button", { name: "创建作业" }).click();
@@ -790,11 +781,7 @@ test("compile prompt preview", async ({ page }) => {
 test("create, save and run a workflow", async ({ page }) => {
 	await page.goto("/ui/");
 	const project = `WF-${Date.now()}`;
-	await page.getByTestId("tab-files").click();
-	await page.getByLabel("新工程").fill(project);
-	await page.getByRole("button", { name: "创建工程" }).click();
-	await expect(page.getByTestId("project-select")).not.toHaveValue("");
-	await expect(page.locator(".editor-project")).toContainText(project);
+	await createProject(page, project);
 
 	await page.getByTestId("tab-config").click();
 	await page.getByTestId("config-cat-workflows").click();
@@ -830,11 +817,7 @@ test("export a workflow and import it back as a bundle", async ({
 }) => {
 	await page.goto("/ui/");
 	const project = `WFIO-${Date.now()}`;
-	await page.getByTestId("tab-files").click();
-	await page.getByLabel("新工程").fill(project);
-	await page.getByRole("button", { name: "创建工程" }).click();
-	await expect(page.getByTestId("project-select")).not.toHaveValue("");
-	await expect(page.locator(".editor-project")).toContainText(project);
+	await createProject(page, project);
 
 	await page.getByTestId("tab-config").click();
 	await page.getByTestId("config-cat-workflows").click();

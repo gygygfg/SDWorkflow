@@ -124,6 +124,8 @@ use utoipa::OpenApi;
     crate::dto::ReviewSummaryResponse,
     crate::dto::ReviewNoteResponse,
     crate::dto::CreateAgentSessionRequest,
+    crate::dto::UpdateAgentSessionRequest,
+    crate::dto::AgentIdentityResponse,
     crate::dto::ListAgentSessionsQuery,
     crate::dto::ListAgentMessagesQuery,
     crate::dto::AgentSessionResponse,

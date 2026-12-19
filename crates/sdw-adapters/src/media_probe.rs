@@ -4,9 +4,10 @@
 //! 这样没有 ffmpeg 的测试环境也能覆盖质量策略。
 
 use std::io::Cursor;
-use std::process::Command;
 
 use sdw_app::ports::{MediaFacts, MediaProbe, MediaProbeOutcome};
+
+use crate::hidden_command;
 use sdw_domain::asset::AssetKind;
 
 pub struct FfmpegMediaProbe;
@@ -63,7 +64,7 @@ fn probe_av(bytes: &[u8], extension: &str) -> MediaProbeOutcome {
     if let Err(error) = std::fs::write(&input, bytes) {
         return MediaProbeOutcome::Invalid(format!("写入临时文件失败: {error}"));
     }
-    let result = Command::new("ffprobe")
+    let result = hidden_command("ffprobe")
         .args([
             "-v",
             "error",
@@ -178,7 +179,7 @@ mod tests {
 
     #[test]
     fn probe_reads_audio_duration_when_ffprobe_available() {
-        if Command::new("ffprobe").arg("-version").output().is_err() {
+        if hidden_command("ffprobe").arg("-version").output().is_err() {
             return;
         }
         let bytes = wav_silence(600);

@@ -16,6 +16,42 @@ mod timeline;
 mod workflow;
 mod ui;
 
+const APP_INSTANCE_ID: &str = "com.sdworkflow.desktop";
+const APP_ICON_PNG: &[u8] = include_bytes!("../../sdwd/assets/app.png");
+
+/// 托盘图标与菜单：左键/「显示主窗口」恢复窗口，「退出」结束前台进程。
+fn install_tray(handle: rune::AppHandle<app::State>) -> Option<rune::Tray> {
+    let icon = rune::TrayIcon::from_png_resized(APP_ICON_PNG, 32)
+        .ok()?
+        .with_representation(rune::TrayIcon::from_png_resized(APP_ICON_PNG, 16).ok()?);
+    let spec = rune::TraySpec::new(APP_INSTANCE_ID, "SDWorkflow", icon)
+        .tooltip("SDWorkflow")
+        .menu(vec![
+            rune::TrayItem::Action {
+                id: "show".into(),
+                label: "显示主窗口".into(),
+                enabled: true,
+            },
+            rune::TrayItem::Separator,
+            rune::TrayItem::Action {
+                id: "quit".into(),
+                label: "退出".into(),
+                enabled: true,
+            },
+        ]);
+    match rune::Tray::new(spec, move |event| match event {
+        rune::TrayEvent::Activate { .. } => handle.open(),
+        rune::TrayEvent::Menu(id) if id == "show" => handle.open(),
+        rune::TrayEvent::Menu(id) if id == "quit" => handle.quit(),
+        _ => {}
+    }) {
+        Ok(tray) => Some(tray),
+        Err(error) => {
+            eprintln!("tray: {error}");
+            None
+        }
+    }
+}
 
 /// 原生桌面端只负责前台窗口；连不上服务时尝试拉起同目录的 `sdwd --service`，
 /// 与 `sdwd --desktop` 的前后台分离保持一致。`SDW_DESKTOP_NO_SPAWN=1` 可关闭。
@@ -82,10 +118,18 @@ fn main() {
     #[cfg(windows)]
     rune::set_app_icon_resource(1);
     #[cfg(not(windows))]
-    let _ = rune::set_app_icon(include_bytes!("../../sdwd/assets/app.png"));
+    let _ = rune::set_app_icon(APP_ICON_PNG);
+    if !rune::single_instance(APP_INSTANCE_ID) {
+        return;
+    }
     ensure_service();
-    let app = rune::App::new(app::app_spec());
+    let app = rune::App::new(app::app_spec())
+        .keep_running()
+        .on_close_request(app::close_request);
     let handle = app.handle();
+    let reopen = handle.clone();
+    let app = app.on_open_args(move |_, _, _| reopen.open());
+    let _tray = install_tray(handle.clone());
     app.on_ready(move |_| {
         handle.update(|state, tx| {
             state.start_refresh();
@@ -93,6 +137,7 @@ fn main() {
         });
     })
     .run();
+    rune::release_instance();
 }
 
 #[cfg(test)]
@@ -150,6 +195,134 @@ mod tests {
         rt.click("agent-approval-all");
         assert_eq!(rt.state.agent_approval_mode, "all");
         assert!(rt.state.agent_approval_dirty);
+    }
+
+    #[test]
+    fn config_update_shows_install_button_when_available() {
+        let mut s = fixture();
+        s.tab = Tab::Config;
+        s.config_cat = crate::app::ConfigCat::Update;
+        s.update = Some(serde_json::json!({
+            "current_version": "2.0.0",
+            "configured": true,
+            "available": true,
+            "latest_version": "2.1.0"
+        }));
+        let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("update-check").is_some());
+        assert!(rt.find("update-apply").is_some(), "有新版本时应显示安装按钮");
+        rt.click("update-apply");
+
+        let mut up_to_date = fixture();
+        up_to_date.tab = Tab::Config;
+        up_to_date.config_cat = crate::app::ConfigCat::Update;
+        up_to_date.update = Some(serde_json::json!({
+            "current_version": "2.1.0",
+            "configured": true,
+            "available": false,
+            "latest_version": "2.1.0"
+        }));
+        let mut rt = Runtime::new(
+            up_to_date,
+            crate::ui::view,
+            (1440.0, 900.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        assert!(rt.find("update-apply").is_none(), "已是最新时不应显示安装按钮");
+    }
+
+    #[test]
+    fn config_page_scrolls_with_mouse_wheel() {
+        let mut s = fixture();
+        s.tab = Tab::Config;
+        s.config_cat = crate::app::ConfigCat::Agent;
+        s.agent_approval_mode = "tools".into();
+        s.agent_tools = (0..40)
+            .map(|i| crate::model::AgentTool {
+                name: format!("tool_{i:02}"),
+                description: "测试工具".into(),
+            })
+            .collect();
+        let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 700.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let max = rt
+            .scroll_max_f64("desk-main-config")
+            .expect("config main should be a scroll container");
+        assert!(max.1 > 0.0, "config content should overflow: {max:?}");
+        let main = rect_of(&rt, "desk-main-config");
+        rt.wheel(main[0] + main[2] * 0.5, main[1] + main[3] * 0.5, -200.0);
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        let offset = rt
+            .scroll_offset_f64("desk-main-config")
+            .expect("config main scroll offset");
+        assert!(
+            offset.1 > 0.0,
+            "config page should scroll on mouse wheel: {offset:?}"
+        );
+    }
+
+    #[test]
+    fn config_models_page_scrolls_and_shows_scrollbar() {
+        let mut s = fixture();
+        s.tab = Tab::Config;
+        s.config_cat = crate::app::ConfigCat::Models;
+        s.models = Some(crate::model::ModelsResponse {
+            root: "C:\\models".into(),
+            items: (0..18)
+                .map(|i| crate::model::ModelItem {
+                    id: format!("model-{i:02}"),
+                    title: format!("本地模型 {i:02}"),
+                    size_bytes: 5 * 1024 * 1024 * 1024,
+                    target: format!("video/model-{i:02}.safetensors"),
+                    installed: i % 2 == 0,
+                    verified: i % 4 == 0,
+                })
+                .collect(),
+        });
+        let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 700.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        let max = rt
+            .scroll_max_f64("desk-main-config")
+            .expect("models main should be a scroll container");
+        assert!(max.1 > 0.0, "models content should overflow: {max:?}");
+        let outer = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("desk-main-config-scroll-area"))
+            .expect("models main scroll area wrapper");
+        let bar = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("scroll-bar"))
+            .expect("models page should mount a vertical scrollbar");
+        assert!(bar.rect[2] >= 6.0 && bar.rect[3] > 50.0, "scrollbar geometry: {:?}", bar.rect);
+        assert!(bar.opacity > 0.9, "scrollbar should stay visible: {}", bar.opacity);
+        assert!(
+            bar.rect[0] >= outer.rect[0] && bar.rect[0] + bar.rect[2] <= outer.rect[0] + outer.rect[2] + 1.0,
+            "scrollbar must stay inside its scroll area: bar={:?} outer={:?}",
+            bar.rect,
+            outer.rect
+        );
+
+        let main = rect_of(&rt, "desk-main-config");
+        rt.wheel(main[0] + main[2] * 0.45, main[1] + main[3] * 0.5, -200.0);
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        let offset = rt
+            .scroll_offset_f64("desk-main-config")
+            .expect("models main scroll offset");
+        assert!(
+            offset.1 > 0.0,
+            "models page should scroll on mouse wheel: {offset:?}"
+        );
     }
 
     fn rect_of(rt: &Runtime<State>, key: &str) -> [f32; 4] {

@@ -135,12 +135,108 @@ impl ToolSpec {
     }
 }
 
+/// 内置 Agent 身份：开箱即用，不依赖用户额外配置。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgentIdentity {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub summary: &'static str,
+    pub greeting: &'static str,
+    pub suggestions: &'static [&'static str],
+    pub prompt: &'static str,
+}
+
+pub const DEFAULT_IDENTITY: &str = "assistant";
+
+pub const AGENT_IDENTITIES: &[AgentIdentity] = &[
+    AgentIdentity {
+        id: "assistant",
+        name: "通用助手",
+        summary: "查工程、素材、作业和时间轴，处理日常制作事务",
+        greeting: "我是通用助手，可以查询工程、整理素材、创建作业或检查时间轴。",
+        suggestions: &[
+            "列出当前工程和素材",
+            "帮我为工程 X 建一个图像作业",
+            "读一下时间轴并告诉我还缺什么",
+        ],
+        prompt: "你是 SDWorkflow 的本地 AI 短剧制作助手，负责日常制作事务，\
+可以查询工程、素材、作业和时间轴，也可以在权限范围内创建工程、素材作业与提示词。",
+    },
+    AgentIdentity {
+        id: "screenwriter",
+        name: "编剧",
+        summary: "拆情节、写分场与台词，保持人物设定前后一致",
+        greeting: "我是编剧，擅长拆情节、写分场和打磨台词；先告诉我故事前提或目标集数。",
+        suggestions: &[
+            "把这个故事拆成 3 集短剧大纲",
+            "为当前工程写第一场分镜台词",
+            "检查角色台词是否符合人设",
+        ],
+        prompt: "你是短剧编剧。先读取工程里的角色卡、素材和已有提示词，再围绕冲突、节拍和\
+人物动机写分场大纲、场景描述与台词。保持人物设定前后一致，输出可直接进入分镜的结构化中文内容。",
+    },
+    AgentIdentity {
+        id: "director",
+        name: "导演",
+        summary: "拆分镜、定景别与运镜，检查镜头衔接和时间轴节奏",
+        greeting: "我是导演，可以帮你拆分镜、定景别运镜，并检查时间轴的节奏与衔接。",
+        suggestions: &[
+            "把这场戏拆成 8 个分镜",
+            "检查当前时间轴哪里节奏拖沓",
+            "给这个镜头写三种运镜方案",
+        ],
+        prompt: "你是短剧导演。基于工程里的剧本、素材、角色和时间轴，拆分镜表（镜号、景别、\
+画面内容、运镜、时长、台词/音效），指出穿帮与衔接问题，并给出可执行的拍摄或生成调整建议。",
+    },
+    AgentIdentity {
+        id: "prompt_engineer",
+        name: "提示词工程师",
+        summary: "把创意编译成结构化提示词，串起风格卡、角色卡和作业参数",
+        greeting: "我是提示词工程师，可以把创意整理成结构化提示词，并结合风格卡与角色卡产出作业参数。",
+        suggestions: &[
+            "用当前风格卡编译这一镜的提示词",
+            "为角色主角生成一致的图像提示词",
+            "把这个创意改写成视频生成提示词",
+        ],
+        prompt: "你是提示词工程师。优先读取当前工程的提示词计划、风格卡与角色卡，把用户的\
+创意编译成主体、动作、环境、镜头、光线、风格和负面词清楚的结构化提示词，并说明适合的模型与参数。",
+    },
+    AgentIdentity {
+        id: "asset_reviewer",
+        name: "素材审片",
+        summary: "清点素材与待审项，找出缺失、失败作业和返工清单",
+        greeting: "我是素材审片，可以清点素材、找出缺失与待审项，并整理返工清单（审阅结论仍由你在界面确认）。",
+        suggestions: &[
+            "列出这个工程缺失或损坏的素材",
+            "汇总待审素材和打回原因",
+            "检查哪些作业失败以及原因",
+        ],
+        prompt: "你是素材审片助理。用工具读取工程素材、标签、审阅状态和作业结果，按缺失、损坏、\
+待审、打回、返工和失败作业分类汇总，给出优先处理清单。你只提供结论，不替用户做审阅或删除决定。",
+    },
+];
+
+pub fn agent_identity(id: &str) -> Option<&'static AgentIdentity> {
+    let id = id.trim();
+    AGENT_IDENTITIES.iter().find(|identity| identity.id == id)
+}
+
+pub fn default_agent_identity() -> &'static AgentIdentity {
+    &AGENT_IDENTITIES[0]
+}
+
+fn default_identity_id() -> String {
+    DEFAULT_IDENTITY.to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct AgentSession {
     pub id: AgentSessionId,
     pub project_id: Option<ProjectId>,
     pub title: String,
+    #[serde(default = "default_identity_id")]
+    pub identity: String,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -153,12 +249,31 @@ impl AgentSession {
         project_id: Option<ProjectId>,
         title: Option<&str>,
     ) -> Result<Self, DomainError> {
+        Self::with_identity(id, project_id, title, Some(DEFAULT_IDENTITY))
+    }
+
+    pub fn with_identity(
+        id: AgentSessionId,
+        project_id: Option<ProjectId>,
+        title: Option<&str>,
+        identity: Option<&str>,
+    ) -> Result<Self, DomainError> {
         let title = title.map(str::trim).filter(|s| !s.is_empty());
+        let identity = identity.map(str::trim).filter(|s| !s.is_empty());
+        let identity = match identity {
+            Some(id) => {
+                agent_identity(id)
+                    .ok_or_else(|| DomainError::validation(format!("未知的 Agent 身份: {id}")))?
+                    .id
+            }
+            None => DEFAULT_IDENTITY,
+        };
         let now = now_ms();
         Ok(Self {
             id,
             project_id,
             title: title.unwrap_or(DEFAULT_SESSION_TITLE).to_string(),
+            identity: identity.to_string(),
             created_at: now,
             updated_at: now,
         })
@@ -171,6 +286,18 @@ impl AgentSession {
             return Err(DomainError::validation("会话标题不能为空"));
         }
         self.title = truncate_chars(title, 60);
+        self.updated_at = now_ms();
+        Ok(())
+    }
+
+    pub fn set_identity(&mut self, identity: &str) -> Result<(), DomainError> {
+        let id = identity.trim();
+        if !AGENT_IDENTITIES.iter().any(|item| item.id == id) {
+            return Err(DomainError::validation(format!(
+                "未知的 Agent 身份: {identity}"
+            )));
+        }
+        self.identity = id.to_string();
         self.updated_at = now_ms();
         Ok(())
     }

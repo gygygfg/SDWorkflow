@@ -9,7 +9,8 @@ use async_trait::async_trait;
 use serde_json::json;
 
 use sdw_domain::agent::{
-    derived_title, AgentMessage, AgentSession, ToolSpec, DEFAULT_SESSION_TITLE,
+    agent_identity, default_agent_identity, derived_title, AgentMessage, AgentSession, ToolSpec,
+    DEFAULT_SESSION_TITLE,
 };
 use sdw_domain::events::EventTopic;
 use sdw_domain::ids::{AgentSessionId, ProjectId};
@@ -38,8 +39,7 @@ const SUMMARY_MAX_CHARS: usize = 12_000;
 const SUMMARY_OUTPUT_TOKENS: u64 = 600;
 const SUMMARY_MIN_CHARS: usize = 500;
 
-const SYSTEM_PROMPT: &str = "\
-你是 SDWorkflow 的本地 AI 短剧制作助手。你可以通过工具读取和创建工程数据。\n\
+const SHARED_RULES: &str = "\
 规则：\n\
 1. 需要工程、素材、作业、时间轴的真实数据时，先调用工具，不要编造 ID 或结果。\n\
 2. 工具返回错误时，如实说明并给出下一步建议，不要把失败说成成功。\n\
@@ -51,6 +51,7 @@ const SYSTEM_PROMPT: &str = "\
 pub struct NewAgentSession {
     pub project_id: Option<ProjectId>,
     pub title: Option<String>,
+    pub identity: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -146,12 +147,32 @@ impl AgentService {
                 .get(&project_id)?
                 .ok_or_else(|| AppError::not_found(format!("工程 {project_id} 不存在")))?;
         }
-        let session = AgentSession::new(
+        let session = AgentSession::with_identity(
             AgentSessionId::new(),
             input.project_id,
             input.title.as_deref(),
+            input.identity.as_deref(),
         )?;
         self.sessions.insert_session(&session)?;
+        self.publish(&session);
+        Ok(session)
+    }
+
+    /// 切换已有会话的标题或身份；只允许内置身份，`None` 表示保持原值。
+    pub fn update_session(
+        &self,
+        id: AgentSessionId,
+        title: Option<&str>,
+        identity: Option<&str>,
+    ) -> Result<AgentSession, AppError> {
+        let mut session = self.get_session(id)?;
+        if let Some(title) = title {
+            session.rename(title)?;
+        }
+        if let Some(identity) = identity {
+            session.set_identity(identity)?;
+        }
+        self.sessions.update_session(&session)?;
         self.publish(&session);
         Ok(session)
     }
@@ -265,7 +286,7 @@ impl AgentService {
                 let mut prompt = Vec::with_capacity(history.len() + 3);
                 prompt.push(AgentMessage::system(
                     session_id,
-                    system_prompt(session.project_id),
+                    system_prompt(&session.identity, session.project_id),
                 ));
                 if let Some(text) = &compacted {
                     prompt.push(AgentMessage::system(
@@ -429,6 +450,7 @@ impl AgentService {
         let child = self.create_session(NewAgentSession {
             project_id: parent.project_id,
             title: Some(title),
+            identity: Some(parent.identity.clone()),
         })?;
         let outcome = self.chat_with_depth(child.id, prompt, depth + 1).await?;
         let text = outcome
@@ -587,15 +609,22 @@ fn subagent_spec() -> Result<ToolSpec, AppError> {
     .map_err(AppError::Domain)
 }
 
-fn system_prompt(project_id: Option<ProjectId>) -> String {
+fn system_prompt(identity: &str, project_id: Option<ProjectId>) -> String {
+    let profile = agent_identity(identity).unwrap_or_else(default_agent_identity);
+    let mut prompt = format!("{}\n\n{SHARED_RULES}", profile.prompt);
     match project_id {
-        Some(project_id) => format!(
-            "{SYSTEM_PROMPT}\n\n当前工程 ID: {project_id}。操作该工程时直接使用这个 ID。"
-        ),
-        None => format!(
-            "{SYSTEM_PROMPT}\n\n当前是全局会话，没有绑定工程。操作工程前先调用 project_list 获取真实 ID。"
-        ),
+        Some(project_id) => {
+            prompt.push_str(&format!(
+                "\n\n当前工程 ID: {project_id}。操作该工程时直接使用这个 ID。"
+            ));
+        }
+        None => {
+            prompt.push_str(
+                "\n\n当前是全局会话，没有绑定工程。操作工程前先调用 project_list 获取真实 ID。",
+            );
+        }
     }
+    prompt
 }
 
 fn gateway_error(error: GatewayError) -> AppError {
@@ -1007,6 +1036,7 @@ mod tests {
             .create_session(NewAgentSession {
                 project_id,
                 title: None,
+                identity: None,
             })
             .unwrap();
         assert!(sessions.get_session(&session.id).unwrap().is_some());
@@ -1475,6 +1505,7 @@ mod tests {
             .create_session(NewAgentSession {
                 project_id: Some(ProjectId::new()),
                 title: None,
+                identity: None,
             })
             .unwrap_err();
         assert!(matches!(err, AppError::NotFound(_)));

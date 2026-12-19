@@ -9,6 +9,9 @@ use serde::de::DeserializeOwned;
 
 use crate::model::*;
 
+/// Agent 一轮对话会在服务端同步等待模型/工具结果，耗时可能远超普通接口的 15 秒。
+const AGENT_CHAT_TIMEOUT: Duration = Duration::from_secs(3600);
+
 #[derive(Clone)]
 pub struct Client {
     base: String,
@@ -67,6 +70,7 @@ pub struct Snapshot {
     pub workflow_id: Option<String>,
     pub workflow_runs: Vec<WorkflowRun>,
     pub characters: Vec<CharacterCard>,
+    pub agent_identities: Vec<AgentIdentity>,
     pub agent_sessions: Vec<AgentSession>,
     pub agent_session_id: Option<String>,
     pub agent_detail: Option<AgentSessionDetail>,
@@ -134,6 +138,11 @@ pub enum Action {
     },
     CreateAgentSession {
         project_id: Option<String>,
+        identity: Option<String>,
+    },
+    UpdateAgentSession {
+        session_id: String,
+        identity: String,
     },
     SendAgentMessage {
         session_id: String,
@@ -165,6 +174,7 @@ pub enum Action {
         picked: Vec<String>,
     },
     CheckUpdate,
+    ApplyUpdate,
     SaveTimeline {
         project_id: String,
         branch_id: Option<String>,
@@ -300,8 +310,21 @@ impl Client {
         path: &str,
         body: Option<&serde_json::Value>,
     ) -> Result<serde_json::Value, String> {
+        self.request_with_timeout(method, path, body, None)
+    }
+
+    fn request_with_timeout(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&serde_json::Value>,
+        timeout: Option<Duration>,
+    ) -> Result<serde_json::Value, String> {
         let url = format!("{}{}", self.base, path);
         let mut req = self.http.request(method, url);
+        if let Some(timeout) = timeout {
+            req = req.timeout(timeout);
+        }
         if let Some(token) = &self.token {
             req = req.bearer_auth(token);
         }
@@ -664,6 +687,9 @@ impl Client {
             _ => {}
         }
 
+        if let Ok(list) = self.get_tab::<AgentIdentity>("/api/v1/agent/identities") {
+            snap.agent_identities = list;
+        }
         if let Ok(sessions) = self.get_tab::<AgentSession>("/api/v1/agent/sessions?limit=50") {
             snap.agent_session_id = req
                 .agent_session_id
@@ -797,10 +823,19 @@ impl Client {
                 )?;
                 out.message = Some("工程包已生成".into());
             }
-            Action::CreateAgentSession { project_id } => {
+            Action::CreateAgentSession {
+                project_id,
+                identity,
+            } => {
                 let mut body = serde_json::Map::new();
                 if let Some(pid) = project_id {
                     body.insert("project_id".into(), serde_json::Value::String(pid.clone()));
+                }
+                if let Some(identity) = identity {
+                    body.insert(
+                        "identity".into(),
+                        serde_json::Value::String(identity.clone()),
+                    );
                 }
                 let session: AgentSession = self.post_data(
                     "/api/v1/agent/sessions",
@@ -809,13 +844,28 @@ impl Client {
                 out.created_session_id = Some(session.id);
                 out.message = Some("已新建 Agent 会话".into());
             }
+            Action::UpdateAgentSession {
+                session_id,
+                identity,
+            } => {
+                self.request(
+                    reqwest::Method::PATCH,
+                    &format!("/api/v1/agent/sessions/{session_id}"),
+                    Some(&serde_json::json!({ "identity": identity })),
+                )?;
+                out.message = Some("已切换 Agent 身份".into());
+            }
             Action::SendAgentMessage {
                 session_id,
                 content,
             } => {
-                self.post_data::<serde_json::Value>(
+                // 同步等待模型回复，不能用普通接口的 15 秒超时，否则连接被掐断、
+                // 服务端也会随之中止本轮生成，界面看起来就是“发消息没有回应”。
+                self.request_with_timeout(
+                    reqwest::Method::POST,
                     &format!("/api/v1/agent/sessions/{session_id}/messages"),
-                    serde_json::json!({ "content": content }),
+                    Some(&serde_json::json!({ "content": content })),
+                    Some(AGENT_CHAT_TIMEOUT),
                 )?;
                 out.message = Some("消息已发送".into());
             }
@@ -897,6 +947,31 @@ impl Client {
                     serde_json::json!({}),
                 )?;
                 out.message = Some("已检查更新".into());
+            }
+            Action::ApplyUpdate => {
+                let payload = self.request(
+                    reqwest::Method::POST,
+                    "/api/v1/update/apply",
+                    Some(&serde_json::json!({})),
+                )?;
+                let data = payload.get("data").cloned().unwrap_or_default();
+                let started = data
+                    .get("started")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let version = data
+                    .get("version")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                out.message = Some(if started {
+                    if version.is_empty() {
+                        "安装程序已启动，应用即将退出并安装".into()
+                    } else {
+                        format!("已启动 v{version} 安装程序，应用即将退出并安装")
+                    }
+                } else {
+                    "更新包已下载并校验".into()
+                });
             }
             Action::SaveTimeline {
                 project_id,
@@ -1138,6 +1213,79 @@ mod tests {
     use super::*;
 
     #[test]
+    fn send_agent_message_survives_slow_model_reply() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            // 超过普通接口的 15 秒超时在测试里按 120ms 模拟。
+            std::thread::sleep(Duration::from_millis(120));
+            let body = r#"{"data":{"session":{},"messages":[]}}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .expect("write");
+            let _ = stream.flush();
+        });
+        let http = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_millis(30))
+            .build()
+            .expect("client");
+        let client = Client {
+            base: format!("http://{addr}"),
+            token: None,
+            http,
+        };
+        let out = client
+            .execute(&Action::SendAgentMessage {
+                session_id: "s1".into(),
+                content: "你好".into(),
+            })
+            .expect("slow agent reply should not be cut off");
+        assert_eq!(out.message.as_deref(), Some("消息已发送"));
+        server.join().expect("server");
+    }
+
+    #[test]
+    fn apply_update_reports_started_installer() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            let body = r#"{"data":{"started":true,"dry_run":false,"version":"2.1.0","signature":"valid"}}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .expect("write");
+            let _ = stream.flush();
+        });
+        let client = Client::new(format!("http://{addr}"), None);
+        let out = client
+            .execute(&Action::ApplyUpdate)
+            .expect("apply update");
+        assert!(
+            out.message
+                .as_deref()
+                .is_some_and(|msg| msg.contains("2.1.0") && msg.contains("安装程序"))
+        );
+        server.join().expect("server");
+    }
+
+    #[test]
     fn parses_health_and_list_envelopes() {
         let health: Health = parse_live_json(
             r#"{"data":{"status":"ok","version":"2.0.0","schema_version":19,"stage":"idle"}}"#,
@@ -1232,6 +1380,7 @@ mod tests {
         let session = client
             .execute(&Action::CreateAgentSession {
                 project_id: Some(project_id.clone()),
+                identity: Some("screenwriter".into()),
             })
             .expect("create agent session");
         assert!(session.created_session_id.is_some());

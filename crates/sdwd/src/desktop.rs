@@ -1016,8 +1016,10 @@ pub fn show_error(message: &str) {
 pub fn open_browser(url: &str) {
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
         let _ = std::process::Command::new("cmd")
             .args(["/C", "start", "", url])
+            .creation_flags(0x0800_0000)
             .spawn();
     }
     #[cfg(target_os = "macos")]

@@ -1,6 +1,7 @@
 import { api, type Data, type List, queryString } from "./client";
 import type {
 	AgentChatResponse,
+	AgentIdentity,
 	AgentMessage,
 	AgentSession,
 	AgentSessionDetail,
@@ -22,8 +23,21 @@ export const agentApi = {
 		api.get<List<AgentSession>>(
 			`/api/v1/agent/sessions${queryString({ limit })}`,
 		),
-	createSession: (body: { project_id?: string | null; title?: string }) =>
-		api.post<Data<AgentSession>>("/api/v1/agent/sessions", body),
+	identities: () =>
+		api.get<List<AgentIdentity>>("/api/v1/agent/identities"),
+	createSession: (body: {
+		project_id?: string | null;
+		title?: string;
+		identity?: string;
+	}) => api.post<Data<AgentSession>>("/api/v1/agent/sessions", body),
+	updateSession: (
+		id: string,
+		body: { title?: string; identity?: string },
+	) =>
+		api.patch<Data<AgentSession>>(
+			`/api/v1/agent/sessions/${encodeURIComponent(id)}`,
+			body,
+		),
 	session: (id: string) =>
 		api.get<Data<AgentSessionDetail>>(
 			`/api/v1/agent/sessions/${encodeURIComponent(id)}`,

@@ -1,5 +1,20 @@
 //! SDWorkflow v2 基础设施适配器。
 
+/// 创建子进程命令；Windows 上统一加 `CREATE_NO_WINDOW`，避免 GUI 子系统进程
+/// 调用 ffmpeg/ffprobe 等控制台程序时反复闪出黑色命令行窗口。
+pub fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    let command = std::process::Command::new(program);
+    #[cfg(windows)]
+    let command = {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut command = command;
+        command.creation_flags(CREATE_NO_WINDOW);
+        command
+    };
+    command
+}
+
 pub mod adobe;
 pub mod ark;
 pub mod blobs;

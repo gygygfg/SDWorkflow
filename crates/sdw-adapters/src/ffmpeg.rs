@@ -5,9 +5,10 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use sha2::{Digest, Sha256};
+
+use crate::hidden_command;
 
 use sdw_app::ports::{
     ComposeClip, ComposeSpec, ComposeTransition, FrameSequenceSpec, VideoComposer,
@@ -16,11 +17,15 @@ use sdw_domain::asset::AssetKind;
 
 pub struct FfmpegComposer {
     root: PathBuf,
+    ffmpeg_available: std::sync::OnceLock<bool>,
 }
 
 impl FfmpegComposer {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            ffmpeg_available: std::sync::OnceLock::new(),
+        }
     }
 
     pub fn root(&self) -> &Path {
@@ -32,6 +37,13 @@ impl VideoComposer for FfmpegComposer {
     fn compose(&self, spec: &ComposeSpec) -> Result<(String, u64, String), String> {
         if spec.clips.is_empty() {
             return Err("没有可合成片段".into());
+        }
+        if spec.id.is_empty()
+            || spec.id.contains('/')
+            || spec.id.contains('\\')
+            || spec.id.contains("..")
+        {
+            return Err("导出文件名不合法".into());
         }
         let rel_path = format!("exports/{}/{}.mp4", spec.project_id, spec.id);
         let target = self.root.join(&rel_path);
@@ -59,7 +71,10 @@ impl VideoComposer for FfmpegComposer {
     }
 
     fn is_available(&self) -> bool {
-        Command::new("ffmpeg").arg("-version").output().is_ok()
+        // 每次界面刷新都会检查导出条件；缓存探测结果，避免反复起 ffmpeg 子进程。
+        *self
+            .ffmpeg_available
+            .get_or_init(|| hidden_command("ffmpeg").arg("-version").output().is_ok())
     }
 
     fn subtitle_font_available(&self) -> bool {
@@ -152,7 +167,7 @@ fn compose_frames_in(
 }
 
 fn run_ffmpeg(args: &[String]) -> Result<(), String> {
-    let output = Command::new("ffmpeg")
+    let output = hidden_command("ffmpeg")
         .arg("-xerror")
         .args(args)
         .output()
@@ -967,7 +982,7 @@ mod tests {
 
     #[test]
     fn ffmpeg_composites_overlay_when_available() {
-        if Command::new("ffmpeg").arg("-version").output().is_err() {
+        if hidden_command("ffmpeg").arg("-version").output().is_err() {
             return;
         }
         let root = std::env::temp_dir().join(format!("sdw-overlay-{}", uuid::Uuid::new_v4()));
@@ -999,7 +1014,7 @@ mod tests {
         let output = composer.root().join(&rel);
         let frame = |seconds: &str, name: &str| {
             let path = root.join(name);
-            let result = Command::new("ffmpeg")
+            let result = hidden_command("ffmpeg")
                 .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
                 .arg(&output)
                 .args(["-ss", seconds, "-frames:v", "1"])
@@ -1028,7 +1043,7 @@ mod tests {
 
     #[test]
     fn ffmpeg_renders_mp4_when_available() {
-        if Command::new("ffmpeg").arg("-version").output().is_err() {
+        if hidden_command("ffmpeg").arg("-version").output().is_err() {
             return;
         }
         let root = std::env::temp_dir().join(format!("sdw-export-test-{}", uuid::Uuid::new_v4()));
@@ -1044,14 +1059,14 @@ mod tests {
 
     #[test]
     fn ffmpeg_renders_transition_and_audio_when_available() {
-        if Command::new("ffmpeg").arg("-version").output().is_err() {
+        if hidden_command("ffmpeg").arg("-version").output().is_err() {
             return;
         }
         let root = std::env::temp_dir().join(format!("sdw-export-av-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("a.png"), png(8, 8)).unwrap();
         // 生成 1.2s 正弦波音频。
-        let status = Command::new("ffmpeg")
+        let status = hidden_command("ffmpeg")
             .args([
                 "-y",
                 "-f",
@@ -1086,7 +1101,7 @@ mod tests {
         let (rel, size, _) = composer.compose(&spec).unwrap();
         assert!(size > 0);
         // 输出应该同时有视频和音频流。
-        let probe = Command::new("ffprobe")
+        let probe = hidden_command("ffprobe")
             .args([
                 "-v",
                 "error",
@@ -1106,7 +1121,7 @@ mod tests {
 
     #[test]
     fn ffmpeg_burns_subtitles_when_available() {
-        if Command::new("ffmpeg").arg("-version").output().is_err() {
+        if hidden_command("ffmpeg").arg("-version").output().is_err() {
             return;
         }
         if std::env::var("SDW_SUBTITLE_FONT").is_err() && subtitle_font().is_none() {
@@ -1135,7 +1150,7 @@ mod tests {
 
     #[test]
     fn ffmpeg_composes_frame_sequence_when_available() {
-        if Command::new("ffmpeg").arg("-version").output().is_err() {
+        if hidden_command("ffmpeg").arg("-version").output().is_err() {
             return;
         }
         let root = std::env::temp_dir().join(format!("sdw-seq-{}", uuid::Uuid::new_v4()));
@@ -1161,7 +1176,7 @@ mod tests {
 
         let output = root.join("seq.mp4");
         std::fs::write(&output, &bytes).unwrap();
-        let probe = Command::new("ffprobe")
+        let probe = hidden_command("ffprobe")
             .args([
                 "-v",
                 "error",

@@ -26,7 +26,7 @@ Windows 单机 AI 短剧生产工具的 **v2 全量重写分支**。
 - 工程分支：每工程默认 `main`、新建/切换/按分支隔离时间轴 revision；前端时间轴分支条；素材仍是工程级共享
 - 工程打包：`.sdwpack` v2（manifest + 素材文件 + 每分支时间轴）、兼容 v1 导入、下载、导入（新工程 + 素材重建 + 分支/时间轴重映射）、逐项校验、前端入口
 - 导出 MP4：时间轴图片/视频 clip + 转场（xfade）+ 叠加轨画中画 + 音频混音 + 字幕烧录 + 导出前检查 → ffmpeg H.264/AAC、按当前分支导出、导出记录带 `branch_id`、下载、前端入口
-- Agent 会话/消息持久化 + OpenAI tool calling + 工具调用循环 + 24k 字符历史裁剪 + 模型摘要压缩；前端 Agent 会话/消息/工具调用/输入
+- Agent 会话/消息持久化 + OpenAI tool calling + 工具调用循环 + 24k 字符历史裁剪 + 模型摘要压缩；前端 Agent 会话/消息/工具调用/输入；内置 5 个身份（通用助手/编剧/导演/提示词工程师/素材审片）开箱即用、可切换，无需配置
 - Agent 工具面：工程/素材/作业/时间轴/配置/提示词（只读 + 安全创建；删除/归档/审阅/花费确认不暴露）+ `agent_subtask` 子 Agent（深度上限 2）+ 可配置工具调用审批（`agent/approval`）
 - 花费确认网关：`config/pricing.yaml` 程序估价、阈值/保守价、挂起排队、SSE + 前端弹窗、确认/改用本地/取消；`config/budget.yaml` 月度/单次预算与 `cost_usage` 记账；真实 token/秒/字符回写 + `/cost/usage` 对账面板 + 供应商账单导入/差额对账
 - Windows 桌面壳：`sdwd --desktop`（WebView2/wry）+ `sdwd --service` 独立后台服务，

@@ -6,6 +6,7 @@ import type { Asset } from "../../shared/api/types";
 import { workflowsApi } from "../../shared/api/workflows";
 import { isExternalFileDrag } from "../../shared/dnd";
 import { must } from "../../shared/must";
+import { invalidateProjectAssets } from "../../shared/query";
 import { type PhotoAsset, PhotoEditor } from "../photo/PhotoEditor";
 import { ProjectsSidebar } from "../projects/ProjectsSidebar";
 import { TrackSelectOptions } from "../timeline/timelineShared";
@@ -515,17 +516,7 @@ export function EditorDesk({
 						<PhotoEditor
 							projectId={projectId}
 							asset={photoAsset}
-							onSaved={() => {
-								void queryClient.invalidateQueries({
-									queryKey: ["assets", projectId],
-								});
-								void queryClient.invalidateQueries({
-									queryKey: ["review-summary", projectId],
-								});
-								void queryClient.invalidateQueries({
-									queryKey: ["branch-assets", projectId],
-								});
-							}}
+							onSaved={() => invalidateProjectAssets(queryClient, projectId)}
 							say={setPhotoToast}
 							onBack={() => setPhotoAsset(null)}
 						/>

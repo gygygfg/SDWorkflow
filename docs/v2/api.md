@@ -176,9 +176,11 @@
 | POST | `/api/v1/jobs/:id/fail` | 失败 `{error}` |
 | POST | `/api/v1/jobs/:id/cancel` | 取消排队中/运行中的作业；终态返回 409 |
 | POST | `/api/v1/jobs/batch/cancel` | 批量取消 1–100 个作业，单项失败不中断 |
+| GET | `/api/v1/agent/identities` | 内置身份列表（开箱即用，无需配置） |
 | GET | `/api/v1/agent/sessions` | 会话列表（`project_id/limit/cursor`） |
-| POST | `/api/v1/agent/sessions` | 新建会话 `{project_id?, title?}` |
+| POST | `/api/v1/agent/sessions` | 新建会话 `{project_id?, title?, identity?}` |
 | GET | `/api/v1/agent/sessions/:id` | 会话 + 最近 200 条消息 |
+| PATCH | `/api/v1/agent/sessions/:id` | 修改会话标题或切换内置身份 `{title?, identity?}` |
 | GET | `/api/v1/agent/sessions/:id/messages` | 消息列表（`limit`） |
 | POST | `/api/v1/agent/sessions/:id/messages` | 发送消息 `{content}`，执行工具调用 |
 | GET | `/api/v1/agent/tools` | Agent 可用工具 schema |
@@ -982,6 +984,10 @@ POST   /api/v1/workflow-runs/:id/retry
 
 ## Agent 对话
 
+- 内置身份开箱即用，不需要用户配置提示词：`assistant`（通用助手）、`screenwriter`（编剧）、
+  `director`（导演）、`prompt_engineer`（提示词工程师）、`asset_reviewer`（素材审片）。
+  `GET /api/v1/agent/identities` 返回名称、说明、开场白、建议问题与系统提示词；
+  新建会话默认 `assistant`，可用 `PATCH /api/v1/agent/sessions/:id` 切换，下一轮生效。
 - 历史超过 24k 字符预算时，按完整用户轮次裁剪；被裁掉的旧轮次先让模型压成
   400 字摘要（同样走 `authorize_text` 花费门禁），摘要失败则退化为“已省略”提示。
 - `agent_subtask`：模型可把独立子任务交给新子会话执行。子会话出现在会话列表，
@@ -992,7 +998,7 @@ POST   /api/v1/workflow-runs/:id/retry
 
 ```http
 POST /api/v1/agent/sessions
-{"project_id": null, "title": "新对话"}
+{"project_id": null, "title": "新对话", "identity": "assistant"}
 
 POST /api/v1/agent/sessions/:id/messages
 {"content": "列出我的工程"}

@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rune::{AppSpec, Key, KeyEvent, Latest, TextEdit, Tx, Waker};
+use rune::{AppSpec, CloseResponse, Key, KeyEvent, Latest, TextEdit, Tx, Waker};
 use serde_json::{Value, json};
 
 use crate::api::{Action, ActionResult, Client, FetchRequest, Snapshot};
@@ -333,6 +333,7 @@ pub struct State {
     pub workflows: Vec<Workflow>,
     pub workflow_runs: Vec<WorkflowRun>,
     pub characters: Vec<CharacterCard>,
+    pub agent_identities: Vec<AgentIdentity>,
     pub agent_sessions: Vec<AgentSession>,
     pub agent_session_id: Option<String>,
     pub agent_detail: Option<AgentSessionDetail>,
@@ -372,6 +373,7 @@ pub struct State {
     pub agent_approval_picked: Vec<String>,
     pub agent_approval_filter: TextEdit,
     pub agent_approval_dirty: bool,
+    pub agent_identity: String,
     pub agent_input: TextEdit,
     pub agent_collapsed: bool,
     pub project_menu_open: bool,
@@ -514,6 +516,7 @@ impl State {
             workflows: Vec::new(),
             workflow_runs: Vec::new(),
             characters: Vec::new(),
+            agent_identities: Vec::new(),
             agent_sessions: Vec::new(),
             agent_session_id: None,
             agent_detail: None,
@@ -551,6 +554,7 @@ impl State {
             agent_approval_picked: Vec::new(),
             agent_approval_filter: TextEdit::default(),
             agent_approval_dirty: false,
+            agent_identity: "assistant".into(),
             agent_input: TextEdit::default(),
             agent_collapsed: false,
             project_menu_open: false,
@@ -1906,9 +1910,21 @@ impl State {
         self.workflows = snap.workflows;
         self.workflow_runs = snap.workflow_runs;
         self.characters = snap.characters;
+        self.agent_identities = snap.agent_identities;
         self.agent_sessions = snap.agent_sessions;
         self.agent_session_id = snap.agent_session_id;
         self.agent_detail = snap.agent_detail;
+        if !self.action_pending {
+            if let Some(session) = self
+                .agent_sessions
+                .iter()
+                .find(|session| Some(&session.id) == self.agent_session_id.as_ref())
+            {
+                if !session.identity.is_empty() {
+                    self.agent_identity = session.identity.clone();
+                }
+            }
+        }
         self.errors = snap.errors;
         if !self.agent_approval_dirty {
             self.sync_agent_approval_from_value();
@@ -2258,6 +2274,9 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                     state.workflow_message = Some(err.clone());
                 }
                 state.action_error = Some(err);
+                // 动作失败前服务端可能已经落库了部分结果（例如 Agent 用户消息），
+                // 重拉快照让界面与服务端一致。
+                state.start_refresh();
             }
         }
         changed = true;
@@ -2437,6 +2456,23 @@ pub fn on_key(state: &mut State, event: &KeyEvent, _tx: &mut Tx) -> bool {
     false
 }
 
+/// 关闭窗口时是否收进托盘后台运行（默认 tray；配置页可改为 exit）。
+pub fn close_to_tray(s: &State) -> bool {
+    s.desktop_config
+        .as_ref()
+        .and_then(|value| value.get("close_behavior"))
+        .and_then(|value| value.as_str())
+        .map(|mode| mode != "exit")
+        .unwrap_or(true)
+}
+
+pub fn close_request(s: &mut State, tx: &mut Tx) -> CloseResponse {
+    if !close_to_tray(s) {
+        tx.quit();
+    }
+    CloseResponse::Close
+}
+
 pub fn app_spec() -> AppSpec<State> {
     AppSpec {
         min_size: Some((960.0, 640.0)),
@@ -2481,6 +2517,16 @@ pub(crate) mod tests {
             size_bytes: 1024,
             created_at: 1,
         }
+    }
+
+    #[test]
+    fn close_behavior_defaults_to_tray_and_honours_exit() {
+        let mut s = fixture();
+        assert!(close_to_tray(&s));
+        s.desktop_config = Some(serde_json::json!({ "close_behavior": "exit" }));
+        assert!(!close_to_tray(&s));
+        s.desktop_config = Some(serde_json::json!({ "close_behavior": "tray" }));
+        assert!(close_to_tray(&s));
     }
 
     pub fn fixture() -> State {
@@ -2720,6 +2766,7 @@ pub(crate) mod tests {
             id: "s1".into(),
             project_id: Some("p1".into()),
             title: "新对话".into(),
+            identity: "assistant".into(),
             created_at: 1,
             updated_at: 1,
         }];

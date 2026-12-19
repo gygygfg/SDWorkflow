@@ -707,13 +707,21 @@ pub fn write_psd(doc: &PsdDocument) -> Result<Vec<u8>, String> {
 
     let merged = flatten(doc);
     out.extend_from_slice(&1u16.to_be_bytes()); // RLE
+    // PSD 合并图数据布局：所有通道的行长度表先连续写出，再写各通道的 PackBits 数据。
+    let mut merged_counts = Vec::new();
+    let mut merged_packed = Vec::new();
+    let rows_bytes = doc.height as usize * 2;
     for channel in 0..4usize {
         let mut plane = Vec::with_capacity(doc.width as usize * doc.height as usize);
         for pixel in merged.chunks_exact(4) {
             plane.push(pixel[channel]);
         }
-        out.extend_from_slice(&rle_channel(&plane, doc.width, doc.height));
+        let encoded = rle_channel(&plane, doc.width, doc.height);
+        merged_counts.extend_from_slice(&encoded[..rows_bytes]);
+        merged_packed.extend_from_slice(&encoded[rows_bytes..]);
     }
+    out.extend_from_slice(&merged_counts);
+    out.extend_from_slice(&merged_packed);
     Ok(out)
 }
 

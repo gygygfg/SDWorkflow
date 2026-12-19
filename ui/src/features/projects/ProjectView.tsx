@@ -13,6 +13,7 @@ import type {
 	VideoShots,
 } from "../../shared/api/types";
 import { formatBytes } from "../../shared/format";
+import { invalidateProjectAssets } from "../../shared/query";
 import {
 	QualityFilterSelect,
 	ReviewFilterSelect,
@@ -99,10 +100,7 @@ export function ProjectView({ projectId, onDeleted }: Props) {
 			}
 		},
 		onSuccess: () => {
-			void queryClient.invalidateQueries({ queryKey: ["assets", projectId] });
-			void queryClient.invalidateQueries({
-				queryKey: ["review-summary", projectId],
-			});
+			invalidateProjectAssets(queryClient, projectId);
 		},
 	});
 
@@ -140,10 +138,7 @@ export function ProjectView({ projectId, onDeleted }: Props) {
 	const trashAsset = useMutation({
 		mutationFn: (assetId: string) => assetsApi.trash(assetId),
 		onSuccess: () => {
-			void queryClient.invalidateQueries({ queryKey: ["assets", projectId] });
-			void queryClient.invalidateQueries({
-				queryKey: ["review-summary", projectId],
-			});
+			invalidateProjectAssets(queryClient, projectId);
 			void queryClient.invalidateQueries({ queryKey: ["export-check"] });
 		},
 	});
@@ -151,10 +146,7 @@ export function ProjectView({ projectId, onDeleted }: Props) {
 	const restoreAsset = useMutation({
 		mutationFn: (assetId: string) => assetsApi.restore(assetId),
 		onSuccess: () => {
-			void queryClient.invalidateQueries({ queryKey: ["assets", projectId] });
-			void queryClient.invalidateQueries({
-				queryKey: ["review-summary", projectId],
-			});
+			invalidateProjectAssets(queryClient, projectId);
 			void queryClient.invalidateQueries({ queryKey: ["export-check"] });
 		},
 	});
@@ -162,10 +154,7 @@ export function ProjectView({ projectId, onDeleted }: Props) {
 	const purgeAsset = useMutation({
 		mutationFn: (assetId: string) => assetsApi.purge(assetId),
 		onSuccess: () => {
-			void queryClient.invalidateQueries({ queryKey: ["assets", projectId] });
-			void queryClient.invalidateQueries({
-				queryKey: ["review-summary", projectId],
-			});
+			invalidateProjectAssets(queryClient, projectId);
 		},
 	});
 
@@ -185,10 +174,7 @@ export function ProjectView({ projectId, onDeleted }: Props) {
 			}),
 		onSuccess: () => {
 			setSelectedAssets([]);
-			void queryClient.invalidateQueries({ queryKey: ["assets", projectId] });
-			void queryClient.invalidateQueries({
-				queryKey: ["review-summary", projectId],
-			});
+			invalidateProjectAssets(queryClient, projectId);
 			void queryClient.invalidateQueries({ queryKey: ["asset-reviews"] });
 			void queryClient.invalidateQueries({ queryKey: ["export-check"] });
 		},

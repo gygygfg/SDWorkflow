@@ -544,6 +544,12 @@ impl Browser {
             cmd.arg("--no-sandbox");
         }
         cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            // Chrome 是 GUI 程序，但从 GUI 子系统进程里启动子进程时仍统一禁止控制台窗口。
+            cmd.creation_flags(0x0800_0000);
+        }
         let mut child = cmd.spawn().map_err(|e| format!("启动浏览器失败: {e}"))?;
 
         let base = format!("http://127.0.0.1:{port}");

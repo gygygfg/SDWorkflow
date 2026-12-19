@@ -306,7 +306,7 @@ SectionEnd
     System::Call 'user32::PostMessageW(i r1, i 0x0111, i 1002, i 0) i .r2'
     Sleep 1200
   ${EndIf}
-  ; 原生窗口没有托盘：直接发 WM_CLOSE 让它退出；随后对两个进程名兜底强杀。
+  ; 原生窗口按配置的关闭行为处理（默认收进托盘）：再发 WM_CLOSE，随后对两个进程名兜底强杀。
   System::Call 'user32::FindWindowW(p 0, w "SDWorkflow") i .r2'
   ${If} $2 != 0
     System::Call 'user32::PostMessageW(i r2, i 0x0010, i 0, i 0) i .r2'
