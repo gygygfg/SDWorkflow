@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::DomainError;
 use crate::ids::{ProjectId, WorkflowId, WorkflowRunId};
 use crate::job::JobKind;
+use crate::library::ResourceScope;
 use crate::time::now_ms;
 
 pub const MAX_NODES: usize = 50;
@@ -57,6 +58,13 @@ pub struct LoopSpec {
     pub items: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct NodePosition {
+    pub x: i32,
+    pub y: i32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct WorkflowNode {
@@ -84,6 +92,9 @@ pub struct WorkflowNode {
     pub options: serde_json::Value,
     #[serde(default)]
     pub label: String,
+    /// 画布坐标（像素）；未设置时由编辑器自动分层布局。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<NodePosition>,
 }
 
 fn empty_object() -> serde_json::Value {
@@ -103,6 +114,7 @@ impl Default for WorkflowNode {
             discussion: None,
             options: serde_json::json!({}),
             label: String::new(),
+            position: None,
         }
     }
 }
@@ -209,6 +221,14 @@ impl WorkflowDoc {
                     "节点 {} 的 options 必须是 JSON 对象",
                     node.id
                 )));
+            }
+            if let Some(position) = node.position {
+                if position.x.abs() > 1_000_000 || position.y.abs() > 1_000_000 {
+                    return Err(DomainError::validation(format!(
+                        "节点 {} 的画布坐标不合法",
+                        node.id
+                    )));
+                }
             }
             if let Some(when) = &node.when {
                 parse_condition(when)?;
@@ -586,6 +606,18 @@ impl WorkflowRun {
         workflow: &Workflow,
         input: serde_json::Value,
     ) -> Result<Self, DomainError> {
+        let project_id = workflow
+            .project_id
+            .ok_or_else(|| DomainError::validation("运行全局工作流时必须指定工程"))?;
+        Self::new_in_project(id, workflow, project_id, input)
+    }
+
+    pub fn new_in_project(
+        id: WorkflowRunId,
+        workflow: &Workflow,
+        project_id: ProjectId,
+        input: serde_json::Value,
+    ) -> Result<Self, DomainError> {
         if !input.is_object() {
             return Err(DomainError::validation("工作流输入必须是 JSON 对象"));
         }
@@ -593,7 +625,7 @@ impl WorkflowRun {
         Ok(Self {
             id,
             workflow_id: workflow.id,
-            project_id: workflow.project_id,
+            project_id,
             state: WorkflowRunState::Queued,
             doc: workflow.doc.clone(),
             input,
@@ -692,7 +724,10 @@ impl WorkflowRun {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Workflow {
     pub id: WorkflowId,
-    pub project_id: ProjectId,
+    #[serde(default)]
+    pub scope: ResourceScope,
+    #[serde(default)]
+    pub project_id: Option<ProjectId>,
     pub name: String,
     pub doc: WorkflowDoc,
     pub revision: i64,
@@ -707,11 +742,23 @@ impl Workflow {
         name: impl Into<String>,
         doc: WorkflowDoc,
     ) -> Result<Self, DomainError> {
+        Self::new_scoped(id, ResourceScope::Project, Some(project_id), name, doc)
+    }
+
+    pub fn new_scoped(
+        id: WorkflowId,
+        scope: ResourceScope,
+        project_id: Option<ProjectId>,
+        name: impl Into<String>,
+        doc: WorkflowDoc,
+    ) -> Result<Self, DomainError> {
+        scope.validate_project(project_id)?;
         let name = validate_name(name.into())?;
         doc.validate()?;
         let now = now_ms();
         Ok(Self {
             id,
+            scope,
             project_id,
             name,
             doc,

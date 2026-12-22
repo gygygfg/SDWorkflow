@@ -8,9 +8,15 @@ use std::sync::{Arc, Mutex};
 use sdw_adapters::{UpdateClient, UpdateError, UpdateInfo};
 use sdw_contract::dto::{UpdateApplyResponse, UpdateStatusResponse};
 
+/// 静默安装参数：`/SDWAUTOSTART` 让安装器在新版本落盘后自行拉起桌面端。
+/// 旧 sdwd 进程会被覆盖前的 CloseRunningApp 结束，不能依赖旧进程里的线程重启。
+#[cfg(any(windows, test))]
+const UPDATE_INSTALLER_ARGS: [&str; 2] = ["/S", "/SDWAUTOSTART"];
+
 pub struct UpdateService {
     client: Option<UpdateClient>,
     current: String,
+    current_build_at: String,
     home: PathBuf,
     configured: bool,
     config_error: Option<(String, String)>,
@@ -31,6 +37,7 @@ impl UpdateService {
         Arc::new(Self {
             client,
             current: current.into(),
+            current_build_at: crate::bootstrap::BUILD_AT.to_string(),
             home,
             configured,
             config_error,
@@ -84,7 +91,8 @@ impl UpdateService {
             return self.status();
         };
         match client.check(&self.current).await {
-            Ok(info) => {
+            Ok(mut info) => {
+                filter_stale_build_manifest(&mut info, &self.current_build_at);
                 if let Ok(mut cache) = self.cache.lock() {
                     *cache = Some(info);
                 }
@@ -109,10 +117,11 @@ impl UpdateService {
             .as_ref()
             .ok_or_else(|| self.apply_config_error())?;
 
-        let info = client
+        let mut info = client
             .check(&self.current)
             .await
             .map_err(|error| error.to_string())?;
+        filter_stale_build_manifest(&mut info, &self.current_build_at);
         if !info.available {
             return Err(format!("已经是最新版本（{}）", info.current_version));
         }
@@ -130,7 +139,7 @@ impl UpdateService {
         let version = info.latest_version.clone();
         if dry_run {
             // dry-run 不装包，但仍报告签名状态；配置了指纹时同样会校验。
-            let signature = crate::update_verify::inspect(&setup)?;
+            let signature = crate::update_verify::inspect(&setup, info.signer_sha256.as_deref())?;
             return Ok(UpdateApplyResponse {
                 started: false,
                 dry_run: true,
@@ -143,7 +152,7 @@ impl UpdateService {
         {
             // 哈希只能证明「下载到的就是清单里写的」，这里再确认安装包确实由
             // 受信任证书签名；未签名/签名无效默认拒绝，避免把任意 exe 静默装进去。
-            let signature = crate::update_verify::enforce(&setup)?;
+            let signature = crate::update_verify::enforce(&setup, info.signer_sha256.as_deref())?;
             launch_installer(&setup).map_err(|error| format!("启动安装程序失败：{error}"))?;
             Ok(UpdateApplyResponse {
                 started: true,
@@ -162,8 +171,49 @@ impl UpdateService {
     fn apply_config_error(&self) -> String {
         match &self.config_error {
             Some((message, _)) => message.clone(),
-            None => "更新源已关闭：未配置 SDW_UPDATE_URL（在 .env 中设置，显式设为空则关闭）".into(),
+            None => {
+                "更新源已关闭：未配置 SDW_UPDATE_URL（在 .env 中设置，显式设为空则关闭）".into()
+            }
         }
+    }
+}
+
+fn base_version(version: &str) -> &str {
+    version.split('+').next().unwrap_or(version)
+}
+
+fn has_build_metadata(version: &str) -> bool {
+    version
+        .split_once('+')
+        .is_some_and(|(_, build)| !build.is_empty())
+}
+
+fn is_utc_iso_stamp(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == 20
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[10] == b'T'
+        && bytes[13] == b':'
+        && bytes[16] == b':'
+        && bytes[19] == b'Z'
+}
+
+/// 同一基础版本下，清单的 build metadata 只是随机打包哈希，不能判断先后。
+/// 如果清单发布时间早于当前二进制的构建时间，它就是旧清单，不能提示「有新版本」。
+fn filter_stale_build_manifest(info: &mut UpdateInfo, current_build_at: &str) {
+    if !info.available || !is_utc_iso_stamp(current_build_at.trim()) {
+        return;
+    }
+    if base_version(&info.latest_version) != base_version(&info.current_version)
+        || !has_build_metadata(&info.latest_version)
+        || !has_build_metadata(&info.current_version)
+    {
+        return;
+    }
+    let published = info.published_at.trim();
+    if is_utc_iso_stamp(published) && published < current_build_at.trim() {
+        info.available = false;
     }
 }
 
@@ -180,14 +230,14 @@ fn launch_installer(setup: &std::path::Path) -> std::io::Result<()> {
     const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
     let flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB;
     match std::process::Command::new(setup)
-        .arg("/S")
+        .args(UPDATE_INSTALLER_ARGS)
         .creation_flags(flags)
         .spawn()
     {
         Ok(_) => Ok(()),
         // 少数环境不允许 breakaway：退回普通 detached，至少不会被当场杀掉。
         Err(_) => std::process::Command::new(setup)
-            .arg("/S")
+            .args(UPDATE_INSTALLER_ARGS)
             .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
             .spawn()
             .map(|_| ()),
@@ -197,6 +247,53 @@ fn launch_installer(setup: &std::path::Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installer_is_launched_with_silent_autostart() {
+        assert_eq!(UPDATE_INSTALLER_ARGS, ["/S", "/SDWAUTOSTART"]);
+    }
+
+    fn update_info(current: &str, latest: &str, published_at: &str) -> UpdateInfo {
+        UpdateInfo {
+            current_version: current.into(),
+            latest_version: latest.into(),
+            available: true,
+            notes: String::new(),
+            published_at: published_at.into(),
+            url: "https://example.com/setup.exe".into(),
+            sha256: "0".repeat(64),
+            size: 1,
+            signer_sha256: None,
+            checked_at_ms: 0,
+        }
+    }
+
+    #[test]
+    fn stale_build_manifest_does_not_look_newer_than_current_binary() {
+        let mut stale = update_info(
+            "2.0.0-alpha.1+sdworkflow.ffffffff",
+            "2.0.0-alpha.1+sdworkflow.11111111",
+            "2026-12-13T10:36:16Z",
+        );
+        filter_stale_build_manifest(&mut stale, "2026-12-21T03:50:00Z");
+        assert!(!stale.available);
+
+        let mut fresh = update_info(
+            "2.0.0-alpha.1+sdworkflow.ffffffff",
+            "2.0.0-alpha.1+sdworkflow.11111111",
+            "2026-12-21T04:00:00Z",
+        );
+        filter_stale_build_manifest(&mut fresh, "2026-12-21T03:50:00Z");
+        assert!(fresh.available);
+
+        let mut major = update_info(
+            "2.0.0-alpha.1+sdworkflow.ffffffff",
+            "2.1.0+sdworkflow.11111111",
+            "2026-12-13T10:36:16Z",
+        );
+        filter_stale_build_manifest(&mut major, "2026-12-21T03:50:00Z");
+        assert!(major.available);
+    }
 
     #[test]
     fn status_without_config_is_disabled() {

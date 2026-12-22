@@ -6,7 +6,8 @@ version: 1
 # - dsh-drawai   (MIT) https://github.com/fourzkw/dsh-drawai
 # - 短剧影视 5 条为本项目自有，和 config/prompt_tags.yaml 的场景词配套。
 #
-# 只放文本与色值；参考帧/样片包 v2 尚未接入（v1 的 assets.packs 不迁移）。
+# 风格文本、色值与随包真实首帧（config/library/style-frames/）；用户可覆盖生成，
+# 也可按需下载更大的参考帧/样片包。
 # 生字策略：模型只出底图，标题/字幕/花字交给时间轴和导出阶段。
 
 assets:
@@ -29,7 +30,7 @@ styles:
   - id: flat-vector
     name: 扁平矢量
     en: Flat / Vector 2D
-    family: mg
+    family: graphic
     tags:
       - style.use:product
       - style.use:explainer
@@ -65,7 +66,7 @@ styles:
   - id: line-art
     name: 一笔画
     en: Line Art
-    family: mg
+    family: painting
     tags:
       - style.use:brand
       - style.use:culture
@@ -101,7 +102,7 @@ styles:
   - id: isometric
     name: 等轴 2.5D
     en: Isometric 2.5D
-    family: mg
+    family: craft_3d
     tags:
       - style.use:product
       - style.use:explainer
@@ -137,7 +138,7 @@ styles:
   - id: cel-boil
     name: 逐帧手绘
     en: Cel / Line Boil
-    family: mg
+    family: anime
     tags:
       - style.use:story
       - style.use:social
@@ -173,7 +174,7 @@ styles:
   - id: collage
     name: 拼贴剪贴
     en: Collage / Cutout
-    family: mg
+    family: retro_print
     tags:
       - style.use:social
       - style.use:culture
@@ -209,7 +210,7 @@ styles:
   - id: liquid
     name: 液态流动
     en: Liquid Motion
-    family: mg
+    family: experimental
     tags:
       - style.use:product
       - style.use:beauty
@@ -245,7 +246,7 @@ styles:
   - id: morph
     name: 一形万象
     en: Shape Morph
-    family: mg
+    family: experimental
     tags:
       - style.use:brand
       - style.use:explainer
@@ -281,7 +282,7 @@ styles:
   - id: bauhaus
     name: 几何构成
     en: Bauhaus / Geometric
-    family: mg
+    family: graphic
     tags:
       - style.use:brand
       - style.use:culture
@@ -318,7 +319,7 @@ styles:
   - id: synthwave
     name: 复古合成波
     en: Synthwave / Y2K
-    family: mg
+    family: sci_fi
     tags:
       - style.use:music
       - style.use:game
@@ -355,7 +356,7 @@ styles:
   - id: aurora-glass
     name: 极光玻璃
     en: Aurora / Glassmorphism
-    family: mg
+    family: sci_fi
     tags:
       - style.use:product
       - style.use:saas
@@ -392,7 +393,7 @@ styles:
   - id: variety-caption
     name: 综艺花字
     en: Variety Kinetic Captions
-    family: mg
+    family: graphic
     tags:
       - style.use:social
       - style.use:short_video
@@ -429,7 +430,7 @@ styles:
   - id: sticker-explainer
     name: 粗描边贴纸
     en: Sticker Explainer MG
-    family: mg
+    family: graphic
     tags:
       - style.use:explainer
       - style.use:social
@@ -466,7 +467,7 @@ styles:
   - id: pixel-art
     name: 像素 8-bit
     en: Pixel Art / 8-bit
-    family: mg
+    family: anime
     tags:
       - style.use:game
       - style.use:social
@@ -504,7 +505,7 @@ styles:
   - id: hud-fui
     name: 赛博 HUD
     en: Cyberpunk HUD / FUI
-    family: mg
+    family: sci_fi
     tags:
       - style.use:tech
       - style.use:trailer
@@ -542,7 +543,7 @@ styles:
   - id: ink-wash
     name: 水墨写意
     en: Chinese Ink Wash
-    family: mg
+    family: chinese
     tags:
       - style.use:culture
       - style.use:story
@@ -580,7 +581,7 @@ styles:
   - id: rain-night
     name: 雨夜冷调
     en: Rainy Night Noir
-    family: drama
+    family: film
     tags:
       - style.use:drama
       - style.genre:urban
@@ -619,7 +620,7 @@ styles:
   - id: warm-memory
     name: 暖调回忆
     en: Warm Memory
-    family: drama
+    family: film
     tags:
       - style.use:drama
       - style.genre:romance
@@ -656,7 +657,7 @@ styles:
   - id: neon-cyber
     name: 赛博霓虹
     en: Neon Cyber
-    family: drama
+    family: sci_fi
     tags:
       - style.use:drama
       - style.genre:scifi
@@ -693,7 +694,7 @@ styles:
   - id: film-grain
     name: 胶片颗粒
     en: Film Grain
-    family: drama
+    family: film
     tags:
       - style.use:drama
       - style.genre:documentary
@@ -729,7 +730,7 @@ styles:
   - id: ink-cinema
     name: 国风影视
     en: Chinese Ink Cinema
-    family: drama
+    family: chinese
     tags:
       - style.use:drama
       - style.genre:period

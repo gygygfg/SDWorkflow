@@ -1,0 +1,131 @@
+# Instructions
+
+- Following Playwright test failed.
+- Explain why, be concise, respect Playwright best practices.
+- Provide a snippet of code with the fix, if possible.
+
+# Test info
+
+- Name: ui/tests/projects.spec.ts >> create a project and run a job through the UI
+- Location: ui/tests/projects.spec.ts:5:1
+
+# Error details
+
+```
+Error: page.goto: Protocol error (Page.navigate): Cannot navigate to invalid URL
+Call log:
+  - navigating to "/ui/", waiting until "load"
+
+```
+
+# Test source
+
+```ts
+  1   | import { expect, test } from "@playwright/test";
+  2   | import { must } from "../src/shared/must";
+  3   | import { addAssetToTimeline, createProject } from "./helpers";
+  4   | 
+  5   | test("create a project and run a job through the UI", async ({ page }) => {
+> 6   | 	await page.goto("/ui/");
+      |             ^ Error: page.goto: Protocol error (Page.navigate): Cannot navigate to invalid URL
+  7   | 	await expect(
+  8   | 		page.getByRole("banner").getByText("SDWorkflow", { exact: true }),
+  9   | 	).toBeVisible();
+  10  | 
+  11  | 	const name = `E2E-${Date.now()}`;
+  12  | 	await createProject(page, name);
+  13  | 
+  14  | 	await page.getByTestId("tab-jobs").click();
+  15  | 	await page.getByPlaceholder("提示词 / 说明").fill("一只猫在雨里");
+  16  | 	await page.getByRole("button", { name: "创建作业" }).click();
+  17  | 	await expect(page.locator(".jobs-desk .desk-head .state")).toHaveText(
+  18  | 		"queued",
+  19  | 	);
+  20  | 
+  21  | 	await page.getByRole("button", { name: "领取" }).click();
+  22  | 	await expect(page.locator(".jobs-desk .desk-head .state")).toHaveText(
+  23  | 		"running",
+  24  | 	);
+  25  | 
+  26  | 	await page.getByRole("button", { name: "完成" }).click();
+  27  | 	await expect(page.locator(".jobs-desk .desk-head .state")).toHaveText(
+  28  | 		"succeeded",
+  29  | 	);
+  30  | });
+  31  | 
+  32  | test("cancel a queued job and filter the task list", async ({ page }) => {
+  33  | 	await page.goto("/ui/");
+  34  | 	const name = `CANCEL-${Date.now()}`;
+  35  | 	await createProject(page, name);
+  36  | 
+  37  | 	await page.getByTestId("tab-jobs").click();
+  38  | 	await page.getByPlaceholder("提示词 / 说明").fill("会被取消的作业");
+  39  | 	await page.getByRole("button", { name: "创建作业" }).click();
+  40  | 	await expect(page.locator(".jobs-desk .desk-head .state")).toHaveText(
+  41  | 		"queued",
+  42  | 	);
+  43  | 
+  44  | 	await page.getByRole("button", { name: "取消", exact: true }).click();
+  45  | 	await expect(page.locator(".jobs-desk .desk-head .state")).toHaveText(
+  46  | 		"cancelled",
+  47  | 	);
+  48  | 
+  49  | 	// 终态作业不能再取消。
+  50  | 	await expect(
+  51  | 		page.getByRole("button", { name: "取消", exact: true }),
+  52  | 	).toBeDisabled();
+  53  | 
+  54  | 	// 状态筛选：只看已取消。
+  55  | 	await page.getByLabel("任务状态").selectOption("cancelled");
+  56  | 	await expect(page.getByText("1 条")).toBeVisible();
+  57  | 	await page.getByLabel("任务状态").selectOption("running");
+  58  | 	await expect(page.getByText("没有该状态的作业")).toBeVisible();
+  59  | });
+  60  | 
+  61  | test("global task queue groups by project and batch cancels", async ({
+  62  | 	page,
+  63  | }) => {
+  64  | 	await page.goto("/ui/");
+  65  | 	const first = `QUEUE-A-${Date.now()}`;
+  66  | 	await createProject(page, first);
+  67  | 	await page.getByTestId("tab-jobs").click();
+  68  | 	await page.getByPlaceholder("提示词 / 说明").fill("A 作业");
+  69  | 	await page.getByRole("button", { name: "创建作业" }).click();
+  70  | 	await expect(page.locator(".jobs-desk .desk-head .state")).toHaveText(
+  71  | 		"queued",
+  72  | 	);
+  73  | 
+  74  | 	const second = `QUEUE-B-${Date.now()}`;
+  75  | 	await createProject(page, second);
+  76  | 	await page.getByTestId("tab-jobs").click();
+  77  | 	await page.getByPlaceholder("提示词 / 说明").fill("B 作业");
+  78  | 	await page.getByRole("button", { name: "创建作业" }).click();
+  79  | 	await expect(page.locator(".jobs-desk .desk-head .state")).toHaveText(
+  80  | 		"queued",
+  81  | 	);
+  82  | 
+  83  | 	await page.getByTestId("tab-jobs").click();
+  84  | 	await expect(page.locator(".job-group-head", { hasText: first })).toHaveCount(
+  85  | 		1,
+  86  | 	);
+  87  | 	await expect(
+  88  | 		page.locator(".job-group-head", { hasText: second }),
+  89  | 	).toHaveCount(1);
+  90  | 
+  91  | 	const groupA = page.locator(".job-group", { hasText: first });
+  92  | 	const groupB = page.locator(".job-group", { hasText: second });
+  93  | 	await groupA.getByRole("checkbox", { name: /选择作业/ }).check();
+  94  | 	await groupB.getByRole("checkbox", { name: /选择作业/ }).check();
+  95  | 	await page.getByRole("button", { name: "取消选中（2）" }).click();
+  96  | 	await expect(page.getByText(/已取消 2 · 失败 0/)).toBeVisible();
+  97  | 	await expect(groupA.getByText(/排队 0 · 运行 0/)).toBeVisible();
+  98  | 	await expect(groupB.getByText(/排队 0 · 运行 0/)).toBeVisible();
+  99  | });
+  100 | 
+  101 | test("upload the same asset twice keeps one row", async ({ page }) => {
+  102 | 	await page.goto("/ui/");
+  103 | 	const name = `UPLOAD-${Date.now()}`;
+  104 | 	await createProject(page, name);
+  105 | 
+  106 | 	const png = Buffer.from(
+```

@@ -36,6 +36,21 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (year + i64::from(month <= 2), month, day)
 }
 
+fn utc_stamp_to_iso(stamp: &str) -> String {
+    if stamp.len() != 14 || !stamp.bytes().all(|byte| byte.is_ascii_digit()) {
+        return String::new();
+    }
+    format!(
+        "{}-{}-{}T{}:{}:{}Z",
+        &stamp[0..4],
+        &stamp[4..6],
+        &stamp[6..8],
+        &stamp[8..10],
+        &stamp[10..12],
+        &stamp[12..14]
+    )
+}
+
 /// `2.0.0-alpha.1+sdworkflow.<打包时间哈希>`。
 ///
 /// 打包脚本会先把同一个 `SDW_VERSION` 导出给 cargo 和 NSIS，保证 exe 自报版本
@@ -44,6 +59,17 @@ fn embed_version() {
     println!("cargo:rerun-if-env-changed=SDW_VERSION");
     println!("cargo:rerun-if-env-changed=SDW_BUILD_STAMP");
     let base = std::env::var("CARGO_PKG_VERSION").unwrap_or_default();
+    let stamp = std::env::var("SDW_BUILD_STAMP")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|value| value.as_secs())
+                .unwrap_or_default();
+            utc_stamp(now)
+        });
     let version = match std::env::var("SDW_VERSION")
         .ok()
         .map(|value| value.trim().to_string())
@@ -51,17 +77,6 @@ fn embed_version() {
     {
         Some(version) => version,
         None => {
-            let stamp = std::env::var("SDW_BUILD_STAMP")
-                .ok()
-                .map(|value| value.trim().to_string())
-                .filter(|value| !value.is_empty())
-                .unwrap_or_else(|| {
-                    let now = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map(|value| value.as_secs())
-                        .unwrap_or_default();
-                    utc_stamp(now)
-                });
             let digest = Sha256::digest(format!("SDWorkflow {stamp}").as_bytes());
             let hash = digest
                 .iter()
@@ -71,6 +86,8 @@ fn embed_version() {
             format!("{base}+sdworkflow.{hash}")
         }
     };
+    println!("cargo:rustc-env=SDW_BUILD_STAMP={stamp}");
+    println!("cargo:rustc-env=SDW_BUILD_AT={}", utc_stamp_to_iso(&stamp));
     println!("cargo:rustc-env=SDW_VERSION={version}");
 }
 

@@ -13,10 +13,23 @@ type AnimationKey = {
 	fov?: number | null;
 };
 
+export type BlockoutCameraKey = AnimationKey;
+
 function keys(scene: BlockoutScene): AnimationKey[] {
 	const anim = scene.anim;
 	if (!anim?.keys?.length) return [];
-	return anim.keys as AnimationKey[];
+	return [...(anim.keys as AnimationKey[])].sort(
+		(left, right) => left.time_s - right.time_s,
+	);
+}
+
+export function cameraKeys(scene: BlockoutScene): BlockoutCameraKey[] {
+	return keys(scene).map((key) => ({
+		time_s: key.time_s,
+		position: vec(key.position, [5, 4, 8]),
+		target: vec(key.target, [0, 1, 0]),
+		fov: key.fov ?? scene.camera?.fov ?? 45,
+	}));
 }
 
 export function hasAnimation(scene: BlockoutScene): boolean {

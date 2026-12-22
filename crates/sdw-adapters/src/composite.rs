@@ -23,7 +23,11 @@ fn call_mode(route: &ModelRoute) -> Option<&str> {
         .filter(|value| !value.is_empty())
 }
 
-fn ensure_call_mode(route: &ModelRoute, allowed: &[&str], feature: &str) -> Result<(), GatewayError> {
+fn ensure_call_mode(
+    route: &ModelRoute,
+    allowed: &[&str],
+    feature: &str,
+) -> Result<(), GatewayError> {
     let Some(mode) = call_mode(route) else {
         return Ok(());
     };
@@ -189,7 +193,8 @@ impl ModelGateway for CompositeGateway {
                 ensure_call_mode(route, &["images_generations", "images_edits"], "图片生成")?;
                 match route.provider.as_str() {
                     "comfyui" => self.comfy.media(route, request).await,
-                    "openai_compatible" | "bailian" | "ark" | "minimax" | "deepseek" => {
+                    "ark" => self.ark.media(route, request).await,
+                    "openai_compatible" | "bailian" | "minimax" | "deepseek" => {
                         self.openai.media(route, request).await
                     }
                     other => Err(GatewayError::Unavailable(format!(
@@ -220,7 +225,11 @@ impl ModelGateway for CompositeGateway {
         route: &ModelRoute,
         request: &sdw_app::ports::ImageEditRequest,
     ) -> Result<GeneratedMedia, GatewayError> {
-        ensure_call_mode(route, &["images_edits", "images_generations"], "图片局部重绘")?;
+        ensure_call_mode(
+            route,
+            &["images_edits", "images_generations"],
+            "图片局部重绘",
+        )?;
         match route.provider.as_str() {
             "comfyui" => self.comfy.edit_image(route, request).await,
             "openai_compatible" | "bailian" | "ark" | "minimax" | "deepseek" => {
@@ -315,5 +324,27 @@ mod tests {
         };
         let error = gateway.media(&route, &request).await.unwrap_err();
         assert!(matches!(error, GatewayError::Unavailable(_)));
+    }
+
+    #[tokio::test]
+    async fn ark_image_generation_uses_ark_gateway() {
+        let gateway = CompositeGateway::new();
+        let mut route = route("ark");
+        route.base_url = "https://ark.example/v1".into();
+        let request = MediaRequest {
+            kind: JobKind::Image,
+            prompt: "hello".into(),
+            count: 1,
+            width: 1024,
+            height: 1024,
+            fps: 24,
+            duration_s: 5.0,
+            options: json!({}),
+        };
+        let error = gateway.media(&route, &request).await.unwrap_err();
+        assert!(
+            matches!(error, GatewayError::Unavailable(ref message) if message.contains("火山方舟")),
+            "unexpected: {error:?}"
+        );
     }
 }

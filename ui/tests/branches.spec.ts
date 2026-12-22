@@ -20,7 +20,6 @@ test("branches copy the timeline and keep revisions isolated", async ({
 	await expect(page.getByLabel("选择分支")).toHaveValue(/.+/);
 
 	await addAssetToTimeline(page, "branch.png", PNG, 1);
-	await page.getByTestId("editor-save").click();
 	await expect(page.locator(".editor-project")).toContainText("revision 1");
 
 	// 新建 alt：默认复制当前分支时间轴，但不自动切 current。
@@ -38,7 +37,6 @@ test("branches copy the timeline and keep revisions isolated", async ({
 	// 在 alt 上改时间轴并保存，revision 走到 2。
 	await page.getByRole("button", { name: "加入时间轴" }).click();
 	await expect(page.locator(".timeline-clip")).toHaveCount(2);
-	await page.getByTestId("editor-save").click();
 	await expect(page.locator(".editor-project")).toContainText("revision 2");
 
 	// 切回 main：内容还是 1 个 clip、revision 1，不受 alt 影响。

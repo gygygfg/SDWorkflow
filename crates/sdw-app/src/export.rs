@@ -1,5 +1,7 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use sdw_domain::asset::{Asset, AssetKind};
@@ -9,6 +11,7 @@ use sdw_domain::ids::{AssetId, BranchId, ProjectId};
 
 use crate::asset::AssetService;
 use crate::error::AppError;
+use crate::jianying::{self, JianYingSource, MAX_JIANYING_MEDIA_BYTES};
 use crate::ports::{
     AssetRepo, BlobStore, BranchRepo, ComposeAudioClip, ComposeClip, ComposeOverlay, ComposeSpec,
     ComposeSubtitle, ComposeTransition, ExportRecord, ExportRepo, FrameSequenceSpec, ProjectRepo,
@@ -51,6 +54,16 @@ pub struct BatchExportOutcome {
     pub items: Vec<BatchExportItem>,
     pub ok_count: usize,
     pub failed_count: usize,
+}
+
+/// 一键导出到剪映：记录落库后可像普通导出一样下载/校验，同时返回映射提示。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JianYingExportOutcome {
+    pub record: ExportRecord,
+    pub draft_name: String,
+    pub duration_ms: u64,
+    pub clip_count: usize,
+    pub warnings: Vec<String>,
 }
 
 /// 一次最多导出多少个工程。
@@ -324,19 +337,19 @@ impl ExportService {
             if track.hidden {
                 // 主轨隐藏时导出不会包含其中的静帧。
             } else {
-            for clip in &track.clips {
-                if !clip.enabled {
-                    continue;
-                }
-                let Some(asset_id) = clip.asset_id else {
-                    continue;
-                };
-                if let Some(asset) = self.assets.get(&asset_id)? {
-                    if asset.kind == AssetKind::Image {
-                        still_ms = still_ms.saturating_add(clip.duration_ms);
+                for clip in &track.clips {
+                    if !clip.enabled {
+                        continue;
+                    }
+                    let Some(asset_id) = clip.asset_id else {
+                        continue;
+                    };
+                    if let Some(asset) = self.assets.get(&asset_id)? {
+                        if asset.kind == AssetKind::Image {
+                            still_ms = still_ms.saturating_add(clip.duration_ms);
+                        }
                     }
                 }
-            }
             }
         }
         if still_ms > 0 {
@@ -667,6 +680,242 @@ impl ExportService {
         Ok(record)
     }
 
+    /// 生成剪映草稿包（ZIP）并写入导出记录；不依赖 ffmpeg。
+    pub fn create_jianying(
+        &self,
+        project_id: ProjectId,
+        branch_id: Option<BranchId>,
+    ) -> Result<JianYingExportOutcome, AppError> {
+        let project = self
+            .projects
+            .get(&project_id)?
+            .ok_or_else(|| AppError::not_found(format!("工程 {project_id} 不存在")))?;
+        let branch = self.resolve_branch(project_id, branch_id)?;
+        let timeline = self
+            .timelines
+            .get(&project_id, &branch.id)?
+            .ok_or_else(|| {
+                AppError::Domain(sdw_domain::DomainError::validation(
+                    "时间轴还没有保存，不能导出到剪映",
+                ))
+            })?;
+        timeline.doc.validate()?;
+
+        let report = self.check(project_id, Some(branch.id))?;
+        for blocker in &report.blockers {
+            if matches!(
+                blocker.code.as_str(),
+                "ffmpeg_missing" | "subtitle_font_missing"
+            ) {
+                continue;
+            }
+            return Err(AppError::Domain(sdw_domain::DomainError::validation(
+                blocker.message.clone(),
+            )));
+        }
+
+        let mut needed_ms: HashMap<AssetId, u64> = HashMap::new();
+        for track in &timeline.doc.tracks {
+            if track.hidden || track.kind == sdw_domain::timeline::TrackKind::Text {
+                continue;
+            }
+            for clip in &track.clips {
+                if !clip.enabled {
+                    continue;
+                }
+                let Some(asset_id) = clip.asset_id else {
+                    continue;
+                };
+                let need = clip
+                    .source_in_ms
+                    .saturating_add((clip.duration_ms as f64 * clip.speed).round().max(0.0) as u64);
+                let entry = needed_ms.entry(asset_id).or_insert(0);
+                *entry = (*entry).max(need);
+            }
+        }
+
+        let id = Uuid::now_v7().to_string();
+        let short_id = id.get(..8).unwrap_or(&id);
+        let draft_name = jianying::sanitize_draft_name(&project.name, short_id);
+        let export_dir = self.composer.export_root().map(|root| {
+            root.join("exports")
+                .join("jianying")
+                .join(project_id.to_string())
+                .join(&id)
+                .join(&draft_name)
+        });
+        let draft_dir_str = export_dir
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned());
+
+        let mut used_names: HashMap<String, usize> = HashMap::new();
+        let mut sources: HashMap<AssetId, JianYingSource> = HashMap::new();
+        let mut total_bytes = 0u64;
+        for track in &timeline.doc.tracks {
+            if track.hidden || track.kind == sdw_domain::timeline::TrackKind::Text {
+                continue;
+            }
+            for clip in &track.clips {
+                if !clip.enabled {
+                    continue;
+                }
+                let Some(asset_id) = clip.asset_id else {
+                    continue;
+                };
+                if sources.contains_key(&asset_id) {
+                    continue;
+                }
+                let asset = self
+                    .assets
+                    .get(&asset_id)?
+                    .ok_or_else(|| AppError::not_found(format!("素材 {asset_id} 不存在")))?;
+                if asset.project_id != project_id {
+                    return Err(AppError::Domain(sdw_domain::DomainError::validation(
+                        format!("片段 {} 引用的素材属于其它工程", clip.id),
+                    )));
+                }
+                let expected = match track.kind {
+                    sdw_domain::timeline::TrackKind::Video => {
+                        matches!(asset.kind, AssetKind::Image | AssetKind::Video)
+                    }
+                    sdw_domain::timeline::TrackKind::Audio => asset.kind == AssetKind::Audio,
+                    sdw_domain::timeline::TrackKind::Text => true,
+                };
+                if !expected {
+                    return Err(AppError::Domain(sdw_domain::DomainError::validation(
+                        format!("片段 {} 的素材类型与轨道不匹配", clip.id),
+                    )));
+                }
+                let trashed = self
+                    .assets
+                    .labels(&asset_id)
+                    .map(|labels| {
+                        labels
+                            .iter()
+                            .any(|label| label.is_active() && label.key == "trash")
+                    })
+                    .unwrap_or(false);
+                if trashed {
+                    return Err(AppError::Domain(sdw_domain::DomainError::validation(
+                        format!("片段 {} 的素材在回收站里", clip.id),
+                    )));
+                }
+                if asset.media_state == sdw_domain::asset::MediaState::Missing
+                    || !self.blobs.exists(&asset.rel_path)
+                {
+                    return Err(AppError::Domain(sdw_domain::DomainError::validation(
+                        format!("片段 {} 的素材文件缺失", clip.id),
+                    )));
+                }
+                let bytes = self.blobs.read(&asset.rel_path).map_err(|error| {
+                    AppError::Domain(sdw_domain::DomainError::validation(format!(
+                        "读取素材失败: {error}"
+                    )))
+                })?;
+                total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+                if total_bytes > MAX_JIANYING_MEDIA_BYTES {
+                    return Err(AppError::Domain(sdw_domain::DomainError::validation(
+                        "剪映草稿包媒体超过 512 MB；请先精简分支或分批导出",
+                    )));
+                }
+                let extension = media_extension(&asset.rel_path);
+                let stem = clip_media_stem(&clip.label, &asset.rel_path, &extension);
+                let count = used_names.entry(format!("{stem}.{extension}")).or_insert(0);
+                *count += 1;
+                let file_name = if *count == 1 {
+                    format!("{stem}.{extension}")
+                } else {
+                    format!("{stem}-{count}.{extension}")
+                };
+                let media_path = match &export_dir {
+                    Some(dir) => dir
+                        .join("media")
+                        .join(&file_name)
+                        .to_string_lossy()
+                        .into_owned(),
+                    None => format!("media/{file_name}"),
+                };
+                let duration_ms = needed_ms.get(&asset_id).copied().unwrap_or(1).max(1);
+                sources.insert(
+                    asset_id,
+                    JianYingSource {
+                        kind: asset.kind,
+                        file_name,
+                        media_path,
+                        duration_ms,
+                        bytes,
+                    },
+                );
+            }
+        }
+
+        let bundle = jianying::build_draft(
+            &draft_name,
+            &timeline.doc,
+            sources,
+            draft_dir_str.as_deref(),
+        )?;
+        let mut warnings: Vec<String> = report
+            .warnings
+            .iter()
+            .map(|item| item.message.clone())
+            .collect();
+        warnings.extend(bundle.warnings.iter().cloned());
+        if export_dir.is_some() {
+            let base_rel = format!("exports/jianying/{project_id}/{id}/{draft_name}");
+            for media in &bundle.media {
+                self.composer
+                    .write_export(
+                        &format!("{base_rel}/media/{}", media.file_name),
+                        &media.bytes,
+                    )
+                    .map_err(AppError::internal)?;
+            }
+            self.composer
+                .write_export(
+                    &format!("{base_rel}/draft_content.json"),
+                    &serde_json::to_vec_pretty(&bundle.draft_content)
+                        .map_err(|error| AppError::internal(error.to_string()))?,
+                )
+                .map_err(AppError::internal)?;
+            self.composer
+                .write_export(
+                    &format!("{base_rel}/draft_meta_info.json"),
+                    &serde_json::to_vec_pretty(&bundle.draft_meta_info)
+                        .map_err(|error| AppError::internal(error.to_string()))?,
+                )
+                .map_err(AppError::internal)?;
+            self.composer
+                .write_export(&format!("{base_rel}/README.txt"), bundle.readme.as_bytes())
+                .map_err(AppError::internal)?;
+        }
+
+        let zip_bytes = jianying::package_zip(&bundle)?;
+        let rel_path = format!("exports/jianying/{project_id}/{id}.zip");
+        self.composer
+            .write_export(&rel_path, &zip_bytes)
+            .map_err(AppError::internal)?;
+        let record = ExportRecord {
+            id,
+            project_id,
+            branch_id: Some(branch.id),
+            rel_path,
+            size_bytes: zip_bytes.len() as u64,
+            sha256: hex_sha256(&zip_bytes),
+            created_at: sdw_domain::time::now_ms(),
+        };
+        self.exports.insert(&record)?;
+        self.events
+            .publish(EventTopic::Exports, Some(project_id.to_string()));
+        Ok(JianYingExportOutcome {
+            record,
+            draft_name: bundle.draft_name,
+            duration_ms: bundle.duration_ms,
+            clip_count: bundle.clip_count,
+            warnings,
+        })
+    }
+
     /// 白模运镜：把按顺序导出的帧合成为 MP4，并作为视频素材入库。
     ///
     /// 只接受本工程内的图片素材；帧序即传入顺序，每帧等长 `1000/fps` 毫秒。
@@ -858,4 +1107,61 @@ impl ExportService {
             .map_err(AppError::internal)?;
         Ok(ExportFile { record, bytes })
     }
+}
+
+fn media_extension(rel_path: &str) -> String {
+    let extension = rel_path
+        .rsplit_once('.')
+        .map(|(_, ext)| ext)
+        .unwrap_or("bin");
+    let cleaned: String = extension
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .take(12)
+        .collect();
+    if cleaned.is_empty() {
+        "bin".into()
+    } else {
+        cleaned.to_ascii_lowercase()
+    }
+}
+
+fn clip_media_stem(label: &str, rel_path: &str, extension: &str) -> String {
+    let suffix = format!(".{extension}");
+    let raw = if label.trim().is_empty() {
+        rel_path
+            .rsplit('/')
+            .next()
+            .unwrap_or(rel_path)
+            .trim_end_matches(&suffix)
+    } else {
+        label.trim().trim_end_matches(&suffix)
+    };
+    let mut stem = String::new();
+    for ch in raw.chars() {
+        if ch.is_alphanumeric() || matches!(ch, '-' | '_') {
+            stem.push(ch);
+        } else if !stem.ends_with('_') {
+            stem.push('_');
+        }
+        if stem.chars().count() >= 48 {
+            break;
+        }
+    }
+    let stem = stem.trim_matches('_');
+    if stem.is_empty() {
+        "media".into()
+    } else {
+        stem.to_string()
+    }
+}
+
+fn hex_sha256(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
 }

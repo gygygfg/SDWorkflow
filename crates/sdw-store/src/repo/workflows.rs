@@ -11,11 +11,12 @@ impl WorkflowRepo for Db {
     fn insert(&self, workflow: &Workflow) -> RepoResult<()> {
         self.with_conn(|conn| {
             conn.execute(
-                "INSERT INTO workflow (id, project_id, name, doc_json, revision, created_at, updated_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO workflow (id, scope, project_id, name, doc_json, revision, created_at, updated_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     workflow.id.to_string(),
-                    workflow.project_id.to_string(),
+                    workflow.scope.as_str(),
+                    workflow.project_id.map(|id| id.to_string()),
                     workflow.name,
                     serde_json::to_string(&workflow.doc)
                         .map_err(|e| crate::db::StoreError::Data(e.to_string()))?,
@@ -52,7 +53,7 @@ impl WorkflowRepo for Db {
     fn get(&self, id: &WorkflowId) -> RepoResult<Option<Workflow>> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, project_id, name, doc_json, revision, created_at, updated_at \
+                "SELECT id, scope, project_id, name, doc_json, revision, created_at, updated_at \
                  FROM workflow WHERE id = ?1",
             )?;
             let mut rows = stmt.query_map(params![id.to_string()], workflow_from_row)?;
@@ -63,20 +64,22 @@ impl WorkflowRepo for Db {
 
     fn list(
         &self,
-        project_id: &ProjectId,
+        project_id: Option<&ProjectId>,
         limit: usize,
         after: Option<&str>,
     ) -> RepoResult<Vec<Workflow>> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, project_id, name, doc_json, revision, created_at, updated_at \
+                "SELECT id, scope, project_id, name, doc_json, revision, created_at, updated_at \
                  FROM workflow \
-                 WHERE project_id = ?1 AND (?2 IS NULL OR id < ?2) \
+                 WHERE ((?1 IS NULL AND scope = 'global' AND project_id IS NULL) \
+                        OR (project_id = ?1 AND scope = 'project')) \
+                   AND (?2 IS NULL OR id < ?2) \
                  ORDER BY id DESC LIMIT ?3",
             )?;
             let rows = stmt.query_map(
                 params![
-                    project_id.to_string(),
+                    project_id.map(|id| id.to_string()),
                     after.map(str::to_string),
                     limit as i64
                 ],
@@ -100,18 +103,27 @@ impl WorkflowRepo for Db {
 }
 
 fn workflow_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Workflow> {
-    let doc_raw: String = row.get(3)?;
+    let scope_raw: String = row.get(1)?;
+    let scope = sdw_domain::library::ResourceScope::parse(&scope_raw).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(1, rusqlite::types::Type::Text, Box::new(error))
+    })?;
+    let project_id = row
+        .get::<_, Option<String>>(2)?
+        .map(|raw| parse_id::<ProjectId>(raw))
+        .transpose()?;
+    let doc_raw: String = row.get(4)?;
     let doc: WorkflowDoc = serde_json::from_str(&doc_raw).map_err(|e| {
-        rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, Box::new(e))
+        rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(e))
     })?;
     Ok(Workflow {
         id: parse_id(row.get(0)?)?,
-        project_id: parse_id(row.get(1)?)?,
-        name: row.get(2)?,
+        scope,
+        project_id,
+        name: row.get(3)?,
         doc,
-        revision: row.get(4)?,
-        created_at: row.get(5)?,
-        updated_at: row.get(6)?,
+        revision: row.get(5)?,
+        created_at: row.get(6)?,
+        updated_at: row.get(7)?,
     })
 }
 
@@ -309,7 +321,7 @@ mod tests {
         assert!(!WorkflowRepo::update(&db, &stale, 1).unwrap());
         assert_eq!(WorkflowRepo::get(&db, &wf.id).unwrap().unwrap().revision, 2);
 
-        let list = WorkflowRepo::list(&db, &p.id, 10, None).unwrap();
+        let list = WorkflowRepo::list(&db, Some(&p.id), 10, None).unwrap();
         assert_eq!(list.len(), 1);
         assert!(WorkflowRepo::delete(&db, &wf.id).unwrap());
         assert!(WorkflowRepo::get(&db, &wf.id).unwrap().is_none());

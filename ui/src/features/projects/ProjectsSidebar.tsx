@@ -3,7 +3,11 @@ import { useState } from "react";
 import { ApiError } from "../../shared/api/client";
 import { packsApi } from "../../shared/api/packs";
 import { projectsApi } from "../../shared/api/projects";
-import type { Project } from "../../shared/api/types";
+import type { Project, ProjectCreative } from "../../shared/api/types";
+import {
+	EMPTY_PROJECT_CREATIVE,
+	ProjectCreativeForm,
+} from "./ProjectCreativeForm";
 
 type Props = {
 	selectedId: string | null;
@@ -13,7 +17,10 @@ type Props = {
 export function ProjectsSidebar({ selectedId, onSelect }: Props) {
 	const queryClient = useQueryClient();
 	const [name, setName] = useState("");
-	const [rootPath, setRootPath] = useState("/tmp/sdw-projects");
+	const [rootPath, setRootPath] = useState("");
+	const [creative, setCreative] = useState<ProjectCreative>({
+		...EMPTY_PROJECT_CREATIVE,
+	});
 	const [importFile, setImportFile] = useState<File | null>(null);
 	const [importName, setImportName] = useState("");
 
@@ -23,9 +30,15 @@ export function ProjectsSidebar({ selectedId, onSelect }: Props) {
 	});
 
 	const create = useMutation({
-		mutationFn: () => projectsApi.create({ name, root_path: rootPath }),
+		mutationFn: () =>
+			projectsApi.create({
+				name,
+				root_path: rootPath.trim() || undefined,
+				creative,
+			}),
 		onSuccess: (result) => {
 			setName("");
+			setCreative({ ...EMPTY_PROJECT_CREATIVE });
 			onSelect(result.data.id);
 			void queryClient.invalidateQueries({ queryKey: ["projects"] });
 		},
@@ -60,6 +73,7 @@ export function ProjectsSidebar({ selectedId, onSelect }: Props) {
 					新工程
 					<input
 						id="new-project-name"
+						data-guide-id="new-project-name"
 						value={name}
 						onChange={(event) => setName(event.target.value)}
 						placeholder="工程名"
@@ -69,12 +83,28 @@ export function ProjectsSidebar({ selectedId, onSelect }: Props) {
 				<label>
 					工程目录
 					<input
+						data-guide-id="new-project-root"
 						value={rootPath}
 						onChange={(event) => setRootPath(event.target.value)}
-						placeholder="/tmp/sdw-projects"
+						placeholder="留空则保存到应用数据目录 projects/"
 					/>
 				</label>
-				<button type="submit" disabled={create.isPending || !name.trim()}>
+				<details
+					className="create-project-creative"
+					data-guide-id="new-project-creative"
+				>
+					<summary>创作设定（画风 / 人物 / 场景，可选）</summary>
+					<ProjectCreativeForm
+						value={creative}
+						onChange={setCreative}
+						compact
+					/>
+				</details>
+				<button
+					type="submit"
+					data-guide-id="new-project-submit"
+					disabled={create.isPending || !name.trim()}
+				>
 					{create.isPending ? "创建中…" : "创建工程"}
 				</button>
 				{error ? <p className="form-error">{error}</p> : null}

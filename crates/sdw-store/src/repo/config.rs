@@ -1,4 +1,8 @@
+use std::collections::BTreeMap;
+
+use rusqlite::Connection;
 use rusqlite::{params, OptionalExtension, Row};
+use serde_json::Value;
 use uuid::Uuid;
 
 use sdw_app::ports::{ConfigRepo, RepoResult};
@@ -9,6 +13,7 @@ use crate::db::{Db, StoreError};
 use crate::repo::{parse_enum, parse_id};
 
 const COLUMNS: &str = "kind, name, scope, project_id, value_json, revision, created_at, updated_at";
+const MODEL_ROLES: [&str; 6] = ["text", "image", "video", "vision", "asr", "audio"];
 
 fn json_error(e: serde_json::Error) -> rusqlite::Error {
     rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
@@ -36,6 +41,201 @@ fn row_to_item(row: &Row<'_>) -> rusqlite::Result<ConfigItem> {
 
 fn project_binding(project_id: Option<&ProjectId>) -> Option<String> {
     project_id.map(|p| p.to_string())
+}
+
+fn model_row_id(role: &str, scope: &str, project_id: Option<&ProjectId>) -> String {
+    match (scope, project_id) {
+        ("project", Some(project_id)) => format!("project:{project_id}:{role}"),
+        (_, _) => format!("{scope}:{role}"),
+    }
+}
+
+fn optional_string(value: &Value, key: &str) -> Option<String> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+}
+
+fn sensitive_model_option_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    if matches!(lower.as_str(), "api_key_env" | "key_env") {
+        return false;
+    }
+    [
+        "api_key",
+        "apikey",
+        "secret",
+        "token",
+        "password",
+        "cookie",
+        "credential",
+        "authorization",
+        "private_key",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn sanitize_model_options(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .filter(|(key, _)| !sensitive_model_option_key(key))
+                .map(|(key, value)| (key.clone(), sanitize_model_options(value)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(sanitize_model_options).collect()),
+        other => other.clone(),
+    }
+}
+
+fn sync_model_config(
+    conn: &Connection,
+    key: &ConfigKey,
+    value: &Value,
+    updated_at: i64,
+) -> Result<(), StoreError> {
+    if key.kind != "models" || !MODEL_ROLES.contains(&key.name.as_str()) {
+        return Ok(());
+    }
+    sync_model_config_row(
+        conn,
+        &key.name,
+        key.scope.as_str(),
+        project_binding(key.project_id.as_ref()),
+        value,
+        updated_at,
+    )
+}
+
+fn remove_model_config(conn: &Connection, key: &ConfigKey) -> Result<(), StoreError> {
+    if key.kind != "models" || !MODEL_ROLES.contains(&key.name.as_str()) {
+        return Ok(());
+    }
+    let row_id = model_row_id(&key.name, key.scope.as_str(), key.project_id.as_ref());
+    conn.execute(
+        "DELETE FROM model_config WHERE row_id = ?1",
+        params![row_id],
+    )?;
+    Ok(())
+}
+
+/// 把 `config/defaults.yaml` 中的模型默认值同步到 SQL 镜像表。
+/// 默认值不属于用户覆盖，因此使用独立的 `default` 作用域。
+pub fn seed_model_config_defaults(
+    db: &Db,
+    defaults: &BTreeMap<String, Value>,
+) -> Result<(), StoreError> {
+    let updated_at = sdw_domain::time::now_ms();
+    db.with_tx(|tx| {
+        for (name, value) in defaults {
+            let Some(role) = name.strip_prefix("models/") else {
+                continue;
+            };
+            if !MODEL_ROLES.contains(&role) {
+                continue;
+            }
+            sync_model_config_row(tx, role, "default", None, value, updated_at)?;
+        }
+        Ok(())
+    })
+}
+
+/// 把升级前已存在的 `config_item(models/*)` 覆盖同步到 SQL 镜像表。
+/// 该操作幂等，启动时可安全执行，确保 Agent 查询不会遗漏历史全局/工程配置。
+pub fn backfill_model_config(db: &Db) -> Result<(), StoreError> {
+    db.with_tx(|tx| {
+        let rows = {
+            let mut stmt = tx.prepare(
+                "SELECT name, scope, project_id, value_json, updated_at \
+                 FROM config_item WHERE kind = 'models'",
+            )?;
+            let mapped = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            })?;
+            let mut rows = Vec::new();
+            for row in mapped {
+                rows.push(row?);
+            }
+            rows
+        };
+
+        for (role, scope, project_id, raw, updated_at) in rows {
+            if !MODEL_ROLES.contains(&role.as_str()) {
+                continue;
+            }
+            let value: Value = serde_json::from_str(&raw).map_err(json_error)?;
+            sync_model_config_row(tx, &role, &scope, project_id, &value, updated_at)?;
+        }
+        Ok(())
+    })
+}
+
+fn sync_model_config_row(
+    conn: &Connection,
+    role: &str,
+    scope: &str,
+    project_id: Option<String>,
+    value: &Value,
+    updated_at: i64,
+) -> Result<(), StoreError> {
+    let row_id = match (&project_id, scope) {
+        (Some(project_id), "project") => format!("project:{project_id}:{role}"),
+        _ => format!("{scope}:{role}"),
+    };
+    let provider = optional_string(value, "provider");
+    let base_url = optional_string(value, "base_url");
+    let model = optional_string(value, "model");
+    let key_env =
+        optional_string(value, "api_key_env").or_else(|| optional_string(value, "key_env"));
+    let enabled = value
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let timeout_secs = value
+        .get("timeout_secs")
+        .and_then(Value::as_u64)
+        .map(|seconds| seconds.min(3600) as i64);
+    let options_json = serde_json::to_string(&sanitize_model_options(value))
+        .map_err(|error| StoreError::Data(error.to_string()))?;
+    conn.execute(
+        "INSERT INTO model_config \
+         (row_id, role, scope, project_id, provider, base_url, model, key_env, enabled, timeout_secs, options_json, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
+         ON CONFLICT(row_id) DO UPDATE SET \
+           provider = excluded.provider, \
+           base_url = excluded.base_url, \
+           model = excluded.model, \
+           key_env = excluded.key_env, \
+           enabled = excluded.enabled, \
+           timeout_secs = excluded.timeout_secs, \
+           options_json = excluded.options_json, \
+           updated_at = excluded.updated_at",
+        params![
+            row_id,
+            role,
+            scope,
+            project_id,
+            provider,
+            base_url,
+            model,
+            key_env,
+            i64::from(enabled),
+            timeout_secs,
+            options_json,
+            updated_at,
+        ],
+    )?;
+    Ok(())
 }
 
 impl ConfigRepo for Db {
@@ -144,6 +344,7 @@ impl ConfigRepo for Db {
                     item.updated_at,
                 ],
             )?;
+            sync_model_config(tx, &item.key, &item.value, item.updated_at)?;
             Ok(())
         })
         .map_err(Into::into)
@@ -164,6 +365,7 @@ impl ConfigRepo for Db {
             if changed == 0 {
                 return Err(StoreError::NotFound(format!("{}/{}", key.kind, key.name)));
             }
+            remove_model_config(conn, &key)?;
             Ok(())
         })
         .map_err(Into::into)
@@ -301,6 +503,149 @@ mod tests {
         ConfigRepo::upsert(&db, &ConfigItem::new(k.clone(), json!({})).unwrap()).unwrap();
         sdw_app::ports::ProjectRepo::delete(&db, &p.id).unwrap();
         assert!(ConfigRepo::get(&db, &k).unwrap().is_none());
+    }
+
+    #[test]
+    fn model_config_mirror_tracks_overrides_and_scrubs_secrets() {
+        let db = Db::open_in_memory().unwrap();
+        let p = make_project(&db, "model-mirror");
+        let global = key("models", "text");
+        let project = project_key("models", "text", p.id);
+        ConfigRepo::upsert(
+            &db,
+            &ConfigItem::new(
+                global,
+                json!({
+                    "provider": "ark",
+                    "base_url": "https://ark.example/v1",
+                    "model": "doubao",
+                    "api_key_env": "ARK_API_KEY",
+                    "enabled": true,
+                    "timeout_secs": 90
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        ConfigRepo::upsert(
+            &db,
+            &ConfigItem::new(
+                project.clone(),
+                json!({
+                    "model": "doubao-pro",
+                    "enabled": false,
+                    "api_key": "must-not-be-mirrored"
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        db.with_conn(|conn| {
+            let (model, key_env, enabled, options): (String, Option<String>, i64, String) = conn
+                .query_row(
+                    "SELECT model, key_env, enabled, options_json FROM model_config \
+                     WHERE row_id = 'global:text'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )?;
+            assert_eq!(model, "doubao");
+            assert_eq!(key_env.as_deref(), Some("ARK_API_KEY"));
+            assert_eq!(enabled, 1);
+            let parsed: Value = serde_json::from_str(&options).unwrap();
+            assert_eq!(parsed["api_key_env"], "ARK_API_KEY");
+
+            let (project_model, project_enabled, project_options): (String, i64, String) = conn
+                .query_row(
+                    "SELECT model, enabled, options_json FROM model_config \
+                     WHERE row_id = ?1",
+                    [format!("project:{}:text", p.id)],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?;
+            assert_eq!(project_model, "doubao-pro");
+            assert_eq!(project_enabled, 0);
+            assert!(!project_options.contains("must-not-be-mirrored"));
+            assert!(!project_options.contains("\"api_key\""));
+            Ok(())
+        })
+        .unwrap();
+
+        ConfigRepo::delete(&db, &project).unwrap();
+        let remaining = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT count(*) FROM model_config WHERE scope = 'project'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(remaining, 0);
+    }
+
+    #[test]
+    fn backfill_model_config_recovers_existing_overrides() {
+        let db = Db::open_in_memory().unwrap();
+        let p = make_project(&db, "model-backfill");
+        let global = json!({
+            "provider": "ark",
+            "model": "doubao",
+            "api_key_env": "ARK_API_KEY",
+            "enabled": true,
+            "timeout_secs": 120,
+            "api_key": "must-not-leak"
+        })
+        .to_string();
+        let project = json!({
+            "model": "doubao-pro",
+            "enabled": false
+        })
+        .to_string();
+
+        db.with_tx(|tx| {
+            tx.execute(
+                "INSERT INTO config_item \
+                 (row_id, kind, name, scope, project_id, value_json, revision, created_at, updated_at) \
+                 VALUES ('legacy-global-text', 'models', 'text', 'global', NULL, ?1, 1, 10, 20)",
+                [global],
+            )?;
+            tx.execute(
+                "INSERT INTO config_item \
+                 (row_id, kind, name, scope, project_id, value_json, revision, created_at, updated_at) \
+                 VALUES ('legacy-project-text', 'models', 'text', 'project', ?1, ?2, 1, 10, 30)",
+                params![p.id.to_string(), project],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        backfill_model_config(&db).unwrap();
+
+        db.with_conn(|conn| {
+            let (model, key_env, enabled, options): (String, Option<String>, i64, String) = conn
+                .query_row(
+                    "SELECT model, key_env, enabled, options_json FROM model_config \
+                     WHERE row_id = 'global:text'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )?;
+            assert_eq!(model, "doubao");
+            assert_eq!(key_env.as_deref(), Some("ARK_API_KEY"));
+            assert_eq!(enabled, 1);
+            assert!(!options.contains("must-not-leak"));
+            let parsed: Value = serde_json::from_str(&options).unwrap();
+            assert_eq!(parsed["api_key_env"], "ARK_API_KEY");
+
+            let (project_model, project_enabled): (String, i64) = conn.query_row(
+                "SELECT model, enabled FROM model_config WHERE row_id = ?1",
+                [format!("project:{}:text", p.id)],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(project_model, "doubao-pro");
+            assert_eq!(project_enabled, 0);
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]

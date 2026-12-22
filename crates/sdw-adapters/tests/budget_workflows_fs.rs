@@ -15,11 +15,7 @@ fn temp_dir(tag: &str) -> PathBuf {
 fn load_budget_reads_custom_file_line_46() {
     let dir = temp_dir("budget");
     let path = dir.join("budget.yaml");
-    std::fs::write(
-        &path,
-        "monthly_cap_cny: 55\nper_job_max_cny: 7.5\n",
-    )
-    .unwrap();
+    std::fs::write(&path, "monthly_cap_cny: 55\nper_job_max_cny: 7.5\n").unwrap();
     std::env::set_var("SDW_BUDGET", &path);
     let policy = load_budget();
     std::env::remove_var("SDW_BUDGET");
@@ -44,10 +40,16 @@ fn comfy_workflows_list_and_get_from_custom_dir() {
         .expect("a.json 应出现在列表中");
     assert_eq!(a.source, "file");
     assert_eq!(a.size_bytes, r#"{"1":{"inputs":{}}}"#.len());
-    assert!(listed.iter().any(|item| item.id == "bad" && item.source == "file"));
-    assert!(listed.iter().any(|item| item.id == "arr" && item.source == "file"));
+    assert!(listed
+        .iter()
+        .any(|item| item.id == "bad" && item.source == "file"));
+    assert!(listed
+        .iter()
+        .any(|item| item.id == "arr" && item.source == "file"));
     // 没有目录覆盖的内置项仍然兜底。
-    assert!(listed.iter().any(|item| item.id == "sd15_t2i" && item.source == "embedded"));
+    assert!(listed
+        .iter()
+        .any(|item| item.id == "sd15_t2i" && item.source == "embedded"));
 
     let (value, source) = comfy_workflows::get("a").unwrap();
     assert_eq!(source, "file");

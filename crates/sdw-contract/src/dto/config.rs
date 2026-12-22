@@ -204,6 +204,15 @@ pub struct DiscoveredModelResponse {
     pub confidence: u8,
     pub reason: String,
     pub capabilities: Vec<String>,
+    /// 可接受的输入模态（text / image / audio / video）。
+    #[serde(default)]
+    pub input_modalities: Vec<String>,
+    /// 可产出的输出模态（text / image / audio / video）。
+    #[serde(default)]
+    pub output_modalities: Vec<String>,
+    /// 输入 × 输出的完整二部图组合，例如 `text->image`。
+    #[serde(default)]
+    pub capability_edges: Vec<String>,
     pub needs_review: bool,
     /// `remote` 为在线 `/models` 返回；`preset` 为仓库价格表里的已知默认模型。
     pub source: String,

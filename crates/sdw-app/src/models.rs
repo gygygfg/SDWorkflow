@@ -46,6 +46,30 @@ pub struct ModelItem {
     pub state: String,
 }
 
+/// 按用户能理解的功能给本地模型分组。
+///
+/// 清单里的量化档和辅助权重（文本编码器、VAE、LoRA）仍归到对应主能力下，
+/// 避免把同一套视频能力拆成多个零散分组。
+pub fn functional_group(id: &str) -> (&'static str, &'static str) {
+    if id.starts_with("unlimited-svg") {
+        ("svg", "位图转矢量")
+    } else if id.starts_with("clipseg") || id.starts_with("sam3") {
+        ("segment", "抠图与分割")
+    } else if id.starts_with("whisper") {
+        ("asr", "语音识别")
+    } else if id.starts_with("qwen3vl") {
+        ("vlm", "本地视觉理解")
+    } else if id.starts_with("face-") || id.starts_with("hand-") || id == "sd15-emaonly" {
+        ("repair", "素材修复")
+    } else if id.starts_with("h3-image") || id.starts_with("sd35") {
+        ("image", "图像生成")
+    } else if id.starts_with("h3") {
+        ("video", "视频生成")
+    } else {
+        ("other", "其他模型")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelPlan {
     pub root: String,
@@ -911,6 +935,12 @@ models:
         let mut ids = std::collections::BTreeSet::new();
         for model in &manifest.models {
             assert!(ids.insert(model.id.clone()), "重复 id {}", model.id);
+            assert_ne!(
+                functional_group(&model.id).0,
+                "other",
+                "内置模型缺少功能分组：{}",
+                model.id
+            );
         }
     }
 

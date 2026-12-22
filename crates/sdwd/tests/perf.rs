@@ -69,6 +69,7 @@ fn seeded_state() -> (Router, Arc<AppState>, PathBuf, String) {
             home.clone(),
             None,
         )),
+        false,
     )
     .expect("state");
     (sdwd::http::router(state.clone()), state, home, project)

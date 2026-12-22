@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use sdw_domain::agent::{AgentMessage, AgentSession, ToolCall, ToolSpec};
@@ -11,16 +12,19 @@ use sdw_domain::character::CharacterCard;
 use sdw_domain::config::{ConfigItem, ConfigKey, ConfigScope, ConfigVersion};
 use sdw_domain::cost::{CostDecision, CostEstimate};
 use sdw_domain::device::{Device, PairingCode};
+use sdw_domain::episode::Episode;
 use sdw_domain::events::EventTopic;
 use sdw_domain::ids::{
-    AgentSessionId, AssetId, BranchId, CharacterId, DeviceId, JobId, PlatformSyncRunId, ProjectId,
-    PublishRecordId, WorkflowId, WorkflowRunId,
+    AgentSessionId, AssetId, BranchId, CharacterId, DeviceId, EpisodeId, JobId, PlatformSyncRunId,
+    ProjectId, PublishRecordId, WorkflowId, WorkflowRunId,
 };
 use sdw_domain::job::{Job, JobKind};
 use sdw_domain::platform::{PlatformAccount, PlatformSyncRun, PlatformWork, PublishRecord};
 use sdw_domain::project::Project;
 use sdw_domain::review::ReviewNote;
 use sdw_domain::timeline::TimelineDoc;
+
+use crate::styles::StyleFamily;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum RepoError {
@@ -153,7 +157,7 @@ pub trait WorkflowRepo: Send + Sync {
     fn get(&self, id: &WorkflowId) -> RepoResult<Option<sdw_domain::workflow::Workflow>>;
     fn list(
         &self,
-        project_id: &ProjectId,
+        project_id: Option<&ProjectId>,
         limit: usize,
         after: Option<&str>,
     ) -> RepoResult<Vec<sdw_domain::workflow::Workflow>>;
@@ -380,6 +384,14 @@ pub struct FrameSequenceSpec {
 pub trait VideoComposer: Send + Sync {
     fn compose(&self, spec: &ComposeSpec) -> Result<(String, u64, String), String>;
     fn read(&self, rel_path: &str) -> Result<Vec<u8>, String>;
+    /// 写入一个导出文件（短视频/交换包/剪映草稿 ZIP 等）；路径必须位于 `exports/` 下。
+    fn write_export(&self, _rel_path: &str, _bytes: &[u8]) -> Result<(), String> {
+        Err("当前合成器不支持写入导出文件".into())
+    }
+    /// 返回导出根目录；远程/内存合成器返回 `None`。
+    fn export_root(&self) -> Option<PathBuf> {
+        None
+    }
     /// 直接返回 MP4 字节，不落导出目录；调用方负责入库。
     fn compose_frames(&self, spec: &FrameSequenceSpec) -> Result<Vec<u8>, String>;
     /// 本机 ffmpeg 是否可执行（导出前检查用）。
@@ -428,6 +440,36 @@ pub struct QualityVerdict {
 /// 事件端口。实现方可以是内存广播、SSE、或未来的持久化 outbox。
 pub trait EventSink: Send + Sync {
     fn publish(&self, topic: EventTopic, project_id: Option<String>);
+
+    /// 带安全元数据的失效通知。默认实现退化为普通失效，兼容测试替身。
+    fn publish_data(
+        &self,
+        topic: EventTopic,
+        project_id: Option<String>,
+        _data: serde_json::Value,
+    ) {
+        self.publish(topic, project_id);
+    }
+}
+
+/// 只读 SQL 查询结果。结果只包含列名与 JSON 值，不携带连接或语句句柄。
+#[derive(Debug, Clone, PartialEq)]
+pub struct SqlQueryResult {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<serde_json::Value>>,
+    pub truncated: bool,
+    pub elapsed_ms: u64,
+}
+
+/// Agent 只读 SQL 端口。实现方必须强制只读、限制行数与执行时间，并拒绝敏感表/列。
+pub trait ReadOnlySql: Send + Sync {
+    /// 只查询当前工程可见的资源；实现方必须隐藏工程表、全局配置和跨工程数据。
+    fn query_for_project(
+        &self,
+        project_id: &ProjectId,
+        sql: &str,
+        max_rows: usize,
+    ) -> Result<SqlQueryResult, String>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -466,11 +508,47 @@ pub trait BlobStore: Send + Sync {
 }
 
 pub trait CharacterRepo: Send + Sync {
-    fn list(&self, project_id: &ProjectId) -> RepoResult<Vec<CharacterCard>>;
+    fn list(&self, project_id: Option<&ProjectId>) -> RepoResult<Vec<CharacterCard>>;
     fn get(&self, id: &CharacterId) -> RepoResult<Option<CharacterCard>>;
     fn insert(&self, card: &CharacterCard) -> RepoResult<()>;
     fn update(&self, card: &CharacterCard) -> RepoResult<()>;
     fn delete(&self, id: &CharacterId) -> RepoResult<()>;
+}
+
+pub trait EpisodeRepo: Send + Sync {
+    fn list(&self, project_id: &ProjectId) -> RepoResult<Vec<Episode>>;
+    fn get(&self, id: &EpisodeId) -> RepoResult<Option<Episode>>;
+    fn next_number(&self, project_id: &ProjectId) -> RepoResult<u32>;
+    fn insert(&self, episode: &Episode) -> RepoResult<()>;
+    fn update(&self, episode: &Episode) -> RepoResult<()>;
+    fn delete(&self, id: &EpisodeId) -> RepoResult<bool>;
+}
+
+/// 风格卡 / 特效模板的自定义资源行。`doc` 保存完整领域对象 JSON。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResourceCardRecord {
+    pub id: String,
+    pub kind: sdw_domain::library::ResourceKind,
+    pub scope: sdw_domain::library::ResourceScope,
+    pub project_id: Option<ProjectId>,
+    pub doc: serde_json::Value,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+pub trait ResourceCardRepo: Send + Sync {
+    /// `project_id = None` 列出全局行；`Some` 列出该工程的行。
+    fn list(
+        &self,
+        kind: sdw_domain::library::ResourceKind,
+        project_id: Option<&ProjectId>,
+        limit: usize,
+        after: Option<&str>,
+    ) -> RepoResult<Vec<ResourceCardRecord>>;
+    fn get(&self, id: &str) -> RepoResult<Option<ResourceCardRecord>>;
+    fn insert(&self, record: &ResourceCardRecord) -> RepoResult<()>;
+    fn update(&self, record: &ResourceCardRecord) -> RepoResult<bool>;
+    fn delete(&self, id: &str) -> RepoResult<bool>;
 }
 
 /// 设备与一次性配对码仓储。设备撤销写 `revoked_at`，不物理删除。
@@ -703,8 +781,144 @@ pub struct ModelRoute {
     pub options: serde_json::Value,
 }
 
+/// 模型输入/输出模态。路由按这些模态匹配模型的二部图能力。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelModality {
+    Text,
+    Image,
+    Audio,
+    Video,
+}
+
+impl ModelModality {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Image => "image",
+            Self::Audio => "audio",
+            Self::Video => "video",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "text" => Some(Self::Text),
+            "image" => Some(Self::Image),
+            "audio" => Some(Self::Audio),
+            "video" => Some(Self::Video),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelRouteRequirement {
+    pub kind: JobKind,
+    pub inputs: Vec<ModelModality>,
+    pub outputs: Vec<ModelModality>,
+    /// 图片/视频作业绑定的风格家族；自动路由据此决定首选模型与替换顺序。
+    pub style_family: Option<StyleFamily>,
+    /// 风格卡自定义的模型次序（`provider:model` 或纯模型 ID）。
+    pub model_order: Vec<String>,
+}
+
+impl ModelRouteRequirement {
+    pub fn for_kind(kind: JobKind) -> Self {
+        match kind {
+            JobKind::Text => Self {
+                kind,
+                inputs: vec![ModelModality::Text],
+                outputs: vec![ModelModality::Text],
+                style_family: None,
+                model_order: Vec::new(),
+            },
+            JobKind::Image => Self {
+                kind,
+                inputs: vec![ModelModality::Text],
+                outputs: vec![ModelModality::Image],
+                style_family: None,
+                model_order: Vec::new(),
+            },
+            JobKind::Video => Self {
+                kind,
+                inputs: vec![ModelModality::Text],
+                outputs: vec![ModelModality::Video],
+                style_family: None,
+                model_order: Vec::new(),
+            },
+            JobKind::Audio => Self {
+                kind,
+                inputs: vec![ModelModality::Text],
+                outputs: vec![ModelModality::Audio],
+                style_family: None,
+                model_order: Vec::new(),
+            },
+            JobKind::Asr => Self {
+                kind,
+                inputs: vec![ModelModality::Audio],
+                outputs: vec![ModelModality::Text],
+                style_family: None,
+                model_order: Vec::new(),
+            },
+            JobKind::Vision => Self {
+                kind,
+                inputs: vec![ModelModality::Text, ModelModality::Image],
+                outputs: vec![ModelModality::Text],
+                style_family: None,
+                model_order: Vec::new(),
+            },
+            JobKind::Other => Self {
+                kind,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                style_family: None,
+                model_order: Vec::new(),
+            },
+        }
+    }
+
+    pub fn with_image_input(mut self) -> Self {
+        if !self.inputs.contains(&ModelModality::Image) {
+            self.inputs.push(ModelModality::Image);
+        }
+        self
+    }
+
+    pub fn with_style_family(mut self, style_family: Option<StyleFamily>) -> Self {
+        self.style_family = style_family;
+        self
+    }
+
+    pub fn with_model_order(mut self, model_order: Vec<String>) -> Self {
+        self.model_order = model_order;
+        self
+    }
+}
+
 pub trait ModelRouteResolver: Send + Sync {
     fn resolve(&self, project_id: ProjectId, kind: JobKind) -> Result<Option<ModelRoute>, String>;
+
+    /// 按具体输入/输出模态选择路由；旧实现默认退回按作业类型解析。
+    fn resolve_for(
+        &self,
+        project_id: ProjectId,
+        requirement: &ModelRouteRequirement,
+    ) -> Result<Option<ModelRoute>, String> {
+        self.resolve(project_id, requirement.kind)
+    }
+
+    /// 按优先级返回候选路由。执行器只在外部模型调用失败时按顺序替换。
+    fn resolve_candidates_for(
+        &self,
+        project_id: ProjectId,
+        requirement: &ModelRouteRequirement,
+    ) -> Result<Vec<ModelRoute>, String> {
+        Ok(self
+            .resolve_for(project_id, requirement)?
+            .into_iter()
+            .collect())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -1022,6 +1236,7 @@ pub trait GeneratedAssetSink: Send + Sync {
 pub trait AgentRepo: Send + Sync {
     fn insert_session(&self, session: &AgentSession) -> RepoResult<()>;
     fn update_session(&self, session: &AgentSession) -> RepoResult<()>;
+    fn delete_session(&self, id: &AgentSessionId) -> RepoResult<bool>;
     fn get_session(&self, id: &AgentSessionId) -> RepoResult<Option<AgentSession>>;
     fn list_sessions(
         &self,
@@ -1059,6 +1274,7 @@ pub trait ToolExecutor: Send + Sync {
     fn specs(&self) -> Vec<ToolSpec>;
     fn execute(
         &self,
+        project_id: &ProjectId,
         name: &str,
         arguments: &serde_json::Value,
     ) -> Result<serde_json::Value, String>;
@@ -1086,6 +1302,52 @@ pub trait ToolApprovalGate: Send + Sync {
     async fn ask(&self, ask: ToolAsk) -> sdw_domain::agent::ToolDecision;
     async fn pending(&self) -> Option<ToolAsk>;
     async fn answer(&self, id: &str, decision: sdw_domain::agent::ToolDecision) -> bool;
+}
+
+/// `ask_user` 的一个可点击选项。`value` 会回灌给 Agent，`label` 用于界面展示。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserAskOption {
+    pub value: String,
+    pub label: String,
+    pub description: String,
+    pub group: Option<String>,
+    pub preview_url: Option<String>,
+}
+
+/// 一次挂起中的 Agent 提问。与花费/工具审批分开，用户选择的是业务答案。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserAsk {
+    pub id: String,
+    pub session_id: AgentSessionId,
+    pub project_id: Option<ProjectId>,
+    /// `visual_style` 表示生成前缺少风格；其它值来自模型主动调用 ask_user。
+    pub kind: String,
+    pub question: String,
+    pub detail: String,
+    pub options: Vec<UserAskOption>,
+    pub multiple: bool,
+    pub allow_cancel: bool,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UserAskAnswer {
+    pub selected: Vec<String>,
+    pub cancelled: bool,
+}
+
+/// `ask_user` 挂起队列：Agent 等待用户点选后继续当前一轮工具调用。
+#[async_trait]
+pub trait UserAskGate: Send + Sync {
+    async fn ask(&self, ask: UserAsk) -> UserAskAnswer;
+    async fn pending(&self) -> Vec<UserAsk>;
+    async fn answer(&self, id: &str, answer: UserAskAnswer) -> bool;
+}
+
+/// 生成前风格弹窗的数据来源。实现只返回当前工程可见的全局/工程风格卡。
+pub trait StyleChoiceProvider: Send + Sync {
+    fn style_options(&self, project_id: &ProjectId) -> Result<Vec<UserAskOption>, String>;
+    fn style_exists(&self, style_id: &str) -> Result<bool, String>;
 }
 
 /// 对话模型路由：允许不绑定工程的全局会话。

@@ -4,13 +4,14 @@ use axum::extract::State;
 use axum::Json;
 
 use sdw_contract::dto::{
-    DiagnosticsResponse, HealthResponse, LogUploadRequest, LogUploadResponse, SyncActiveJob,
-    SyncCounts, SyncJobCounts, SyncServerInfo, SyncSnapshotResponse,
+    DiagnosticsLogsQuery, DiagnosticsLogsResponse, DiagnosticsResponse, HealthResponse,
+    LogUploadRequest, LogUploadResponse, LogUploadSettingsResponse, SyncActiveJob, SyncCounts,
+    SyncJobCounts, SyncServerInfo, SyncSnapshotResponse, UpdateLogUploadSettingsRequest,
 };
 use sdw_contract::envelope::Data;
 
 use crate::http::error::{from_app, HttpError};
-use crate::http::extractors::ReqId;
+use crate::http::extractors::{ApiQuery, ReqId};
 use crate::state::AppState;
 
 pub async fn health(State(state): State<Arc<AppState>>, req: ReqId) -> Json<Data<HealthResponse>> {
@@ -39,6 +40,16 @@ pub async fn diagnostics(
     ))
 }
 
+pub async fn diagnostics_logs(
+    State(state): State<Arc<AppState>>,
+    ApiQuery(query): ApiQuery<DiagnosticsLogsQuery>,
+    req: ReqId,
+) -> Result<Json<Data<DiagnosticsLogsResponse>>, HttpError> {
+    let logs = crate::diagnostics::logs(&state, query.level.as_deref(), query.limit)
+        .map_err(|message| HttpError::validation(message).with_request_id(&req.0))?;
+    Ok(Json(Data::with_request_id(logs, req.0)))
+}
+
 /// 上传本机日志到分发机的日志收集服务（本机 `/srv/sdw-logs`）。
 pub async fn upload_logs(
     State(state): State<Arc<AppState>>,
@@ -50,6 +61,37 @@ pub async fn upload_logs(
         .await
         .map(|result| Json(Data::with_request_id(result, req.0)))
         .map_err(|message| HttpError::validation(format!("日志上传失败：{message}")))
+}
+
+pub async fn get_log_upload_settings(
+    State(state): State<Arc<AppState>>,
+    req: ReqId,
+) -> Json<Data<LogUploadSettingsResponse>> {
+    Json(Data::with_request_id(
+        crate::log_upload::settings(&state.home),
+        req.0,
+    ))
+}
+
+pub async fn put_log_upload_settings(
+    State(state): State<Arc<AppState>>,
+    req: ReqId,
+    Json(body): Json<UpdateLogUploadSettingsRequest>,
+) -> Result<Json<Data<LogUploadSettingsResponse>>, HttpError> {
+    let request_id = req.0;
+    crate::log_upload::update_settings(&state.home, &body)
+        .map(|settings| Json(Data::with_request_id(settings, request_id.clone())))
+        .map_err(|message| HttpError::validation(message).with_request_id(request_id))
+}
+
+pub async fn delete_log_upload_settings(
+    State(state): State<Arc<AppState>>,
+    req: ReqId,
+) -> Result<Json<Data<LogUploadSettingsResponse>>, HttpError> {
+    let request_id = req.0;
+    crate::log_upload::clear_settings(&state.home)
+        .map(|settings| Json(Data::with_request_id(settings, request_id.clone())))
+        .map_err(|message| HttpError::validation(message).with_request_id(request_id))
 }
 
 /// 客户端冷启动/重连快照：事件位置 + 计数 + 排队/运行中的作业。

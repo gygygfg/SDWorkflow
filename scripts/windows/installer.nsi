@@ -5,10 +5,12 @@ Unicode true
 ; 默认入口 SDWorkflow.exe = Rune 原生桌面端；sdwd.exe = 后台服务 / CLI / WebView2 回退。
 ; 同时安装 UI（Web 回退与服务端 /ui/）+ 配置；运行内核由用户在界面里按需下载。
 ; 静默安装：setup.exe /S
+; 自动更新静默安装：setup.exe /S /SDWAUTOSTART（装完自动拉起新版本）
 
 !include "MUI2.nsh"
 !include "nsDialogs.nsh"
 !include "LogicLib.nsh"
+!include "FileFunc.nsh"
 
 !ifndef APP_VERSION
   !define APP_VERSION "2.0.0-alpha.1"
@@ -68,7 +70,16 @@ Var ChkDesktop
 Var ChkLaunch
 Var DoDesktop
 Var DoLaunch
+Var AutoStart
 Var ProgressText
+; 自定义页面的动态布局基准（像素）：左右边距、内容宽度、当前 Y、100u 的宽高、底部边界
+Var PgX
+Var PgW
+Var PgY
+Var PgUX
+Var PgUY
+Var PgBottom
+Var PgLimit
 
 ; 页面：欢迎页（选项）→ instfiles（解压，会动）→ 完成页。
 Page custom WelcomeCreate WelcomeLeave
@@ -83,9 +94,155 @@ Function .onInit
   ; 静默安装没有欢迎/完成页，用这里的默认值：建桌面快捷方式，不自动启动。
   StrCpy $DoDesktop "1"
   StrCpy $DoLaunch "0"
+  StrCpy $AutoStart "0"
+  ${GetParameters} $R0
+  ClearErrors
+  ${GetOptions} $R0 "/SDWAUTOSTART" $R1
+  ${IfNot} ${Errors}
+    StrCpy $AutoStart "1"
+  ${EndIf}
+FunctionEnd
+
+; 自动更新由安装器负责重启：旧 sdwd/SDWorkflow 进程会在覆盖前被关闭，
+; 因此不能在旧进程里另起线程等待；静默安装成功后再由安装器拉起新版本。
+Function .onInstSuccess
+  ${If} $AutoStart == "1"
+    ExecShell "open" '"$INSTDIR\${APP_EXE}"' "" SW_SHOWNORMAL
+  ${EndIf}
 FunctionEnd
 
 ; ---------- 欢迎页 ----------
+; 动态文本测量：用当前字体和可用宽度实测自动换行后的像素高度，避免长路径/不同 DPI
+; 下文字互相覆盖或把可选组件挤出页面。
+; 输入：$R0 文本、$R1 宽度 px、$R2 字体句柄、$R3 对话框句柄；输出：$R4 高度 px。
+Function MeasureTextHeight
+  StrCpy $0 $R0
+  StrCpy $1 $R1
+  StrCpy $2 $R2
+  StrCpy $3 $R3
+  System::Call 'user32::GetDC(p r3) p .r4'
+  ${If} $4 == 0
+    StrCpy $R4 0
+    Return
+  ${EndIf}
+  System::Call 'gdi32::SelectObject(p r4, p r2) p .r5'
+  ; RECT {0, 0, width, 0}
+  System::Call '*(i 0, i 0, i r1, i 0) p .r6'
+  ; DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL
+  System::Call 'user32::DrawTextW(p r4, w r0, i -1, p r6, i 0x2C10) i .r7'
+  ; 读取 RECT：left=$8、top=$9、right=$7、bottom=$0，高度 = bottom - top。
+  System::Call '*$6(i .r8, i .r9, i .r7, i .r0)'
+  IntOp $R4 $0 - $9
+  System::Call 'gdi32::SelectObject(p r4, p r5) p .r7'
+  System::Call 'user32::ReleaseDC(p r3, p r4)'
+  System::Free $6
+FunctionEnd
+
+; 初始化当前页面的像素化布局基准。
+; 设置：$PgX 左右边距、$PgW 内容宽度、$PgY 当前 Y、$PgUX/$PgUY 100u 的宽高、
+; $PgBottom 页面底边。
+Function InitPageMetrics
+  ; 对话框单位换算：MapDialogRect(100u x 100u)，失败时按 1.75px/u 兜底。
+  System::Call '*(i 0, i 0, i 100, i 100) p .r0'
+  System::Call 'user32::MapDialogRect(p $Dialog, p r0) i .r1'
+  System::Call '*$0(i .r2, i .r3, i .r4, i .r5)'
+  System::Free $0
+  StrCpy $PgUX 172
+  StrCpy $PgUY 175
+  ${If} $4 > $2
+    IntOp $PgUX $4 - $2
+  ${EndIf}
+  ${If} $5 > $3
+    IntOp $PgUY $5 - $3
+  ${EndIf}
+  ; 页面客户区大小（像素）；取不到时按 Modern UI 的 300u x 140u 兜底。
+  System::Call '*(i 0, i 0, i 0, i 0) p .r0'
+  System::Call 'user32::GetClientRect(p $Dialog, p r0) i .r1'
+  System::Call '*$0(i .r2, i .r3, i .r4, i .r5)'
+  System::Free $0
+  StrCpy $PgBottom $5
+  ${If} $4 <= 0
+    IntOp $4 $PgUX * 3
+  ${EndIf}
+  ${If} $PgBottom <= 0
+    IntOp $PgBottom $PgUY * 140
+    IntOp $PgBottom $PgBottom / 100
+  ${EndIf}
+  IntOp $PgX $4 * 16
+  IntOp $PgX $PgX / 100
+  IntOp $PgW $4 - $PgX
+  IntOp $PgW $PgW - $PgX
+  ; 顶部留 4u
+  IntOp $PgY $PgUY * 4
+  IntOp $PgY $PgY / 100
+FunctionEnd
+
+; 添加一个自动高度、自动换行的标签并推进 $PgY。
+; 输入：$R0 文本、$R1 字体句柄、$R2 文本颜色；输出控件句柄 $R9。
+Function PageLabel
+  StrCpy $R5 $R0
+  StrCpy $R6 $R1
+  StrCpy $R7 $R2
+  StrCpy $R1 $PgW
+  StrCpy $R2 $R6
+  StrCpy $R3 $Dialog
+  Call MeasureTextHeight
+  ; 留 2px 余量，并保证不小于 10u 行高；底部控件占用区域优先，超出时裁剪高度。
+  IntOp $R4 $R4 + 2
+  IntOp $R8 $PgUY / 10
+  ${If} $R4 < $R8
+    StrCpy $R4 $R8
+  ${EndIf}
+  IntOp $R8 $PgLimit - $PgY
+  ${If} $R8 < $R4
+    StrCpy $R4 $R8
+  ${EndIf}
+  ${If} $R4 < 1
+    StrCpy $R4 1
+  ${EndIf}
+  ${NSD_CreateLabel} $PgX $PgY $PgW $R4 "$R5"
+  Pop $R9
+  SendMessage $R9 ${WM_SETFONT} $R6 1
+  SetCtlColors $R9 $R7 0xf6f7fb
+  IntOp $PgY $PgY + $R4
+  ; 段后间距 3u
+  IntOp $R8 $PgUY * 3
+  IntOp $R8 $R8 / 100
+  IntOp $PgY $PgY + $R8
+FunctionEnd
+
+; 把一组底部控件（标题 + 复选框）锚定在页面底部，保证可选项始终可见。
+; 输入：$R0 区块标题、$R1 标题字体、$R2 复选框文案、$R3 复选框字体；
+; 输出：$R8 复选框 HWND。
+Function PageBottomOption
+  StrCpy $R5 $R0
+  StrCpy $R6 $R1
+  StrCpy $R7 $R2
+  StrCpy $R4 $R3
+  ; 底部留 6u，复选框/标题各 11u，中间隔 3u。
+  IntOp $R8 $PgUY * 6
+  IntOp $R8 $R8 / 100
+  IntOp $R9 $PgUY * 11
+  IntOp $R9 $R9 / 100
+  IntOp $R3 $PgBottom - $R8
+  IntOp $R3 $R3 - $R9
+  IntOp $R0 $PgUY * 3
+  IntOp $R0 $R0 / 100
+  IntOp $R2 $R3 - $R0
+  IntOp $R2 $R2 - $R9
+  ; 上方文本最多排到这里，保证可选项区域不被占用。
+  IntOp $PgLimit $R2 - $R0
+  ; 区块标题
+  ${NSD_CreateLabel} $PgX $R2 $PgW $R9 "$R5"
+  Pop $R8
+  SendMessage $R8 ${WM_SETFONT} $R6 1
+  SetCtlColors $R8 0x111319 0xf6f7fb
+  ; 复选框
+  ${NSD_CreateCheckbox} $PgX $R3 $PgW $R9 "$R7"
+  Pop $R8
+  SendMessage $R8 ${WM_SETFONT} $R4 1
+FunctionEnd
+
 Function WelcomeCreate
   nsDialogs::Create 1018
   Pop $Dialog
@@ -93,40 +250,41 @@ Function WelcomeCreate
     Abort
   ${EndIf}
   SetCtlColors $Dialog 0x1a1a1a 0xf6f7fb
+  Call InitPageMetrics
 
   CreateFont $FontTitle "Segoe UI Semibold" "16" "700"
   CreateFont $FontHead "Segoe UI Semibold" "9" "600"
   CreateFont $FontBody "Segoe UI" "9" "400"
   CreateFont $FontSmall "Segoe UI" "8" "400"
 
-  ${NSD_CreateLabel} 16u 4u -16u 10u "SDWorkflow · 视频工作流"
-  Pop $0
-  SendMessage $0 ${WM_SETFONT} $FontSmall 1
-  SetCtlColors $0 0x6b7280 0xf6f7fb
+  ; 可选组件先按页面底部锚定，记录可用上限；上方文字再多也不会盖住选项。
+  StrCpy $R0 "可选组件"
+  StrCpy $R1 $FontHead
+  StrCpy $R2 "创建桌面快捷方式"
+  StrCpy $R3 $FontBody
+  Call PageBottomOption
+  StrCpy $ChkDesktop $R8
 
-  ${NSD_CreateLabel} 16u 18u -16u 24u "安装 SDWorkflow"
-  Pop $0
-  SendMessage $0 ${WM_SETFONT} $FontTitle 1
-  SetCtlColors $0 0x111319 0xf6f7fb
+  StrCpy $R0 "SDWorkflow · 视频工作流"
+  StrCpy $R1 $FontSmall
+  StrCpy $R2 0x6b7280
+  Call PageLabel
 
-  ${NSD_CreateLabel} 16u 45u -16u 20u "Rune 原生桌面界面：素材、审阅、时间轴剪辑、3D 白模与多平台发布，装好即用。安装到当前用户，不需要管理员权限。"
-  Pop $0
-  SendMessage $0 ${WM_SETFONT} $FontBody 1
-  SetCtlColors $0 0x4b5563 0xf6f7fb
+  StrCpy $R0 "安装 SDWorkflow"
+  StrCpy $R1 $FontTitle
+  StrCpy $R2 0x111319
+  Call PageLabel
 
-  ${NSD_CreateLabel} 16u 68u -16u 20u "版本 ${APP_VERSION} · 安装到 $INSTDIR$\r$\n首次安装会下载 ffmpeg/ffprobe（约 58MB）；缺失时补齐 WebView2 回退运行时（约 2MB）"
-  Pop $0
-  SendMessage $0 ${WM_SETFONT} $FontSmall 1
-  SetCtlColors $0 0x6b7280 0xf6f7fb
+  StrCpy $R0 "Rune 原生桌面界面：素材、审阅、时间轴、3D 白模与多平台发布。安装到当前用户，不需要管理员权限。"
+  StrCpy $R1 $FontBody
+  StrCpy $R2 0x4b5563
+  Call PageLabel
 
-  ${NSD_CreateLabel} 16u 92u -16u 10u "可选组件"
-  Pop $0
-  SendMessage $0 ${WM_SETFONT} $FontHead 1
-  SetCtlColors $0 0x111319 0xf6f7fb
+  StrCpy $R0 "版本 ${APP_VERSION}$\r$\n安装到 $INSTDIR$\r$\n首次安装会补装 ffmpeg/ffprobe 与 WebView2 运行时"
+  StrCpy $R1 $FontSmall
+  StrCpy $R2 0x6b7280
+  Call PageLabel
 
-  ${NSD_CreateCheckbox} 16u 104u -16u 10u "创建桌面快捷方式"
-  Pop $ChkDesktop
-  SendMessage $ChkDesktop ${WM_SETFONT} $FontBody 1
   ${If} $DoDesktop == "1"
     ${NSD_Check} $ChkDesktop
   ${EndIf}
@@ -176,35 +334,39 @@ Function FinishCreate
     Abort
   ${EndIf}
   SetCtlColors $Dialog 0x1a1a1a 0xf6f7fb
+  Call InitPageMetrics
 
   CreateFont $FontTitle "Segoe UI Semibold" "16" "700"
   CreateFont $FontBody "Segoe UI" "9" "400"
   CreateFont $FontSmall "Segoe UI" "8" "400"
 
-  ${NSD_CreateLabel} 16u 4u -16u 10u "SDWorkflow"
-  Pop $0
-  SendMessage $0 ${WM_SETFONT} $FontSmall 1
-  SetCtlColors $0 0x6b7280 0xf6f7fb
-
-  ${NSD_CreateLabel} 16u 18u -16u 24u "安装完成"
-  Pop $0
-  SendMessage $0 ${WM_SETFONT} $FontTitle 1
-  SetCtlColors $0 0x111319 0xf6f7fb
-
-  ${NSD_CreateLabel} 16u 48u -16u 20u "已经装到：$INSTDIR"
-  Pop $0
-  SendMessage $0 ${WM_SETFONT} $FontBody 1
-  SetCtlColors $0 0x4b5563 0xf6f7fb
-
-  ${NSD_CreateLabel} 16u 72u -16u 30u "工程、素材、日志都在 $LOCALAPPDATA\SDWorkflow。默认使用 Rune 原生桌面界面；WebView2 回退壳仍保留在同目录的 sdwd.exe --desktop。"
-  Pop $0
-  SendMessage $0 ${WM_SETFONT} $FontSmall 1
-  SetCtlColors $0 0x8b93a1 0xf6f7fb
-
-  ${NSD_CreateCheckbox} 16u 112u -16u 10u "立即启动 SDWorkflow"
-  Pop $ChkLaunch
-  SendMessage $ChkLaunch ${WM_SETFONT} $FontBody 1
+  StrCpy $R0 "下一步"
+  StrCpy $R1 $FontBody
+  StrCpy $R2 "立即启动 SDWorkflow"
+  StrCpy $R3 $FontBody
+  Call PageBottomOption
+  StrCpy $ChkLaunch $R8
   ${NSD_Check} $ChkLaunch
+
+  StrCpy $R0 "SDWorkflow"
+  StrCpy $R1 $FontSmall
+  StrCpy $R2 0x6b7280
+  Call PageLabel
+
+  StrCpy $R0 "安装完成"
+  StrCpy $R1 $FontTitle
+  StrCpy $R2 0x111319
+  Call PageLabel
+
+  StrCpy $R0 "已经装到：$INSTDIR"
+  StrCpy $R1 $FontBody
+  StrCpy $R2 0x4b5563
+  Call PageLabel
+
+  StrCpy $R0 "工程、素材、日志都在 $LOCALAPPDATA\SDWorkflow。默认使用 Rune 原生桌面界面；WebView2 回退壳仍保留在同目录的 sdwd.exe --desktop。"
+  StrCpy $R1 $FontSmall
+  StrCpy $R2 0x8b93a1
+  Call PageLabel
 
   GetDlgItem $0 $HWNDPARENT 1
   SendMessage $0 ${WM_SETTEXT} 0 "STR:完成"

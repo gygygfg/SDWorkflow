@@ -17,9 +17,13 @@ export type DiscoveredModel = Schemas["DiscoveredModelResponse"];
 export type ProviderDiscovery = Schemas["ProviderDiscoveryResponse"];
 export type LocalModelsResponse = Schemas["ModelsResponse"];
 export type LocalModelItem = Schemas["ModelItemResponse"];
+export type LocalModelInstall = Schemas["InstallModelResponse"];
 
 export type ProjectStatus = Schemas["ProjectStatus"];
 export type Project = Schemas["ProjectResponse"];
+export type ProjectCreative = Schemas["ProjectCreative"];
+export type Episode = Schemas["EpisodeResponse"];
+export type EpisodeStatus = Schemas["EpisodeStatus"];
 
 export type AssetKind = Schemas["AssetKind"];
 export type MediaState = Schemas["MediaState"];
@@ -41,9 +45,24 @@ export type Branch = Schemas["BranchResponse"];
 export type BranchAssets = Schemas["BranchAssetsResponse"];
 export type BatchExport = Schemas["BatchExportResponse"];
 export type BatchExportItem = Schemas["BatchExportItemResponse"];
-export type CharacterCard = Schemas["CharacterCard"];
+export type ResourceScope = Schemas["ResourceScope"];
+export type CharacterCard = Schemas["CharacterCardResponse"];
 export type CharacterInput = Schemas["CharacterInput"];
 export type StyleCard = Schemas["StyleCardResponse"];
+export type StyleCardInput = Schemas["StyleCardInput"];
+export type EffectTemplate = Omit<
+	Schemas["EffectTemplateResponse"],
+	"params"
+> & {
+	params: unknown;
+};
+export type EffectTemplateInput = Omit<
+	Schemas["EffectTemplateInput"],
+	"params"
+> & {
+	params?: unknown;
+};
+export type CopyResourceRequest = Schemas["CopyResourceRequest"];
 export type StyleAssetPack = Schemas["StyleAssetPackResponse"];
 export type StyleAssets = Schemas["StyleAssetsResponse"];
 export type BatchCancelJobs = Schemas["BatchCancelJobsResponse"];
@@ -101,11 +120,11 @@ export type PackVerify = Schemas["PackVerifyResponse"];
 export type BatchReview = Schemas["BatchReviewResponse"];
 export type ReviewSummary = Schemas["ReviewSummaryResponse"];
 export type Export = Schemas["ExportResponse"];
+export type JianYingExport = Schemas["JianYingExportResponse"];
 
 export type AgentRole = Schemas["AgentRole"];
 export type AgentToolCall = Schemas["AgentToolCallResponse"];
 export type AgentMessage = Schemas["AgentMessageResponse"];
-export type AgentIdentity = Schemas["AgentIdentityResponse"];
 export type AgentSession = Schemas["AgentSessionResponse"];
 export type AgentSessionDetail = Schemas["AgentSessionDetailResponse"];
 export type AgentChatResponse = Schemas["AgentChatResponse"];
@@ -113,6 +132,9 @@ export type AgentTool = Schemas["AgentToolResponse"];
 export type ToolAsk = Schemas["ToolAskResponse"];
 export type ToolDecision = Schemas["ToolDecision"];
 export type ToolDecisionResponse = Schemas["ToolDecisionResponse"];
+export type AgentUserAsk = Schemas["AgentUserAskResponse"];
+export type AgentUserAskOption = Schemas["AgentUserAskOptionResponse"];
+export type AgentUserAskAnswerResponse = Schemas["AgentUserAskAnswerResponse"];
 
 export type CostConfidence = Schemas["CostConfidence"];
 export type CostDecision = Schemas["CostDecision"];
@@ -136,6 +158,8 @@ export type PromptDialogue = Schemas["PromptDialogue"];
 export type CompilePromptRequest = Schemas["CompilePromptRequest"];
 export type PromptSection = Schemas["PromptSectionResponse"];
 export type PromptPlan = Schemas["PromptPlanResponse"];
+export type PromptRefine = Schemas["PromptRefineResponse"];
+export type PromptRefineRound = Schemas["PromptRefineRoundResponse"];
 
 export type UpdateStatus = Schemas["UpdateStatusResponse"];
 export type UpdateApply = Schemas["UpdateApplyResponse"];
@@ -143,7 +167,12 @@ export type UpdateApply = Schemas["UpdateApplyResponse"];
 export type DiagnosticsCounts = Schemas["DiagnosticsCounts"];
 export type DiagnosticsCheck = Schemas["DiagnosticsCheck"];
 export type Diagnostics = Schemas["DiagnosticsResponse"];
+export type DiagnosticsLogEntry = Schemas["DiagnosticsLogEntry"];
+export type DiagnosticsLogs = Schemas["DiagnosticsLogsResponse"];
 export type LogUploadResponse = Schemas["LogUploadResponse"];
+export type LogUploadSettings = Schemas["LogUploadSettingsResponse"];
+export type UpdateLogUploadSettingsRequest =
+	Schemas["UpdateLogUploadSettingsRequest"];
 
 export type Platform = Schemas["PlatformResponse"];
 export type PlatformAccount = Schemas["PlatformAccountResponse"];

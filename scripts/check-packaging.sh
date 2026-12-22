@@ -11,6 +11,9 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 ROOT="$(pwd)"
+# shellcheck source=scripts/lib/load-env.sh
+. "$ROOT/scripts/lib/load-env.sh"
+sdw_load_env
 VERSION="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2 || echo 2.0.0-alpha.1)"
 
 fail() {
@@ -26,6 +29,24 @@ note() { echo "  - $*"; }
 [ -f scripts/android/build-apk.sh ] || fail "缺 Android 构建脚本"
 [ -f scripts/android/acceptance.sh ] || fail "缺 Android 真机验收脚本"
 [ -f scripts/build-installers.sh ] || fail "缺一键打包脚本"
+[ -f scripts/update/publish.sh ] || fail "缺自动更新发布脚本"
+grep -q 'AUTO_PUBLISH=1' scripts/build-installers.sh \
+  || fail "一键打包脚本默认没有开启自动发布"
+grep -q 'scripts/update/publish.sh' scripts/build-installers.sh \
+  || fail "一键打包脚本没有调用自动更新发布"
+grep -q -- '--no-publish' scripts/build-installers.sh \
+  || fail "一键打包脚本缺少 --no-publish 开关"
+grep -q -- '--notes' scripts/build-installers.sh \
+  || fail "一键打包脚本缺少 --notes 发布说明"
+grep -Fq 'OUT_STAGE="$(mktemp -d' scripts/build-installers.sh \
+  || fail "一键打包脚本没有先在隐藏临时目录构建产物"
+grep -Fq 'sha256sum "${DELIVERABLES[@]}" > SHA256SUMS.txt' scripts/build-installers.sh \
+  || fail "一键打包脚本没有按实际交付产物生成 SHA256SUMS.txt"
+if grep -Eq '^[[:space:]]*rm -rf "\$OUT"[[:space:]]*$' scripts/build-installers.sh; then
+  fail "一键打包脚本会在构建前清空正式产物目录，导致并发检查看到空目录"
+fi
+grep -Fq 'BUILD_OUT="$(mktemp -d' scripts/windows/build-windows.sh \
+  || fail "Windows 打包脚本没有在隐藏临时目录生成安装包"
 [ -f android/app/src/main/AndroidManifest.xml ] || fail "缺 Android Manifest"
 [ -f android/app/src/main/java/com/sdworkflow/app/MainActivity.kt ] || fail "缺 MainActivity.kt"
 [ -f third_party/webview2/WebView2Loader.dll ] || fail "缺 WebView2Loader.dll"
@@ -34,8 +55,20 @@ grep -q 'File "${SRCDIR}\\SDWorkflow.exe"' scripts/windows/installer.nsi \
   || fail "NSIS 没安装原生默认入口 SDWorkflow.exe"
 grep -q 'File "${SRCDIR}\\sdwd.exe"' scripts/windows/installer.nsi \
   || fail "NSIS 没安装后台服务/回退 sdwd.exe"
+grep -q 'File /nonfatal "${SRCDIR}\\frpc.exe"' scripts/windows/installer.nsi \
+  || fail "NSIS 没安装随包 frpc.exe"
 grep -q 'File /r "${SRCDIR}\\ui"' scripts/windows/installer.nsi || fail "NSIS 没带 ui/dist"
 grep -q 'File /r "${SRCDIR}\\config"' scripts/windows/installer.nsi || fail "NSIS 没带 config"
+[ -f config/library/style-frames/flat-vector.jpg ] \
+  || fail "缺少随包真实风格首帧 config/library/style-frames/flat-vector.jpg"
+[ -f config/library/character-thumbnails/01900000-0000-7000-8000-000000000201.jpg ] \
+  || fail "缺少随包真实角色缩略图"
+grep -q 'File /nonfatal "${SRCDIR}\\.env"' scripts/windows/installer.nsi \
+  || fail "NSIS 没带安装包运行时 .env（安装后免配置）"
+grep -q 'DASHSCOPE_API_KEY' scripts/windows/build-windows.sh \
+  || fail "打包脚本没把模型供应商配置写入安装包 .env"
+grep -q 'SDW_LOG_UPLOAD_TOKEN_FILE' scripts/windows/build-windows.sh \
+  || fail "打包脚本没有从本机 token 文件补齐日志上传配置"
 grep -q 'usesCleartextTraffic="true"' android/app/src/main/AndroidManifest.xml \
   || fail "Android 没允许局域网 HTTP"
 grep -q 'MainActivity' android/app/src/main/AndroidManifest.xml \
@@ -117,6 +150,19 @@ grep -q 'cp -f "$NATIVE" "$STAGE/SDWorkflow.exe"' scripts/windows/build-windows.
   || fail "打包脚本没把原生端复制为 SDWorkflow.exe"
 grep -q 'cp -f "$EXE" "$STAGE/sdwd.exe"' scripts/windows/build-windows.sh \
   || fail "打包脚本没把 sdwd 复制为 sdwd.exe"
+grep -q 'FRPC_VERSION="0.68.0"' scripts/windows/build-windows.sh \
+  || fail "Windows 打包脚本没有固定 frpc 版本"
+grep -q 'cp -f "$FRPC" "$STAGE/frpc.exe"' scripts/windows/build-windows.sh \
+  || fail "Windows 打包脚本没有把 frpc 复制进安装包"
+grep -q '"$REPO/scripts/windows/sign-pe.sh" "$STAGE/frpc.exe"' scripts/windows/build-windows.sh \
+  || fail "Windows 打包脚本没有给随包 frpc.exe 做 Authenticode 签名"
+if grep -q 'Delete "$INSTDIR\\frpc.exe"' scripts/windows/installer.nsi; then
+  fail "NSIS 升级安装会删除随包 frpc.exe"
+fi
+grep -q 'Join-Path $InstallDir "frpc.exe"' scripts/windows/acceptance.ps1 \
+  || fail "Windows 验收脚本没检查随包 frpc.exe"
+grep -q '& $Frpc --version' scripts/windows/acceptance.ps1 \
+  || fail "Windows 验收脚本没验证随包 frpc.exe 可启动"
 grep -q 'Join-Path $InstallDir "sdwd.exe"' scripts/windows/acceptance.ps1 \
   || fail "Windows 验收脚本没区分 sdwd.exe 回退入口"
 grep -q '原生默认入口验收' scripts/windows/acceptance.ps1 \
@@ -167,6 +213,8 @@ grep -q 'WinVerifyTrust' crates/sdwd/src/update_verify.rs \
   || fail "安装包没有 WinVerifyTrust 校验"
 grep -q 'SDW_UPDATE_ALLOW_UNSIGNED' scripts/windows/build-windows.sh \
   || fail "打包脚本没有拦截未签名放行开关"
+grep -q 'signer_sha256' scripts/update/publish.sh \
+  || fail "发布脚本没有写入安装包签名指纹 signer_sha256"
 grep -q '未签名安装包默认被拒' scripts/windows/acceptance.ps1 \
   || fail "Windows 验收没测未签名安装包被拒"
 grep -q '已签名安装包：Authenticode 有效' scripts/windows/acceptance.ps1 \
@@ -205,8 +253,10 @@ SETUP="$(ls -1t dist/windows/*-setup.exe 2>/dev/null | head -1 || true)"
 if [ -n "$SETUP" ]; then
   if command -v 7z >/dev/null; then
     listing="$(7z l -ba "$SETUP" | awk '{print $NF}')"
-    for member in SDWorkflow.exe sdwd.exe WebView2Loader.dll ui/dist/index.html \
-      config/defaults.yaml config/pricing.yaml config/budget.yaml; do
+    for member in SDWorkflow.exe sdwd.exe frpc.exe WebView2Loader.dll ui/dist/index.html \
+      config/defaults.yaml config/pricing.yaml config/budget.yaml config/styles.yaml \
+      config/library/style-frames/flat-vector.jpg \
+      config/library/character-thumbnails/01900000-0000-7000-8000-000000000201.jpg; do
       grep -qx "$member" <<<"$listing" || fail "安装包缺 $member"
     done
     note "安装包内容完整: $(basename "$SETUP")"
@@ -216,6 +266,21 @@ if [ -n "$SETUP" ]; then
     fi
 
     7z x -y -o"$TMPDIR_SMOKE/win" "$SETUP" >/dev/null || fail "7z 解不开安装包"
+    if [ -n "${SDW_CODESIGN_PFX:-}${SDW_CODESIGN_CERT:-}" ]; then
+      command -v osslsigncode >/dev/null || fail "配置了签名证书但缺少 osslsigncode"
+      verify_args=(verify -in "$TMPDIR_SMOKE/win/frpc.exe")
+      if [ -n "${SDW_CODESIGN_VERIFY_CA:-}" ]; then
+        [ -f "$SDW_CODESIGN_VERIFY_CA" ] \
+          || fail "SDW_CODESIGN_VERIFY_CA 不存在"
+        verify_args+=(-CAfile "$SDW_CODESIGN_VERIFY_CA")
+      fi
+      if ! osslsigncode "${verify_args[@]}" >/dev/null 2>&1; then
+        fail "安装包里的 frpc.exe 没有通过 Authenticode 签名验证"
+      fi
+      note "frpc.exe Authenticode 签名有效"
+    else
+      note "未配置代码签名证书，跳过 frpc.exe 签名验证"
+    fi
     for bin in SDWorkflow.exe sdwd.exe; do
       if grep -a -q -E 'SDW_REHEARSAL|SDW_STUB_RENDER' "$TMPDIR_SMOKE/win/$bin"; then
         fail "安装包里的 $bin 含演练/占位开关字符串"

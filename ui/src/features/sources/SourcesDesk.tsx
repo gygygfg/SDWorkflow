@@ -1,5 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
+import { ComponentScope } from "../../app/ComponentScope";
 import { sourcesApi } from "../../shared/api/sources";
 import { SourcesPanel } from "./SourcesPanel";
 
@@ -93,9 +94,16 @@ export function SourcesDesk({ projectId }: Props) {
 				) : null}
 			</aside>
 
-			<main className="content sources-desk">
+			<ComponentScope
+				as="main"
+				componentId="sources-desk"
+				label="素材源"
+				configCategory="styles"
+				allowHide={false}
+				className="content sources-desk"
+			>
 				<SourcesPanel projectId={projectId} site={site ?? undefined} />
-			</main>
+			</ComponentScope>
 		</>
 	);
 }

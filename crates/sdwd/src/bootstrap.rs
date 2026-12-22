@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use sdw_adapters::{
     load_budget, CompositeGateway, ConfigRouteResolver, ConfigToolApprovalPolicy, CostHub,
-    EventBus, FfmpegComposer, LocalBlobStore, LocalPackWriter, PricingEstimator, ThumbnailCache,
-    ToolApprovalHub, ZipPackReader,
+    EventBus, FfmpegComposer, HttpModelFetcher, LocalBlobStore, LocalPackWriter, PricingEstimator,
+    ScheduledModelGateway, ThumbnailCache, ToolApprovalHub, UserAskHub, ZipPackReader,
 };
 use sdw_app::agent::AgentService;
 use sdw_app::analysis::AnalysisService;
@@ -18,17 +18,20 @@ use sdw_app::character::CharacterService;
 use sdw_app::config::ConfigService;
 use sdw_app::cost::CostService;
 use sdw_app::device::DeviceService;
+use sdw_app::episode::EpisodeService;
 use sdw_app::export::ExportService;
 use sdw_app::job::JobService;
+use sdw_app::library::{BuiltinLibrary, ResourceCardService};
 use sdw_app::model_executor::ModelExecutor;
 use sdw_app::models::{self, ModelService};
 use sdw_app::pack::PackService;
 use sdw_app::platform::{PlatformCatalog, PlatformService};
 use sdw_app::ports::{
-    BlobStore, DeviceEnvironment, JobExecutor, PackWriter, Thumbnailer, VideoComposer,
+    AgentModel, BlobStore, DeviceEnvironment, JobExecutor, ModelGateway, PackWriter, Thumbnailer,
+    VideoComposer,
 };
 use sdw_app::project::ProjectService;
-use sdw_app::prompt::PromptService;
+use sdw_app::prompt::{PromptRefiner, PromptService};
 use sdw_app::review::ReviewService;
 use sdw_app::source_import::SourceImportService;
 use sdw_app::source_search::SourceSearchService;
@@ -41,9 +44,11 @@ use sdw_store::{Db, StoreError};
 use sdw_tools::ToolRegistry;
 use serde_json::Value;
 
-use crate::state::AppState;
+use crate::state::{AppState, ModelDownloadState};
 
 pub const VERSION: &str = env!("SDW_VERSION");
+/// 本次构建时间（UTC ISO8601），用于忽略发布时间早于当前构建的旧更新清单。
+pub const BUILD_AT: &str = env!("SDW_BUILD_AT");
 
 /// 组合根：数据库、事件总线、二进制存储、各域服务在这里装配。
 pub fn build_state(
@@ -57,8 +62,10 @@ pub fn build_state(
     token: Option<String>,
     home: &Path,
     device_env: Arc<dyn DeviceEnvironment>,
+    require_device_auth_remote: bool,
 ) -> Result<Arc<AppState>, StoreError> {
     let schema_version = db.schema_version()?;
+    let builtins = Arc::new(BuiltinLibrary::load().map_err(StoreError::Data)?);
 
     let branches = Arc::new(BranchService::new(
         db.clone(),
@@ -66,7 +73,10 @@ pub fn build_state(
         db.clone(),
         events.clone(),
     ));
-    let projects = Arc::new(ProjectService::new(db.clone(), db.clone(), events.clone()));
+    let projects = Arc::new(
+        ProjectService::new(db.clone(), db.clone(), events.clone())
+            .with_default_root(home.join("projects")),
+    );
     let assets = Arc::new(AssetService::new(
         db.clone(),
         db.clone(),
@@ -81,7 +91,18 @@ pub fn build_state(
         Arc::new(sdw_adapters::FfmpegShotDetector::new()),
     ));
     let jobs = Arc::new(JobService::new(db.clone(), events.clone()));
-    let models = Arc::new(ModelService::new(load_model_manifest(), models_root(home)));
+    let episodes = Arc::new(EpisodeService::new(db.clone(), db.clone(), events.clone()));
+    let model_mirror = std::env::var("SDW_MODEL_MIRROR")
+        .ok()
+        .and_then(|value| sdw_domain::models::Mirror::parse(&value))
+        .unwrap_or_default();
+    let models = Arc::new(
+        ModelService::new(load_model_manifest(), models_root(home))
+            .with_mirror(model_mirror)
+            .with_fetcher(Arc::new(HttpModelFetcher::new())),
+    );
+    sdw_store::seed_model_config_defaults(&db, &config_defaults)?;
+    sdw_store::backfill_model_config(&db)?;
     let config = Arc::new(ConfigService::new(
         db.clone(),
         db.clone(),
@@ -127,22 +148,23 @@ pub fn build_state(
         db.clone(),
         Arc::new(sdw_adapters::FfmpegFrameExtractor::new()),
     ));
-    let characters = Arc::new(CharacterService::new(
-        db.clone(),
-        db.clone(),
-        db.clone(),
-        events.clone(),
-    ));
+    let characters = Arc::new(
+        CharacterService::new(db.clone(), db.clone(), db.clone(), events.clone())
+            .with_builtins(builtins.clone()),
+    );
     let prompts = Arc::new(PromptService::new());
-    let routes = Arc::new(ConfigRouteResolver::new(config.clone()));
-    let gateway = Arc::new(CompositeGateway::new());
+    let routes = Arc::new(ConfigRouteResolver::new(config.clone()).with_home(home));
+    let gateway = Arc::new(ScheduledModelGateway::new(
+        Arc::new(CompositeGateway::new()),
+    ));
+    let model_gateway: Arc<dyn ModelGateway> = gateway.clone();
+    let agent_model: Arc<dyn AgentModel> = gateway;
     let tools = Arc::new(ToolRegistry::new(
         projects.clone(),
-        assets.clone(),
         jobs.clone(),
         prompts.clone(),
-        timeline.clone(),
         config.clone(),
+        db.clone(),
     ));
     let source_catalog = load_source_catalog();
     let source_search = Arc::new(SourceSearchService::new(
@@ -167,6 +189,14 @@ pub fn build_state(
         home,
     ));
     let styles = Arc::new(load_style_catalog());
+    let cards = Arc::new(ResourceCardService::new(
+        db.clone(),
+        db.clone(),
+        db.clone(),
+        styles.clone(),
+        builtins.clone(),
+        events.clone(),
+    ));
     let billing = Arc::new(BillingService::new(db.clone(), db.clone()));
     let costs = Arc::new(CostService::new(
         Arc::new(PricingEstimator::load()),
@@ -174,12 +204,17 @@ pub fn build_state(
         db.clone(),
         load_budget(),
     ));
+    let prompt_refiner = Arc::new(PromptRefiner::new(
+        routes.clone(),
+        model_gateway.clone(),
+        costs.clone(),
+    ));
     let agent = Arc::new(
         AgentService::new(
             db.clone(),
             db.clone(),
             routes.clone(),
-            gateway.clone(),
+            agent_model,
             tools,
             costs.clone(),
             events.clone(),
@@ -187,11 +222,17 @@ pub fn build_state(
         .with_tool_approval(
             Arc::new(ToolApprovalHub::new(events.clone())),
             Arc::new(ConfigToolApprovalPolicy::new(config.clone())),
-        ),
+        )
+        .with_user_asks(Arc::new(UserAskHub::new(events.clone())), cards.clone())
+        .with_error_logger(|event, fields| {
+            crate::logging::log(crate::logging::Level::Error, event, fields);
+        }),
     );
     let model_executor = Arc::new(
-        ModelExecutor::new(routes, gateway, assets.clone(), costs.clone())
+        ModelExecutor::new(routes.clone(), model_gateway, assets.clone(), costs.clone())
+            .with_project_context(db.clone(), characters.clone(), cards.clone())
             .with_asset_source(assets.clone())
+            .with_home(home.to_path_buf())
             .with_video_tools(
                 Arc::new(sdw_adapters::FfmpegShotDetector::new()),
                 Arc::new(sdw_adapters::FfmpegFrameExtractor::new()),
@@ -203,13 +244,16 @@ pub fn build_state(
         events.clone(),
     ));
     let workflow_executor: Arc<dyn JobExecutor> = model_executor.clone();
-    let workflows = Arc::new(WorkflowService::new(
-        db.clone(),
-        db.clone(),
-        db.clone(),
-        workflow_executor,
-        events.clone(),
-    ));
+    let workflows = Arc::new(
+        WorkflowService::new(
+            db.clone(),
+            db.clone(),
+            db.clone(),
+            workflow_executor,
+            events.clone(),
+        )
+        .with_builtins(builtins),
+    );
     // 上次进程中途退出时，遗留的 queued/running 运行不再有人推进。
     let _ = workflows.interrupt_unfinished();
     let update = crate::update::UpdateService::from_env(home.to_path_buf(), VERSION);
@@ -228,6 +272,7 @@ pub fn build_state(
         billing,
         blockout,
         characters,
+        cards,
         config,
         timeline,
         reviews,
@@ -240,9 +285,11 @@ pub fn build_state(
         exports,
         adobe,
         prompts,
+        prompt_refiner,
         worker,
         workflows,
         devices,
+        episodes,
         relay: Arc::new(crate::relay::RelayRuntime::default()),
         p2p: Arc::new(crate::p2p::P2pRuntime::default()),
         events,
@@ -254,6 +301,11 @@ pub fn build_state(
         started: std::time::Instant::now(),
         db,
         home: home.to_path_buf(),
+        require_device_auth_remote,
+        model_downloads: Arc::new(std::sync::Mutex::new(std::collections::HashMap::<
+            String,
+            ModelDownloadState,
+        >::new())),
         provider_models_lock: tokio::sync::Mutex::new(()),
     }))
 }
@@ -310,6 +362,7 @@ pub fn test_state_with_device(
             fingerprint: fingerprint.map(str::to_string),
             https_base_url: https_base_url.map(str::to_string),
         }),
+        false,
     )
     .expect("test state")
 }

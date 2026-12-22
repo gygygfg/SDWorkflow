@@ -88,13 +88,13 @@ curl -fsS "http://127.0.0.1:$HTTP_PORT/health" >/dev/null || {
 kill "$PID" 2>/dev/null || true
 wait "$PID" 2>/dev/null || true
 PID=""
-# 自签 CA：没有外部证书时生成 CA + 叶子，/lan/info 指纹与 CA 文件一致。
+# 自签 CA：默认启动就生成 CA + 叶子，/lan/info 指纹与 CA 文件一致。
 SELF_HOME="$TMP/self-home"
 mkdir -p "$SELF_HOME"
 SELF_HTTP=18812
 SELF_TLS=18445
 SDW_HOME="$SELF_HOME" SDW_ADDR="127.0.0.1:$SELF_HTTP" \
-  SDW_TLS_SELF_SIGNED=1 SDW_TLS_ADDR="127.0.0.1:$SELF_TLS" \
+  SDW_TLS_ADDR="127.0.0.1:$SELF_TLS" \
   "$BIN" >"$TMP/self.log" 2>&1 &
 PID=$!
 for _ in $(seq 1 100); do
@@ -115,17 +115,24 @@ curl -fsS "https://localhost:$SELF_TLS/health" --cacert "$SELF_HOME/tls/ca.pem" 
 curl -fsS "http://127.0.0.1:$SELF_HTTP/lan/ca.pem" | grep -q "BEGIN CERTIFICATE" \
   || { echo "/lan/ca.pem 内容不对" >&2; exit 1; }
 echo "自签 CA OK"
+kill "$PID" 2>/dev/null || true
+wait "$PID" 2>/dev/null || true
+PID=""
 
-# 非回环 TLS + 无 token：拒绝启动（v2 还没有设备配对）。
-set +e
-SDW_HOME="$SELF_HOME" SDW_TLS_SELF_SIGNED=1 SDW_TLS_ADDR="0.0.0.0:$SELF_TLS" \
-  SDW_ADDR="127.0.0.1:$SELF_HTTP" "$BIN" >"$TMP/tls-expose.log" 2>&1
-code=$?
-set -e
-[ "$code" -ne 0 ] || { echo "非回环 TLS 无鉴权没有失败" >&2; exit 1; }
-grep -q '拒绝把未鉴权的 HTTPS 服务暴露到非回环地址' "$TMP/tls-expose.log" \
-  || { echo "非回环 TLS 拒绝原因不对：" >&2; cat "$TMP/tls-expose.log" >&2; exit 1; }
-echo "非回环 TLS 无鉴权拒绝 OK"
+# 自动自签可监听局域网；远程业务接口由设备 token 中间件保护，无需额外旗标。
+SDW_HOME="$SELF_HOME" SDW_TLS_ADDR="0.0.0.0:$SELF_TLS" \
+  SDW_ADDR="127.0.0.1:$SELF_HTTP" "$BIN" >"$TMP/tls-lan-auto.log" 2>&1 &
+PID=$!
+for _ in $(seq 1 100); do
+  curl -fsS "http://127.0.0.1:$SELF_HTTP/lan/info" >/dev/null 2>&1 && break
+  sleep 0.1
+done
+LAN_INFO="$(curl -fsS "http://127.0.0.1:$SELF_HTTP/lan/info")"
+echo "$LAN_INFO" | grep -q '"tls":true' \
+  || { echo "自动自签没有启用 TLS：$LAN_INFO" >&2; cat "$TMP/tls-lan-auto.log" >&2; exit 1; }
+echo "$LAN_INFO" | grep -q '"pairing_supported":true' \
+  || { echo "自动自签没有开放配对：$LAN_INFO" >&2; cat "$TMP/tls-lan-auto.log" >&2; exit 1; }
+echo "自动自签局域网监听 OK"
 
 kill "$PID" 2>/dev/null || true
 wait "$PID" 2>/dev/null || true

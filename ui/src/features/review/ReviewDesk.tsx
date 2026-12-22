@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
+import { ComponentScope } from "../../app/ComponentScope";
 import { assetsApi, projectsApi } from "../../shared/api/projects";
 import type { Asset, ReviewAction, ReviewState } from "../../shared/api/types";
 import { must } from "../../shared/must";
@@ -160,7 +161,14 @@ export function ReviewDesk({ projectId }: Props) {
 				</p>
 			</aside>
 
-			<main className="content review-desk">
+			<ComponentScope
+				as="main"
+				componentId="review-desk"
+				label="审阅台"
+				configCategory="creative"
+				allowHide={false}
+				className="content review-desk"
+			>
 				{!projectId ? (
 					<div className="main empty">
 						<div>
@@ -306,15 +314,17 @@ export function ReviewDesk({ projectId }: Props) {
 													{asset.review_state}
 												</span>
 											</div>
-											<div className="review-meta">
-												<span className="asset-path" title={asset.rel_path}>
-													{asset.rel_path.split("/").pop()}
-												</span>
-												<span className="muted">
-													{asset.kind} · {asset.quality} · {asset.media_state}
-												</span>
+											<div className="review-card-info">
+												<div className="review-meta">
+													<span className="asset-path" title={asset.rel_path}>
+														{asset.rel_path.split("/").pop()}
+													</span>
+													<span className="muted">
+														{asset.kind} · {asset.quality} · {asset.media_state}
+													</span>
+												</div>
+												<AssetLabels assetId={asset.id} compact />
 											</div>
-											<AssetLabels assetId={asset.id} />
 											<div className="review-card-foot">
 												<button
 													type="button"
@@ -349,7 +359,7 @@ export function ReviewDesk({ projectId }: Props) {
 						</div>
 					</>
 				)}
-			</main>
+			</ComponentScope>
 		</>
 	);
 }

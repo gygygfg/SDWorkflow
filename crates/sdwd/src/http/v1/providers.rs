@@ -8,17 +8,19 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use sdw_adapters::provider_catalog::{
-    cache_entry_after_discovery, discover_models, find_provider,
-    load_provider_model_cache, mask_key as mask_provider_key, normalize_provider_alias,
-    preset_models_for, provider_model_cache_path, provider_models_cache_fresh,
-    resolve_provider_key, save_provider_model_cache, ProviderDefinition, PROVIDERS,
+    cache_entry_after_discovery, discover_models, find_provider, load_provider_model_cache,
+    mask_key as mask_provider_key, normalize_provider_alias, preset_models_for,
+    provider_model_cache_path, provider_models_cache_fresh, resolve_provider_key,
+    save_provider_model_cache, ProviderDefinition, PROVIDERS,
 };
+use sdw_adapters::ConfigRouteResolver;
 use sdw_contract::dto::{
     DiscoverProviderModelsRequest, DiscoveredModelResponse, ProviderCatalogItem,
     ProviderCatalogResponse, ProviderDefaultModelResponse, ProviderDiscoveryResponse,
     ProviderStatus, ProviderStatusResponse,
 };
 use sdw_contract::envelope::Data;
+use sdw_domain::job::JobKind;
 
 use crate::http::error::HttpError;
 use crate::http::extractors::{ApiJson, ReqId};
@@ -31,6 +33,7 @@ pub async fn status(
     State(state): State<Arc<AppState>>,
     req: ReqId,
 ) -> Json<Data<ProviderStatusResponse>> {
+    let routes = ConfigRouteResolver::new(state.config.clone()).with_home(state.home.clone());
     let mut providers = Vec::with_capacity(ROLES.len());
     for role in ROLES {
         let resolved = state
@@ -41,8 +44,25 @@ pub async fn status(
             .map(|resolved| resolved.value)
             .unwrap_or(Value::Null);
         let config: ProviderConfig = serde_json::from_value(resolved).unwrap_or_default();
-        let key_env = config
-            .api_key_env
+        let preview = routes.preview(kind_for_role(role)).ok().flatten();
+        let enabled = preview.is_some();
+        let (provider, base_url, model, key_env, timeout_secs) = match preview {
+            Some(route) => (
+                route.provider,
+                Some(route.base_url),
+                route.model,
+                route.api_key_env,
+                Some(route.timeout_secs),
+            ),
+            None => (
+                config.provider,
+                config.base_url,
+                config.model,
+                config.api_key_env,
+                config.timeout_secs,
+            ),
+        };
+        let key_env = key_env
             .as_deref()
             .map(str::trim)
             .filter(|name| !name.is_empty())
@@ -53,15 +73,15 @@ pub async fn status(
             .filter(|value| !value.trim().is_empty());
         providers.push(ProviderStatus {
             role: role.to_string(),
-            enabled: config.enabled,
-            provider: config.provider,
-            base_url: config.base_url.clone(),
-            model: config.model,
-            local: config.base_url.as_deref().map(is_loopback).unwrap_or(false),
+            enabled,
+            provider,
+            base_url: base_url.clone(),
+            model,
+            local: base_url.as_deref().map(is_loopback).unwrap_or(false),
             key_env,
             key_present: key.is_some(),
             key_hint: key.as_deref().map(mask_key),
-            timeout_secs: config.timeout_secs,
+            timeout_secs,
             workflow_ready: Some(
                 config
                     .workflow
@@ -116,10 +136,12 @@ pub async fn catalog(
         }
     }
 
-    let refresh_results = join_all(refresh_targets.into_iter().map(|(id, extra_envs)| async move {
-        let result = discover_models(&id, &extra_envs).await;
-        (id, result)
-    }))
+    let refresh_results = join_all(refresh_targets.into_iter().map(
+        |(id, extra_envs)| async move {
+            let result = discover_models(&id, &extra_envs).await;
+            (id, result)
+        },
+    ))
     .await;
     let mut refresh_succeeded = HashSet::new();
     let mut refresh_errors = BTreeMap::new();
@@ -159,7 +181,12 @@ pub async fn catalog(
                         }
                         let models_from_cache = had_cache_before.contains(provider.id)
                             && !refresh_succeeded.contains(provider.id);
-                        (entry.models.clone(), error, Some(entry.fetched_at), models_from_cache)
+                        (
+                            entry.models.clone(),
+                            error,
+                            Some(entry.fetched_at),
+                            models_from_cache,
+                        )
                     }
                     None => {
                         let models = preset_models_for(provider.id).unwrap_or_default();
@@ -315,6 +342,17 @@ fn discovered_model_response(
         confidence: model.confidence,
         reason: model.reason,
         capabilities: model.capabilities,
+        input_modalities: model
+            .input_modalities
+            .into_iter()
+            .map(|modality| modality.as_str().to_string())
+            .collect(),
+        output_modalities: model
+            .output_modalities
+            .into_iter()
+            .map(|modality| modality.as_str().to_string())
+            .collect(),
+        capability_edges: model.capability_edges,
         needs_review: model.needs_review,
         source: model.source,
     }
@@ -361,7 +399,11 @@ fn config_matches_provider(config: &ProviderConfig, provider_id: &str) -> bool {
     if normalize_provider_alias(&config.provider) == Some(provider_id) {
         return true;
     }
-    if !config.provider.trim().eq_ignore_ascii_case("openai_compatible") {
+    if !config
+        .provider
+        .trim()
+        .eq_ignore_ascii_case("openai_compatible")
+    {
         return false;
     }
     let Some(base_url) = config.base_url.as_deref() else {
@@ -380,8 +422,6 @@ fn config_matches_provider(config: &ProviderConfig, provider_id: &str) -> bool {
 
 #[derive(Debug, Default, Deserialize)]
 struct ProviderConfig {
-    #[serde(default)]
-    enabled: bool,
     #[serde(default)]
     provider: String,
     #[serde(default)]
@@ -420,6 +460,18 @@ fn is_loopback(base_url: &str) -> bool {
         host.as_deref(),
         Some("localhost" | "127.0.0.1" | "::1" | "[::1]")
     )
+}
+
+fn kind_for_role(role: &str) -> JobKind {
+    match role {
+        "text" => JobKind::Text,
+        "image" => JobKind::Image,
+        "video" => JobKind::Video,
+        "vision" => JobKind::Vision,
+        "asr" => JobKind::Asr,
+        "audio" => JobKind::Audio,
+        _ => JobKind::Other,
+    }
 }
 
 #[cfg(test)]

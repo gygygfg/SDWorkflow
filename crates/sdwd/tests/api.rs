@@ -1,6 +1,9 @@
+use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::Arc;
 
 use axum::body::Body;
+use axum::extract::ConnectInfo;
 use axum::http::{header, Method, Request, StatusCode};
 use axum::routing::post;
 use axum::{Json, Router};
@@ -8,9 +11,11 @@ use futures_util::StreamExt;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
+use sdw_app::ports::AgentRepo;
 use sdw_app::worker::WorkerOutcome;
 use sdw_domain::config::ConfigScope;
 use sdw_domain::events::EventTopic;
+use sdw_tools::ToolRegistry;
 use sdwd::AppState;
 
 const PNG_1X1: &[u8] = include_bytes!("../../../fixtures/v2/one.png");
@@ -133,13 +138,20 @@ async fn model_list_is_read_only_and_requires_auth() {
             "id",
             "title",
             "size_bytes",
+            "installed_bytes",
             "target",
             "installed",
             "verified",
             "sha256",
+            "state",
+            "group_id",
+            "group_label",
+            "downloading",
         ] {
             assert!(!item[field].is_null(), "缺少字段 {field}");
         }
+        assert!(item.get("error").is_some(), "缺少字段 error");
+        assert!(!item["group_label"].as_str().unwrap().is_empty());
         assert!(item["target"]
             .as_str()
             .unwrap()
@@ -165,6 +177,125 @@ async fn model_list_is_read_only_and_requires_auth() {
     assert_eq!(resp.status(), StatusCode::OK);
     let body = json_body(resp).await;
     assert!(!body["data"]["items"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn model_install_queues_background_work_and_reports_failure() {
+    struct FailingFetcher;
+
+    #[async_trait::async_trait]
+    impl sdw_app::models::ModelFetcher for FailingFetcher {
+        async fn fetch(
+            &self,
+            _url: &str,
+            _dest: &Path,
+            _expected_size: u64,
+        ) -> Result<u64, String> {
+            Err("offline test".into())
+        }
+    }
+
+    let base = sdwd::bootstrap::test_state();
+    let mut state = Arc::try_unwrap(base).unwrap_or_else(|_| panic!("test state is unique"));
+    let manifest = sdw_app::models::parse_manifest(
+        r#"
+version: 1
+models:
+  - id: tiny-test
+    title: 小模型
+    target: diffusion_models/tiny.safetensors
+    size_bytes: 4
+    presets: [test]
+    huggingface:
+      repo: demo/tiny
+      path: diffusion_models/tiny.safetensors
+      revision: main
+"#,
+    )
+    .expect("tiny manifest");
+    state.models = Arc::new(
+        sdw_app::models::ModelService::new(manifest, state.home.join("models"))
+            .with_fetcher(Arc::new(FailingFetcher)),
+    );
+    let state = Arc::new(state);
+    let router = sdwd::http::router(state.clone());
+
+    let resp = router
+        .clone()
+        .oneshot(post_json(
+            "/api/v1/models/install",
+            json!({ "id": "tiny-test" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    let body = json_body(resp).await;
+    assert_eq!(body["data"]["status"], "queued");
+
+    let mut failed = false;
+    for _ in 0..100 {
+        let resp = router.clone().oneshot(get("/api/v1/models")).await.unwrap();
+        let body = json_body(resp).await;
+        let item = &body["data"]["items"][0];
+        if item["downloading"] == false
+            && item["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("offline test"))
+        {
+            assert_eq!(item["state"], "failed");
+            failed = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(failed, "后台下载失败没有回写到模型清单");
+
+    let resp = router
+        .oneshot(post_json(
+            "/api/v1/models/install",
+            json!({ "id": "not-a-model" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn remote_lan_requests_require_a_paired_device_token() {
+    let fingerprint = "a".repeat(64);
+    let base = sdwd::bootstrap::test_state_with_device(
+        None,
+        Some(&fingerprint),
+        Some("https://192.168.1.8:8443"),
+    );
+    let mut app_state = Arc::try_unwrap(base).unwrap_or_else(|_| panic!("test state is unique"));
+    app_state.require_device_auth_remote = true;
+    let state = Arc::new(app_state);
+    let grant = state.devices.issue_pairing_code().expect("pairing code");
+    let paired = state
+        .devices
+        .pair(&grant.code, "测试手机", "android")
+        .expect("paired device");
+    let router = sdwd::http::router(state);
+    let remote = ConnectInfo(SocketAddr::from(([192, 168, 1, 50], 40000)));
+
+    let mut req = get("/api/v1/devices");
+    req.extensions_mut().insert(remote);
+    let resp = router.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    let mut req = get("/api/v1/devices");
+    req.headers_mut().insert(
+        header::AUTHORIZATION,
+        format!("Bearer {}", paired.token).parse().unwrap(),
+    );
+    req.extensions_mut().insert(remote);
+    let resp = router.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let req = get("/api/v1/devices");
+    let resp = router.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
 }
 
 #[tokio::test]
@@ -229,6 +360,89 @@ async fn log_upload_without_config_is_explicit() {
         message.contains("日志上传未配置"),
         "unexpected message: {message}"
     );
+}
+
+#[tokio::test]
+async fn log_upload_settings_roundtrip_masks_token_and_can_clear() {
+    std::env::remove_var("SDW_LOG_UPLOAD_URL");
+    std::env::remove_var("SDW_LOG_UPLOAD_TOKEN");
+    let (router, _state) = app();
+
+    let resp = router
+        .clone()
+        .oneshot(get("/api/v1/diagnostics/log-upload"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    assert_eq!(body["data"]["configured"], false);
+    assert_eq!(body["data"]["source"], "none");
+    assert_eq!(body["data"]["editable"], true);
+    assert_eq!(body["data"]["token_set"], false);
+
+    let resp = router
+        .clone()
+        .oneshot(put_json(
+            "/api/v1/diagnostics/log-upload",
+            json!({ "url": "ftp://logs.example.com/upload", "token": "secret" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let resp = router
+        .clone()
+        .oneshot(put_json(
+            "/api/v1/diagnostics/log-upload",
+            json!({ "url": "https://logs.example.com/upload/", "token": "sdw_secret_123456" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let text = serde_json::to_string(&json_body(resp).await).unwrap();
+    assert!(!text.contains("sdw_secret_123456"), "token leaked: {text}");
+    let body: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(body["data"]["configured"], true);
+    assert_eq!(body["data"]["url"], "https://logs.example.com/upload");
+    assert_eq!(body["data"]["token_set"], true);
+    assert_eq!(body["data"]["token_hint"], "sdw_…");
+    assert_eq!(body["data"]["source"], "file");
+    assert_eq!(body["data"]["editable"], true);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(_state.home.join("log_upload.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // 留空 Token = 保留已保存的 Token，只更新地址。
+    let resp = router
+        .clone()
+        .oneshot(put_json(
+            "/api/v1/diagnostics/log-upload",
+            json!({ "url": "https://logs.example.com/v2", "token": "" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    assert_eq!(body["data"]["url"], "https://logs.example.com/v2");
+    assert_eq!(body["data"]["token_set"], true);
+
+    let resp = router
+        .clone()
+        .oneshot(delete("/api/v1/diagnostics/log-upload"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    assert_eq!(body["data"]["configured"], false);
+    assert_eq!(body["data"]["source"], "none");
 }
 
 #[tokio::test]
@@ -1751,7 +1965,7 @@ async fn style_cards_are_listed_and_compiled_into_prompts() {
     assert_eq!(resp.status(), StatusCode::OK);
     let card = json_body(resp).await["data"].clone();
     assert_eq!(card["name"], "国风影视");
-    assert_eq!(card["family"], "drama");
+    assert_eq!(card["family"], "chinese");
     assert_eq!(card["palette"]["accent"], "#b23a2e");
     assert!(card["image_prompt"]
         .as_str()
@@ -1824,6 +2038,155 @@ async fn style_cards_are_listed_and_compiled_into_prompts() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn modifying_cards_auto_manages_tags_and_requests_thumbnail_redraw() {
+    let (router, state) = app();
+    let project = create_project(&router, "card-redraw").await;
+    let project_id = project["id"].as_str().unwrap().to_string();
+    let image = upload_png(&router, &project_id, "thumb.png", PNG_BIG).await;
+
+    let resp = router
+        .clone()
+        .oneshot(post_json(
+            "/api/v1/styles",
+            json!({
+                "scope": "project",
+                "project_id": project_id,
+                "card": {
+                    "name": "自动标签风格",
+                    "image_prompt": "冷蓝霓虹的写实电影画面",
+                    "image_model_order": [
+                        "ark:doubao-seedream-5-0-pro-260628",
+                        "ark:doubao-seedream-5-0-flash-260915"
+                    ],
+                    "video_model_order": [
+                        "minimax:MiniMax-H3",
+                        "ark:doubao-seedance-2-0-fast-260128"
+                    ],
+                    "thumbnail_asset_id": image,
+                    "tags": ["用户手填标签"]
+                }
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let style = json_body(resp).await["data"].clone();
+    let style_id = style["id"].as_str().unwrap().to_string();
+    let style_tags = style["tags"].as_array().unwrap();
+    assert!(style_tags.iter().any(|tag| tag == "style.render:photo"));
+    assert!(!style_tags.iter().any(|tag| tag == "用户手填标签"));
+    assert_eq!(
+        style["image_model_order"][0],
+        "ark:doubao-seedream-5-0-pro-260628"
+    );
+    assert_eq!(style["video_model_order"][0], "minimax:MiniMax-H3");
+
+    let jobs_before = state
+        .jobs
+        .list(Some(project_id.parse().unwrap()), 100, None)
+        .unwrap()
+        .items
+        .len();
+    let resp = router
+        .clone()
+        .oneshot(put_json(
+            &format!("/api/v1/styles/{style_id}"),
+            json!({
+                "name": "自动标签风格",
+                "image_prompt": "暖色纸面插画风格",
+                "image_model_order": [
+                    "ark:doubao-seedream-5-5-261028",
+                    "ark:doubao-seedream-5-0-pro-260628"
+                ],
+                "video_model_order": [
+                    "ark:doubao-seedance-2-0-260128",
+                    "minimax:MiniMax-Hailuo-2.3-Fast"
+                ],
+                "thumbnail_asset_id": image,
+                "tags": ["仍应忽略"]
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let updated = json_body(resp).await["data"].clone();
+    assert!(updated["tags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|tag| tag == "style.render:illustration"));
+    assert!(!updated["tags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|tag| tag == "仍应忽略"));
+    assert_eq!(
+        updated["image_model_order"][0],
+        "ark:doubao-seedream-5-5-261028"
+    );
+    assert_eq!(
+        updated["video_model_order"][0],
+        "ark:doubao-seedance-2-0-260128"
+    );
+    let style_jobs = state
+        .jobs
+        .list(Some(project_id.parse().unwrap()), 100, None)
+        .unwrap()
+        .items;
+    assert_eq!(style_jobs.len(), jobs_before + 1);
+    assert!(style_jobs.iter().any(|job| {
+        job.kind == sdw_domain::job::JobKind::Image
+            && job.input["source"] == "card-redraw"
+            && job.input["redraw_card"]["kind"] == "style"
+            && job.input["redraw_card"]["id"] == style_id.as_str()
+    }));
+
+    let resp = router
+        .clone()
+        .oneshot(post_json(
+            "/api/v1/characters",
+            json!({
+                "scope": "project",
+                "project_id": project_id,
+                "card": {
+                    "name": "重绘角色",
+                    "appearance": "黑色风衣",
+                    "thumbnail_asset_id": image
+                }
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let character = json_body(resp).await["data"].clone();
+    let character_id = character["id"].as_str().unwrap().to_string();
+    let resp = router
+        .clone()
+        .oneshot(put_json(
+            &format!("/api/v1/characters/{character_id}"),
+            json!({
+                "name": "重绘角色",
+                "appearance": "银发白衬衫",
+                "thumbnail_asset_id": image
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let character_jobs = state
+        .jobs
+        .list(Some(project_id.parse().unwrap()), 100, None)
+        .unwrap()
+        .items;
+    assert!(character_jobs.iter().any(|job| {
+        job.kind == sdw_domain::job::JobKind::Image
+            && job.input["source"] == "card-redraw"
+            && job.input["redraw_card"]["kind"] == "character"
+            && job.input["redraw_card"]["id"] == character_id.as_str()
+    }));
 }
 
 #[tokio::test]
@@ -2130,6 +2493,8 @@ async fn model_worker_runs_text_job_through_config_and_mock_gateway() {
 async fn agent_chat_runs_tool_calls_and_persists_conversation() {
     let state = agent_mock_state().await;
     let router = sdwd::http::router(state.clone());
+    let project = create_project(&router, "agent-chat-project").await;
+    let project_id = project["id"].as_str().unwrap().to_string();
 
     // 工具清单是只读的，前端可直接展示。
     let resp = router
@@ -2145,11 +2510,26 @@ async fn agent_chat_runs_tool_calls_and_persists_conversation() {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap().to_string())
         .collect();
-    assert!(names.contains(&"project_create".to_string()));
+    assert!(!names.contains(&"project_create".to_string()));
+    assert!(names.contains(&"db_query".to_string()));
+    assert!(names.contains(&"ask_user".to_string()));
+    for tool in tools["data"].as_array().unwrap() {
+        let exposes_project_id = tool["parameters"]["properties"]
+            .as_object()
+            .is_some_and(|properties| properties.contains_key("project_id"));
+        assert!(
+            !exposes_project_id,
+            "Agent 工具 {} 不应暴露 project_id",
+            tool["name"]
+        );
+    }
 
     let resp = router
         .clone()
-        .oneshot(post_json("/api/v1/agent/sessions", json!({})))
+        .oneshot(post_json(
+            "/api/v1/agent/sessions",
+            json!({"project_id": project_id}),
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::CREATED);
@@ -2160,7 +2540,7 @@ async fn agent_chat_runs_tool_calls_and_persists_conversation() {
         .clone()
         .oneshot(post_json(
             &format!("/api/v1/agent/sessions/{session_id}/messages"),
-            json!({"content": "帮我建一个工程"}),
+            json!({"content": "帮我看看有哪些分支"}),
         ))
         .await
         .unwrap();
@@ -2170,27 +2550,21 @@ async fn agent_chat_runs_tool_calls_and_persists_conversation() {
     assert_eq!(messages.len(), 4);
     assert_eq!(messages[0]["role"], "user");
     assert_eq!(messages[1]["role"], "assistant");
-    assert_eq!(messages[1]["tool_calls"][0]["name"], "project_create");
+    assert_eq!(messages[1]["tool_calls"][0]["name"], "db_query");
     assert_eq!(messages[2]["role"], "tool");
-    assert!(messages[2]["content"]
-        .as_str()
-        .unwrap()
-        .contains("agent-made"));
+    assert!(messages[2]["content"].as_str().unwrap().contains("main"));
     assert_eq!(messages[3]["role"], "assistant");
-    assert_eq!(body["data"]["session"]["title"], "帮我建一个工程");
+    assert_eq!(body["data"]["session"]["title"], "帮我看看有哪些分支");
 
-    // 工具真的创建了工程。
+    // Agent 没有任何创建工程的入口。
     let resp = router
         .clone()
         .oneshot(get("/api/v1/projects"))
         .await
         .unwrap();
     let projects = json_body(resp).await;
-    assert!(projects["data"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|p| p["name"] == "agent-made"));
+    assert_eq!(projects["data"].as_array().unwrap().len(), 1);
+    assert_eq!(projects["data"][0]["name"], "agent-chat-project");
 
     // 会话详情能重新加载完整对话。
     let resp = router
@@ -2202,97 +2576,96 @@ async fn agent_chat_runs_tool_calls_and_persists_conversation() {
     assert_eq!(detail["data"]["messages"].as_array().unwrap().len(), 4);
 
     let resp = router
-        .oneshot(get("/api/v1/agent/sessions?limit=10"))
+        .clone()
+        .oneshot(get(&format!(
+            "/api/v1/agent/sessions?project_id={project_id}&limit=10"
+        )))
         .await
         .unwrap();
     let sessions = json_body(resp).await;
     assert_eq!(sessions["data"].as_array().unwrap().len(), 1);
+    assert_eq!(sessions["data"][0]["project_id"], project_id);
+
+    // 另一个工程的会话列表不会混入当前工程会话。
+    let other = create_project(&router, "agent-chat-other").await;
+    let other_id = other["id"].as_str().unwrap();
+    let resp = router
+        .oneshot(get("/api/v1/agent/sessions?limit=10"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let resp = sdwd::http::router(state)
+        .oneshot(get(&format!(
+            "/api/v1/agent/sessions?project_id={other_id}&limit=10"
+        )))
+        .await
+        .unwrap();
+    let other_sessions = json_body(resp).await;
+    assert!(other_sessions["data"].as_array().unwrap().is_empty());
 }
 
 #[tokio::test]
-async fn agent_identities_are_builtin_and_session_can_switch() {
+async fn agent_uses_fixed_assistant_identity_and_has_no_switch_api() {
     let (router, _) = app();
+    let project = create_project(&router, "agent-identity").await;
+    let project_id = project["id"].as_str().unwrap();
 
     let resp = router
         .clone()
         .oneshot(get("/api/v1/agent/identities"))
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let identities = json_body(resp).await;
-    let items = identities["data"].as_array().unwrap();
-    assert!(items.len() >= 4);
-    let ids: Vec<&str> = items
-        .iter()
-        .map(|item| item["id"].as_str().unwrap())
-        .collect();
-    assert!(ids.contains(&"assistant"));
-    assert!(ids.contains(&"screenwriter"));
-    assert!(items
-        .iter()
-        .all(|item| !item["name"].as_str().unwrap().is_empty()
-            && !item["system_prompt"].as_str().unwrap().is_empty()
-            && item["suggestions"]
-                .as_array()
-                .is_some_and(|list| !list.is_empty())));
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 
     let resp = router
         .clone()
         .oneshot(post_json(
             "/api/v1/agent/sessions",
-            json!({"identity": "screenwriter"}),
+            json!({"project_id": project_id, "identity": "screenwriter"}),
         ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::CREATED);
     let session = json_body(resp).await["data"].clone();
-    assert_eq!(session["identity"], "screenwriter");
+    assert_eq!(session["identity"], "assistant");
     let session_id = session["id"].as_str().unwrap();
 
     let resp = router
         .clone()
-        .oneshot(post_json("/api/v1/agent/sessions", json!({})))
-        .await
-        .unwrap();
-    assert_eq!(json_body(resp).await["data"]["identity"], "assistant");
-
-    let resp = router
-        .clone()
         .oneshot(patch_json(
             &format!("/api/v1/agent/sessions/{session_id}"),
-            json!({"identity": "director"}),
+            json!({"identity": "director", "title": "固定身份会话"}),
         ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(json_body(resp).await["data"]["identity"], "director");
-
-    let resp = router
-        .clone()
-        .oneshot(get(&format!("/api/v1/agent/sessions/{session_id}")))
-        .await
-        .unwrap();
-    assert_eq!(
-        json_body(resp).await["data"]["session"]["identity"],
-        "director"
-    );
-
-    let resp = router
-        .oneshot(patch_json(
-            &format!("/api/v1/agent/sessions/{session_id}"),
-            json!({"identity": "unknown"}),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let updated = json_body(resp).await;
+    assert_eq!(updated["data"]["identity"], "assistant");
+    assert_eq!(updated["data"]["title"], "固定身份会话");
 }
 
 #[tokio::test]
 async fn agent_chat_without_model_is_503_and_missing_session_is_404() {
-    let (router, _) = app();
+    let (router, state) = app();
+    // 测试机可能配置了真实云端 Key；本用例明确验证“模型被禁用”的 503 路径。
+    state
+        .config
+        .set(
+            "models",
+            "text",
+            ConfigScope::Global,
+            None,
+            json!({"enabled": false}),
+        )
+        .unwrap();
+    let project = create_project(&router, "agent-no-model").await;
+    let project_id = project["id"].as_str().unwrap();
     let resp = router
         .clone()
-        .oneshot(post_json("/api/v1/agent/sessions", json!({})))
+        .oneshot(post_json(
+            "/api/v1/agent/sessions",
+            json!({"project_id": project_id}),
+        ))
         .await
         .unwrap();
     let session = json_body(resp).await["data"].clone();
@@ -2316,6 +2689,108 @@ async fn agent_chat_without_model_is_503_and_missing_session_is_404() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn agent_session_delete_cascades_messages_and_model_config_is_sql_operable() {
+    let (router, state) = app();
+    let project = create_project(&router, "agent-session-delete").await;
+    let project_id = project["id"].as_str().unwrap().to_string();
+    let created = router
+        .clone()
+        .oneshot(post_json(
+            "/api/v1/agent/sessions",
+            json!({"project_id": project_id}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let session_id = json_body(created).await["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let parsed_session = session_id.parse().unwrap();
+    AgentRepo::append_message(
+        state.db.as_ref(),
+        &sdw_domain::agent::AgentMessage::user(parsed_session, "待删除消息").unwrap(),
+    )
+    .unwrap();
+
+    let deleted = router
+        .clone()
+        .oneshot(delete(&format!("/api/v1/agent/sessions/{session_id}")))
+        .await
+        .unwrap();
+    assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+    let count = state
+        .db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT count(*) FROM agent_message WHERE session_id = ?1",
+                [session_id.clone()],
+                |row| row.get::<_, i64>(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(count, 0, "删除会话必须级联删除消息");
+    let missing = router
+        .oneshot(get(&format!("/api/v1/agent/sessions/{session_id}")))
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+    let (_router, state) = app();
+    let project = state
+        .projects
+        .create(sdw_app::project::NewProject {
+            name: "agent-model-config".into(),
+            root_path: "/tmp/agent-model-config".into(),
+        })
+        .unwrap()
+        .id;
+    let tools = ToolRegistry::new(
+        state.projects.clone(),
+        state.jobs.clone(),
+        state.prompts.clone(),
+        state.config.clone(),
+        state.db.clone(),
+    );
+    assert!(tools
+        .execute(
+            &project,
+            "model_config_set",
+            &json!({"role": "text", "api_key": "must-not-pass"})
+        )
+        .is_err());
+    let updated = tools
+        .execute(
+            &project,
+            "model_config_set",
+            &json!({
+                "role": "text",
+                "provider": "ark",
+                "base_url": "https://ark.example/v1",
+                "model": "doubao-agent",
+                "enabled": true,
+                "timeout_secs": 90
+            }),
+        )
+        .unwrap();
+    assert_eq!(updated["scope"], "project");
+    assert_eq!(updated["sql_table"], "model_config");
+    assert_eq!(updated["sql_row_id"], "project:text");
+    let rows = tools
+        .execute(
+            &project,
+            "db_query",
+            &json!({
+                "sql": "SELECT row_id, role, provider, model, enabled, timeout_secs FROM model_config WHERE row_id = 'project:text'"
+            }),
+        )
+        .unwrap();
+    assert_eq!(rows["row_count"], 1);
+    assert_eq!(rows["rows"][0][3], "doubao-agent");
+    assert_eq!(rows["rows"][0][4], 1);
 }
 
 #[tokio::test]
@@ -2351,6 +2826,207 @@ async fn tool_approval_endpoints_are_empty_and_reject_unknown() {
     assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
 }
 
+#[tokio::test]
+async fn agent_generation_without_style_waits_for_ask_user_selection() {
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(|Json(body): Json<Value>| async move {
+            let saw_tool = body["messages"]
+                .as_array()
+                .map(|messages| messages.iter().any(|m| m["role"] == "tool"))
+                .unwrap_or(false);
+            if saw_tool {
+                Json(json!({"choices": [{"message": {"content": "生成作业已创建"}}]}))
+            } else {
+                Json(json!({"choices": [{"message": {
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call-create-image",
+                        "type": "function",
+                        "function": {
+                            "name": "job_create",
+                            "arguments": json!({
+                                "kind": "image",
+                                "prompt": "雨夜霓虹街景",
+                                "ai_refine": false
+                            }).to_string()
+                        }
+                    }]
+                }}]}))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let state = sdwd::bootstrap::test_state();
+    state
+        .config
+        .set(
+            "models",
+            "text",
+            ConfigScope::Global,
+            None,
+            json!({
+                "enabled": true,
+                "provider": "openai_compatible",
+                "base_url": format!("http://{addr}/v1"),
+                "model": "mock-style-agent",
+                "timeout_secs": 5
+            }),
+        )
+        .unwrap();
+    let router = sdwd::http::router(state.clone());
+    let project = create_project(&router, "agent-style-ask").await;
+    let project_id = project["id"].as_str().unwrap().to_string();
+    let created = router
+        .clone()
+        .oneshot(post_json(
+            "/api/v1/agent/sessions",
+            json!({"project_id": project_id}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let session_id = json_body(created).await["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let chat_state = state.clone();
+    let chat_session: sdw_domain::ids::AgentSessionId = session_id.parse().unwrap();
+    let chat = tokio::spawn(async move {
+        chat_state
+            .agent
+            .chat(chat_session, "帮我生成一张雨夜街景")
+            .await
+    });
+
+    let mut ask = Value::Null;
+    for _ in 0..120 {
+        let resp = router
+            .clone()
+            .oneshot(get("/api/v1/agent/user-asks/pending"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = json_body(resp).await;
+        if let Some(first) = body["data"].as_array().and_then(|items| items.first()) {
+            ask = first.clone();
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(ask["kind"], "visual_style");
+    assert_eq!(ask["session_id"], session_id);
+    assert_eq!(ask["multiple"], false);
+    let options = ask["options"].as_array().unwrap();
+    assert!(options.iter().any(|option| option["value"] == "ink-cinema"));
+    assert!(options.iter().any(|option| {
+        option["value"] == "flat-vector"
+            && option["preview_url"]
+                .as_str()
+                .is_some_and(|url| url.ends_with("/styles/flat-vector/frame"))
+    }));
+    let ask_id = ask["id"].as_str().unwrap();
+
+    let invalid = router
+        .clone()
+        .oneshot(post_json(
+            &format!("/api/v1/agent/user-asks/{ask_id}/answer"),
+            json!({"selected": ["not-a-style"]}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let answered = router
+        .clone()
+        .oneshot(post_json(
+            &format!("/api/v1/agent/user-asks/{ask_id}/answer"),
+            json!({"selected": ["ink-cinema"], "cancelled": false}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(answered.status(), StatusCode::OK);
+    assert_eq!(json_body(answered).await["data"]["accepted"], true);
+
+    let outcome = chat.await.unwrap().unwrap();
+    assert_eq!(
+        outcome.messages.last().unwrap().role,
+        sdw_domain::agent::AgentRole::Assistant
+    );
+    let tool_message = outcome
+        .messages
+        .iter()
+        .find(|message| message.role == sdw_domain::agent::AgentRole::Tool)
+        .expect("job_create tool result");
+    assert!(tool_message.content.contains("\"job\""));
+
+    let project_resp = router
+        .clone()
+        .oneshot(get(&format!("/api/v1/projects/{project_id}")))
+        .await
+        .unwrap();
+    let project_body = json_body(project_resp).await;
+    assert_eq!(
+        project_body["data"]["creative"]["visual_style_id"],
+        "ink-cinema"
+    );
+    assert_eq!(
+        state
+            .jobs
+            .list(Some(project_id.parse().unwrap()), 20, None)
+            .unwrap()
+            .items
+            .len(),
+        1
+    );
+
+    // 选择会写回项目；下一次生成不再弹窗，直接创建第二条作业。
+    let created = router
+        .clone()
+        .oneshot(post_json(
+            "/api/v1/agent/sessions",
+            json!({"project_id": project_id}),
+        ))
+        .await
+        .unwrap();
+    let second_session = json_body(created).await["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let second = router
+        .clone()
+        .oneshot(post_json(
+            &format!("/api/v1/agent/sessions/{second_session}/messages"),
+            json!({"content": "再生成一张"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(second.status(), StatusCode::OK);
+    assert_eq!(
+        state
+            .jobs
+            .list(Some(project_id.parse().unwrap()), 20, None)
+            .unwrap()
+            .items
+            .len(),
+        2
+    );
+    let pending = router
+        .oneshot(get("/api/v1/agent/user-asks/pending"))
+        .await
+        .unwrap();
+    assert!(json_body(pending).await["data"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+}
+
 async fn agent_mock_state() -> Arc<AppState> {
     let app = Router::new().route(
         "/v1/chat/completions",
@@ -2360,7 +3036,7 @@ async fn agent_mock_state() -> Arc<AppState> {
                 .map(|messages| messages.iter().any(|m| m["role"] == "tool"))
                 .unwrap_or(false);
             if saw_tool {
-                Json(json!({"choices": [{"message": {"content": "已创建工程 agent-made"}}]}))
+                Json(json!({"choices": [{"message": {"content": "当前工作区主分支是 main"}}]}))
             } else {
                 Json(json!({"choices": [{"message": {
                     "content": null,
@@ -2368,8 +3044,8 @@ async fn agent_mock_state() -> Arc<AppState> {
                         "id": "call_1",
                         "type": "function",
                         "function": {
-                            "name": "project_create",
-                            "arguments": "{\"name\":\"agent-made\",\"root_path\":\"/tmp/agent-made\"}"
+                            "name": "db_query",
+                            "arguments": "{\"sql\":\"SELECT name FROM branch ORDER BY name LIMIT 1\"}"
                         }
                     }]
                 }}]}))
@@ -2405,9 +3081,19 @@ async fn agent_mock_state() -> Arc<AppState> {
 #[tokio::test]
 async fn agent_cloud_call_waits_for_cost_approval() {
     let (state, router, _) = cloud_mock_state().await;
+    let project = state
+        .projects
+        .create(sdw_app::project::NewProject {
+            name: "agent-cloud-cost".into(),
+            root_path: "/tmp/agent-cloud-cost".into(),
+        })
+        .unwrap();
     let session = state
         .agent
-        .create_session(sdw_app::agent::NewAgentSession::default())
+        .create_session(sdw_app::agent::NewAgentSession {
+            project_id: Some(project.id),
+            title: None,
+        })
         .unwrap();
 
     let chat_router = router.clone();
@@ -2468,9 +3154,19 @@ async fn agent_cloud_call_waits_for_cost_approval() {
 #[tokio::test]
 async fn agent_cloud_call_can_be_cancelled_without_calling_model() {
     let (state, _router, _) = cloud_mock_state().await;
+    let project = state
+        .projects
+        .create(sdw_app::project::NewProject {
+            name: "agent-cloud-cancel".into(),
+            root_path: "/tmp/agent-cloud-cancel".into(),
+        })
+        .unwrap();
     let session = state
         .agent
-        .create_session(sdw_app::agent::NewAgentSession::default())
+        .create_session(sdw_app::agent::NewAgentSession {
+            project_id: Some(project.id),
+            title: None,
+        })
         .unwrap();
     let chat_state = state.clone();
     let session_id = session.id;
@@ -2503,7 +3199,13 @@ async fn cloud_image_job_waits_for_cost_approval_and_records_usage() {
         .create(sdw_app::job::NewJob {
             project_id: project.id,
             kind: sdw_domain::job::JobKind::Image,
-            input: json!({"prompt": "云上图片", "width": 1024, "height": 1024}),
+            // 这条用例只验证图片作业本身的花费确认；AI 细化有独立用例。
+            input: json!({
+                "prompt": "云上图片",
+                "width": 1024,
+                "height": 1024,
+                "ai_refine": false
+            }),
         })
         .unwrap();
 
@@ -2534,6 +3236,65 @@ async fn cloud_image_job_waits_for_cost_approval_and_records_usage() {
     assert_eq!(body["data"]["currency"], "CNY");
     assert_eq!(body["data"]["monthly_cap"], 200.0);
     assert!(body["data"]["spent"].as_f64().unwrap() >= 0.2);
+}
+
+#[tokio::test]
+async fn cloud_image_job_refines_prompt_through_cost_gateway_by_default() {
+    let (state, _router, _) = cloud_mock_state().await;
+    let project = state
+        .projects
+        .create_with_creative(
+            sdw_app::project::NewProject {
+                name: "cloud-refine".into(),
+                root_path: "/tmp/cloud-refine".into(),
+            },
+            sdw_domain::project::ProjectCreative {
+                genre: "赛博悬疑".into(),
+                logline: "雨夜里的失忆侦探".into(),
+                visual_style: "冷蓝霓虹".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let job = state
+        .jobs
+        .create(sdw_app::job::NewJob {
+            project_id: project.id,
+            kind: sdw_domain::job::JobKind::Image,
+            input: json!({"prompt": "雨夜天台", "width": 1024, "height": 1024}),
+        })
+        .unwrap();
+
+    let worker = state.worker.clone();
+    let mut running = tokio::spawn(async move { worker.run_once().await });
+    let mut approvals = 0;
+    let outcome = loop {
+        tokio::select! {
+            result = &mut running => break result.unwrap().unwrap(),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {
+                if let Some(ask) = state.costs.pending().await {
+                    approvals += 1;
+                    assert!(approvals <= 5, "unexpected extra cost confirmations");
+                    assert!(state
+                        .costs
+                        .answer(&ask.id, sdw_domain::cost::CostDecision::Approve)
+                        .await);
+                }
+            }
+        }
+    };
+    let WorkerOutcome::Succeeded(completed) = outcome else {
+        panic!("expected success, got {outcome:?}");
+    };
+    assert_eq!(completed.id, job.id);
+    // 默认 2 轮文本细化 + 1 次图片生成，每次付费调用都单独确认。
+    assert_eq!(approvals, 3);
+    let output = completed.output.expect("image job output");
+    assert_eq!(output["ai_refine"]["rounds"], 2);
+    assert_eq!(output["ai_refine"]["model"], "cloud-unknown");
+    assert!(output["final_prompt"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
 }
 
 #[tokio::test]
@@ -3948,6 +4709,133 @@ async fn timeline_export_produces_mp4() {
 }
 
 #[tokio::test]
+async fn jianying_export_produces_draft_zip_without_ffmpeg() {
+    let (router, _) = app();
+    let project = create_project(&router, "jianying-export").await;
+    let project_id = project["id"].as_str().unwrap().to_string();
+    let asset_id = upload_png(&router, &project_id, "shot.png", PNG_1X1).await;
+
+    let doc = json!({
+        "fps": 30,
+        "width": 1920,
+        "height": 1080,
+        "tracks": [
+            {
+                "id": "v1",
+                "kind": "video",
+                "clips": [{
+                    "id": "c1",
+                    "asset_id": asset_id,
+                    "start_ms": 0,
+                    "duration_ms": 1200,
+                    "label": "镜头"
+                }]
+            },
+            {
+                "id": "t1",
+                "kind": "text",
+                "clips": [{
+                    "id": "s1",
+                    "start_ms": 200,
+                    "duration_ms": 900,
+                    "label": "字幕",
+                    "text": "你好剪映"
+                }]
+            }
+        ]
+    });
+    let resp = router
+        .clone()
+        .oneshot(put_json(
+            &format!("/api/v1/projects/{project_id}/timeline"),
+            json!({"doc": doc, "expected_revision": 0}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let resp = router
+        .clone()
+        .oneshot(post_json(
+            &format!("/api/v1/projects/{project_id}/exports/jianying"),
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let body = json_body(resp).await;
+    let data = &body["data"];
+    let export = &data["export"];
+    let export_id = export["id"].as_str().unwrap().to_string();
+    assert_eq!(export["format"], "zip");
+    assert!(
+        export["filename"].as_str().unwrap().ends_with(".zip"),
+        "{export}"
+    );
+    assert!(!data["draft_name"].as_str().unwrap().is_empty());
+    assert_eq!(data["clip_count"].as_u64(), Some(2));
+    assert!(data["duration_ms"].as_u64().unwrap() >= 1200);
+    assert!(data["warnings"].is_array());
+
+    let resp = router
+        .clone()
+        .oneshot(get(&format!("/api/v1/exports/{export_id}/file")))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()[header::CONTENT_TYPE].to_str().unwrap(),
+        "application/zip"
+    );
+    let disposition = resp.headers()[header::CONTENT_DISPOSITION]
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(disposition.contains(".zip"), "{disposition}");
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert!(bytes.starts_with(b"PK"), "剪映草稿包应是 ZIP");
+
+    let mut archive =
+        zip::ZipArchive::new(std::io::Cursor::new(bytes.to_vec())).expect("zip archive");
+    let mut names = Vec::new();
+    for index in 0..archive.len() {
+        names.push(archive.by_index(index).unwrap().name().to_string());
+    }
+    assert!(
+        names
+            .iter()
+            .any(|name| name.ends_with("draft_content.json")),
+        "{names:?}"
+    );
+    assert!(
+        names
+            .iter()
+            .any(|name| name.ends_with("draft_meta_info.json")),
+        "{names:?}"
+    );
+    assert!(
+        names.iter().any(|name| name.contains("/media/")),
+        "素材应随草稿打包: {names:?}"
+    );
+
+    let resp = router
+        .clone()
+        .oneshot(get(&format!("/api/v1/projects/{project_id}/exports")))
+        .await
+        .unwrap();
+    let list = json_body(resp).await;
+    let record = list["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == export_id.as_str())
+        .expect("export record");
+    assert_eq!(record["format"], "zip");
+}
+
+#[tokio::test]
 async fn timeline_export_composites_overlay_track() {
     if std::process::Command::new("ffmpeg")
         .arg("-version")
@@ -4613,7 +5501,7 @@ async fn wait_workflow_run(router: &Router, run_id: &str) -> serde_json::Value {
 }
 
 #[tokio::test]
-async fn style_assets_status_and_frame_are_install_gated() {
+async fn style_assets_status_reports_pack_and_bundled_frame_stays_available() {
     let (router, _) = app();
     let resp = router
         .clone()
@@ -4630,13 +5518,17 @@ async fn style_assets_status_and_frame_are_install_gated() {
     assert_eq!(pack["ready"], false);
     assert!(pack["bytes"].as_u64().unwrap() > 0);
 
-    // 参考帧没装 → 404；未知包 404。
+    // 外部参考包未安装时，随包真实首帧仍可直接展示；未知包仍拒绝安装。
     let resp = router
         .clone()
         .oneshot(get("/api/v1/styles/flat-vector/frame"))
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers().get(header::CONTENT_TYPE).unwrap(),
+        "image/jpeg"
+    );
     let resp = router
         .clone()
         .oneshot(post_json("/api/v1/style-assets/nope/install", json!({})))
@@ -4644,12 +5536,12 @@ async fn style_assets_status_and_frame_are_install_gated() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 
-    // 风格卡列表带 has_frame=false（未安装）。
+    // 风格卡列表使用随包首帧，外部参考包安装状态单独汇报。
     let resp = router
         .oneshot(get("/api/v1/styles/flat-vector"))
         .await
         .unwrap();
-    assert_eq!(json_body(resp).await["data"]["has_frame"], false);
+    assert_eq!(json_body(resp).await["data"]["has_frame"], true);
 }
 
 #[tokio::test]
@@ -4859,6 +5751,15 @@ async fn workflow_run_cancel_and_retry() {
     let resp = router
         .clone()
         .oneshot(post_json(
+            &format!("/api/v1/workflow-runs/{}/retry", run.id),
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    let resp = router
+        .clone()
+        .oneshot(post_json(
             &format!("/api/v1/workflow-runs/{}/cancel", run.id),
             json!({}),
         ))
@@ -4867,7 +5768,17 @@ async fn workflow_run_cancel_and_retry() {
     assert_eq!(resp.status(), StatusCode::CONFLICT);
 
     // 没有模型时运行会失败；失败后可以按原快照重试。
-    let (router, _) = app();
+    let (router, state) = app();
+    state
+        .config
+        .set(
+            "models",
+            "text",
+            ConfigScope::Global,
+            None,
+            json!({"enabled": false}),
+        )
+        .unwrap();
     let project = create_project(&router, "workflow-retry").await;
     let project_id = project["id"].as_str().unwrap();
     let resp = router
@@ -5111,6 +6022,44 @@ async fn provider_status_lists_roles_and_masks_keys() {
 }
 
 #[tokio::test]
+async fn provider_status_auto_enables_configured_model_without_enabled_flag() {
+    let (router, _) = app();
+    let resp = router
+        .clone()
+        .oneshot(put_json(
+            "/api/v1/config/models/image?scope=global",
+            json!({
+                "value": {
+                    "provider": "openai_compatible",
+                    "base_url": "http://127.0.0.1:9099/v1",
+                    "model": "local-image"
+                }
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let resp = router
+        .clone()
+        .oneshot(get("/api/v1/providers/status"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await["data"].clone();
+    let image = body["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["role"] == "image")
+        .unwrap();
+    assert_eq!(image["enabled"], true);
+    assert_eq!(image["provider"], "openai_compatible");
+    assert_eq!(image["base_url"], "http://127.0.0.1:9099/v1");
+    assert_eq!(image["model"], "local-image");
+}
+
+#[tokio::test]
 async fn provider_catalog_auto_loads_cached_models_and_types() {
     let (router, state) = app();
     let path = sdw_adapters::provider_catalog::provider_model_cache_path(&state.home);
@@ -5130,6 +6079,12 @@ async fn provider_catalog_auto_loads_cached_models_and_types() {
                 confidence: 93,
                 reason: "模型名/元数据表明支持图像理解，可走 Chat Completions".into(),
                 capabilities: vec!["text".into(), "vision".into()],
+                input_modalities: vec![
+                    sdw_app::ports::ModelModality::Text,
+                    sdw_app::ports::ModelModality::Image,
+                ],
+                output_modalities: vec![sdw_app::ports::ModelModality::Text],
+                capability_edges: vec!["text->text".into(), "image->text".into()],
                 needs_review: false,
                 source: "remote".into(),
             }],
@@ -6339,4 +7294,409 @@ async fn relay_status_is_honest_when_not_enrolled() {
     assert_eq!(body["data"]["public_url"], "");
     assert_eq!(body["data"]["listening"], false);
     assert_eq!(body["data"]["frpc_running"], false);
+}
+
+#[tokio::test]
+async fn builtin_and_scoped_resource_libraries_work() {
+    let (router, _) = app();
+    let project = create_project(&router, "resource-library").await;
+    let project_id = project["id"].as_str().unwrap().to_string();
+
+    let get_list = |uri: String| {
+        let router = router.clone();
+        async move {
+            let resp = router.oneshot(get(&uri)).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+            json_body(resp).await["data"].as_array().unwrap().clone()
+        }
+    };
+    let post_created = |uri: String, body: Value| {
+        let router = router.clone();
+        async move {
+            let resp = router.oneshot(post_json(&uri, body)).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::CREATED, "{uri}");
+            json_body(resp).await["data"].clone()
+        }
+    };
+
+    // 内置资源：四类库都在全局作用域里，并带 builtin/readonly 标记。
+    let global_workflows = get_list("/api/v1/workflows?scope=global&limit=100".into()).await;
+    let builtin_workflow = global_workflows
+        .iter()
+        .find(|item| item["id"] == "01900000-0000-7000-8000-000000000101")
+        .expect("内置工作流");
+    assert_eq!(builtin_workflow["builtin"], true);
+    assert_eq!(builtin_workflow["readonly"], true);
+    assert_eq!(builtin_workflow["scope"], "global");
+
+    let global_characters = get_list("/api/v1/characters?scope=global".into()).await;
+    let builtin_character = global_characters
+        .iter()
+        .find(|item| item["id"] == "01900000-0000-7000-8000-000000000201")
+        .expect("内置角色卡");
+    assert_eq!(builtin_character["builtin"], true);
+    assert_eq!(builtin_character["scope"], "global");
+    assert_eq!(builtin_character["has_thumbnail"], true);
+    let character_thumb = router
+        .clone()
+        .oneshot(get(&format!(
+            "/api/v1/characters/{}/thumbnail",
+            builtin_character["id"].as_str().unwrap()
+        )))
+        .await
+        .unwrap();
+    assert_eq!(character_thumb.status(), StatusCode::OK);
+    assert_eq!(
+        character_thumb.headers().get(header::CONTENT_TYPE).unwrap(),
+        "image/jpeg"
+    );
+    let character_thumb = axum::body::to_bytes(character_thumb.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert!(character_thumb.len() > 10_000);
+
+    let global_styles = get_list("/api/v1/styles?scope=global".into()).await;
+    let builtin_style = global_styles
+        .iter()
+        .find(|item| item["id"] == "flat-vector")
+        .expect("内置风格卡");
+    assert_eq!(builtin_style["builtin"], true);
+    assert_eq!(builtin_style["readonly"], true);
+    assert_eq!(builtin_style["has_frame"], true);
+    let style_frame = router
+        .clone()
+        .oneshot(get("/api/v1/styles/flat-vector/frame"))
+        .await
+        .unwrap();
+    assert_eq!(style_frame.status(), StatusCode::OK);
+    assert_eq!(
+        style_frame.headers().get(header::CONTENT_TYPE).unwrap(),
+        "image/jpeg"
+    );
+    let style_frame = axum::body::to_bytes(style_frame.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert!(style_frame.len() > 10_000);
+
+    let global_effects = get_list("/api/v1/effects?scope=global".into()).await;
+    let builtin_effect = global_effects
+        .iter()
+        .find(|item| item["id"] == "fade-clean")
+        .expect("内置特效模板");
+    assert_eq!(builtin_effect["builtin"], true);
+    assert_eq!(builtin_effect["readonly"], true);
+
+    // 工程作用域自定义资源：只出现在该工程的 project 列表里。
+    let workflow = post_created(
+        "/api/v1/workflows".into(),
+        json!({
+            "scope": "project",
+            "project_id": project_id,
+            "name": "工程工作流",
+            "doc": { "nodes": [{ "id": "n1", "kind": "text", "prompt": "hello" }] }
+        }),
+    )
+    .await;
+    assert_eq!(workflow["scope"], "project");
+    assert_eq!(workflow["builtin"], false);
+    let workflow_id = workflow["id"].as_str().unwrap().to_string();
+
+    let character = post_created(
+        "/api/v1/characters".into(),
+        json!({
+            "scope": "project",
+            "project_id": project_id,
+            "card": { "name": "工程角色", "appearance": "黑色短发" }
+        }),
+    )
+    .await;
+    assert_eq!(character["scope"], "project");
+    let character_id = character["id"].as_str().unwrap().to_string();
+
+    let style = post_created(
+        "/api/v1/styles".into(),
+        json!({
+            "scope": "project",
+            "project_id": project_id,
+            "card": { "name": "工程风格", "image_prompt": "冷色电影感" }
+        }),
+    )
+    .await;
+    assert_eq!(style["scope"], "project");
+    let style_id = style["id"].as_str().unwrap().to_string();
+
+    let effect = post_created(
+        "/api/v1/effects".into(),
+        json!({
+            "scope": "project",
+            "project_id": project_id,
+            "card": { "name": "工程特效", "prompt": "白光闪入" }
+        }),
+    )
+    .await;
+    assert_eq!(effect["scope"], "project");
+    let effect_id = effect["id"].as_str().unwrap().to_string();
+
+    // 全局自定义资源：应同时出现在全局列表与工程继承列表里。
+    let global_workflow = post_created(
+        "/api/v1/workflows".into(),
+        json!({
+            "scope": "global",
+            "name": "全局工作流",
+            "doc": { "nodes": [{ "id": "n1", "kind": "text", "prompt": "global" }] }
+        }),
+    )
+    .await;
+    let global_workflow_id = global_workflow["id"].as_str().unwrap().to_string();
+    let global_character = post_created(
+        "/api/v1/characters".into(),
+        json!({
+            "scope": "global",
+            "card": { "name": "全局角色", "appearance": "银色短发" }
+        }),
+    )
+    .await;
+    assert_eq!(global_character["has_thumbnail"], false);
+    let global_character_id = global_character["id"].as_str().unwrap().to_string();
+    let global_style = post_created(
+        "/api/v1/styles".into(),
+        json!({
+            "scope": "global",
+            "card": { "name": "全局风格", "image_prompt": "暖色胶片感" }
+        }),
+    )
+    .await;
+    let global_style_id = global_style["id"].as_str().unwrap().to_string();
+    let global_effect = post_created(
+        "/api/v1/effects".into(),
+        json!({
+            "scope": "global",
+            "card": { "name": "全局特效", "prompt": "柔和缩放" }
+        }),
+    )
+    .await;
+    let global_effect_id = global_effect["id"].as_str().unwrap().to_string();
+
+    let project_workflows = get_list(format!(
+        "/api/v1/workflows?scope=project&project_id={project_id}&limit=100"
+    ))
+    .await;
+    assert!(project_workflows
+        .iter()
+        .any(|item| item["id"] == workflow_id));
+    assert!(project_workflows
+        .iter()
+        .any(|item| item["id"] == "01900000-0000-7000-8000-000000000101"));
+    assert!(project_workflows
+        .iter()
+        .any(|item| item["id"] == global_workflow_id));
+    let project_characters = get_list(format!(
+        "/api/v1/characters?scope=project&project_id={project_id}"
+    ))
+    .await;
+    assert!(project_characters
+        .iter()
+        .any(|item| item["id"] == character_id));
+    assert!(project_characters
+        .iter()
+        .any(|item| item["id"] == "01900000-0000-7000-8000-000000000201"));
+    assert!(project_characters
+        .iter()
+        .any(|item| item["id"] == global_character_id));
+    let project_styles = get_list(format!(
+        "/api/v1/styles?scope=project&project_id={project_id}"
+    ))
+    .await;
+    assert!(project_styles.iter().any(|item| item["id"] == style_id));
+    assert!(project_styles
+        .iter()
+        .any(|item| item["id"] == "flat-vector"));
+    assert!(project_styles
+        .iter()
+        .any(|item| item["id"] == global_style_id));
+    let project_effects = get_list(format!(
+        "/api/v1/effects?scope=project&project_id={project_id}"
+    ))
+    .await;
+    assert!(project_effects.iter().any(|item| item["id"] == effect_id));
+    assert!(project_effects
+        .iter()
+        .any(|item| item["id"] == "fade-clean"));
+    assert!(project_effects
+        .iter()
+        .any(|item| item["id"] == global_effect_id));
+
+    // 全局列表包含全局自定义项，但绝不混入工程自定义项。
+    assert!(get_list("/api/v1/workflows?scope=global&limit=100".into())
+        .await
+        .iter()
+        .any(|item| item["id"] == global_workflow_id));
+    assert!(get_list("/api/v1/characters?scope=global".into())
+        .await
+        .iter()
+        .any(|item| item["id"] == global_character_id));
+    assert!(get_list("/api/v1/styles?scope=global".into())
+        .await
+        .iter()
+        .any(|item| item["id"] == global_style_id));
+    assert!(get_list("/api/v1/effects?scope=global".into())
+        .await
+        .iter()
+        .any(|item| item["id"] == global_effect_id));
+
+    // 全局列表不混入工程自定义项。
+    assert!(!get_list("/api/v1/workflows?scope=global&limit=100".into())
+        .await
+        .iter()
+        .any(|item| item["id"] == workflow_id));
+    assert!(!get_list("/api/v1/characters?scope=global".into())
+        .await
+        .iter()
+        .any(|item| item["id"] == character_id));
+    assert!(!get_list("/api/v1/styles?scope=global".into())
+        .await
+        .iter()
+        .any(|item| item["id"] == style_id));
+    assert!(!get_list("/api/v1/effects?scope=global".into())
+        .await
+        .iter()
+        .any(|item| item["id"] == effect_id));
+
+    // 内置项仍然不可原地修改，只能保存为自定义全局/工程资源。
+    for (uri, body) in [
+        (
+            format!(
+                "/api/v1/workflows/{}",
+                builtin_workflow["id"].as_str().unwrap()
+            ),
+            json!({ "expected_revision": 1, "name": "改名" }),
+        ),
+        (
+            format!(
+                "/api/v1/characters/{}",
+                builtin_character["id"].as_str().unwrap()
+            ),
+            json!({ "name": "改名" }),
+        ),
+        (
+            format!("/api/v1/styles/{}", builtin_style["id"].as_str().unwrap()),
+            json!({ "name": "改名" }),
+        ),
+        (
+            format!("/api/v1/effects/{}", builtin_effect["id"].as_str().unwrap()),
+            json!({ "name": "改名" }),
+        ),
+    ] {
+        let resp = router.clone().oneshot(put_json(&uri, body)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT, "{uri}");
+    }
+
+    // 内置项可复制到工程，复制后成为可编辑的工程资源。
+    for uri in [
+        format!(
+            "/api/v1/workflows/{}/copy",
+            builtin_workflow["id"].as_str().unwrap()
+        ),
+        format!(
+            "/api/v1/characters/{}/copy",
+            builtin_character["id"].as_str().unwrap()
+        ),
+        format!(
+            "/api/v1/styles/{}/copy",
+            builtin_style["id"].as_str().unwrap()
+        ),
+        format!(
+            "/api/v1/effects/{}/copy",
+            builtin_effect["id"].as_str().unwrap()
+        ),
+    ] {
+        let copied = post_created(uri, json!({ "project_id": project_id })).await;
+        assert_eq!(copied["scope"], "project");
+        assert_eq!(copied["builtin"], false);
+        assert_eq!(copied["readonly"], false);
+    }
+}
+
+#[tokio::test]
+async fn workflow_node_positions_persist_and_validate() {
+    let (router, _) = app();
+    let project = create_project(&router, "workflow-position").await;
+    let project_id = project["id"].as_str().unwrap();
+
+    let resp = router
+        .clone()
+        .oneshot(post_json(
+            &format!("/api/v1/projects/{project_id}/workflows"),
+            json!({
+                "name": "拖拽布局",
+                "doc": {
+                    "nodes": [{
+                        "id": "n1",
+                        "kind": "text",
+                        "prompt": "hi",
+                        "position": { "x": 120, "y": 80 }
+                    }]
+                }
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let workflow = json_body(resp).await["data"].clone();
+    assert_eq!(workflow["doc"]["nodes"][0]["position"]["x"], 120);
+    assert_eq!(workflow["doc"]["nodes"][0]["position"]["y"], 80);
+    let workflow_id = workflow["id"].as_str().unwrap().to_string();
+
+    let resp = router
+        .clone()
+        .oneshot(put_json(
+            &format!("/api/v1/workflows/{workflow_id}"),
+            json!({
+                "expected_revision": 1,
+                "doc": {
+                    "nodes": [{
+                        "id": "n1",
+                        "kind": "text",
+                        "prompt": "hi",
+                        "position": { "x": 340, "y": 210 }
+                    }]
+                }
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let saved = json_body(resp).await["data"].clone();
+    assert_eq!(saved["doc"]["nodes"][0]["position"]["x"], 340);
+    assert_eq!(saved["doc"]["nodes"][0]["position"]["y"], 210);
+
+    let resp = router
+        .clone()
+        .oneshot(get(&format!("/api/v1/workflows/{workflow_id}")))
+        .await
+        .unwrap();
+    let fetched = json_body(resp).await["data"].clone();
+    assert_eq!(fetched["revision"], 2);
+    assert_eq!(fetched["doc"]["nodes"][0]["position"]["x"], 340);
+    assert_eq!(fetched["doc"]["nodes"][0]["position"]["y"], 210);
+
+    let resp = router
+        .clone()
+        .oneshot(put_json(
+            &format!("/api/v1/workflows/{workflow_id}"),
+            json!({
+                "expected_revision": 2,
+                "doc": {
+                    "nodes": [{
+                        "id": "n1",
+                        "kind": "text",
+                        "prompt": "hi",
+                        "position": { "x": 2000000, "y": 0 }
+                    }]
+                }
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
 }

@@ -190,3 +190,65 @@ test("blockout sequence composes a video asset", async ({ page, request }) => {
 	expect(labelValue("blockout_frames")).toBe("19");
 	expect(labelValue("blockout_duration_ms")).toBe("3166");
 });
+
+test("blockout wheel moves the camera and keyframe editor updates animation", async ({
+	page,
+}) => {
+	test.setTimeout(60000);
+	await page.goto("/ui/");
+	const webgl = await page.evaluate(() => {
+		const probe = document.createElement("canvas");
+		return Boolean(probe.getContext("webgl2") || probe.getContext("webgl"));
+	});
+	test.skip(!webgl, "headless browser has no WebGL");
+
+	await createProject(page, `BLOCKOUT-EDIT-${Date.now()}`);
+	await page.getByRole("button", { name: "3D" }).click();
+	await expect(page.getByRole("heading", { name: "3D 白模" })).toBeVisible();
+	await page.getByRole("button", { name: "载入模板" }).click();
+
+	const sceneField = page.getByLabel("白模场景 JSON");
+	const readScene = async () =>
+		JSON.parse(await sceneField.inputValue()) as {
+			anim?: {
+				fps: number;
+				keys: Array<{
+					time_s: number;
+					position: number[];
+					target: number[];
+					fov?: number | null;
+				}>;
+			};
+		};
+	const initial = await readScene();
+	const firstPosition = initial.anim?.keys[0].position.slice();
+	expect(firstPosition).toEqual([5, 4, 8]);
+
+	const canvas = page.locator(".blockout-viewer canvas");
+	await expect(canvas).toBeVisible();
+	await canvas.hover();
+	await page.mouse.wheel(0, -320);
+	await page.getByRole("button", { name: "捕获当前视角" }).click();
+	const afterWheel = await readScene();
+	expect(afterWheel.anim?.keys[0].position).not.toEqual(firstPosition);
+
+	await page.getByTestId("blockout-key-0").click();
+	await page.getByLabel("关键帧 FOV").fill("60");
+	await expect.poll(async () => (await readScene()).anim?.keys[0].fov).toBe(60);
+	await page.getByLabel("运镜时间").fill("1.5");
+	await page.getByRole("button", { name: "固定视角" }).click();
+	await page.getByRole("button", { name: "捕获当前视角" }).click();
+	await expect(page.getByText("3 个关键帧", { exact: true })).toBeVisible();
+
+	await page.getByRole("button", { name: "删除关键帧" }).click();
+	await expect(page.getByText("2 个关键帧", { exact: true })).toBeVisible();
+
+	await page.getByRole("button", { name: "跟随视角" }).click();
+	await expect(page.getByRole("button", { name: "跟随视角" })).toHaveAttribute(
+		"aria-pressed",
+		"true",
+	);
+	await page.getByRole("button", { name: "播放" }).click();
+	await expect(page.getByRole("button", { name: "暂停" })).toBeVisible();
+	await page.getByRole("button", { name: "暂停" }).click();
+});

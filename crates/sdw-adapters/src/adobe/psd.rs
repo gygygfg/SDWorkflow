@@ -707,7 +707,7 @@ pub fn write_psd(doc: &PsdDocument) -> Result<Vec<u8>, String> {
 
     let merged = flatten(doc);
     out.extend_from_slice(&1u16.to_be_bytes()); // RLE
-    // PSD 合并图数据布局：所有通道的行长度表先连续写出，再写各通道的 PackBits 数据。
+                                                // PSD 合并图数据布局：所有通道的行长度表先连续写出，再写各通道的 PackBits 数据。
     let mut merged_counts = Vec::new();
     let mut merged_packed = Vec::new();
     let rows_bytes = doc.height as usize * 2;

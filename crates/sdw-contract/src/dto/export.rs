@@ -9,6 +9,10 @@ pub struct ExportResponse {
     /// 导出时使用的分支；旧记录可能为空。
     #[serde(default)]
     pub branch_id: Option<BranchId>,
+    /// 导出格式：`mp4` / `zip`。
+    pub format: String,
+    /// 下载时使用的文件名。
+    pub filename: String,
     pub size_bytes: u64,
     pub sha256: String,
     pub created_at: i64,
@@ -75,4 +79,13 @@ pub struct BatchExportResponse {
     pub items: Vec<BatchExportItemResponse>,
     pub ok_count: usize,
     pub failed_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct JianYingExportResponse {
+    pub export: ExportResponse,
+    pub draft_name: String,
+    pub duration_ms: u64,
+    pub clip_count: usize,
+    pub warnings: Vec<String>,
 }

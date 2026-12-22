@@ -1,8 +1,10 @@
 # 自动更新
 
 - 状态：已实现（客户端 + 清单 + Ed25519 验签 + Windows 静默安装）
-- 生产发布仍需：真实代码签名证书（见 `packaging.md`）、可访问的 HTTPS 更新源；
-  安装包 Authenticode 校验已接入（`WinVerifyTrust`）
+- 生产发布仍应使用真实代码签名证书（见 `packaging.md`）、可访问的 HTTPS 更新源；
+  安装包 Authenticode 校验已接入（`WinVerifyTrust`）；自签/私有证书分发时必须固定
+  发布清单的 `signer_sha256`（发布脚本自动写入）或客户端
+  `SDW_UPDATE_SIGNER_SHA256`
 
 ## 目标
 
@@ -23,6 +25,7 @@
   "url": "https://updates.example.com/SDWorkflow-2.0.0-alpha.2-a1b2c3d4-setup.exe",
   "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
   "size": 3641428,
+  "signer_sha256": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
   "notes": "修复……",
   "published_at": "2026-12-07T00:00:00Z"
 }
@@ -33,6 +36,8 @@
   需要 `SDW_UPDATE_ALLOW_HTTP=1`。
 - `sha256`：64 位十六进制，安装包必须完全匹配。
 - `size`：必填，必须 >0 且不超过 512 MB。
+- `signer_sha256`：可选，签名证书叶子 SHA-256（64 位十六进制）。发布脚本会自动写入
+  当前安装包的签名指纹；用于在系统不信任自签证书链时做固定指纹校验。
 - `notes` / `published_at`：可选，只用于展示。
 
 清单本身不受 `size` 限制之外的约束，最大 64 KB。
@@ -72,7 +77,9 @@ scripts/update/sign-manifest.sh /path/to/manifest.json
 | `SDW_UPDATE_ALLOW_UNSIGNED` | `0` | 仅测试：放行未签名安装包；不能进打包产物（打包脚本会拦截） |
 
 源码不内置任何域名或更新地址；`sdwd` 启动时加载 cwd 或 exe 同目录的 `.env`，
-打包脚本会把 `SDW_UPDATE_URL` / `SDW_UPDATE_PUBKEY` 等运行时变量写进安装包 `.env`。
+打包脚本会把 `SDW_UPDATE_URL` / `SDW_UPDATE_PUBKEY` 等运行时变量写进安装包 `.env`；
+配置了代码签名证书且未显式提供 `SDW_UPDATE_SIGNER_SHA256` 时，会从证书自动提取叶子
+SHA-256 写入安装包，保证自签安装包能校验后续更新。
 
 ## 版本号
 
@@ -89,7 +96,9 @@ scripts/update/sign-manifest.sh /path/to/manifest.json
 - 打包脚本只算一次，导出 `SDW_VERSION` 给 build.rs（exe 自报版本）、NSIS
   （文件名/资源版本/DisplayVersion）和更新清单，三者必须一致；
 - 更新判定：基础版本更高，或基础版本相同但 build metadata 不同，都算可更新，
-  因此下一次打包（哈希变化）能被旧客户端识别；哈希本身不参与大小比较。
+  因此下一次打包（哈希变化）能被旧客户端识别；哈希本身不参与大小比较；
+- 同一基础版本下，客户端还会忽略 `published_at` 早于当前二进制构建时间的旧清单，
+  避免更新站点未发布新包时把历史构建误报成「新版本」。
 
 ## 客户端
 
@@ -141,10 +150,14 @@ sdwd update apply
 - 大小 + SHA-256 必查；配置公钥时清单必验签。
 - 安装包先写 `.part`，校验失败删除，不会留下半截文件。
 - Windows 安装前必须通过 Authenticode（`WinVerifyTrust`）：
-  - 未签名/签名损坏/证书链不受信任 → 默认拒绝，不会启动安装器；
-  - 配置 `SDW_UPDATE_SIGNER_SHA256` 时证书指纹必须完全匹配；
+  - 未签名/签名损坏/证书链不受信任且没有可信指纹 → 默认拒绝，不会启动安装器；
+  - 配置 `SDW_UPDATE_SIGNER_SHA256`，或清单提供 `signer_sha256` 时证书指纹必须完全匹配；
   - 撤销检查用 `WTD_REVOKE_NONE`（离线机器访问不到 CRL 不能让更新失败），
     证书链和摘要仍由系统校验；
+  - 自签证书链报「证书链不受信任」（`0x800B0109` / `0x800B010A`）且已固定指纹时，
+    走不依赖系统根证书的完整校验：验证 PKCS#7 签名、PE 摘要、证书有效期与 Code Signing
+    EKU，再比对叶子证书 SHA-256；未签名、摘要被改或指纹不符仍然拒绝。旧版客户端如果
+    还没有这段固定指纹离线校验逻辑，首次需要手动安装一次新版安装包，之后才能自动更新；
   - 只有测试环境显式 `SDW_UPDATE_ALLOW_UNSIGNED=1` 才放行未签名包，并写
     `update_unsigned_allowed` 日志；打包脚本检测到该开关会拒绝打包。
 - `apply --dry-run` 会报告 `signature`（valid/unsigned），配置指纹时同样校验。
@@ -152,12 +165,23 @@ sdwd update apply
 
 ## 发布步骤
 
-1. `scripts/build-installers.sh` 产出 setup.exe（版本已带打包时间哈希）。
-2. 安装包用 Code Signing 证书签名（`scripts/windows/sign-pe.sh`，打包脚本会按需调用）。
-3. `scripts/update/publish.sh dist/installers/SDWorkflow-<version>-setup.exe --notes "…"`
-   自动算 `sha256`/`size`、写清单、用 `/etc/sdw-update/update-key.pem` 签名并回验，
-   放进内置站点（`/srv/sdw-update`）的 `releases/<version>/` 和稳定入口。
-4. 打包环境从 `.env` 读取 `SDW_UPDATE_URL` / `SDW_UPDATE_PUBKEY` 写入安装包 `.env`；
+默认由一键打包脚本自动发布：
+
+1. 在仓库 `.env` 配置更新地址与公钥（`SDW_UPDATE_URL_BASE`，或含 `/manifest.json`
+   的 `SDW_UPDATE_URL`；以及 `SDW_UPDATE_PUBKEY`）、代码签名证书
+   （`SDW_CODESIGN_PFX` 或 `SDW_CODESIGN_CERT` + `SDW_CODESIGN_KEY`）、清单签名密钥
+   （`SDW_UPDATE_SIGNING_KEY` / `SDW_UPDATE_PUBKEY_FILE`）。发布站点目录可用
+   `SDW_UPDATE_SITE` 指定，默认 `/srv/sdw-update`。
+2. 执行 `scripts/build-installers.sh --notes "…"`。脚本构建并签名 Windows 安装包
+   （版本已带打包时间哈希），把版本/哈希/校验和写入 `dist/installers/BUILD.txt` 与
+   `SHA256SUMS.txt`，随后自动调用 `scripts/update/publish.sh`。
+3. `publish.sh` 先强制校验安装包 Authenticode 证书链与叶子证书指纹，再计算
+   `sha256`/`size`、写入 `signer_sha256`，用 Ed25519 私钥签清单并用公钥回验；
+   校验通过后才写入站点的 `releases/<version>/` 和稳定入口，成功后
+   `BUILD.txt` 追加 `published: true`。
+4. 只打包不发布加 `--no-publish`；需要手动补发时执行
+   `scripts/update/publish.sh dist/installers/SDWorkflow-setup.exe --notes "…"`。
+5. 打包环境从 `.env` 读取 `SDW_UPDATE_URL` / `SDW_UPDATE_PUBKEY` 写入安装包 `.env`；
    自建镜像改这两个变量即可。
 
 分发服务（systemd + 跳板机 nginx + ssh -R + DNS）的部署与回滚见

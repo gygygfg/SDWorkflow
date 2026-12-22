@@ -4,7 +4,7 @@ use std::sync::Mutex;
 use rusqlite::Connection;
 use thiserror::Error;
 
-pub const SCHEMA_VERSION: i64 = 20;
+pub const SCHEMA_VERSION: i64 = 26;
 
 const MIGRATIONS: &[(&str, &str)] = &[
     ("0001_core", include_str!("../migrations/0001_core.sql")),
@@ -62,6 +62,30 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0020_agent_identity",
         include_str!("../migrations/0020_agent_identity.sql"),
+    ),
+    (
+        "0021_remove_legacy_text_model",
+        include_str!("../migrations/0021_remove_legacy_text_model.sql"),
+    ),
+    (
+        "0022_agent_fixed_identity",
+        include_str!("../migrations/0022_agent_fixed_identity.sql"),
+    ),
+    (
+        "0023_resource_scopes",
+        include_str!("../migrations/0023_resource_scopes.sql"),
+    ),
+    (
+        "0024_project_creative",
+        include_str!("../migrations/0024_project_creative.sql"),
+    ),
+    (
+        "0025_model_config",
+        include_str!("../migrations/0025_model_config.sql"),
+    ),
+    (
+        "0026_episodes_character_media",
+        include_str!("../migrations/0026_episodes_character_media.sql"),
     ),
 ];
 
@@ -302,6 +326,108 @@ mod tests {
                 rusqlite::params![project],
             );
             assert!(duplicate.is_err());
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn migration_0021_removes_legacy_placeholder_text_model_config() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        for (index, (_name, sql)) in MIGRATIONS.iter().enumerate().take(20) {
+            conn.execute_batch(sql).unwrap();
+            conn.pragma_update(None, "user_version", (index + 1) as i64)
+                .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO config_item (row_id, kind, name, scope, project_id, value_json, revision, created_at, updated_at) VALUES \
+             ('r1', 'models', 'text', 'global', NULL, \
+              '{\"enabled\":true,\"provider\":\"openai_compatible\",\"base_url\":\"http://127.0.0.1:8080/v1\",\"model\":\"local-text\",\"api_key_env\":\"SDW_TEXT_KEY\"}', \
+              1, 1, 1), \
+             ('r2', 'models', 'image', 'global', NULL, \
+              '{\"enabled\":true,\"provider\":\"openai_compatible\",\"base_url\":\"http://127.0.0.1:8080/v1\",\"model\":\"local-image\"}', \
+              1, 1, 1)",
+            [],
+        )
+        .unwrap();
+        let db = Db::from_conn(conn, false).unwrap();
+        assert_eq!(db.schema_version().unwrap(), SCHEMA_VERSION);
+        let remaining: Vec<String> = db
+            .with_conn(|conn| {
+                let mut stmt = conn.prepare("SELECT name FROM config_item ORDER BY name")?;
+                let rows = stmt.query_map([], |row| row.get(0))?;
+                Ok(rows.collect::<Result<Vec<String>, _>>()?)
+            })
+            .unwrap();
+        assert_eq!(remaining, vec!["image".to_string()]);
+    }
+
+    #[test]
+    fn migration_0023_adds_scopes_without_losing_workflow_runs() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        for (index, (_name, sql)) in MIGRATIONS.iter().enumerate().take(22) {
+            conn.execute_batch(sql).unwrap();
+            conn.pragma_update(None, "user_version", (index + 1) as i64)
+                .unwrap();
+        }
+        let project = "0190f000-0000-7000-8000-000000000001";
+        conn.execute(
+            "INSERT INTO project (id, name, status, root_path, created_at, updated_at) \
+             VALUES (?1, 'legacy', 'active', '/tmp/legacy', 1, 1)",
+            rusqlite::params![project],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO workflow (id, project_id, name, doc_json, revision, created_at, updated_at) \
+             VALUES ('0190f000-0000-7000-8000-000000000020', ?1, '旧流程', '{\"nodes\":[]}', 1, 1, 1)",
+            rusqlite::params![project],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO workflow_run \
+             (id, workflow_id, project_id, state, doc_json, input_json, output_json, created_at) \
+             VALUES ('0190f000-0000-7000-8000-000000000030', \
+                     '0190f000-0000-7000-8000-000000000020', ?1, 'succeeded', \
+                     '{\"nodes\":[]}', '{}', '{}', 1)",
+            rusqlite::params![project],
+        )
+        .unwrap();
+
+        let db = Db::from_conn(conn, false).unwrap();
+        db.with_conn(|conn| {
+            let (scope, project_id): (String, Option<String>) = conn.query_row(
+                "SELECT scope, project_id FROM workflow WHERE id = '0190f000-0000-7000-8000-000000000020'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(scope, "project");
+            assert_eq!(project_id.as_deref(), Some(project));
+            let runs: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM workflow_run WHERE id = '0190f000-0000-7000-8000-000000000030'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(runs, 1);
+            let fk_issues: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM pragma_foreign_key_check",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(fk_issues, 0);
+
+            conn.execute(
+                "INSERT INTO workflow (id, scope, project_id, name, doc_json, revision, created_at, updated_at) \
+                 VALUES ('0190f000-0000-7000-8000-000000000021', 'global', NULL, '全局流程', '{\"nodes\":[]}', 1, 1, 1)",
+                [],
+            )?;
+            let invalid = conn.execute(
+                "INSERT INTO workflow (id, scope, project_id, name, doc_json, revision, created_at, updated_at) \
+                 VALUES ('0190f000-0000-7000-8000-000000000022', 'global', ?1, '坏流程', '{\"nodes\":[]}', 1, 1, 1)",
+                rusqlite::params![project],
+            );
+            assert!(invalid.is_err());
             Ok(())
         })
         .unwrap();

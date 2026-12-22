@@ -232,26 +232,6 @@
 				"required": ["session", "messages"],
 				"type": "object"
 			},
-			"AgentIdentityResponse": {
-				"description": "内置 Agent 身份（开箱即用，无需用户配置）。",
-				"properties": {
-					"greeting": { "type": "string" },
-					"id": { "type": "string" },
-					"name": { "type": "string" },
-					"suggestions": { "items": { "type": "string" }, "type": "array" },
-					"summary": { "type": "string" },
-					"system_prompt": { "type": "string" }
-				},
-				"required": [
-					"id",
-					"name",
-					"summary",
-					"greeting",
-					"suggestions",
-					"system_prompt"
-				],
-				"type": "object"
-			},
 			"AgentMessageId": { "type": "string" },
 			"AgentMessageResponse": {
 				"properties": {
@@ -325,6 +305,64 @@
 					"parameters": { "type": "object" }
 				},
 				"required": ["name", "description", "parameters"],
+				"type": "object"
+			},
+			"AgentUserAskAnswerRequest": {
+				"properties": {
+					"cancelled": { "type": "boolean" },
+					"selected": { "items": { "type": "string" }, "type": "array" }
+				},
+				"type": "object"
+			},
+			"AgentUserAskAnswerResponse": {
+				"properties": { "accepted": { "type": "boolean" } },
+				"required": ["accepted"],
+				"type": "object"
+			},
+			"AgentUserAskOptionResponse": {
+				"properties": {
+					"description": { "type": "string" },
+					"group": { "type": ["string", "null"] },
+					"label": { "type": "string" },
+					"preview_url": { "type": ["string", "null"] },
+					"value": { "type": "string" }
+				},
+				"required": ["value", "label"],
+				"type": "object"
+			},
+			"AgentUserAskResponse": {
+				"properties": {
+					"allow_cancel": { "type": "boolean" },
+					"created_at": { "format": "int64", "type": "integer" },
+					"detail": { "type": "string" },
+					"id": { "type": "string" },
+					"kind": { "type": "string" },
+					"multiple": { "type": "boolean" },
+					"options": {
+						"items": {
+							"$ref": "#/components/schemas/AgentUserAskOptionResponse"
+						},
+						"type": "array"
+					},
+					"project_id": {
+						"oneOf": [
+							{ "type": "null" },
+							{ "$ref": "#/components/schemas/ProjectId" }
+						]
+					},
+					"question": { "type": "string" },
+					"session_id": { "$ref": "#/components/schemas/AgentSessionId" }
+				},
+				"required": [
+					"id",
+					"session_id",
+					"kind",
+					"question",
+					"options",
+					"multiple",
+					"allow_cancel",
+					"created_at"
+				],
 				"type": "object"
 			},
 			"ApplyAsrRequest": {
@@ -817,26 +855,59 @@
 				"required": ["currency", "monthly_cap", "spent"],
 				"type": "object"
 			},
-			"CharacterCard": {
+			"CharacterCardResponse": {
 				"properties": {
 					"appearance": { "type": "string" },
-					"consistency": {
-						"description": "一致性约束：发色/脸型/年龄/不能变的细节。",
-						"type": "string"
-					},
+					"builtin": { "type": "boolean" },
+					"consistency": { "type": "string" },
 					"created_at": { "format": "int64", "type": "integer" },
+					"has_thumbnail": {
+						"description": "内置真实缩略图（随包发布；由 `/characters/:id/thumbnail` 提供）。",
+						"type": "boolean"
+					},
 					"id": { "$ref": "#/components/schemas/CharacterId" },
 					"name": { "type": "string" },
 					"negative": { "type": "string" },
-					"project_id": { "$ref": "#/components/schemas/ProjectId" },
+					"project_id": {
+						"oneOf": [
+							{ "type": "null" },
+							{ "$ref": "#/components/schemas/ProjectId" }
+						]
+					},
+					"readonly": { "type": "boolean" },
 					"ref_asset_ids": {
+						"items": { "$ref": "#/components/schemas/AssetId" },
+						"type": "array"
+					},
+					"scope": { "$ref": "#/components/schemas/ResourceScope" },
+					"thumbnail_asset_id": {
+						"oneOf": [
+							{ "type": "null" },
+							{ "$ref": "#/components/schemas/AssetId" }
+						]
+					},
+					"turnaround_asset_ids": {
 						"items": { "$ref": "#/components/schemas/AssetId" },
 						"type": "array"
 					},
 					"updated_at": { "format": "int64", "type": "integer" },
 					"wardrobe": { "type": "string" }
 				},
-				"required": ["id", "project_id", "name", "created_at", "updated_at"],
+				"required": [
+					"id",
+					"scope",
+					"name",
+					"appearance",
+					"wardrobe",
+					"consistency",
+					"negative",
+					"ref_asset_ids",
+					"turnaround_asset_ids",
+					"created_at",
+					"updated_at",
+					"builtin",
+					"readonly"
+				],
 				"type": "object"
 			},
 			"CharacterId": { "type": "string" },
@@ -848,6 +919,16 @@
 					"name": { "type": "string" },
 					"negative": { "type": "string" },
 					"ref_asset_ids": {
+						"items": { "$ref": "#/components/schemas/AssetId" },
+						"type": "array"
+					},
+					"thumbnail_asset_id": {
+						"oneOf": [
+							{ "type": "null" },
+							{ "$ref": "#/components/schemas/AssetId" }
+						]
+					},
+					"turnaround_asset_ids": {
 						"items": { "$ref": "#/components/schemas/AssetId" },
 						"type": "array"
 					},
@@ -1024,6 +1105,14 @@
 				],
 				"type": "object"
 			},
+			"CopyResourceRequest": {
+				"properties": {
+					"name": { "type": ["string", "null"] },
+					"project_id": { "$ref": "#/components/schemas/ProjectId" }
+				},
+				"required": ["project_id"],
+				"type": "object"
+			},
 			"CostAskResponse": {
 				"properties": {
 					"confidence": { "$ref": "#/components/schemas/CostConfidence" },
@@ -1112,10 +1201,6 @@
 			},
 			"CreateAgentSessionRequest": {
 				"properties": {
-					"identity": {
-						"description": "内置身份 ID；省略时使用默认身份 assistant。",
-						"type": ["string", "null"]
-					},
 					"project_id": {
 						"oneOf": [
 							{ "type": "null" },
@@ -1163,6 +1248,48 @@
 				"required": ["name"],
 				"type": "object"
 			},
+			"CreateCharacterRequest": {
+				"properties": {
+					"card": { "$ref": "#/components/schemas/CharacterInput" },
+					"project_id": {
+						"oneOf": [
+							{ "type": "null" },
+							{ "$ref": "#/components/schemas/ProjectId" }
+						]
+					},
+					"scope": { "$ref": "#/components/schemas/ResourceScope" }
+				},
+				"required": ["card"],
+				"type": "object"
+			},
+			"CreateEffectTemplateRequest": {
+				"properties": {
+					"card": { "$ref": "#/components/schemas/EffectTemplateInput" },
+					"project_id": {
+						"oneOf": [
+							{ "type": "null" },
+							{ "$ref": "#/components/schemas/ProjectId" }
+						]
+					},
+					"scope": { "$ref": "#/components/schemas/ResourceScope" }
+				},
+				"required": ["card"],
+				"type": "object"
+			},
+			"CreateEpisodeRequest": {
+				"properties": {
+					"number": {
+						"format": "int32",
+						"minimum": 0,
+						"type": ["integer", "null"]
+					},
+					"status": { "$ref": "#/components/schemas/EpisodeStatus" },
+					"summary": { "type": "string" },
+					"title": { "type": "string" }
+				},
+				"required": ["title"],
+				"type": "object"
+			},
 			"CreateJobRequest": {
 				"properties": {
 					"input": { "type": "object" },
@@ -1172,12 +1299,45 @@
 				"required": ["project_id", "kind"],
 				"type": "object"
 			},
+			"CreateLibraryWorkflowRequest": {
+				"properties": {
+					"doc": { "$ref": "#/components/schemas/WorkflowDoc" },
+					"name": { "type": "string" },
+					"project_id": {
+						"oneOf": [
+							{ "type": "null" },
+							{ "$ref": "#/components/schemas/ProjectId" }
+						]
+					},
+					"scope": { "$ref": "#/components/schemas/ResourceScope" }
+				},
+				"required": ["name", "doc"],
+				"type": "object"
+			},
 			"CreateProjectRequest": {
 				"properties": {
+					"creative": { "$ref": "#/components/schemas/ProjectCreative" },
 					"name": { "type": "string" },
-					"root_path": { "type": "string" }
+					"root_path": {
+						"description": "留空时由桌面端保存到 `$SDW_HOME/projects/<工程 ID>`。",
+						"type": ["string", "null"]
+					}
 				},
-				"required": ["name", "root_path"],
+				"required": ["name"],
+				"type": "object"
+			},
+			"CreateStyleCardRequest": {
+				"properties": {
+					"card": { "$ref": "#/components/schemas/StyleCardInput" },
+					"project_id": {
+						"oneOf": [
+							{ "type": "null" },
+							{ "$ref": "#/components/schemas/ProjectId" }
+						]
+					},
+					"scope": { "$ref": "#/components/schemas/ResourceScope" }
+				},
+				"required": ["card"],
 				"type": "object"
 			},
 			"CreateWorkflowRequest": {
@@ -1236,6 +1396,69 @@
 					"jobs_cancelled",
 					"active_labels",
 					"events"
+				],
+				"type": "object"
+			},
+			"DiagnosticsLogCounts": {
+				"properties": {
+					"debug": { "minimum": 0, "type": "integer" },
+					"error": { "minimum": 0, "type": "integer" },
+					"info": { "minimum": 0, "type": "integer" },
+					"other": { "minimum": 0, "type": "integer" },
+					"warn": { "minimum": 0, "type": "integer" }
+				},
+				"required": ["error", "warn", "info", "debug", "other"],
+				"type": "object"
+			},
+			"DiagnosticsLogEntry": {
+				"properties": {
+					"event": { "type": "string" },
+					"fields": { "type": "object" },
+					"level": { "type": "string" },
+					"line": {
+						"description": "已脱敏的完整 JSON 行，便于直接复制。",
+						"type": "string"
+					},
+					"ts": { "format": "int64", "type": ["integer", "null"] }
+				},
+				"required": ["level", "event", "fields", "line"],
+				"type": "object"
+			},
+			"DiagnosticsLogsQuery": {
+				"properties": {
+					"level": {
+						"description": "all / debug / info / warn / error",
+						"type": ["string", "null"]
+					},
+					"limit": {
+						"format": "int32",
+						"minimum": 0,
+						"type": ["integer", "null"]
+					}
+				},
+				"type": "object"
+			},
+			"DiagnosticsLogsResponse": {
+				"properties": {
+					"counts": { "$ref": "#/components/schemas/DiagnosticsLogCounts" },
+					"entries": {
+						"items": { "$ref": "#/components/schemas/DiagnosticsLogEntry" },
+						"type": "array"
+					},
+					"level": { "type": "string" },
+					"path": { "type": "string" },
+					"returned": { "minimum": 0, "type": "integer" },
+					"total": { "minimum": 0, "type": "integer" },
+					"truncated": { "type": "boolean" }
+				},
+				"required": [
+					"path",
+					"level",
+					"total",
+					"returned",
+					"truncated",
+					"counts",
+					"entries"
 				],
 				"type": "object"
 			},
@@ -1298,10 +1521,25 @@
 				"properties": {
 					"call_method": { "type": "string" },
 					"capabilities": { "items": { "type": "string" }, "type": "array" },
+					"capability_edges": {
+						"description": "输入 × 输出的完整二部图组合，例如 `text->image`。",
+						"items": { "type": "string" },
+						"type": "array"
+					},
 					"confidence": { "format": "int32", "minimum": 0, "type": "integer" },
 					"id": { "type": "string" },
+					"input_modalities": {
+						"description": "可接受的输入模态（text / image / audio / video）。",
+						"items": { "type": "string" },
+						"type": "array"
+					},
 					"model_type": { "type": "string" },
 					"needs_review": { "type": "boolean" },
+					"output_modalities": {
+						"description": "可产出的输出模态（text / image / audio / video）。",
+						"items": { "type": "string" },
+						"type": "array"
+					},
 					"reason": { "type": "string" },
 					"source": {
 						"description": "`remote` 为在线 `/models` 返回；`preset` 为仓库价格表里的已知默认模型。",
@@ -1339,6 +1577,87 @@
 					}
 				},
 				"type": "object"
+			},
+			"EffectTemplateInput": {
+				"properties": {
+					"category": { "type": "string" },
+					"id": { "type": ["string", "null"] },
+					"name": { "type": "string" },
+					"negative": { "type": "string" },
+					"params": { "type": "object" },
+					"prompt": { "type": "string" },
+					"summary": { "type": "string" },
+					"tags": { "items": { "type": "string" }, "type": "array" }
+				},
+				"required": ["name"],
+				"type": "object"
+			},
+			"EffectTemplateResponse": {
+				"properties": {
+					"builtin": { "type": "boolean" },
+					"category": { "type": "string" },
+					"created_at": { "format": "int64", "type": "integer" },
+					"id": { "type": "string" },
+					"name": { "type": "string" },
+					"negative": { "type": "string" },
+					"params": { "type": "object" },
+					"project_id": {
+						"oneOf": [
+							{ "type": "null" },
+							{ "$ref": "#/components/schemas/ProjectId" }
+						]
+					},
+					"prompt": { "type": "string" },
+					"readonly": { "type": "boolean" },
+					"scope": { "$ref": "#/components/schemas/ResourceScope" },
+					"summary": { "type": "string" },
+					"tags": { "items": { "type": "string" }, "type": "array" },
+					"updated_at": { "format": "int64", "type": "integer" }
+				},
+				"required": [
+					"id",
+					"name",
+					"category",
+					"summary",
+					"prompt",
+					"negative",
+					"tags",
+					"params",
+					"scope",
+					"created_at",
+					"updated_at",
+					"builtin",
+					"readonly"
+				],
+				"type": "object"
+			},
+			"EpisodeId": { "type": "string" },
+			"EpisodeResponse": {
+				"properties": {
+					"created_at": { "format": "int64", "type": "integer" },
+					"id": { "$ref": "#/components/schemas/EpisodeId" },
+					"number": { "format": "int32", "minimum": 0, "type": "integer" },
+					"project_id": { "$ref": "#/components/schemas/ProjectId" },
+					"status": { "$ref": "#/components/schemas/EpisodeStatus" },
+					"summary": { "type": "string" },
+					"title": { "type": "string" },
+					"updated_at": { "format": "int64", "type": "integer" }
+				},
+				"required": [
+					"id",
+					"project_id",
+					"number",
+					"title",
+					"summary",
+					"status",
+					"created_at",
+					"updated_at"
+				],
+				"type": "object"
+			},
+			"EpisodeStatus": {
+				"enum": ["planned", "active", "done"],
+				"type": "string"
 			},
 			"ExportCheckResponse": {
 				"properties": {
@@ -1407,12 +1726,28 @@
 						]
 					},
 					"created_at": { "format": "int64", "type": "integer" },
+					"filename": {
+						"description": "下载时使用的文件名。",
+						"type": "string"
+					},
+					"format": {
+						"description": "导出格式：`mp4` / `zip`。",
+						"type": "string"
+					},
 					"id": { "type": "string" },
 					"project_id": { "$ref": "#/components/schemas/ProjectId" },
 					"sha256": { "type": "string" },
 					"size_bytes": { "format": "int64", "minimum": 0, "type": "integer" }
 				},
-				"required": ["id", "project_id", "size_bytes", "sha256", "created_at"],
+				"required": [
+					"id",
+					"project_id",
+					"format",
+					"filename",
+					"size_bytes",
+					"sha256",
+					"created_at"
+				],
 				"type": "object"
 			},
 			"ExportTimelineSummaryResponse": {
@@ -1474,6 +1809,40 @@
 					"uptime_ms",
 					"started_at_ms",
 					"tools"
+				],
+				"type": "object"
+			},
+			"InstallModelRequest": {
+				"properties": { "id": { "type": "string" } },
+				"required": ["id"],
+				"type": "object"
+			},
+			"InstallModelResponse": {
+				"properties": {
+					"id": { "type": "string" },
+					"message": { "type": "string" },
+					"status": {
+						"description": "queued / downloading / already_installed。",
+						"type": "string"
+					}
+				},
+				"required": ["id", "status", "message"],
+				"type": "object"
+			},
+			"JianYingExportResponse": {
+				"properties": {
+					"clip_count": { "minimum": 0, "type": "integer" },
+					"draft_name": { "type": "string" },
+					"duration_ms": { "format": "int64", "minimum": 0, "type": "integer" },
+					"export": { "$ref": "#/components/schemas/ExportResponse" },
+					"warnings": { "items": { "type": "string" }, "type": "array" }
+				},
+				"required": [
+					"export",
+					"draft_name",
+					"duration_ms",
+					"clip_count",
+					"warnings"
 				],
 				"type": "object"
 			},
@@ -1540,6 +1909,23 @@
 				},
 				"type": "object"
 			},
+			"ListCharactersQuery": {
+				"properties": {
+					"project_id": {
+						"oneOf": [
+							{ "type": "null" },
+							{ "$ref": "#/components/schemas/ProjectId" }
+						]
+					},
+					"scope": {
+						"oneOf": [
+							{ "type": "null" },
+							{ "$ref": "#/components/schemas/ResourceScope" }
+						]
+					}
+				},
+				"type": "object"
+			},
 			"ListJobsQuery": {
 				"properties": {
 					"cursor": { "type": ["string", "null"] },
@@ -1552,6 +1938,46 @@
 						"oneOf": [
 							{ "type": "null" },
 							{ "$ref": "#/components/schemas/ProjectId" }
+						]
+					}
+				},
+				"type": "object"
+			},
+			"ListResourcesQuery": {
+				"properties": {
+					"project_id": {
+						"oneOf": [
+							{ "type": "null" },
+							{ "$ref": "#/components/schemas/ProjectId" }
+						]
+					},
+					"scope": {
+						"oneOf": [
+							{ "type": "null" },
+							{ "$ref": "#/components/schemas/ResourceScope" }
+						]
+					}
+				},
+				"type": "object"
+			},
+			"ListWorkflowsQuery": {
+				"properties": {
+					"cursor": { "type": ["string", "null"] },
+					"limit": {
+						"format": "int32",
+						"minimum": 0,
+						"type": ["integer", "null"]
+					},
+					"project_id": {
+						"oneOf": [
+							{ "type": "null" },
+							{ "$ref": "#/components/schemas/ProjectId" }
+						]
+					},
+					"scope": {
+						"oneOf": [
+							{ "type": "null" },
+							{ "$ref": "#/components/schemas/ResourceScope" }
 						]
 					}
 				},
@@ -1581,6 +2007,43 @@
 					"ok": { "type": "boolean" }
 				},
 				"required": ["ok", "id", "bytes"],
+				"type": "object"
+			},
+			"LogUploadSettingsResponse": {
+				"properties": {
+					"configured": {
+						"description": "是否已有可用的地址与 Token。",
+						"type": "boolean"
+					},
+					"editable": {
+						"description": "是否允许在「配置 → 诊断」里修改。",
+						"type": "boolean"
+					},
+					"source": {
+						"description": "配置来源：none / env / package / file。",
+						"type": "string"
+					},
+					"token_hint": {
+						"description": "Token 的打码前缀，便于确认当前配置的是哪一份。",
+						"type": "string"
+					},
+					"token_set": {
+						"description": "是否已设置 Token；永不返回 Token 明文。",
+						"type": "boolean"
+					},
+					"url": {
+						"description": "日志收集服务地址；不包含 Token。",
+						"type": "string"
+					}
+				},
+				"required": [
+					"configured",
+					"url",
+					"token_set",
+					"token_hint",
+					"source",
+					"editable"
+				],
 				"type": "object"
 			},
 			"LoginStartResponse": {
@@ -1644,13 +2107,36 @@
 			"MediaState": { "enum": ["ready", "missing"], "type": "string" },
 			"ModelItemResponse": {
 				"properties": {
+					"downloading": {
+						"description": "当前进程是否正在后台下载该模型。",
+						"type": "boolean"
+					},
+					"error": {
+						"description": "最近一次后台安装失败原因；成功后清空。",
+						"type": ["string", "null"]
+					},
+					"group_id": {
+						"description": "按功能归组，便于配置页直接展示。",
+						"type": "string"
+					},
+					"group_label": { "type": "string" },
 					"id": { "type": "string" },
 					"installed": { "type": "boolean" },
+					"installed_bytes": {
+						"description": "已写入目标文件或 `.part` 的字节数。",
+						"format": "int64",
+						"minimum": 0,
+						"type": "integer"
+					},
 					"sha256": {
 						"description": "清单期望的 sha256；空字符串表示官方未公布。",
 						"type": "string"
 					},
 					"size_bytes": { "format": "int64", "minimum": 0, "type": "integer" },
+					"state": {
+						"description": "本地状态：missing / partial / broken / installed / verified / downloading / failed。",
+						"type": "string"
+					},
 					"target": {
 						"description": "相对模型根目录的路径。",
 						"type": "string"
@@ -1665,10 +2151,15 @@
 					"id",
 					"title",
 					"size_bytes",
+					"installed_bytes",
 					"target",
 					"installed",
 					"verified",
-					"sha256"
+					"sha256",
+					"state",
+					"group_id",
+					"group_label",
+					"downloading"
 				],
 				"type": "object"
 			},
@@ -1684,6 +2175,14 @@
 					}
 				},
 				"required": ["root", "items"],
+				"type": "object"
+			},
+			"NodePosition": {
+				"properties": {
+					"x": { "format": "int32", "type": "integer" },
+					"y": { "format": "int32", "type": "integer" }
+				},
+				"required": ["x", "y"],
 				"type": "object"
 			},
 			"P2pInfoResponse": {
@@ -2010,10 +2509,55 @@
 				"required": ["platforms", "verified", "config_source"],
 				"type": "object"
 			},
+			"ProjectCreative": {
+				"description": "项目创作脚手架：创建项目时一次搭好题材、世界、人物、场景、画风、镜头、\n声音与限制条件，后续图片/视频提示词会自动引用这些信息。",
+				"properties": {
+					"aspect_ratio": { "type": "string" },
+					"audience": { "type": "string" },
+					"camera_language": { "type": "string" },
+					"cast": { "type": "string" },
+					"character_ids": {
+						"items": { "$ref": "#/components/schemas/CharacterId" },
+						"type": "array"
+					},
+					"color_palette": { "type": "string" },
+					"composition": { "type": "string" },
+					"conflict": { "type": "string" },
+					"constraints": { "type": "string" },
+					"costume": { "type": "string" },
+					"dialogue_style": { "type": "string" },
+					"era": { "type": "string" },
+					"genre": { "type": "string" },
+					"keywords": { "items": { "type": "string" }, "type": "array" },
+					"language": { "type": "string" },
+					"lighting": { "type": "string" },
+					"logline": { "type": "string" },
+					"mood_curve": { "type": "string" },
+					"negative": { "type": "string" },
+					"notes": { "type": "string" },
+					"pacing": { "type": "string" },
+					"premise": { "type": "string" },
+					"props": { "type": "string" },
+					"references": { "type": "string" },
+					"region": { "type": "string" },
+					"scenes": { "items": { "type": "string" }, "type": "array" },
+					"sound": { "type": "string" },
+					"structure": { "type": "string" },
+					"target_duration": { "type": "string" },
+					"texture": { "type": "string" },
+					"theme": { "type": "string" },
+					"tone": { "type": "string" },
+					"visual_style": { "type": "string" },
+					"visual_style_id": { "type": "string" },
+					"world_rules": { "type": "string" }
+				},
+				"type": "object"
+			},
 			"ProjectId": { "type": "string" },
 			"ProjectResponse": {
 				"properties": {
 					"created_at": { "format": "int64", "type": "integer" },
+					"creative": { "$ref": "#/components/schemas/ProjectCreative" },
 					"id": { "$ref": "#/components/schemas/ProjectId" },
 					"name": { "type": "string" },
 					"revision": { "format": "int64", "minimum": 0, "type": "integer" },
@@ -2026,6 +2570,7 @@
 					"name",
 					"status",
 					"root_path",
+					"creative",
 					"revision",
 					"created_at",
 					"updated_at"
@@ -2038,6 +2583,10 @@
 					"appearance": { "type": "string" },
 					"consistency": { "type": "string" },
 					"name": { "type": "string" },
+					"turnaround_asset_ids": {
+						"items": { "$ref": "#/components/schemas/AssetId" },
+						"type": "array"
+					},
 					"wardrobe": { "type": "string" }
 				},
 				"required": ["name"],
@@ -2081,17 +2630,68 @@
 				"enum": ["h3_local", "comfy", "seedance", "generic"],
 				"type": "string"
 			},
+			"PromptRefineResponse": {
+				"properties": {
+					"completion_tokens": {
+						"format": "int64",
+						"minimum": 0,
+						"type": "integer"
+					},
+					"model": { "type": "string" },
+					"plan": {
+						"$ref": "#/components/schemas/PromptPlanResponse",
+						"description": "确定性编译结果（含项目设定、角色、风格卡、负面词）。"
+					},
+					"prompt": {
+						"description": "AI 循环细化后的最终提示词；0 轮时等于 plan.positive。",
+						"type": "string"
+					},
+					"prompt_tokens": {
+						"format": "int64",
+						"minimum": 0,
+						"type": "integer"
+					},
+					"rounds": {
+						"items": {
+							"$ref": "#/components/schemas/PromptRefineRoundResponse"
+						},
+						"type": "array"
+					}
+				},
+				"required": [
+					"plan",
+					"prompt",
+					"rounds",
+					"model",
+					"prompt_tokens",
+					"completion_tokens"
+				],
+				"type": "object"
+			},
+			"PromptRefineRoundResponse": {
+				"properties": {
+					"focus": { "type": "string" },
+					"output": { "type": "string" },
+					"round": { "format": "int32", "minimum": 0, "type": "integer" }
+				},
+				"required": ["round", "focus", "output"],
+				"type": "object"
+			},
 			"PromptSectionKey": {
 				"enum": [
 					"subject",
 					"action",
+					"creative",
 					"location",
+					"scene",
 					"lighting",
 					"camera",
 					"mood",
 					"style",
 					"characters",
 					"dialogue",
+					"audio",
+					"constraints",
 					"quality"
 				],
 				"type": "string"
@@ -2326,6 +2926,19 @@
 				"enum": ["unchecked", "pass", "warn", "fail"],
 				"type": "string"
 			},
+			"RefinePromptRequest": {
+				"properties": {
+					"request": { "$ref": "#/components/schemas/CompilePromptRequest" },
+					"rounds": {
+						"description": "迭代补充细节的轮数；默认 2，最多 3，0 表示只编译。",
+						"format": "int32",
+						"minimum": 0,
+						"type": "integer"
+					}
+				},
+				"required": ["request"],
+				"type": "object"
+			},
 			"RelayStatusResponse": {
 				"description": "公网中转状态（只给桌面本机看，公网入口一律 403）。",
 				"properties": {
@@ -2424,6 +3037,17 @@
 					"value": { "type": "object" }
 				},
 				"required": ["value", "sources"],
+				"type": "object"
+			},
+			"ResourceKind": { "enum": ["style", "effect"], "type": "string" },
+			"ResourceScope": { "enum": ["global", "project"], "type": "string" },
+			"RetryJobRequest": {
+				"properties": {
+					"input": {
+						"description": "修改后的完整输入；留空时沿用原失败作业的输入。",
+						"type": ["object", "null"]
+					}
+				},
 				"type": "object"
 			},
 			"ReviewAction": {
@@ -2698,7 +3322,15 @@
 				"type": "object"
 			},
 			"StartWorkflowRunRequest": {
-				"properties": { "input": { "type": "object" } },
+				"properties": {
+					"input": { "type": "object" },
+					"project_id": {
+						"oneOf": [
+							{ "type": "null" },
+							{ "$ref": "#/components/schemas/ProjectId" }
+						]
+					}
+				},
 				"type": "object"
 			},
 			"StyleAssetPackResponse": {
@@ -2746,34 +3378,102 @@
 				"required": ["enabled", "root", "packs"],
 				"type": "object"
 			},
-			"StyleCardResponse": {
+			"StyleCardInput": {
 				"properties": {
 					"aspect": { "items": { "type": "string" }, "type": "array" },
 					"checks": { "items": { "type": "string" }, "type": "array" },
 					"en": { "type": "string" },
-					"family": {
-						"description": "mg = 整片动效；drama = 影视/短剧",
-						"type": "string"
+					"family": { "type": "string" },
+					"fonts": { "$ref": "#/components/schemas/StyleFontsResponse" },
+					"id": { "type": ["string", "null"] },
+					"image_model_order": {
+						"items": { "type": "string" },
+						"type": "array"
 					},
-					"has_frame": {
-						"description": "参考帧包已安装且这张卡能找到首帧。",
-						"type": "boolean"
-					},
-					"id": { "type": "string" },
 					"image_prompt": { "type": "string" },
+					"motion": { "$ref": "#/components/schemas/StyleMotionResponse" },
 					"name": { "type": "string" },
 					"negative": { "type": "string" },
 					"palette": { "$ref": "#/components/schemas/StylePaletteResponse" },
+					"summary": { "type": "string" },
+					"tags": { "items": { "type": "string" }, "type": "array" },
+					"text_policy": { "type": "string" },
+					"texture": { "type": "string" },
+					"thumbnail_asset_id": {
+						"oneOf": [
+							{ "type": "null" },
+							{ "$ref": "#/components/schemas/AssetId" }
+						]
+					},
+					"use_for": { "items": { "type": "string" }, "type": "array" },
+					"video_model_order": {
+						"items": { "type": "string" },
+						"type": "array"
+					},
+					"video_prompt": { "type": "string" }
+				},
+				"required": ["name"],
+				"type": "object"
+			},
+			"StyleCardResponse": {
+				"properties": {
+					"aspect": { "items": { "type": "string" }, "type": "array" },
+					"builtin": { "type": "boolean" },
+					"checks": { "items": { "type": "string" }, "type": "array" },
+					"created_at": { "format": "int64", "type": "integer" },
+					"en": { "type": "string" },
+					"family": {
+						"description": "9 个视觉家族之一：film / chinese / anime / sci_fi / painting / craft_3d / retro_print / graphic / experimental",
+						"type": "string"
+					},
+					"fonts": { "$ref": "#/components/schemas/StyleFontsResponse" },
+					"has_frame": {
+						"description": "这张卡能找到真实首帧（随包内置、用户生成或已安装参考包）。",
+						"type": "boolean"
+					},
+					"id": { "type": "string" },
+					"image_model_order": {
+						"description": "生图模型次序（`provider:model`）；严格按顺序选择并备用。",
+						"items": { "type": "string" },
+						"type": "array"
+					},
+					"image_prompt": { "type": "string" },
+					"motion": { "$ref": "#/components/schemas/StyleMotionResponse" },
+					"name": { "type": "string" },
+					"negative": { "type": "string" },
+					"palette": { "$ref": "#/components/schemas/StylePaletteResponse" },
+					"project_id": {
+						"oneOf": [
+							{ "type": "null" },
+							{ "$ref": "#/components/schemas/ProjectId" }
+						]
+					},
+					"readonly": { "type": "boolean" },
+					"ref_dir": { "type": "string" },
+					"scope": { "$ref": "#/components/schemas/ResourceScope" },
 					"source": { "$ref": "#/components/schemas/StyleSourceResponse" },
 					"summary": { "type": "string" },
 					"tags": { "items": { "type": "string" }, "type": "array" },
 					"text_policy": { "type": "string" },
 					"texture": { "type": "string" },
+					"thumbnail_asset_id": {
+						"oneOf": [
+							{ "type": "null" },
+							{ "$ref": "#/components/schemas/AssetId" }
+						]
+					},
+					"updated_at": { "format": "int64", "type": "integer" },
 					"use_for": { "items": { "type": "string" }, "type": "array" },
+					"video_model_order": {
+						"description": "生视频模型次序（`provider:model`）；严格按顺序选择并备用。",
+						"items": { "type": "string" },
+						"type": "array"
+					},
 					"video_prompt": { "type": "string" }
 				},
 				"required": [
 					"id",
+					"scope",
 					"name",
 					"en",
 					"family",
@@ -2788,8 +3488,35 @@
 					"video_prompt",
 					"negative",
 					"checks",
-					"source"
+					"source",
+					"fonts",
+					"motion",
+					"ref_dir",
+					"created_at",
+					"updated_at",
+					"builtin",
+					"readonly"
 				],
+				"type": "object"
+			},
+			"StyleFontsResponse": {
+				"properties": {
+					"body": { "type": "string" },
+					"mono": { "type": "string" },
+					"title": { "type": "string" }
+				},
+				"required": ["title", "body", "mono"],
+				"type": "object"
+			},
+			"StyleMotionResponse": {
+				"properties": {
+					"bpm": { "format": "int32", "minimum": 0, "type": "integer" },
+					"camera": { "type": "string" },
+					"cut_frames": { "format": "int32", "minimum": 0, "type": "integer" },
+					"easing": { "type": "string" },
+					"transition": { "type": "string" }
+				},
+				"required": ["bpm", "cut_frames", "easing", "camera", "transition"],
 				"type": "object"
 			},
 			"StylePaletteResponse": {
@@ -3060,10 +3787,7 @@
 				"type": "string"
 			},
 			"UpdateAgentSessionRequest": {
-				"properties": {
-					"identity": { "type": ["string", "null"] },
-					"title": { "type": ["string", "null"] }
-				},
+				"properties": { "title": { "type": ["string", "null"] } },
 				"type": "object"
 			},
 			"UpdateApplyResponse": {
@@ -3079,8 +3803,45 @@
 				"required": ["started", "dry_run", "version", "signature"],
 				"type": "object"
 			},
+			"UpdateEpisodeRequest": {
+				"properties": {
+					"number": {
+						"format": "int32",
+						"minimum": 0,
+						"type": ["integer", "null"]
+					},
+					"status": {
+						"oneOf": [
+							{ "type": "null" },
+							{ "$ref": "#/components/schemas/EpisodeStatus" }
+						]
+					},
+					"summary": { "type": ["string", "null"] },
+					"title": { "type": ["string", "null"] }
+				},
+				"type": "object"
+			},
+			"UpdateLogUploadSettingsRequest": {
+				"properties": {
+					"token": {
+						"description": "上传 Token；留空表示保留已保存的 Token。",
+						"type": "string"
+					},
+					"url": {
+						"description": "日志收集服务地址，仅支持 http/https。",
+						"type": "string"
+					}
+				},
+				"type": "object"
+			},
 			"UpdateProjectRequest": {
 				"properties": {
+					"creative": {
+						"oneOf": [
+							{ "type": "null" },
+							{ "$ref": "#/components/schemas/ProjectCreative" }
+						]
+					},
 					"name": { "type": ["string", "null"] },
 					"status": {
 						"oneOf": [
@@ -3285,11 +4046,16 @@
 			"WorkflowExportSource": {
 				"properties": {
 					"exported_at": { "format": "int64", "type": "integer" },
-					"project_id": { "$ref": "#/components/schemas/ProjectId" },
+					"project_id": {
+						"oneOf": [
+							{ "type": "null" },
+							{ "$ref": "#/components/schemas/ProjectId" }
+						]
+					},
 					"revision": { "format": "int64", "type": "integer" },
 					"workflow_id": { "$ref": "#/components/schemas/WorkflowId" }
 				},
-				"required": ["workflow_id", "project_id", "revision", "exported_at"],
+				"required": ["workflow_id", "revision", "exported_at"],
 				"type": "object"
 			},
 			"WorkflowId": { "type": "string" },
@@ -3385,6 +4151,15 @@
 						"description": "附加到作业输入里的字段（width/height/seconds/voice 等）。",
 						"type": "object"
 					},
+					"position": {
+						"oneOf": [
+							{ "type": "null" },
+							{
+								"$ref": "#/components/schemas/NodePosition",
+								"description": "画布坐标（像素）；未设置时由编辑器自动分层布局。"
+							}
+						]
+					},
 					"prompt": { "type": "string" },
 					"when": {
 						"description": "可选执行条件：`{{n1.text}} contains 猫`、`{{n1.text}} not_contains 猫`、\n`{{n1.text}} equals 文本`、`{{n1.text}}`（非空即执行）。",
@@ -3396,22 +4171,32 @@
 			},
 			"WorkflowResponse": {
 				"properties": {
+					"builtin": { "type": "boolean" },
 					"created_at": { "format": "int64", "type": "integer" },
 					"doc": { "$ref": "#/components/schemas/WorkflowDoc" },
 					"id": { "$ref": "#/components/schemas/WorkflowId" },
 					"name": { "type": "string" },
-					"project_id": { "$ref": "#/components/schemas/ProjectId" },
+					"project_id": {
+						"oneOf": [
+							{ "type": "null" },
+							{ "$ref": "#/components/schemas/ProjectId" }
+						]
+					},
+					"readonly": { "type": "boolean" },
 					"revision": { "format": "int64", "type": "integer" },
+					"scope": { "$ref": "#/components/schemas/ResourceScope" },
 					"updated_at": { "format": "int64", "type": "integer" }
 				},
 				"required": [
 					"id",
-					"project_id",
+					"scope",
 					"name",
 					"doc",
 					"revision",
 					"created_at",
-					"updated_at"
+					"updated_at",
+					"builtin",
+					"readonly"
 				],
 				"type": "object"
 			},
@@ -3534,22 +4319,6 @@
 				"tags": ["adobe"]
 			}
 		},
-		"/api/v1/agent/identities": {
-			"get": {
-				"operationId": "get_api_v1_agent_identities",
-				"responses": {
-					"200": { "description": "OK" },
-					"400": { "description": "Bad Request" },
-					"401": { "description": "Unauthorized" },
-					"404": { "description": "Not Found" },
-					"409": { "description": "Conflict" },
-					"422": { "description": "Unprocessable Entity" },
-					"500": { "description": "Internal Server Error" }
-				},
-				"summary": "GET /api/v1/agent/identities",
-				"tags": ["agent"]
-			}
-		},
 		"/api/v1/agent/sessions": {
 			"get": {
 				"operationId": "get_api_v1_agent_sessions",
@@ -3581,6 +4350,20 @@
 			}
 		},
 		"/api/v1/agent/sessions/{id}": {
+			"delete": {
+				"operationId": "delete_api_v1_agent_sessions__id",
+				"responses": {
+					"200": { "description": "OK" },
+					"400": { "description": "Bad Request" },
+					"401": { "description": "Unauthorized" },
+					"404": { "description": "Not Found" },
+					"409": { "description": "Conflict" },
+					"422": { "description": "Unprocessable Entity" },
+					"500": { "description": "Internal Server Error" }
+				},
+				"summary": "DELETE /api/v1/agent/sessions/:id",
+				"tags": ["agent"]
+			},
 			"get": {
 				"operationId": "get_api_v1_agent_sessions__id",
 				"responses": {
@@ -3685,6 +4468,38 @@
 					"500": { "description": "Internal Server Error" }
 				},
 				"summary": "GET /api/v1/agent/tools",
+				"tags": ["agent"]
+			}
+		},
+		"/api/v1/agent/user-asks/pending": {
+			"get": {
+				"operationId": "get_api_v1_agent_user_asks_pending",
+				"responses": {
+					"200": { "description": "OK" },
+					"400": { "description": "Bad Request" },
+					"401": { "description": "Unauthorized" },
+					"404": { "description": "Not Found" },
+					"409": { "description": "Conflict" },
+					"422": { "description": "Unprocessable Entity" },
+					"500": { "description": "Internal Server Error" }
+				},
+				"summary": "GET /api/v1/agent/user-asks/pending",
+				"tags": ["agent"]
+			}
+		},
+		"/api/v1/agent/user-asks/{id}/answer": {
+			"post": {
+				"operationId": "post_api_v1_agent_user_asks__id_answer",
+				"responses": {
+					"200": { "description": "OK" },
+					"400": { "description": "Bad Request" },
+					"401": { "description": "Unauthorized" },
+					"404": { "description": "Not Found" },
+					"409": { "description": "Conflict" },
+					"422": { "description": "Unprocessable Entity" },
+					"500": { "description": "Internal Server Error" }
+				},
+				"summary": "POST /api/v1/agent/user-asks/:id/answer",
 				"tags": ["agent"]
 			}
 		},
@@ -3894,6 +4709,36 @@
 				"tags": ["assets"]
 			}
 		},
+		"/api/v1/characters": {
+			"get": {
+				"operationId": "get_api_v1_characters",
+				"responses": {
+					"200": { "description": "OK" },
+					"400": { "description": "Bad Request" },
+					"401": { "description": "Unauthorized" },
+					"404": { "description": "Not Found" },
+					"409": { "description": "Conflict" },
+					"422": { "description": "Unprocessable Entity" },
+					"500": { "description": "Internal Server Error" }
+				},
+				"summary": "GET /api/v1/characters",
+				"tags": ["characters"]
+			},
+			"post": {
+				"operationId": "post_api_v1_characters",
+				"responses": {
+					"200": { "description": "OK" },
+					"400": { "description": "Bad Request" },
+					"401": { "description": "Unauthorized" },
+					"404": { "description": "Not Found" },
+					"409": { "description": "Conflict" },
+					"422": { "description": "Unprocessable Entity" },
+					"500": { "description": "Internal Server Error" }
+				},
+				"summary": "POST /api/v1/characters",
+				"tags": ["characters"]
+			}
+		},
 		"/api/v1/characters/{id}": {
 			"delete": {
 				"operationId": "delete_api_v1_characters__id",
@@ -3921,6 +4766,38 @@
 					"500": { "description": "Internal Server Error" }
 				},
 				"summary": "PUT /api/v1/characters/:id",
+				"tags": ["characters"]
+			}
+		},
+		"/api/v1/characters/{id}/copy": {
+			"post": {
+				"operationId": "post_api_v1_characters__id_copy",
+				"responses": {
+					"200": { "description": "OK" },
+					"400": { "description": "Bad Request" },
+					"401": { "description": "Unauthorized" },
+					"404": { "description": "Not Found" },
+					"409": { "description": "Conflict" },
+					"422": { "description": "Unprocessable Entity" },
+					"500": { "description": "Internal Server Error" }
+				},
+				"summary": "POST /api/v1/characters/:id/copy",
+				"tags": ["characters"]
+			}
+		},
+		"/api/v1/characters/{id}/thumbnail": {
+			"get": {
+				"operationId": "get_api_v1_characters__id_thumbnail",
+				"responses": {
+					"200": { "description": "OK" },
+					"400": { "description": "Bad Request" },
+					"401": { "description": "Unauthorized" },
+					"404": { "description": "Not Found" },
+					"409": { "description": "Conflict" },
+					"422": { "description": "Unprocessable Entity" },
+					"500": { "description": "Internal Server Error" }
+				},
+				"summary": "GET /api/v1/characters/:id/thumbnail",
 				"tags": ["characters"]
 			}
 		},
@@ -4254,6 +5131,186 @@
 				"tags": ["system"]
 			}
 		},
+		"/api/v1/diagnostics/log-upload": {
+			"delete": {
+				"operationId": "delete_api_v1_diagnostics_log_upload",
+				"responses": {
+					"200": { "description": "OK" },
+					"400": { "description": "Bad Request" },
+					"401": { "description": "Unauthorized" },
+					"404": { "description": "Not Found" },
+					"409": { "description": "Conflict" },
+					"422": { "description": "Unprocessable Entity" },
+					"500": { "description": "Internal Server Error" }
+				},
+				"summary": "DELETE /api/v1/diagnostics/log-upload",
+				"tags": ["system"]
+			},
+			"get": {
+				"operationId": "get_api_v1_diagnostics_log_upload",
+				"responses": {
+					"200": { "description": "OK" },
+					"400": { "description": "Bad Request" },
+					"401": { "description": "Unauthorized" },
+					"404": { "description": "Not Found" },
+					"409": { "description": "Conflict" },
+					"422": { "description": "Unprocessable Entity" },
+					"500": { "description": "Internal Server Error" }
+				},
+				"summary": "GET /api/v1/diagnostics/log-upload",
+				"tags": ["system"]
+			},
+			"put": {
+				"operationId": "put_api_v1_diagnostics_log_upload",
+				"responses": {
+					"200": { "description": "OK" },
+					"400": { "description": "Bad Request" },
+					"401": { "description": "Unauthorized" },
+					"404": { "description": "Not Found" },
+					"409": { "description": "Conflict" },
+					"422": { "description": "Unprocessable Entity" },
+					"500": { "description": "Internal Server Error" }
+				},
+				"summary": "PUT /api/v1/diagnostics/log-upload",
+				"tags": ["system"]
+			}
+		},
+		"/api/v1/diagnostics/logs": {
+			"get": {
+				"operationId": "get_api_v1_diagnostics_logs",
+				"responses": {
+					"200": { "description": "OK" },
+					"400": { "description": "Bad Request" },
+					"401": { "description": "Unauthorized" },
+					"404": { "description": "Not Found" },
+					"409": { "description": "Conflict" },
+					"422": { "description": "Unprocessable Entity" },
+					"500": { "description": "Internal Server Error" }
+				},
+				"summary": "GET /api/v1/diagnostics/logs",
+				"tags": ["system"]
+			}
+		},
+		"/api/v1/effects": {
+			"get": {
+				"operationId": "get_api_v1_effects",
+				"responses": {
+					"200": { "description": "OK" },
+					"400": { "description": "Bad Request" },
+					"401": { "description": "Unauthorized" },
+					"404": { "description": "Not Found" },
+					"409": { "description": "Conflict" },
+					"422": { "description": "Unprocessable Entity" },
+					"500": { "description": "Internal Server Error" }
+				},
+				"summary": "GET /api/v1/effects",
+				"tags": ["effects"]
+			},
+			"post": {
+				"operationId": "post_api_v1_effects",
+				"responses": {
+					"200": { "description": "OK" },
+					"400": { "description": "Bad Request" },
+					"401": { "description": "Unauthorized" },
+					"404": { "description": "Not Found" },
+					"409": { "description": "Conflict" },
+					"422": { "description": "Unprocessable Entity" },
+					"500": { "description": "Internal Server Error" }
+				},
+				"summary": "POST /api/v1/effects",
+				"tags": ["effects"]
+			}
+		},
+		"/api/v1/effects/{id}": {
+			"delete": {
+				"operationId": "delete_api_v1_effects__id",
+				"responses": {
+					"200": { "description": "OK" },
+					"400": { "description": "Bad Request" },
+					"401": { "description": "Unauthorized" },
+					"404": { "description": "Not Found" },
+					"409": { "description": "Conflict" },
+					"422": { "description": "Unprocessable Entity" },
+					"500": { "description": "Internal Server Error" }
+				},
+				"summary": "DELETE /api/v1/effects/:id",
+				"tags": ["effects"]
+			},
+			"get": {
+				"operationId": "get_api_v1_effects__id",
+				"responses": {
+					"200": { "description": "OK" },
+					"400": { "description": "Bad Request" },
+					"401": { "description": "Unauthorized" },
+					"404": { "description": "Not Found" },
+					"409": { "description": "Conflict" },
+					"422": { "description": "Unprocessable Entity" },
+					"500": { "description": "Internal Server Error" }
+				},
+				"summary": "GET /api/v1/effects/:id",
+				"tags": ["effects"]
+			},
+			"put": {
+				"operationId": "put_api_v1_effects__id",
+				"responses": {
+					"200": { "description": "OK" },
+					"400": { "description": "Bad Request" },
+					"401": { "description": "Unauthorized" },
+					"404": { "description": "Not Found" },
+					"409": { "description": "Conflict" },
+					"422": { "description": "Unprocessable Entity" },
+					"500": { "description": "Internal Server Error" }
+				},
+				"summary": "PUT /api/v1/effects/:id",
+				"tags": ["effects"]
+			}
+		},
+		"/api/v1/effects/{id}/copy": {
+			"post": {
+				"operationId": "post_api_v1_effects__id_copy",
+				"responses": {
+					"200": { "description": "OK" },
+					"400": { "description": "Bad Request" },
+					"401": { "description": "Unauthorized" },
+					"404": { "description": "Not Found" },
+					"409": { "description": "Conflict" },
+					"422": { "description": "Unprocessable Entity" },
+					"500": { "description": "Internal Server Error" }
+				},
+				"summary": "POST /api/v1/effects/:id/copy",
+				"tags": ["effects"]
+			}
+		},
+		"/api/v1/episodes/{id}": {
+			"delete": {
+				"operationId": "delete_api_v1_episodes__id",
+				"responses": {
+					"200": { "description": "OK" },
+					"400": { "description": "Bad Request" },
+					"401": { "description": "Unauthorized" },
+					"404": { "description": "Not Found" },
+					"409": { "description": "Conflict" },
+					"422": { "description": "Unprocessable Entity" },
+					"500": { "description": "Internal Server Error" }
+				},
+				"summary": "DELETE /api/v1/episodes/:id",
+				"tags": ["projects"]
+			},
+			"patch": {
+				"operationId": "patch_api_v1_episodes__id",
+				"responses": {
+					"200": { "description": "OK" },
+					"400": { "description": "Bad Request" },
+					"401": { "description": "Unauthorized" },
+					"404": { "description": "Not Found" },
+					"409": { "description": "Conflict" },
+					"422": { "description": "Unprocessable Entity" },
+					"500": { "description": "Internal Server Error" }
+				},
+				"summary": "PATCH /api/v1/episodes/:id",
+				"tags": ["projects"]
+			}
+		},
 		"/api/v1/events": {
 			"get": {
 				"operationId": "get_api_v1_events",
@@ -4476,6 +5533,22 @@
 				"tags": ["jobs"]
 			}
 		},
+		"/api/v1/jobs/{id}/retry": {
+			"post": {
+				"operationId": "post_api_v1_jobs__id_retry",
+				"responses": {
+					"200": { "description": "OK" },
+					"400": { "description": "Bad Request" },
+					"401": { "description": "Unauthorized" },
+					"404": { "description": "Not Found" },
+					"409": { "description": "Conflict" },
+					"422": { "description": "Unprocessable Entity" },
+					"500": { "description": "Internal Server Error" }
+				},
+				"summary": "POST /api/v1/jobs/:id/retry",
+				"tags": ["jobs"]
+			}
+		},
 		"/api/v1/lan/ca.pem": {
 			"get": {
 				"operationId": "get_api_v1_lan_ca_pem",
@@ -4537,6 +5610,22 @@
 					"500": { "description": "Internal Server Error" }
 				},
 				"summary": "GET /api/v1/models",
+				"tags": ["models"]
+			}
+		},
+		"/api/v1/models/install": {
+			"post": {
+				"operationId": "post_api_v1_models_install",
+				"responses": {
+					"200": { "description": "OK" },
+					"400": { "description": "Bad Request" },
+					"401": { "description": "Unauthorized" },
+					"404": { "description": "Not Found" },
+					"409": { "description": "Conflict" },
+					"422": { "description": "Unprocessable Entity" },
+					"500": { "description": "Internal Server Error" }
+				},
+				"summary": "POST /api/v1/models/install",
 				"tags": ["models"]
 			}
 		},
@@ -5118,6 +6207,36 @@
 				"tags": ["branches"]
 			}
 		},
+		"/api/v1/projects/{id}/episodes": {
+			"get": {
+				"operationId": "get_api_v1_projects__id_episodes",
+				"responses": {
+					"200": { "description": "OK" },
+					"400": { "description": "Bad Request" },
+					"401": { "description": "Unauthorized" },
+					"404": { "description": "Not Found" },
+					"409": { "description": "Conflict" },
+					"422": { "description": "Unprocessable Entity" },
+					"500": { "description": "Internal Server Error" }
+				},
+				"summary": "GET /api/v1/projects/:id/episodes",
+				"tags": ["projects"]
+			},
+			"post": {
+				"operationId": "post_api_v1_projects__id_episodes",
+				"responses": {
+					"200": { "description": "OK" },
+					"400": { "description": "Bad Request" },
+					"401": { "description": "Unauthorized" },
+					"404": { "description": "Not Found" },
+					"409": { "description": "Conflict" },
+					"422": { "description": "Unprocessable Entity" },
+					"500": { "description": "Internal Server Error" }
+				},
+				"summary": "POST /api/v1/projects/:id/episodes",
+				"tags": ["projects"]
+			}
+		},
 		"/api/v1/projects/{id}/export-check": {
 			"get": {
 				"operationId": "get_api_v1_projects__id_export_check",
@@ -5161,6 +6280,22 @@
 					"500": { "description": "Internal Server Error" }
 				},
 				"summary": "POST /api/v1/projects/:id/exports",
+				"tags": ["exports"]
+			}
+		},
+		"/api/v1/projects/{id}/exports/jianying": {
+			"post": {
+				"operationId": "post_api_v1_projects__id_exports_jianying",
+				"responses": {
+					"200": { "description": "OK" },
+					"400": { "description": "Bad Request" },
+					"401": { "description": "Unauthorized" },
+					"404": { "description": "Not Found" },
+					"409": { "description": "Conflict" },
+					"422": { "description": "Unprocessable Entity" },
+					"500": { "description": "Internal Server Error" }
+				},
+				"summary": "POST /api/v1/projects/:id/exports/jianying",
 				"tags": ["exports"]
 			}
 		},
@@ -5299,6 +6434,22 @@
 					"500": { "description": "Internal Server Error" }
 				},
 				"summary": "POST /api/v1/prompts/compile",
+				"tags": ["prompts"]
+			}
+		},
+		"/api/v1/prompts/refine": {
+			"post": {
+				"operationId": "post_api_v1_prompts_refine",
+				"responses": {
+					"200": { "description": "OK" },
+					"400": { "description": "Bad Request" },
+					"401": { "description": "Unauthorized" },
+					"404": { "description": "Not Found" },
+					"409": { "description": "Conflict" },
+					"422": { "description": "Unprocessable Entity" },
+					"500": { "description": "Internal Server Error" }
+				},
+				"summary": "POST /api/v1/prompts/refine",
 				"tags": ["prompts"]
 			}
 		},
@@ -5492,9 +6643,37 @@
 				},
 				"summary": "GET /api/v1/styles",
 				"tags": ["styles"]
+			},
+			"post": {
+				"operationId": "post_api_v1_styles",
+				"responses": {
+					"200": { "description": "OK" },
+					"400": { "description": "Bad Request" },
+					"401": { "description": "Unauthorized" },
+					"404": { "description": "Not Found" },
+					"409": { "description": "Conflict" },
+					"422": { "description": "Unprocessable Entity" },
+					"500": { "description": "Internal Server Error" }
+				},
+				"summary": "POST /api/v1/styles",
+				"tags": ["styles"]
 			}
 		},
 		"/api/v1/styles/{id}": {
+			"delete": {
+				"operationId": "delete_api_v1_styles__id",
+				"responses": {
+					"200": { "description": "OK" },
+					"400": { "description": "Bad Request" },
+					"401": { "description": "Unauthorized" },
+					"404": { "description": "Not Found" },
+					"409": { "description": "Conflict" },
+					"422": { "description": "Unprocessable Entity" },
+					"500": { "description": "Internal Server Error" }
+				},
+				"summary": "DELETE /api/v1/styles/:id",
+				"tags": ["styles"]
+			},
 			"get": {
 				"operationId": "get_api_v1_styles__id",
 				"responses": {
@@ -5507,6 +6686,36 @@
 					"500": { "description": "Internal Server Error" }
 				},
 				"summary": "GET /api/v1/styles/:id",
+				"tags": ["styles"]
+			},
+			"put": {
+				"operationId": "put_api_v1_styles__id",
+				"responses": {
+					"200": { "description": "OK" },
+					"400": { "description": "Bad Request" },
+					"401": { "description": "Unauthorized" },
+					"404": { "description": "Not Found" },
+					"409": { "description": "Conflict" },
+					"422": { "description": "Unprocessable Entity" },
+					"500": { "description": "Internal Server Error" }
+				},
+				"summary": "PUT /api/v1/styles/:id",
+				"tags": ["styles"]
+			}
+		},
+		"/api/v1/styles/{id}/copy": {
+			"post": {
+				"operationId": "post_api_v1_styles__id_copy",
+				"responses": {
+					"200": { "description": "OK" },
+					"400": { "description": "Bad Request" },
+					"401": { "description": "Unauthorized" },
+					"404": { "description": "Not Found" },
+					"409": { "description": "Conflict" },
+					"422": { "description": "Unprocessable Entity" },
+					"500": { "description": "Internal Server Error" }
+				},
+				"summary": "POST /api/v1/styles/:id/copy",
 				"tags": ["styles"]
 			}
 		},
@@ -5638,6 +6847,36 @@
 				"tags": ["workflows"]
 			}
 		},
+		"/api/v1/workflows": {
+			"get": {
+				"operationId": "get_api_v1_workflows",
+				"responses": {
+					"200": { "description": "OK" },
+					"400": { "description": "Bad Request" },
+					"401": { "description": "Unauthorized" },
+					"404": { "description": "Not Found" },
+					"409": { "description": "Conflict" },
+					"422": { "description": "Unprocessable Entity" },
+					"500": { "description": "Internal Server Error" }
+				},
+				"summary": "GET /api/v1/workflows",
+				"tags": ["workflows"]
+			},
+			"post": {
+				"operationId": "post_api_v1_workflows",
+				"responses": {
+					"200": { "description": "OK" },
+					"400": { "description": "Bad Request" },
+					"401": { "description": "Unauthorized" },
+					"404": { "description": "Not Found" },
+					"409": { "description": "Conflict" },
+					"422": { "description": "Unprocessable Entity" },
+					"500": { "description": "Internal Server Error" }
+				},
+				"summary": "POST /api/v1/workflows",
+				"tags": ["workflows"]
+			}
+		},
 		"/api/v1/workflows/{id}": {
 			"delete": {
 				"operationId": "delete_api_v1_workflows__id",
@@ -5679,6 +6918,22 @@
 					"500": { "description": "Internal Server Error" }
 				},
 				"summary": "PUT /api/v1/workflows/:id",
+				"tags": ["workflows"]
+			}
+		},
+		"/api/v1/workflows/{id}/copy": {
+			"post": {
+				"operationId": "post_api_v1_workflows__id_copy",
+				"responses": {
+					"200": { "description": "OK" },
+					"400": { "description": "Bad Request" },
+					"401": { "description": "Unauthorized" },
+					"404": { "description": "Not Found" },
+					"409": { "description": "Conflict" },
+					"422": { "description": "Unprocessable Entity" },
+					"500": { "description": "Internal Server Error" }
+				},
+				"summary": "POST /api/v1/workflows/:id/copy",
 				"tags": ["workflows"]
 			}
 		},

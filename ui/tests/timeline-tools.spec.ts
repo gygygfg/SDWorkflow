@@ -44,7 +44,6 @@ test("timeline razor, context actions, ripple delete, lock and undo work", async
 	await expect(page.locator(".timeline-lane.locked")).toHaveCount(1);
 	await expect(page.getByRole("button", { name: /解锁此轨/ })).toBeVisible();
 
-	await page.getByTestId("editor-save").click();
 	await expect(page.locator(".editor-project")).toContainText("revision 1");
 	await page.reload();
 	await expect(page.getByTestId("project-select")).not.toHaveValue("");

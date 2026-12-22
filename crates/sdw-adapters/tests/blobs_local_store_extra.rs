@@ -25,7 +25,13 @@ fn root_returns_configured_path_blobs_rs_18() {
 fn remove_rejects_unsafe_path_blobs_rs_63() {
     let root = temp_root();
     let store = LocalBlobStore::new(&root);
-    for bad in ["", "/etc/passwd", "../x", "projects/../etc/passwd", "projects//x"] {
+    for bad in [
+        "",
+        "/etc/passwd",
+        "../x",
+        "projects/../etc/passwd",
+        "projects//x",
+    ] {
         let error = store.remove(bad).unwrap_err();
         assert!(matches!(error, BlobError::Invalid(_)), "{bad}: {error:?}");
     }

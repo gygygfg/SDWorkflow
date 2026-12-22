@@ -3,6 +3,8 @@
 //! 复用 `sdwd --service` 的 rest / SSE 约定，不引入 WebView：
 //! 所有请求在 Rune 的 `Latest` 后台线程池里阻塞执行，完成后由 `poll` 回到 UI 线程。
 
+use std::io::{BufRead, BufReader};
+use std::sync::mpsc::Sender;
 use std::time::Duration;
 
 use serde::de::DeserializeOwned;
@@ -11,6 +13,8 @@ use crate::model::*;
 
 /// Agent 一轮对话会在服务端同步等待模型/工具结果，耗时可能远超普通接口的 15 秒。
 const AGENT_CHAT_TIMEOUT: Duration = Duration::from_secs(3600);
+/// 平台登录要先启动有头浏览器、等待 CDP 端口并导航登录页，正常也可能超过 15 秒。
+const PLATFORM_LOGIN_TIMEOUT: Duration = Duration::from_secs(90);
 
 #[derive(Clone)]
 pub struct Client {
@@ -27,6 +31,7 @@ pub struct FetchRequest {
     pub agent_session_id: Option<String>,
     pub config_cat: String,
     pub workflow_id: Option<String>,
+    pub library_global: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -41,6 +46,7 @@ pub struct Snapshot {
     pub timeline: Option<TimelineResponse>,
     pub timeline_raw_doc: Option<serde_json::Value>,
     pub jobs: Vec<Job>,
+    pub episodes: Vec<Episode>,
     pub blockout: Option<BlockoutResponse>,
     pub blockout_raw_scene: Option<serde_json::Value>,
     pub packs: Vec<Pack>,
@@ -57,6 +63,8 @@ pub struct Snapshot {
     pub provider_catalog: Option<ProviderCatalogResponse>,
     pub models: Option<ModelsResponse>,
     pub diagnostics: Option<Diagnostics>,
+    pub diagnostics_logs: Option<DiagnosticsLogsResponse>,
+    pub log_upload_settings: Option<LogUploadSettings>,
     pub agent_tools: Vec<AgentTool>,
     pub agent_approval: Option<serde_json::Value>,
     pub desktop_config: Option<serde_json::Value>,
@@ -66,11 +74,15 @@ pub struct Snapshot {
     pub p2p: Option<serde_json::Value>,
     pub update: Option<serde_json::Value>,
     pub styles: Vec<serde_json::Value>,
+    pub global_styles: Vec<serde_json::Value>,
+    pub effects: Vec<serde_json::Value>,
+    pub global_effects: Vec<serde_json::Value>,
     pub workflows: Vec<Workflow>,
+    pub global_workflows: Vec<Workflow>,
     pub workflow_id: Option<String>,
     pub workflow_runs: Vec<WorkflowRun>,
     pub characters: Vec<CharacterCard>,
-    pub agent_identities: Vec<AgentIdentity>,
+    pub global_characters: Vec<CharacterCard>,
     pub agent_sessions: Vec<AgentSession>,
     pub agent_session_id: Option<String>,
     pub agent_detail: Option<AgentSessionDetail>,
@@ -82,16 +94,27 @@ pub struct ActionResult {
     pub message: Option<String>,
     pub search: Option<SourceSearchResponse>,
     pub created_project_id: Option<String>,
+    pub created_job_id: Option<String>,
+    pub created_episode_id: Option<String>,
+    pub deleted_episode_id: Option<String>,
     pub created_session_id: Option<String>,
+    pub deleted_session_id: Option<String>,
     pub created_workflow_id: Option<String>,
+    pub created_character_id: Option<String>,
+    pub created_style_id: Option<String>,
+    pub created_effect_id: Option<String>,
     pub created_asset_id: Option<String>,
     pub timeline: Option<TimelineResponse>,
     pub timeline_raw_doc: Option<serde_json::Value>,
     pub blockout_scene: Option<serde_json::Value>,
     pub blockout_revision: Option<i64>,
     pub prompt_plan: Option<PromptPlan>,
+    pub pairing_code: Option<PairingCode>,
     pub adobe_document: Option<AdobeDocument>,
     pub adobe_import: Option<AdobeImportResult>,
+    pub export_message: Option<String>,
+    pub log_upload_settings: Option<LogUploadSettings>,
+    pub desktop_config: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug)]
@@ -103,6 +126,10 @@ pub enum Action {
     UpdateProjectStatus {
         id: String,
         status: String,
+    },
+    UpdateProjectCreative {
+        id: String,
+        creative: serde_json::Value,
     },
     DeleteProject {
         id: String,
@@ -126,7 +153,32 @@ pub enum Action {
     CancelJob {
         id: String,
     },
+    RetryJob {
+        id: String,
+        input: Option<serde_json::Value>,
+    },
+    CreateEpisode {
+        project_id: String,
+        number: Option<u32>,
+        title: String,
+        summary: String,
+        status: String,
+    },
+    UpdateEpisode {
+        id: String,
+        number: Option<u32>,
+        title: String,
+        summary: String,
+        status: String,
+    },
+    DeleteEpisode {
+        id: String,
+    },
     CreateExport {
+        project_id: String,
+        branch_id: Option<String>,
+    },
+    CreateJianYingExport {
         project_id: String,
         branch_id: Option<String>,
     },
@@ -138,15 +190,13 @@ pub enum Action {
     },
     CreateAgentSession {
         project_id: Option<String>,
-        identity: Option<String>,
-    },
-    UpdateAgentSession {
-        session_id: String,
-        identity: String,
     },
     SendAgentMessage {
         session_id: String,
         content: String,
+    },
+    DeleteAgentSession {
+        id: String,
     },
     SearchSources {
         q: String,
@@ -169,6 +219,17 @@ pub enum Action {
     SaveCloseBehavior {
         tray: bool,
     },
+    SaveDesktopConfig {
+        value: serde_json::Value,
+    },
+    SaveLogUploadSettings {
+        url: String,
+        token: String,
+    },
+    ClearLogUploadSettings,
+    UploadLogs {
+        note: String,
+    },
     SaveAgentApproval {
         mode: String,
         picked: Vec<String>,
@@ -186,8 +247,16 @@ pub enum Action {
         scene: serde_json::Value,
         expected_revision: i64,
     },
-    CreateWorkflow {
-        project_id: String,
+    CreatePairingCode,
+    InstallModel {
+        id: String,
+    },
+    RevokeDevice {
+        id: String,
+    },
+    CreateLibraryWorkflow {
+        scope: String,
+        project_id: Option<String>,
         name: String,
         doc: serde_json::Value,
     },
@@ -202,12 +271,49 @@ pub enum Action {
     },
     StartWorkflowRun {
         id: String,
+        project_id: Option<String>,
         input: serde_json::Value,
     },
     CancelWorkflowRun {
         id: String,
     },
     RetryWorkflowRun {
+        id: String,
+    },
+    CreateCharacter {
+        scope: String,
+        project_id: Option<String>,
+        card: serde_json::Value,
+    },
+    UpdateCharacter {
+        id: String,
+        card: serde_json::Value,
+    },
+    DeleteCharacter {
+        id: String,
+    },
+    CreateStyle {
+        scope: String,
+        project_id: Option<String>,
+        card: serde_json::Value,
+    },
+    UpdateStyle {
+        id: String,
+        card: serde_json::Value,
+    },
+    DeleteStyle {
+        id: String,
+    },
+    CreateEffect {
+        scope: String,
+        project_id: Option<String>,
+        card: serde_json::Value,
+    },
+    UpdateEffect {
+        id: String,
+        card: serde_json::Value,
+    },
+    DeleteEffect {
         id: String,
     },
     CompilePrompt {
@@ -266,6 +372,14 @@ fn q(s: &str) -> String {
     out
 }
 
+fn scope_path(base: &str, scope: &str, project_id: Option<&str>) -> String {
+    match (scope, project_id) {
+        ("project", Some(pid)) => format!("{base}?scope=project&project_id={}", q(pid)),
+        ("global", _) => format!("{base}?scope=global"),
+        _ => base.to_string(),
+    }
+}
+
 fn hint(value: &serde_json::Value) -> Option<String> {
     value
         .get("error")
@@ -284,7 +398,10 @@ impl Client {
         } else {
             format!("http://{addr}")
         };
-        Self::new(base.trim_end_matches('/').to_owned(), std::env::var("SDW_TOKEN").ok())
+        Self::new(
+            base.trim_end_matches('/').to_owned(),
+            std::env::var("SDW_TOKEN").ok(),
+        )
     }
 
     pub fn new(base: String, token: Option<String>) -> Self {
@@ -293,15 +410,66 @@ impl Client {
             .connect_timeout(Duration::from_secs(4))
             .build()
             .unwrap_or_else(|_| reqwest::blocking::Client::new());
-        Self {
-            base,
-            token,
-            http,
-        }
+        Self { base, token, http }
     }
 
     pub fn base(&self) -> &str {
         &self.base
+    }
+
+    /// 读取全应用 SSE，只把 Agent 运行进度回传给 UI 线程；返回 `false` 表示接收端已关闭。
+    pub fn stream_agent_progress<F: Fn()>(
+        &self,
+        tx: &Sender<AgentProgressEvent>,
+        wake: &F,
+    ) -> bool {
+        let Ok(http) = reqwest::blocking::Client::builder()
+            .timeout(None)
+            .connect_timeout(Duration::from_secs(4))
+            .build()
+        else {
+            return true;
+        };
+        let mut req = http.get(format!("{}/api/v1/events", self.base));
+        if let Some(token) = &self.token {
+            req = req.bearer_auth(token);
+        }
+        let Ok(res) = req.send() else {
+            return true;
+        };
+        if !res.status().is_success() {
+            return true;
+        }
+        for line in BufReader::new(res).lines() {
+            let Ok(line) = line else {
+                return true;
+            };
+            let Some(data) = line.strip_prefix("data:") else {
+                continue;
+            };
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(data.trim()) else {
+                continue;
+            };
+            if value.get("type").and_then(serde_json::Value::as_str) != Some("invalidate")
+                || value.get("topic").and_then(serde_json::Value::as_str) != Some("agent")
+            {
+                continue;
+            }
+            let Some(progress) = value.get("data") else {
+                continue;
+            };
+            if progress.get("kind").and_then(serde_json::Value::as_str) != Some("agent_progress") {
+                continue;
+            }
+            let Ok(event) = serde_json::from_value::<AgentProgressEvent>(progress.clone()) else {
+                continue;
+            };
+            if tx.send(event).is_err() {
+                return false;
+            }
+            wake();
+        }
+        true
     }
 
     fn request(
@@ -393,7 +561,9 @@ impl Client {
             let text = res.text().unwrap_or_default();
             let payload: serde_json::Value =
                 serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
-            return Err(hint(&payload).unwrap_or_else(|| format!("资源读取失败：HTTP {}", status.as_u16())));
+            return Err(
+                hint(&payload).unwrap_or_else(|| format!("资源读取失败：HTTP {}", status.as_u16()))
+            );
         }
         res.bytes()
             .map(|b| b.to_vec())
@@ -403,10 +573,24 @@ impl Client {
     /// 读取图片素材原始字节；PSD 素材走合成预览 PNG。
     pub fn fetch_image_bytes(&self, asset_id: &str, psd_preview: bool) -> Result<Vec<u8>, String> {
         if psd_preview {
-            self.get_bytes(&format!("/api/v1/adobe/assets/{asset_id}/psd/preview?w=2048"))
+            self.get_bytes(&format!(
+                "/api/v1/adobe/assets/{asset_id}/psd/preview?w=2048"
+            ))
         } else {
             self.get_bytes(&format!("/api/v1/assets/{asset_id}/file"))
         }
+    }
+
+    pub fn fetch_thumbnail_bytes(&self, asset_id: &str) -> Result<Vec<u8>, String> {
+        self.get_bytes(&format!("/api/v1/assets/{}/thumb?w=320", q(asset_id)))
+    }
+
+    pub fn fetch_style_frame_bytes(&self, style_id: &str) -> Result<Vec<u8>, String> {
+        self.get_bytes(&format!("/api/v1/styles/{}/frame", q(style_id)))
+    }
+
+    pub fn fetch_character_thumbnail_bytes(&self, character_id: &str) -> Result<Vec<u8>, String> {
+        self.get_bytes(&format!("/api/v1/characters/{}/thumbnail", q(character_id)))
     }
 
     fn get_value(&self, path: &str) -> Result<serde_json::Value, String> {
@@ -427,12 +611,46 @@ impl Client {
         Ok(env.data)
     }
 
+    fn get_scope<T: DeserializeOwned>(
+        &self,
+        base: &str,
+        scope: &str,
+        project_id: Option<&str>,
+    ) -> Vec<T> {
+        self.get_tab::<T>(&scope_path(base, scope, project_id))
+            .unwrap_or_default()
+    }
+
     fn post_data<T: DeserializeOwned>(
         &self,
         path: &str,
         body: serde_json::Value,
     ) -> Result<T, String> {
         let payload = self.request(reqwest::Method::POST, path, Some(&body))?;
+        let env: Data<T> =
+            serde_json::from_value(payload).map_err(|e| format!("响应解析失败：{e}"))?;
+        Ok(env.data)
+    }
+
+    fn patch_data<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: serde_json::Value,
+    ) -> Result<T, String> {
+        let payload = self.request(reqwest::Method::PATCH, path, Some(&body))?;
+        let env: Data<T> =
+            serde_json::from_value(payload).map_err(|e| format!("响应解析失败：{e}"))?;
+        Ok(env.data)
+    }
+
+    fn post_data_with_timeout<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: serde_json::Value,
+        timeout: Duration,
+    ) -> Result<T, String> {
+        let payload =
+            self.request_with_timeout(reqwest::Method::POST, path, Some(&body), Some(timeout))?;
         let env: Data<T> =
             serde_json::from_value(payload).map_err(|e| format!("响应解析失败：{e}"))?;
         Ok(env.data)
@@ -446,6 +664,12 @@ impl Client {
         let mut snap = Snapshot::default();
         let health = self.health()?;
         snap.health = Some(health);
+        if let Ok(payload) = self.get_value("/api/v1/config/desktop/default/resolve?scope=global") {
+            snap.desktop_config = payload
+                .get("data")
+                .and_then(|data| data.get("value"))
+                .cloned();
+        }
 
         let note_err = |snap: &mut Snapshot, what: &str, err: String| {
             if snap.errors.len() < 6 {
@@ -472,6 +696,11 @@ impl Client {
         snap.project_id = effective_project.clone();
 
         if let Some(pid) = &effective_project {
+            if let Ok(episodes) =
+                self.get_tab::<Episode>(&format!("/api/v1/projects/{pid}/episodes"))
+            {
+                snap.episodes = episodes;
+            }
             match self.get_tab::<Asset>(&format!("/api/v1/projects/{pid}/assets?limit=300")) {
                 Ok(list) => snap.assets = list,
                 Err(e) => note_err(&mut snap, "素材", e),
@@ -497,9 +726,9 @@ impl Client {
                 .as_ref()
                 .map(|b| format!("?branch_id={}", q(b)))
                 .unwrap_or_default();
-            if let Ok(payload) = self.get_value(&format!(
-                "/api/v1/projects/{pid}/timeline{branch_query}"
-            )) {
+            if let Ok(payload) =
+                self.get_value(&format!("/api/v1/projects/{pid}/timeline{branch_query}"))
+            {
                 if let Some(data) = payload.get("data") {
                     snap.timeline_raw_doc = data.get("doc").cloned();
                     if let Ok(tl) = serde_json::from_value::<TimelineResponse>(data.clone()) {
@@ -520,9 +749,7 @@ impl Client {
                 Ok(list) => snap.packs = list,
                 Err(e) => note_err(&mut snap, "工程包", e),
             }
-            if let Ok(payload) =
-                self.get_value(&format!("/api/v1/projects/{pid}/blockout"))
-            {
+            if let Ok(payload) = self.get_value(&format!("/api/v1/projects/{pid}/blockout")) {
                 if let Some(data) = payload.get("data") {
                     let raw = data
                         .get("scene")
@@ -557,9 +784,9 @@ impl Client {
                     .or_else(|| snap.platforms.first().map(|p| p.id.clone()));
                 snap.platform_id = active.clone();
                 if let Some(id) = active {
-                    if let Ok(data) = self.get_data::<PlatformWorks>(&format!(
-                        "/api/v1/platforms/{id}/works"
-                    )) {
+                    if let Ok(data) =
+                        self.get_data::<PlatformWorks>(&format!("/api/v1/platforms/{id}/works"))
+                    {
                         snap.platform_works = Some(data);
                     }
                     if let Ok(list) =
@@ -580,6 +807,8 @@ impl Client {
                         if let Ok(data) = self.get_data::<ModelsResponse>("/api/v1/models") {
                             snap.models = Some(data);
                         }
+                    }
+                    "providers" => {
                         if let Ok(data) =
                             self.get_data::<ProviderCatalogResponse>("/api/v1/providers/catalog")
                         {
@@ -614,6 +843,16 @@ impl Client {
                         if let Ok(data) = self.get_data::<Diagnostics>("/api/v1/diagnostics") {
                             snap.diagnostics = Some(data);
                         }
+                        if let Ok(settings) =
+                            self.get_data::<LogUploadSettings>("/api/v1/diagnostics/log-upload")
+                        {
+                            snap.log_upload_settings = Some(settings);
+                        }
+                        if let Ok(logs) = self.get_data::<DiagnosticsLogsResponse>(
+                            "/api/v1/diagnostics/logs?level=all&limit=200",
+                        ) {
+                            snap.diagnostics_logs = Some(logs);
+                        }
                     }
                     "agent" => {
                         if let Ok(list) = self.get_tab::<AgentTool>("/api/v1/agent/tools") {
@@ -622,64 +861,120 @@ impl Client {
                         if let Ok(payload) =
                             self.get_value("/api/v1/config/agent/approval/resolve?scope=global")
                         {
-                            snap.agent_approval = payload
-                                .get("data")
-                                .and_then(|d| d.get("value"))
-                                .cloned();
+                            snap.agent_approval =
+                                payload.get("data").and_then(|d| d.get("value")).cloned();
                         }
                     }
-                    "desktop" => {
-                        if let Ok(payload) =
-                            self.get_value("/api/v1/config/desktop/default/resolve?scope=global")
-                        {
-                            snap.desktop_config = payload
-                                .get("data")
-                                .and_then(|d| d.get("value"))
-                                .cloned();
-                        }
-                    }
-                    "prompts" => {
-                        if let Ok(list) = self.get_tab::<serde_json::Value>("/api/v1/styles") {
-                            snap.styles = list;
-                        }
-                        if let Some(pid) = &effective_project
-                            && let Ok(list) = self.get_tab::<CharacterCard>(&format!(
-                                "/api/v1/projects/{pid}/characters"
-                            ))
-                        {
-                            snap.characters = list;
-                        }
+                    "desktop" => {}
+                    "creative" | "prompts" => {
+                        snap.global_styles =
+                            self.get_scope::<serde_json::Value>("/api/v1/styles", "global", None);
+                        snap.styles = effective_project
+                            .as_deref()
+                            .map(|pid| {
+                                self.get_scope::<serde_json::Value>(
+                                    "/api/v1/styles",
+                                    "project",
+                                    Some(pid),
+                                )
+                            })
+                            .unwrap_or_else(|| snap.global_styles.clone());
+
+                        snap.global_characters =
+                            self.get_scope::<CharacterCard>("/api/v1/characters", "global", None);
+                        snap.characters = effective_project
+                            .as_deref()
+                            .map(|pid| {
+                                self.get_scope::<CharacterCard>(
+                                    "/api/v1/characters",
+                                    "project",
+                                    Some(pid),
+                                )
+                            })
+                            .unwrap_or_else(|| snap.global_characters.clone());
                     }
                     "workflows" => {
-                        if let Some(pid) = &effective_project {
-                            if let Ok(list) = self.get_tab::<Workflow>(&format!(
-                                "/api/v1/projects/{pid}/workflows?limit=50"
-                            )) {
-                                snap.workflow_id = req
-                                    .workflow_id
-                                    .as_ref()
-                                    .filter(|id| list.iter().any(|w| &w.id == *id))
-                                    .cloned()
-                                    .or_else(|| list.first().map(|w| w.id.clone()));
-                                snap.workflows = list;
-                            }
-                            if let Some(wid) = &snap.workflow_id
-                                && let Ok(runs) = self.get_tab::<WorkflowRun>(&format!(
-                                    "/api/v1/workflows/{wid}/runs?limit=20"
-                                ))
-                            {
-                                snap.workflow_runs = runs;
-                            }
+                        let global_workflows =
+                            self.get_scope::<Workflow>("/api/v1/workflows", "global", None);
+                        let project_workflows = effective_project
+                            .as_deref()
+                            .map(|pid| {
+                                self.get_scope::<Workflow>(
+                                    "/api/v1/workflows",
+                                    "project",
+                                    Some(pid),
+                                )
+                            })
+                            .unwrap_or_default();
+                        let prefer_global = req.library_global || effective_project.is_none();
+                        let active = if prefer_global {
+                            &global_workflows
+                        } else {
+                            &project_workflows
+                        };
+                        let selected = req
+                            .workflow_id
+                            .as_ref()
+                            .filter(|id| {
+                                project_workflows
+                                    .iter()
+                                    .chain(global_workflows.iter())
+                                    .any(|w| &w.id == *id)
+                            })
+                            .cloned()
+                            .or_else(|| active.first().map(|w| w.id.clone()));
+                        snap.global_workflows = global_workflows;
+                        snap.workflows = project_workflows;
+                        snap.workflow_id = selected.clone();
+                        if let Some(wid) = selected
+                            && let Ok(runs) = self.get_tab::<WorkflowRun>(&format!(
+                                "/api/v1/workflows/{wid}/runs?limit=20"
+                            ))
+                        {
+                            snap.workflow_runs = runs;
                         }
                     }
                     "characters" => {
-                        if let Some(pid) = &effective_project
-                            && let Ok(list) = self.get_tab::<CharacterCard>(&format!(
-                                "/api/v1/projects/{pid}/characters"
-                            ))
-                        {
-                            snap.characters = list;
-                        }
+                        snap.global_characters =
+                            self.get_scope::<CharacterCard>("/api/v1/characters", "global", None);
+                        snap.characters = effective_project
+                            .as_deref()
+                            .map(|pid| {
+                                self.get_scope::<CharacterCard>(
+                                    "/api/v1/characters",
+                                    "project",
+                                    Some(pid),
+                                )
+                            })
+                            .unwrap_or_default();
+                    }
+                    "styles" => {
+                        snap.global_styles =
+                            self.get_scope::<serde_json::Value>("/api/v1/styles", "global", None);
+                        snap.styles = effective_project
+                            .as_deref()
+                            .map(|pid| {
+                                self.get_scope::<serde_json::Value>(
+                                    "/api/v1/styles",
+                                    "project",
+                                    Some(pid),
+                                )
+                            })
+                            .unwrap_or_default();
+                    }
+                    "effects" => {
+                        snap.global_effects =
+                            self.get_scope::<serde_json::Value>("/api/v1/effects", "global", None);
+                        snap.effects = effective_project
+                            .as_deref()
+                            .map(|pid| {
+                                self.get_scope::<serde_json::Value>(
+                                    "/api/v1/effects",
+                                    "project",
+                                    Some(pid),
+                                )
+                            })
+                            .unwrap_or_default();
                     }
                     _ => {}
                 }
@@ -687,23 +982,24 @@ impl Client {
             _ => {}
         }
 
-        if let Ok(list) = self.get_tab::<AgentIdentity>("/api/v1/agent/identities") {
-            snap.agent_identities = list;
-        }
-        if let Ok(sessions) = self.get_tab::<AgentSession>("/api/v1/agent/sessions?limit=50") {
-            snap.agent_session_id = req
-                .agent_session_id
-                .as_ref()
-                .filter(|id| sessions.iter().any(|s| &s.id == *id))
-                .cloned()
-                .or_else(|| sessions.first().map(|s| s.id.clone()));
-            snap.agent_sessions = sessions;
-            if let Some(id) = &snap.agent_session_id
-                && let Ok(detail) = self.get_data::<AgentSessionDetail>(&format!(
-                    "/api/v1/agent/sessions/{id}"
-                ))
-            {
-                snap.agent_detail = Some(detail);
+        if let Some(pid) = &effective_project {
+            if let Ok(sessions) = self.get_tab::<AgentSession>(&format!(
+                "/api/v1/agent/sessions?project_id={}&limit=50",
+                q(pid)
+            )) {
+                snap.agent_session_id = req
+                    .agent_session_id
+                    .as_ref()
+                    .filter(|id| sessions.iter().any(|s| &s.id == *id))
+                    .cloned()
+                    .or_else(|| sessions.first().map(|s| s.id.clone()));
+                snap.agent_sessions = sessions;
+                if let Some(id) = &snap.agent_session_id
+                    && let Ok(detail) =
+                        self.get_data::<AgentSessionDetail>(&format!("/api/v1/agent/sessions/{id}"))
+                {
+                    snap.agent_detail = Some(detail);
+                }
             }
         }
         Ok(snap)
@@ -731,6 +1027,14 @@ impl Client {
                 } else {
                     "已取消归档".into()
                 });
+            }
+            Action::UpdateProjectCreative { id, creative } => {
+                self.request(
+                    reqwest::Method::PATCH,
+                    &format!("/api/v1/projects/{id}"),
+                    Some(&serde_json::json!({ "creative": creative })),
+                )?;
+                out.message = Some("项目设定已保存，后续生成会自动引用".into());
             }
             Action::DeleteProject { id } => {
                 self.request(
@@ -766,11 +1070,7 @@ impl Client {
                 if let Some(pid) = project_id {
                     body["project_id"] = serde_json::Value::String(pid.clone());
                 }
-                self.request(
-                    reqwest::Method::POST,
-                    "/api/v1/assets/review",
-                    Some(&body),
-                )?;
+                self.request(reqwest::Method::POST, "/api/v1/assets/review", Some(&body))?;
                 out.message = Some(format!("已批量提交 {} 条审阅", asset_ids.len()));
             }
             Action::CreateJob {
@@ -795,6 +1095,69 @@ impl Client {
                 )?;
                 out.message = Some("已请求取消作业".into());
             }
+            Action::RetryJob { id, input } => {
+                let mut body = serde_json::Map::new();
+                if let Some(input) = input {
+                    body.insert("input".into(), input.clone());
+                }
+                let job: Job = self.post_data(
+                    &format!("/api/v1/jobs/{id}/retry"),
+                    serde_json::Value::Object(body),
+                )?;
+                out.created_job_id = Some(job.id.clone());
+                out.message = Some(format!(
+                    "已保留失败记录，并创建重做作业 {}",
+                    &job.id[..job.id.len().min(8)]
+                ));
+            }
+            Action::CreateEpisode {
+                project_id,
+                number,
+                title,
+                summary,
+                status,
+            } => {
+                let mut body = serde_json::json!({
+                    "title": title,
+                    "summary": summary,
+                    "status": status,
+                });
+                if let Some(number) = number {
+                    body["number"] = serde_json::Value::from(*number);
+                }
+                let episode: Episode =
+                    self.post_data(&format!("/api/v1/projects/{project_id}/episodes"), body)?;
+                out.created_episode_id = Some(episode.id);
+                out.message = Some("已添加集数".into());
+            }
+            Action::UpdateEpisode {
+                id,
+                number,
+                title,
+                summary,
+                status,
+            } => {
+                let mut body = serde_json::json!({
+                    "title": title,
+                    "summary": summary,
+                    "status": status,
+                });
+                if let Some(number) = number {
+                    body["number"] = serde_json::Value::from(*number);
+                }
+                let episode: Episode = self.patch_data(&format!("/api/v1/episodes/{id}"), body)?;
+                out.created_episode_id = Some(episode.id);
+                out.message = Some("已更新集数".into());
+            }
+            Action::DeleteEpisode { id } => {
+                self.request(
+                    reqwest::Method::DELETE,
+                    &format!("/api/v1/episodes/{id}"),
+                    None,
+                )?;
+                out.deleted_episode_id = Some(id.clone());
+                out.message = Some("已删除集数".into());
+            }
             Action::CreateExport {
                 project_id,
                 branch_id,
@@ -808,6 +1171,45 @@ impl Client {
                     serde_json::json!({}),
                 )?;
                 out.message = Some("导出任务已提交".into());
+            }
+            Action::CreateJianYingExport {
+                project_id,
+                branch_id,
+            } => {
+                let query = branch_id
+                    .as_ref()
+                    .map(|b| format!("?branch_id={}", q(b)))
+                    .unwrap_or_default();
+                let result: JianYingExport = self.post_data(
+                    &format!("/api/v1/projects/{project_id}/exports/jianying{query}"),
+                    serde_json::json!({}),
+                )?;
+                let bytes =
+                    self.get_bytes(&format!("/api/v1/exports/{}/file", q(&result.export.id)))?;
+                let folder = download_dir();
+                std::fs::create_dir_all(&folder)
+                    .map_err(|error| format!("创建下载目录失败：{error}"))?;
+                let filename = safe_download_name(&result.export.filename, &result.export.id);
+                let target = folder.join(filename);
+                std::fs::write(&target, bytes)
+                    .map_err(|error| format!("保存剪映草稿包失败：{error}"))?;
+                let mut message = format!(
+                    "剪映草稿「{}」已保存到 {}（{} 段 / {:.1}s）",
+                    result.draft_name,
+                    target.display(),
+                    result.clip_count,
+                    result.duration_ms as f64 / 1000.0
+                );
+                if !result.warnings.is_empty() {
+                    message.push_str("；");
+                    message.push_str(&result.warnings.join("；"));
+                }
+                out.message = Some(message);
+                out.export_message = Some(format!(
+                    "已生成剪映草稿「{}」\n{}",
+                    result.draft_name,
+                    target.display()
+                ));
             }
             Action::BatchExport { project_ids } => {
                 self.post_data::<serde_json::Value>(
@@ -823,37 +1225,16 @@ impl Client {
                 )?;
                 out.message = Some("工程包已生成".into());
             }
-            Action::CreateAgentSession {
-                project_id,
-                identity,
-            } => {
+            Action::CreateAgentSession { project_id } => {
+                let Some(pid) = project_id else {
+                    return Err("请先选择一个工程".into());
+                };
                 let mut body = serde_json::Map::new();
-                if let Some(pid) = project_id {
-                    body.insert("project_id".into(), serde_json::Value::String(pid.clone()));
-                }
-                if let Some(identity) = identity {
-                    body.insert(
-                        "identity".into(),
-                        serde_json::Value::String(identity.clone()),
-                    );
-                }
-                let session: AgentSession = self.post_data(
-                    "/api/v1/agent/sessions",
-                    serde_json::Value::Object(body),
-                )?;
+                body.insert("project_id".into(), serde_json::Value::String(pid.clone()));
+                let session: AgentSession =
+                    self.post_data("/api/v1/agent/sessions", serde_json::Value::Object(body))?;
                 out.created_session_id = Some(session.id);
                 out.message = Some("已新建 Agent 会话".into());
-            }
-            Action::UpdateAgentSession {
-                session_id,
-                identity,
-            } => {
-                self.request(
-                    reqwest::Method::PATCH,
-                    &format!("/api/v1/agent/sessions/{session_id}"),
-                    Some(&serde_json::json!({ "identity": identity })),
-                )?;
-                out.message = Some("已切换 Agent 身份".into());
             }
             Action::SendAgentMessage {
                 session_id,
@@ -869,6 +1250,15 @@ impl Client {
                 )?;
                 out.message = Some("消息已发送".into());
             }
+            Action::DeleteAgentSession { id } => {
+                self.request(
+                    reqwest::Method::DELETE,
+                    &format!("/api/v1/agent/sessions/{id}"),
+                    None,
+                )?;
+                out.deleted_session_id = Some(id.clone());
+                out.message = Some("已删除 Agent 会话".into());
+            }
             Action::SearchSources { q, kind, site } => {
                 let mut body = serde_json::Map::new();
                 body.insert("q".into(), serde_json::Value::String(q.clone()));
@@ -879,10 +1269,8 @@ impl Client {
                 if let Some(site) = site {
                     body.insert("site".into(), serde_json::Value::String(site.clone()));
                 }
-                let data: SourceSearchResponse = self.post_data(
-                    "/api/v1/sources/search",
-                    serde_json::Value::Object(body),
-                )?;
+                let data: SourceSearchResponse =
+                    self.post_data("/api/v1/sources/search", serde_json::Value::Object(body))?;
                 out.search = Some(data);
             }
             Action::ImportSource { project_id, hit } => {
@@ -895,9 +1283,10 @@ impl Client {
                 out.message = Some("素材已导入当前工程".into());
             }
             Action::PlatformLogin { id } => {
-                let data: serde_json::Value = self.post_data(
+                let data: serde_json::Value = self.post_data_with_timeout(
                     &format!("/api/v1/platforms/{id}/login"),
                     serde_json::json!({}),
+                    PLATFORM_LOGIN_TIMEOUT,
                 )?;
                 let link = data
                     .get("login_url")
@@ -921,13 +1310,77 @@ impl Client {
                 out.message = Some("平台数据已同步".into());
             }
             Action::SaveCloseBehavior { tray } => {
-                let value = if *tray { "tray" } else { "exit" };
-                self.request(
+                let mut value = self
+                    .get_value("/api/v1/config/desktop/default/resolve?scope=global")
+                    .ok()
+                    .and_then(|payload| payload.get("data")?.get("value").cloned())
+                    .and_then(|value| value.as_object().cloned())
+                    .unwrap_or_default();
+                value.insert(
+                    "close_behavior".into(),
+                    serde_json::Value::String(if *tray { "tray" } else { "exit" }.into()),
+                );
+                let payload = self.request(
                     reqwest::Method::PUT,
                     "/api/v1/config/desktop/default?scope=global",
-                    Some(&serde_json::json!({ "value": { "close_behavior": value } })),
+                    Some(&serde_json::json!({ "value": value })),
                 )?;
+                out.desktop_config = payload
+                    .get("data")
+                    .and_then(|data| data.get("value"))
+                    .cloned();
                 out.message = Some("关窗行为已保存".into());
+            }
+            Action::SaveDesktopConfig { value } => {
+                let payload = self.request(
+                    reqwest::Method::PUT,
+                    "/api/v1/config/desktop/default?scope=global",
+                    Some(&serde_json::json!({ "value": value })),
+                )?;
+                out.desktop_config = payload
+                    .get("data")
+                    .and_then(|data| data.get("value"))
+                    .cloned();
+                out.message = Some(if value.get("layout").is_some() {
+                    "布局已保存".into()
+                } else {
+                    "桌面配置已保存".into()
+                });
+            }
+            Action::SaveLogUploadSettings { url, token } => {
+                let payload = self.request(
+                    reqwest::Method::PUT,
+                    "/api/v1/diagnostics/log-upload",
+                    Some(&serde_json::json!({ "url": url, "token": token })),
+                )?;
+                let env: Data<LogUploadSettings> =
+                    serde_json::from_value(payload).map_err(|e| format!("响应解析失败：{e}"))?;
+                out.log_upload_settings = Some(env.data);
+                out.message = Some("日志上传设置已保存".into());
+            }
+            Action::ClearLogUploadSettings => {
+                let payload = self.request(
+                    reqwest::Method::DELETE,
+                    "/api/v1/diagnostics/log-upload",
+                    None,
+                )?;
+                let env: Data<LogUploadSettings> =
+                    serde_json::from_value(payload).map_err(|e| format!("响应解析失败：{e}"))?;
+                out.log_upload_settings = Some(env.data);
+                out.message = Some("本机日志上传设置已清除".into());
+            }
+            Action::UploadLogs { note } => {
+                let res: serde_json::Value =
+                    self.post_data("/api/v1/logs/upload", serde_json::json!({ "note": note }))?;
+                let id = res
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("—");
+                let bytes = res
+                    .get("bytes")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                out.message = Some(format!("日志已上传：{}（{}）", id, fmt_upload_bytes(bytes)));
             }
             Action::SaveAgentApproval { mode, picked } => {
                 let value = serde_json::json!({
@@ -942,10 +1395,7 @@ impl Client {
                 out.message = Some("Agent 审批范围已保存".into());
             }
             Action::CheckUpdate => {
-                self.post_data::<serde_json::Value>(
-                    "/api/v1/update/check",
-                    serde_json::json!({}),
-                )?;
+                self.post_data::<serde_json::Value>("/api/v1/update/check", serde_json::json!({}))?;
                 out.message = Some("已检查更新".into());
             }
             Action::ApplyUpdate => {
@@ -972,6 +1422,28 @@ impl Client {
                 } else {
                     "更新包已下载并校验".into()
                 });
+            }
+            Action::CreatePairingCode => {
+                let code: PairingCode =
+                    self.post_data("/api/v1/devices/pairing-codes", serde_json::json!({}))?;
+                out.pairing_code = Some(code);
+                out.message = Some("已生成配对码（10 分钟内有效）".into());
+            }
+            Action::InstallModel { id } => {
+                let response: serde_json::Value =
+                    self.post_data("/api/v1/models/install", serde_json::json!({ "id": id }))?;
+                let message = response
+                    .get("message")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("已开始下载本地模型");
+                out.message = Some(message.to_string());
+            }
+            Action::RevokeDevice { id } => {
+                self.post_data::<serde_json::Value>(
+                    &format!("/api/v1/devices/{}/revoke", q(&id)),
+                    serde_json::json!({}),
+                )?;
+                out.message = Some("已撤销该设备".into());
             }
             Action::SaveTimeline {
                 project_id,
@@ -1018,17 +1490,30 @@ impl Client {
                 }
                 out.message = Some("白模已保存".into());
             }
-            Action::CreateWorkflow {
+            Action::CreateLibraryWorkflow {
+                scope,
                 project_id,
                 name,
                 doc,
             } => {
                 let wf: Workflow = self.post_data(
-                    &format!("/api/v1/projects/{project_id}/workflows"),
-                    serde_json::json!({ "name": name, "doc": doc }),
+                    "/api/v1/workflows",
+                    serde_json::json!({
+                        "scope": scope,
+                        "project_id": project_id,
+                        "name": name,
+                        "doc": doc,
+                    }),
                 )?;
                 out.created_workflow_id = Some(wf.id);
-                out.message = Some("已创建工作流".into());
+                out.message = Some(format!(
+                    "已保存工作流到{}",
+                    if scope == "global" {
+                        "全局"
+                    } else {
+                        "项目"
+                    }
+                ));
             }
             Action::UpdateWorkflow {
                 id,
@@ -1055,11 +1540,16 @@ impl Client {
                 )?;
                 out.message = Some("工作流已删除".into());
             }
-            Action::StartWorkflowRun { id, input } => {
-                self.post_data::<serde_json::Value>(
-                    &format!("/api/v1/workflows/{id}/runs"),
-                    serde_json::json!({ "input": input }),
-                )?;
+            Action::StartWorkflowRun {
+                id,
+                project_id,
+                input,
+            } => {
+                let mut body = serde_json::json!({ "input": input });
+                if let Some(pid) = project_id {
+                    body["project_id"] = serde_json::Value::String(pid.clone());
+                }
+                self.post_data::<serde_json::Value>(&format!("/api/v1/workflows/{id}/runs"), body)?;
                 out.message = Some("工作流已排队运行".into());
             }
             Action::CancelWorkflowRun { id } => {
@@ -1075,6 +1565,132 @@ impl Client {
                     serde_json::json!({}),
                 )?;
                 out.message = Some("工作流运行已重新排队".into());
+            }
+            Action::CreateCharacter {
+                scope,
+                project_id,
+                card,
+            } => {
+                let created: CharacterCard = self.post_data(
+                    "/api/v1/characters",
+                    serde_json::json!({
+                        "scope": scope,
+                        "project_id": project_id,
+                        "card": card,
+                    }),
+                )?;
+                out.created_character_id = Some(created.id);
+                out.message = Some(format!(
+                    "已保存角色卡到{}",
+                    if scope == "global" {
+                        "全局"
+                    } else {
+                        "项目"
+                    }
+                ));
+            }
+            Action::UpdateCharacter { id, card } => {
+                self.request(
+                    reqwest::Method::PUT,
+                    &format!("/api/v1/characters/{id}"),
+                    Some(&card),
+                )?;
+                out.created_character_id = Some(id.clone());
+                out.message = Some("角色卡已保存".into());
+            }
+            Action::DeleteCharacter { id } => {
+                self.request(
+                    reqwest::Method::DELETE,
+                    &format!("/api/v1/characters/{id}"),
+                    None,
+                )?;
+                out.message = Some("角色卡已删除".into());
+            }
+            Action::CreateStyle {
+                scope,
+                project_id,
+                card,
+            } => {
+                let created: serde_json::Value = self.post_data(
+                    "/api/v1/styles",
+                    serde_json::json!({
+                        "scope": scope,
+                        "project_id": project_id,
+                        "card": card,
+                    }),
+                )?;
+                out.created_style_id = created
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned);
+                out.message = Some(format!(
+                    "已保存风格卡到{}",
+                    if scope == "global" {
+                        "全局"
+                    } else {
+                        "项目"
+                    }
+                ));
+            }
+            Action::UpdateStyle { id, card } => {
+                self.request(
+                    reqwest::Method::PUT,
+                    &format!("/api/v1/styles/{}", q(&id)),
+                    Some(&card),
+                )?;
+                out.created_style_id = Some(id.clone());
+                out.message = Some("风格卡已保存".into());
+            }
+            Action::DeleteStyle { id } => {
+                self.request(
+                    reqwest::Method::DELETE,
+                    &format!("/api/v1/styles/{}", q(&id)),
+                    None,
+                )?;
+                out.message = Some("风格卡已删除".into());
+            }
+            Action::CreateEffect {
+                scope,
+                project_id,
+                card,
+            } => {
+                let created: serde_json::Value = self.post_data(
+                    "/api/v1/effects",
+                    serde_json::json!({
+                        "scope": scope,
+                        "project_id": project_id,
+                        "card": card,
+                    }),
+                )?;
+                out.created_effect_id = created
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned);
+                out.message = Some(format!(
+                    "已保存特效模板到{}",
+                    if scope == "global" {
+                        "全局"
+                    } else {
+                        "项目"
+                    }
+                ));
+            }
+            Action::UpdateEffect { id, card } => {
+                self.request(
+                    reqwest::Method::PUT,
+                    &format!("/api/v1/effects/{}", q(&id)),
+                    Some(&card),
+                )?;
+                out.created_effect_id = Some(id.clone());
+                out.message = Some("特效模板已保存".into());
+            }
+            Action::DeleteEffect { id } => {
+                self.request(
+                    reqwest::Method::DELETE,
+                    &format!("/api/v1/effects/{}", q(&id)),
+                    None,
+                )?;
+                out.message = Some("特效模板已删除".into());
             }
             Action::CompilePrompt { body } => {
                 let plan: PromptPlan = self.post_data("/api/v1/prompts/compile", body.clone())?;
@@ -1108,8 +1724,7 @@ impl Client {
                     .and_then(|s| s.to_str())
                     .unwrap_or("adobe-project")
                     .to_string();
-                let bytes = std::fs::read(file_path)
-                    .map_err(|e| format!("读取文件失败：{e}"))?;
+                let bytes = std::fs::read(file_path).map_err(|e| format!("读取文件失败：{e}"))?;
                 let payload = self.request_bytes(
                     reqwest::Method::POST,
                     &format!(
@@ -1152,7 +1767,10 @@ impl Client {
                     &format!("/api/v1/projects/{project_id}/adobe/fla"),
                     serde_json::json!({ "branch_id": branch_id, "filename": filename }),
                 )?;
-                out.message = Some(format!("已导出 FLA：{}（{}）", res.filename, res.size_bytes));
+                out.message = Some(format!(
+                    "已导出 FLA：{}（{}）",
+                    res.filename, res.size_bytes
+                ));
             }
             Action::AdobeExportPremiere {
                 project_id,
@@ -1174,7 +1792,10 @@ impl Client {
             } => {
                 let payload = self.request_bytes(
                     reqwest::Method::POST,
-                    &format!("/api/v1/projects/{project_id}/assets?filename={}", q(filename)),
+                    &format!(
+                        "/api/v1/projects/{project_id}/assets?filename={}",
+                        q(filename)
+                    ),
                     "application/octet-stream",
                     png,
                 )?;
@@ -1205,6 +1826,45 @@ impl Client {
             }
         }
         Ok(out)
+    }
+}
+
+fn download_dir() -> std::path::PathBuf {
+    if let Ok(dir) = std::env::var("SDW_DOWNLOAD_DIR") {
+        if !dir.trim().is_empty() {
+            return std::path::PathBuf::from(dir);
+        }
+    }
+    #[cfg(windows)]
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        return std::path::PathBuf::from(profile).join("Downloads");
+    }
+    #[cfg(not(windows))]
+    if let Ok(home) = std::env::var("HOME") {
+        return std::path::PathBuf::from(home).join("Downloads");
+    }
+    std::env::temp_dir().join("SDWorkflow-downloads")
+}
+
+fn safe_download_name(filename: &str, id: &str) -> String {
+    let cleaned: String = filename
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_'))
+        .collect();
+    if cleaned.is_empty() || cleaned.starts_with('.') {
+        format!("{id}.zip")
+    } else {
+        cleaned
+    }
+}
+
+fn fmt_upload_bytes(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / 1024.0 / 1024.0)
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
     }
 }
 
@@ -1254,6 +1914,50 @@ mod tests {
     }
 
     #[test]
+    fn platform_login_survives_browser_startup_time() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            // 普通接口在测试里按 30ms 超时，用 120ms 模拟启动浏览器超过 15 秒。
+            std::thread::sleep(Duration::from_millis(120));
+            let body =
+                r#"{"data":{"login_url":"https://creator.example/login","status":"waiting_user"}}"#;
+            write!(
+                stream,
+                "HTTP/1.1 202 Accepted\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .expect("write");
+            let _ = stream.flush();
+        });
+        let http = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_millis(30))
+            .build()
+            .expect("client");
+        let client = Client {
+            base: format!("http://{addr}"),
+            token: None,
+            http,
+        };
+        let out = client
+            .execute(&Action::PlatformLogin {
+                id: "kuaishou".into(),
+            })
+            .expect("slow browser startup should not be cut off");
+        assert_eq!(
+            out.message.as_deref(),
+            Some("已打开登录：https://creator.example/login")
+        );
+        server.join().expect("server");
+    }
+
+    #[test]
     fn apply_update_reports_started_installer() {
         use std::io::{Read, Write};
         use std::net::TcpListener;
@@ -1274,9 +1978,7 @@ mod tests {
             let _ = stream.flush();
         });
         let client = Client::new(format!("http://{addr}"), None);
-        let out = client
-            .execute(&Action::ApplyUpdate)
-            .expect("apply update");
+        let out = client.execute(&Action::ApplyUpdate).expect("apply update");
         assert!(
             out.message
                 .as_deref()
@@ -1316,7 +2018,17 @@ mod tests {
         let base = std::env::var("SDW_TEST_API").unwrap_or_else(|_| "http://127.0.0.1:8899".into());
         let client = Client::new(base, std::env::var("SDW_TOKEN").ok());
         let mut project_id = None;
-        for tab in ["files", "editor", "review", "jobs", "blockout", "sources", "platforms", "exports", "config"] {
+        for tab in [
+            "files",
+            "editor",
+            "review",
+            "jobs",
+            "blockout",
+            "sources",
+            "platforms",
+            "exports",
+            "config",
+        ] {
             let config_cat = match tab {
                 "config" => "models",
                 _ => "",
@@ -1328,8 +2040,11 @@ mod tests {
                 agent_session_id: None,
                 config_cat: config_cat.into(),
                 workflow_id: None,
+                library_global: false,
             };
-            let snap = client.load_snapshot(&req).unwrap_or_else(|e| panic!("{tab}: {e}"));
+            let snap = client
+                .load_snapshot(&req)
+                .unwrap_or_else(|e| panic!("{tab}: {e}"));
             assert!(snap.health.is_some(), "{tab}");
             if let Some(pid) = &snap.project_id {
                 project_id = Some(pid.clone());
@@ -1346,7 +2061,21 @@ mod tests {
                 snap.errors
             );
         }
-        for cat in ["models", "diagnostics", "agent", "desktop", "cost", "devices", "update", "prompts", "workflows", "characters"] {
+        for cat in [
+            "models",
+            "providers",
+            "diagnostics",
+            "agent",
+            "desktop",
+            "cost",
+            "devices",
+            "update",
+            "prompts",
+            "workflows",
+            "characters",
+            "styles",
+            "effects",
+        ] {
             let req = FetchRequest {
                 tab: "config".into(),
                 project_id: project_id.clone(),
@@ -1354,8 +2083,11 @@ mod tests {
                 agent_session_id: None,
                 config_cat: cat.into(),
                 workflow_id: None,
+                library_global: false,
             };
-            let snap = client.load_snapshot(&req).unwrap_or_else(|e| panic!("{cat}: {e}"));
+            let snap = client
+                .load_snapshot(&req)
+                .unwrap_or_else(|e| panic!("{cat}: {e}"));
             eprintln!("config={cat} errors={:?}", snap.errors);
         }
     }
@@ -1380,7 +2112,6 @@ mod tests {
         let session = client
             .execute(&Action::CreateAgentSession {
                 project_id: Some(project_id.clone()),
-                identity: Some("screenwriter".into()),
             })
             .expect("create agent session");
         assert!(session.created_session_id.is_some());
@@ -1402,9 +2133,7 @@ mod tests {
             .expect("create job");
         assert!(job.message.is_some());
         client
-            .execute(&Action::DeleteProject {
-                id: project_id,
-            })
+            .execute(&Action::DeleteProject { id: project_id })
             .expect("delete project");
     }
 
@@ -1464,8 +2193,9 @@ mod tests {
 
         // 工作流创建 / 更新 / 运行
         let wf = client
-            .execute(&Action::CreateWorkflow {
-                project_id: pid.clone(),
+            .execute(&Action::CreateLibraryWorkflow {
+                scope: "project".into(),
+                project_id: Some(pid.clone()),
                 name: "联调工作流".into(),
                 doc: serde_json::json!({
                     "nodes": [{ "id": "n1", "kind": "text", "prompt": "写一句 {{input.topic}}" }]
@@ -1489,6 +2219,7 @@ mod tests {
         client
             .execute(&Action::StartWorkflowRun {
                 id: wf_id.clone(),
+                project_id: Some(pid.clone()),
                 input: serde_json::json!({"topic": "猫"}),
             })
             .expect("start workflow run");
@@ -1580,7 +2311,10 @@ mod tests {
                 path: path.into(),
             })
             .expect_err("png should be rejected by adobe open");
-        assert!(err.contains("Adobe") || err.contains("PSD") || err.contains("识别"), "{err}");
+        assert!(
+            err.contains("Adobe") || err.contains("PSD") || err.contains("识别"),
+            "{err}"
+        );
 
         // Adobe 导出 FLA / Premiere（时间轴有字幕）
         client
@@ -1603,5 +2337,4 @@ mod tests {
             .execute(&Action::DeleteProject { id: pid })
             .expect("delete project");
     }
-
 }

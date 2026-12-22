@@ -8,9 +8,10 @@ use axum::Json;
 
 use sdw_app::workflow::ImportedWorkflow;
 use sdw_contract::dto::{
-    CreateWorkflowRequest, StartWorkflowRunRequest, UpdateWorkflowRequest, WorkflowExportBundle,
-    WorkflowExportSource, WorkflowImportRequest, WorkflowImportResponse,
-    WorkflowImportSkipResponse, WorkflowResponse, WorkflowRunResponse,
+    CopyResourceRequest, CreateLibraryWorkflowRequest, CreateWorkflowRequest, ListWorkflowsQuery,
+    StartWorkflowRunRequest, UpdateWorkflowRequest, WorkflowExportBundle, WorkflowExportSource,
+    WorkflowImportRequest, WorkflowImportResponse, WorkflowImportSkipResponse, WorkflowResponse,
+    WorkflowRunResponse,
 };
 use sdw_contract::envelope::{Data, List};
 use sdw_contract::pagination::PageQuery;
@@ -41,6 +42,29 @@ pub async fn create(
         StatusCode::CREATED,
         Json(Data::with_request_id(
             WorkflowResponse::from(workflow),
+            req.0,
+        )),
+    ))
+}
+
+pub async fn create_library(
+    State(state): State<Arc<AppState>>,
+    req: ReqId,
+    ApiJson(body): ApiJson<CreateLibraryWorkflowRequest>,
+) -> Result<(StatusCode, Json<Data<WorkflowResponse>>), HttpError> {
+    let workflow = state
+        .workflows
+        .create_scoped(sdw_app::workflow::NewScopedWorkflow {
+            scope: body.scope,
+            project_id: body.project_id,
+            name: body.name,
+            doc: body.doc,
+        })
+        .map_err(|e| from_app(e, &req.0))?;
+    Ok((
+        StatusCode::CREATED,
+        Json(Data::with_request_id(
+            WorkflowResponse::from_with_builtin(workflow, false),
             req.0,
         )),
     ))
@@ -164,14 +188,43 @@ pub async fn list(
     ))
 }
 
+pub async fn list_library(
+    State(state): State<Arc<AppState>>,
+    ApiQuery(query): ApiQuery<ListWorkflowsQuery>,
+    req: ReqId,
+) -> Result<Json<List<WorkflowResponse>>, HttpError> {
+    let page_query = query.page();
+    let page = state
+        .workflows
+        .list_library(
+            query.scope,
+            query.project_id,
+            page_query.limit() as usize,
+            page_query.cursor(),
+        )
+        .map_err(|e| from_app(e, &req.0))?;
+    let items = page
+        .items
+        .into_iter()
+        .map(|workflow| {
+            let builtin = state.workflows.is_builtin(workflow.id);
+            WorkflowResponse::from_with_builtin(workflow, builtin)
+        })
+        .collect();
+    Ok(Json(
+        List::new(items, page.next_cursor).with_request_id(req.0),
+    ))
+}
+
 pub async fn get(
     State(state): State<Arc<AppState>>,
     IdPath(id): IdPath<WorkflowId>,
     req: ReqId,
 ) -> Result<Json<Data<WorkflowResponse>>, HttpError> {
     let workflow = state.workflows.get(id).map_err(|e| from_app(e, &req.0))?;
+    let builtin = state.workflows.is_builtin(workflow.id);
     Ok(Json(Data::with_request_id(
-        WorkflowResponse::from(workflow),
+        WorkflowResponse::from_with_builtin(workflow, builtin),
         req.0,
     )))
 }
@@ -190,6 +243,25 @@ pub async fn update(
         WorkflowResponse::from(workflow),
         req.0,
     )))
+}
+
+pub async fn copy(
+    State(state): State<Arc<AppState>>,
+    IdPath(id): IdPath<WorkflowId>,
+    req: ReqId,
+    ApiJson(body): ApiJson<CopyResourceRequest>,
+) -> Result<(StatusCode, Json<Data<WorkflowResponse>>), HttpError> {
+    let workflow = state
+        .workflows
+        .copy_to_project(id, body.project_id, body.name)
+        .map_err(|e| from_app(e, &req.0))?;
+    Ok((
+        StatusCode::CREATED,
+        Json(Data::with_request_id(
+            WorkflowResponse::from_with_builtin(workflow, false),
+            req.0,
+        )),
+    ))
 }
 
 pub async fn delete(
@@ -212,7 +284,7 @@ pub async fn start_run(
 ) -> Result<(StatusCode, Json<Data<WorkflowRunResponse>>), HttpError> {
     let run = state
         .workflows
-        .start_run(id, body.input())
+        .start_run_in_project(id, body.project_id, body.input())
         .map_err(|e| from_app(e, &req.0))?;
     let service = state.workflows.clone();
     let run_id = run.id;

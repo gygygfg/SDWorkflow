@@ -8,7 +8,11 @@ use serde_json::{Value, json};
 
 fn v3(v: &Value, default: [f64; 3]) -> [f64; 3] {
     let arr = v.as_array();
-    let get = |i: usize| arr.and_then(|a| a.get(i)).and_then(Value::as_f64).unwrap_or(default[i]);
+    let get = |i: usize| {
+        arr.and_then(|a| a.get(i))
+            .and_then(Value::as_f64)
+            .unwrap_or(default[i])
+    };
     [get(0), get(1), get(2)]
 }
 
@@ -33,11 +37,19 @@ fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 }
 fn norm(a: [f64; 3]) -> [f64; 3] {
     let l = dot(a, a).sqrt();
-    if l < 1e-9 { [0.0, 0.0, 0.0] } else { mul(a, 1.0 / l) }
+    if l < 1e-9 {
+        [0.0, 0.0, 0.0]
+    } else {
+        mul(a, 1.0 / l)
+    }
 }
 
 fn rotate(p: [f64; 3], deg: [f64; 3]) -> [f64; 3] {
-    let [rx, ry, rz] = [deg[0].to_radians(), deg[1].to_radians(), deg[2].to_radians()];
+    let [rx, ry, rz] = [
+        deg[0].to_radians(),
+        deg[1].to_radians(),
+        deg[2].to_radians(),
+    ];
     let (sx, cx) = rx.sin_cos();
     let (sy, cy) = ry.sin_cos();
     let (sz, cz) = rz.sin_cos();
@@ -93,7 +105,15 @@ impl Camera {
             right = [1.0, 0.0, 0.0];
         }
         let up = norm(cross(right, forward));
-        Self { pos, fov, right, up, forward, w, h }
+        Self {
+            pos,
+            fov,
+            right,
+            up,
+            forward,
+            w,
+            h,
+        }
     }
 
     fn project(&self, p: [f64; 3]) -> Option<[f32; 2]> {
@@ -273,7 +293,11 @@ pub fn draw_scene(scene: &Value, width: f32, height: f32) -> Shape {
     }
     let mut faces = Vec::new();
     object_faces(scene, &cam, &mut faces, light, 0.52);
-    faces.sort_by(|a, b| b.depth.partial_cmp(&a.depth).unwrap_or(std::cmp::Ordering::Equal));
+    faces.sort_by(|a, b| {
+        b.depth
+            .partial_cmp(&a.depth)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
     for face in faces {
         if face.points.len() < 3 || face.color.a == 0.0 {
             continue;
@@ -323,7 +347,8 @@ pub fn orbit(scene: &mut Value, dx: f32, dy: f32) {
         *scene = json!({ "version": 1, "camera": {}, "objects": [], "lights": [] });
     }
     if !scene.get("camera").is_some_and(Value::is_object) {
-        scene["camera"] = json!({ "position": [5.0, 4.0, 8.0], "target": [0.0, 1.0, 0.0], "fov": 45.0 });
+        scene["camera"] =
+            json!({ "position": [5.0, 4.0, 8.0], "target": [0.0, 1.0, 0.0], "fov": 45.0 });
     }
     scene["camera"]["position"] = json!(new_pos);
     if scene["camera"].get("target").is_none() {
@@ -338,7 +363,315 @@ pub fn reset_camera(scene: &mut Value) {
     if !scene.is_object() {
         *scene = json!({ "version": 1 });
     }
-    scene["camera"] = json!({ "position": [5.0, 4.0, 8.0], "target": [0.0, 1.0, 0.0], "fov": 45.0 });
+    scene["camera"] =
+        json!({ "position": [5.0, 4.0, 8.0], "target": [0.0, 1.0, 0.0], "fov": 45.0 });
+}
+
+pub fn animation_keys(scene: &Value) -> Vec<Value> {
+    let mut keys = scene
+        .pointer("/anim/keys")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    keys.retain(|key| key.get("time_s").and_then(Value::as_f64).is_some());
+    keys.sort_by(|left, right| {
+        left.get("time_s")
+            .and_then(Value::as_f64)
+            .partial_cmp(&right.get("time_s").and_then(Value::as_f64))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    keys
+}
+
+pub fn has_animation(scene: &Value) -> bool {
+    !animation_keys(scene).is_empty()
+}
+
+pub fn animation_fps(scene: &Value) -> u32 {
+    scene
+        .pointer("/anim/fps")
+        .and_then(Value::as_u64)
+        .unwrap_or(24)
+        .clamp(1, 60) as u32
+}
+
+pub fn animation_duration_s(scene: &Value) -> f64 {
+    animation_keys(scene)
+        .last()
+        .and_then(|key| key.get("time_s"))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0)
+        .max(0.0)
+}
+
+pub fn key_time_s(scene: &Value, index: usize) -> Option<f64> {
+    animation_keys(scene)
+        .get(index)
+        .and_then(|key| key.get("time_s"))
+        .and_then(Value::as_f64)
+}
+
+fn base_fov(scene: &Value) -> f64 {
+    scene
+        .pointer("/camera/fov")
+        .and_then(Value::as_f64)
+        .unwrap_or(45.0)
+        .clamp(10.0, 120.0)
+}
+
+fn key_pose(scene: &Value, key: &Value) -> Value {
+    let position = v3(&key["position"], [5.0, 4.0, 8.0]);
+    let target = v3(&key["target"], [0.0, 1.0, 0.0]);
+    let fov = key
+        .get("fov")
+        .and_then(Value::as_f64)
+        .unwrap_or_else(|| base_fov(scene))
+        .clamp(10.0, 120.0);
+    json!({ "position": position, "target": target, "fov": fov })
+}
+
+pub fn camera_at(scene: &Value, time_s: f64) -> Option<Value> {
+    let keys = animation_keys(scene);
+    let first = keys.first()?;
+    if keys.len() == 1 || time_s <= first.get("time_s").and_then(Value::as_f64).unwrap_or(0.0) {
+        return Some(key_pose(scene, first));
+    }
+    let last = keys.last()?;
+    if time_s >= last.get("time_s").and_then(Value::as_f64).unwrap_or(0.0) {
+        return Some(key_pose(scene, last));
+    }
+    for pair in keys.windows(2) {
+        let left = &pair[0];
+        let right = &pair[1];
+        let a_time = left.get("time_s").and_then(Value::as_f64).unwrap_or(0.0);
+        let b_time = right.get("time_s").and_then(Value::as_f64).unwrap_or(0.0);
+        if time_s <= b_time {
+            let span = b_time - a_time;
+            let t = if span <= 1e-9 {
+                0.0
+            } else {
+                ((time_s - a_time) / span).clamp(0.0, 1.0)
+            };
+            let a = key_pose(scene, left);
+            let b = key_pose(scene, right);
+            let a_pos = v3(&a["position"], [5.0, 4.0, 8.0]);
+            let b_pos = v3(&b["position"], [5.0, 4.0, 8.0]);
+            let a_target = v3(&a["target"], [0.0, 1.0, 0.0]);
+            let b_target = v3(&b["target"], [0.0, 1.0, 0.0]);
+            let a_fov = a.get("fov").and_then(Value::as_f64).unwrap_or(45.0);
+            let b_fov = b.get("fov").and_then(Value::as_f64).unwrap_or(45.0);
+            let lerp = |start: f64, end: f64| start + (end - start) * t;
+            return Some(json!({
+                "position": [
+                    lerp(a_pos[0], b_pos[0]),
+                    lerp(a_pos[1], b_pos[1]),
+                    lerp(a_pos[2], b_pos[2]),
+                ],
+                "target": [
+                    lerp(a_target[0], b_target[0]),
+                    lerp(a_target[1], b_target[1]),
+                    lerp(a_target[2], b_target[2]),
+                ],
+                "fov": lerp(a_fov, b_fov),
+            }));
+        }
+    }
+    Some(key_pose(scene, last))
+}
+
+fn write_keys(scene: &mut Value, keys: Vec<Value>) {
+    if keys.is_empty() {
+        if let Some(object) = scene.as_object_mut() {
+            object.remove("anim");
+        }
+        return;
+    }
+    if !scene.is_object() {
+        *scene = json!({ "version": 1 });
+    }
+    let fps = animation_fps(scene);
+    scene["anim"] = json!({ "fps": fps, "keys": keys });
+}
+
+pub fn capture_key(scene: &mut Value, time_s: f64, camera: &Value) -> Option<usize> {
+    if !scene.is_object() {
+        *scene = json!({
+            "version": 1,
+            "camera": { "position": [5.0, 4.0, 8.0], "target": [0.0, 1.0, 0.0], "fov": 45.0 },
+            "objects": [],
+            "lights": []
+        });
+    }
+    let rounded_time = ((time_s.clamp(0.0, 3600.0) * 1000.0).round() / 1000.0).max(0.0);
+    let position = v3(&camera["position"], [5.0, 4.0, 8.0]);
+    let target = v3(&camera["target"], [0.0, 1.0, 0.0]);
+    if dot(sub(position, target), sub(position, target)) < 1e-6 {
+        return None;
+    }
+    let fov = camera
+        .get("fov")
+        .and_then(Value::as_f64)
+        .unwrap_or_else(|| base_fov(scene))
+        .clamp(10.0, 120.0);
+    let key = json!({
+        "time_s": rounded_time,
+        "position": position,
+        "target": target,
+        "fov": fov,
+    });
+    let mut keys = animation_keys(scene);
+    if let Some(index) = keys.iter().position(|existing| {
+        (existing
+            .get("time_s")
+            .and_then(Value::as_f64)
+            .unwrap_or(-1.0)
+            - rounded_time)
+            .abs()
+            < 0.0006
+    }) {
+        keys[index] = key;
+    } else {
+        keys.push(key);
+    }
+    keys.sort_by(|left, right| {
+        left.get("time_s")
+            .and_then(Value::as_f64)
+            .partial_cmp(&right.get("time_s").and_then(Value::as_f64))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let selected = keys.iter().position(|item| {
+        (item.get("time_s").and_then(Value::as_f64).unwrap_or(-1.0) - rounded_time).abs() < 0.0006
+    });
+    write_keys(scene, keys);
+    selected
+}
+
+pub fn delete_key(scene: &mut Value, index: usize) -> Option<usize> {
+    let mut keys = animation_keys(scene);
+    if index >= keys.len() {
+        return None;
+    }
+    keys.remove(index);
+    let next = if keys.is_empty() {
+        None
+    } else {
+        Some(index.min(keys.len() - 1))
+    };
+    write_keys(scene, keys);
+    next
+}
+
+pub fn set_key_time_s(scene: &mut Value, index: usize, time_s: f64) -> bool {
+    let mut keys = animation_keys(scene);
+    if index >= keys.len() {
+        return false;
+    }
+    let previous = if index > 0 {
+        keys[index - 1]
+            .get("time_s")
+            .and_then(Value::as_f64)
+            .unwrap_or(-1.0)
+    } else {
+        -1.0
+    };
+    let next = keys
+        .get(index + 1)
+        .and_then(|key| key.get("time_s"))
+        .and_then(Value::as_f64)
+        .unwrap_or(3601.0);
+    let lower = (previous + 0.001).max(0.0);
+    let upper = (next - 0.001).min(3600.0);
+    if lower > upper {
+        return false;
+    }
+    let rounded = ((time_s.clamp(lower, upper) * 1000.0).round() / 1000.0).max(0.0);
+    keys[index]["time_s"] = json!(rounded);
+    write_keys(scene, keys);
+    true
+}
+
+pub fn adjust_key(scene: &mut Value, index: usize, field: &str, axis: usize, delta: f64) -> bool {
+    let mut keys = animation_keys(scene);
+    if index >= keys.len() {
+        return false;
+    }
+    match field {
+        "fov" => {
+            let current = keys[index]
+                .get("fov")
+                .and_then(Value::as_f64)
+                .unwrap_or_else(|| base_fov(scene));
+            keys[index]["fov"] = json!((current + delta).clamp(10.0, 120.0));
+        }
+        "position" | "target" if axis < 3 => {
+            let current = v3(
+                &keys[index][field],
+                if field == "position" {
+                    [5.0, 4.0, 8.0]
+                } else {
+                    [0.0, 1.0, 0.0]
+                },
+            );
+            let mut next = current;
+            next[axis] = (current[axis] + delta).clamp(-10_000.0, 10_000.0);
+            keys[index][field] = json!(next);
+            let position = v3(&keys[index]["position"], [5.0, 4.0, 8.0]);
+            let target = v3(&keys[index]["target"], [0.0, 1.0, 0.0]);
+            if dot(sub(position, target), sub(position, target)) < 1e-4 {
+                return false;
+            }
+        }
+        _ => return false,
+    }
+    write_keys(scene, keys);
+    true
+}
+
+pub fn cycle_animation_fps(scene: &mut Value) -> u32 {
+    const OPTIONS: [u32; 4] = [12, 24, 30, 60];
+    let current = animation_fps(scene);
+    let next = OPTIONS
+        .iter()
+        .copied()
+        .find(|value| *value > current)
+        .unwrap_or(OPTIONS[0]);
+    if !scene.is_object() {
+        *scene = json!({ "version": 1, "anim": { "fps": next, "keys": [] } });
+    } else if !scene.get("anim").is_some_and(Value::is_object) {
+        scene["anim"] = json!({ "fps": next, "keys": animation_keys(scene) });
+    } else {
+        scene["anim"]["fps"] = json!(next);
+    }
+    next
+}
+
+pub fn dolly(scene: &mut Value, amount: f64) -> bool {
+    if !scene.is_object() {
+        return false;
+    }
+    let camera = scene.get("camera").cloned().unwrap_or(Value::Null);
+    let target = v3(&camera["target"], [0.0, 1.0, 0.0]);
+    let position = v3(&camera["position"], [5.0, 4.0, 8.0]);
+    let forward = norm(sub(target, position));
+    if dot(forward, forward) < 1e-9 {
+        return false;
+    }
+    let shift = mul(forward, amount);
+    let next_position = add(position, shift);
+    let next_target = add(target, shift);
+    if !scene.get("camera").is_some_and(Value::is_object) {
+        scene["camera"] = json!({
+            "position": [5.0, 4.0, 8.0],
+            "target": [0.0, 1.0, 0.0],
+            "fov": 45.0,
+        });
+    }
+    scene["camera"]["position"] = json!(next_position);
+    scene["camera"]["target"] = json!(next_target);
+    if scene["camera"].get("fov").is_none() {
+        scene["camera"]["fov"] = json!(45.0);
+    }
+    true
 }
 
 pub fn add_object(scene: &mut Value, shape: &str) {
@@ -357,7 +690,10 @@ pub fn add_object(scene: &mut Value, shape: &str) {
     let mut n = arr.len() + 1;
     let id = loop {
         let cand = format!("obj_{n}");
-        if !arr.iter().any(|o| o.get("id").and_then(Value::as_str) == Some(cand.as_str())) {
+        if !arr
+            .iter()
+            .any(|o| o.get("id").and_then(Value::as_str) == Some(cand.as_str()))
+        {
             break cand;
         }
         n += 1;
@@ -395,7 +731,10 @@ pub fn adjust_object(scene: &mut Value, id: &str, field: &str, index: usize, del
     let Some(arr) = scene.get_mut("objects").and_then(Value::as_array_mut) else {
         return false;
     };
-    let Some(obj) = arr.iter_mut().find(|o| o.get("id").and_then(Value::as_str) == Some(id)) else {
+    let Some(obj) = arr
+        .iter_mut()
+        .find(|o| o.get("id").and_then(Value::as_str) == Some(id))
+    else {
         return false;
     };
     let arr_val = obj
@@ -440,5 +779,33 @@ mod tests {
         assert_eq!(scene["objects"].as_array().unwrap().len(), 3);
         assert!(adjust_object(&mut scene, "box1", "position", 0, 1.0));
         assert!(remove_object(&mut scene, "ground"));
+    }
+
+    #[test]
+    fn camera_animation_captures_edits_and_interpolates_keys() {
+        let mut scene = json!({
+            "version": 1,
+            "camera": { "position": [5.0, 4.0, 8.0], "target": [0.0, 1.0, 0.0], "fov": 45.0 },
+            "objects": [],
+            "lights": []
+        });
+        assert!(dolly(&mut scene, 1.0));
+        let camera = scene["camera"].clone();
+        assert_eq!(capture_key(&mut scene, 0.0, &camera), Some(0));
+        let mut second = camera.clone();
+        second["position"] = json!([10.0, 6.0, 12.0]);
+        second["target"] = json!([2.0, 1.0, 0.0]);
+        second["fov"] = json!(55.0);
+        assert_eq!(capture_key(&mut scene, 1.0, &second), Some(1));
+        assert_eq!(animation_fps(&scene), 24);
+        assert_eq!(cycle_animation_fps(&mut scene), 30);
+        assert!(set_key_time_s(&mut scene, 1, 1.5));
+        assert!(adjust_key(&mut scene, 1, "fov", 0, 5.0));
+        assert!(adjust_key(&mut scene, 1, "position", 0, 0.5));
+        assert_eq!(key_time_s(&scene, 1), Some(1.5));
+        let middle = camera_at(&scene, 0.75).expect("interpolated camera");
+        assert!(middle["fov"].as_f64().unwrap() > 45.0);
+        assert_eq!(delete_key(&mut scene, 1), Some(0));
+        assert_eq!(animation_keys(&scene).len(), 1);
     }
 }

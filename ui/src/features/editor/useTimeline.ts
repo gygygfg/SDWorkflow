@@ -15,7 +15,6 @@ import {
 	endOf,
 	invalidateAfterBranchSwitch,
 	invalidateBranchList,
-	invalidateSavedTimeline,
 	saveTimelineDoc,
 	switchTimelineBranch,
 	trackFor,
@@ -433,6 +432,7 @@ function useTimelineMutations({
 	branchName,
 	setBranchName,
 	setDoc,
+	docRef,
 	doc,
 	revision,
 	dirty,
@@ -443,6 +443,7 @@ function useTimelineMutations({
 	branchName: string;
 	setBranchName: (name: string) => void;
 	setDoc: (doc: TimelineDoc | null) => void;
+	docRef: React.MutableRefObject<TimelineDoc | null>;
 	doc: TimelineDoc | null;
 	revision: number;
 	dirty: boolean;
@@ -455,10 +456,30 @@ function useTimelineMutations({
 			}
 			return saveTimelineDoc(projectId, branchId, doc, revision);
 		},
-		onSuccess: (result) => {
-			setDoc(cloneDoc(result.data.doc));
-			if (projectId && branchId) {
-				invalidateSavedTimeline(queryClient, projectId, branchId);
+		onMutate: () => ({
+			doc: doc ? cloneDoc(doc) : null,
+			branchId,
+		}),
+		onSuccess: (result, _variables, context) => {
+			if (projectId && context?.branchId) {
+				queryClient.setQueryData(
+					["timeline", projectId, context.branchId],
+					result,
+				);
+				void queryClient.invalidateQueries({
+					queryKey: ["export-check", projectId],
+				});
+			}
+			const latest = docRef.current;
+			if (
+				context?.branchId === branchId &&
+				latest &&
+				context.doc &&
+				JSON.stringify(latest) === JSON.stringify(context.doc)
+			) {
+				const saved = cloneDoc(result.data.doc);
+				docRef.current = saved;
+				setDoc(saved);
 			}
 		},
 	});
@@ -494,13 +515,146 @@ function useTimelineMutations({
 
 	return { save, switchBranch, createBranch, requestSwitch };
 }
+type TimelineCommit = ReturnType<typeof useTimelineHistory>["commit"];
+type TimelineMutate = ReturnType<typeof useTimelineHistory>["mutate"];
+
+function useTimelineDocActions(commit: TimelineCommit) {
+	const addAsset = useCallback(
+		(asset: Asset, atMs: number, targetTrackId?: string) => {
+			commit((next) => addAssetToDoc(next, asset, atMs, targetTrackId));
+		},
+		[commit],
+	);
+	const addText = useCallback(
+		(text: string, atMs: number) => {
+			commit((next) => addTextToDoc(next, text, atMs));
+		},
+		[commit],
+	);
+	const addTrack = useCallback(
+		(kind: "video" | "audio") => {
+			commit((next) => addTrackToDoc(next, kind));
+		},
+		[commit],
+	);
+	const removeClip = useCallback(
+		(clipId: string) => {
+			commit((next) => removeClipFromDoc(next, clipId));
+		},
+		[commit],
+	);
+	const splitAt = useCallback(
+		(clipId: string, atMs: number) => {
+			commit((next) => splitClipInDoc(next, clipId, atMs));
+		},
+		[commit],
+	);
+	const rippleDelete = useCallback(
+		(clipId: string) => {
+			commit((next) => rippleDeleteInDoc(next, clipId));
+		},
+		[commit],
+	);
+	return { addAsset, addText, addTrack, removeClip, splitAt, rippleDelete };
+}
+
+function useTimelineClipActions({
+	commit,
+	mutate,
+	docRef,
+	clipboard,
+	setClipboard,
+}: {
+	commit: TimelineCommit;
+	mutate: TimelineMutate;
+	docRef: React.MutableRefObject<TimelineDoc | null>;
+	clipboard: ClipClipboard | null;
+	setClipboard: (clipboard: ClipClipboard | null) => void;
+}) {
+	const updateClip = useCallback(
+		(clipId: string, patch: Partial<TimelineClip>, record = true) => {
+			runTimelineAction(record, commit, mutate, (next) =>
+				updateClipInDoc(next, clipId, patch),
+			);
+		},
+		[commit, mutate],
+	);
+	const updateTrack = useCallback(
+		(
+			trackId: string,
+			patch: Partial<Pick<TimelineTrack, "muted" | "locked" | "hidden">>,
+			record = true,
+		) => {
+			runTimelineAction(record, commit, mutate, (next) =>
+				updateTrackInDoc(next, trackId, patch),
+			);
+		},
+		[commit, mutate],
+	);
+	const copyClip = useCallback(
+		(clipId: string) => {
+			const copied = copyClipFromDoc(docRef.current, clipId);
+			if (copied) setClipboard(copied);
+		},
+		[docRef, setClipboard],
+	);
+	const pasteClip = useCallback(
+		(atMs: number, targetTrackId?: string): string | null => {
+			if (!clipboard || !docRef.current) return null;
+			const id = newClipId();
+			let created = false;
+			commit((next) => {
+				created = pasteClipIntoDoc(next, clipboard, atMs, targetTrackId, id);
+			});
+			return created ? id : null;
+		},
+		[clipboard, commit, docRef],
+	);
+	const duplicateClip = useCallback(
+		(clipId: string): string | null => {
+			const current = docRef.current;
+			if (!current) return null;
+			const found = findClipTrack(current, clipId);
+			if (!found || found.track.locked) return null;
+			const id = newClipId();
+			commit((next) => duplicateClipInDoc(next, found.track.id, clipId, id));
+			return id;
+		},
+		[commit, docRef],
+	);
+	const moveClipToTrack = useCallback(
+		(clipId: string, targetTrackId: string): boolean => {
+			const current = docRef.current;
+			if (!canMoveClip(current, clipId, targetTrackId)) return false;
+			const found = current ? findClipTrack(current, clipId) : null;
+			if (!found) return false;
+			commit((next) =>
+				moveClipInDoc(next, found.track.id, clipId, targetTrackId),
+			);
+			return true;
+		},
+		[commit, docRef],
+	);
+	return {
+		updateClip,
+		updateTrack,
+		copyClip,
+		pasteClip,
+		duplicateClip,
+		moveClipToTrack,
+	};
+}
 
 export function useTimeline(projectId: string | null) {
 	const queryClient = useQueryClient();
 	const [doc, setDoc] = useState<TimelineDoc | null>(null);
+	const [failedSaveSignature, setFailedSaveSignature] = useState<string | null>(
+		null,
+	);
 	const [branchName, setBranchName] = useState("");
 	const [clipboard, setClipboard] = useState<ClipClipboard | null>(null);
 	const docRef = useRef<TimelineDoc | null>(null);
+	const lastServerDocRef = useRef<TimelineDoc | null>(null);
 	docRef.current = doc;
 
 	const branches = useQuery({
@@ -523,12 +677,27 @@ export function useTimeline(projectId: string | null) {
 		void projectId;
 		void branchId;
 		setDoc(null);
+		docRef.current = null;
+		lastServerDocRef.current = null;
+		setFailedSaveSignature(null);
 		history.setUndo([]);
 		history.setRedo([]);
 	}, [projectId, branchId, history.setUndo, history.setRedo]);
 
 	useEffect(() => {
-		if (timeline.data) setDoc(cloneDoc(timeline.data.data.doc));
+		if (!timeline.data) return;
+		const serverDoc = cloneDoc(timeline.data.data.doc);
+		const current = docRef.current;
+		const previousServer = lastServerDocRef.current;
+		const untouched =
+			!current ||
+			(previousServer !== null &&
+				JSON.stringify(current) === JSON.stringify(previousServer));
+		if (untouched) {
+			docRef.current = serverDoc;
+			setDoc(serverDoc);
+		}
+		lastServerDocRef.current = serverDoc;
 	}, [timeline.data]);
 
 	const revision = timeline.data?.data.revision ?? 0;
@@ -543,120 +712,51 @@ export function useTimeline(projectId: string | null) {
 		branchName,
 		setBranchName,
 		setDoc,
+		docRef,
 		doc,
 		revision,
 		dirty,
 		queryClient,
 	});
 
-	const addAsset = useCallback(
-		(asset: Asset, atMs: number, targetTrackId?: string) => {
-			commit((next) => addAssetToDoc(next, asset, atMs, targetTrackId));
-		},
-		[commit],
-	);
-
-	const addText = useCallback(
-		(text: string, atMs: number) => {
-			commit((next) => addTextToDoc(next, text, atMs));
-		},
-		[commit],
-	);
-
-	const addTrack = useCallback(
-		(kind: "video" | "audio") => {
-			commit((next) => addTrackToDoc(next, kind));
-		},
-		[commit],
-	);
-
-	const removeClip = useCallback(
-		(clipId: string) => {
-			commit((next) => removeClipFromDoc(next, clipId));
-		},
-		[commit],
-	);
-
-	const updateClip = useCallback(
-		(clipId: string, patch: Partial<TimelineClip>, record = true) => {
-			runTimelineAction(record, commit, mutate, (next) =>
-				updateClipInDoc(next, clipId, patch),
-			);
-		},
-		[commit, mutate],
-	);
-
-	const splitAt = useCallback(
-		(clipId: string, atMs: number) => {
-			commit((next) => splitClipInDoc(next, clipId, atMs));
-		},
-		[commit],
-	);
-
-	const updateTrack = useCallback(
-		(
-			trackId: string,
-			patch: Partial<Pick<TimelineTrack, "muted" | "locked" | "hidden">>,
-			record = true,
-		) => {
-			runTimelineAction(record, commit, mutate, (next) =>
-				updateTrackInDoc(next, trackId, patch),
-			);
-		},
-		[commit, mutate],
-	);
-
-	const copyClip = useCallback((clipId: string) => {
-		const copied = copyClipFromDoc(docRef.current, clipId);
-		if (copied) setClipboard(copied);
-	}, []);
-
-	const pasteClip = useCallback(
-		(atMs: number, targetTrackId?: string): string | null => {
-			if (!clipboard || !docRef.current) return null;
-			const id = newClipId();
-			let created = false;
-			commit((next) => {
-				created = pasteClipIntoDoc(next, clipboard, atMs, targetTrackId, id);
+	const saveSignature = doc && branchId ? JSON.stringify(doc) : "";
+	const saveNow = mutations.save.mutate;
+	const savePending = mutations.save.isPending;
+	useEffect(() => {
+		if (
+			!doc ||
+			!branchId ||
+			!dirty ||
+			savePending ||
+			failedSaveSignature === saveSignature
+		) {
+			return;
+		}
+		const timer = window.setTimeout(() => {
+			saveNow(undefined, {
+				onSuccess: () => setFailedSaveSignature(null),
+				onError: () => setFailedSaveSignature(saveSignature),
 			});
-			return created ? id : null;
-		},
-		[clipboard, commit],
-	);
+		}, 700);
+		return () => window.clearTimeout(timer);
+	}, [
+		branchId,
+		doc,
+		dirty,
+		failedSaveSignature,
+		saveSignature,
+		saveNow,
+		savePending,
+	]);
 
-	const duplicateClip = useCallback(
-		(clipId: string): string | null => {
-			const current = docRef.current;
-			if (!current) return null;
-			const found = findClipTrack(current, clipId);
-			if (!found || found.track.locked) return null;
-			const id = newClipId();
-			commit((next) => duplicateClipInDoc(next, found.track.id, clipId, id));
-			return id;
-		},
-		[commit],
-	);
-
-	const rippleDelete = useCallback(
-		(clipId: string) => {
-			commit((next) => rippleDeleteInDoc(next, clipId));
-		},
-		[commit],
-	);
-
-	const moveClipToTrack = useCallback(
-		(clipId: string, targetTrackId: string): boolean => {
-			const current = docRef.current;
-			if (!canMoveClip(current, clipId, targetTrackId)) return false;
-			const found = current ? findClipTrack(current, clipId) : null;
-			if (!found) return false;
-			commit((next) =>
-				moveClipInDoc(next, found.track.id, clipId, targetTrackId),
-			);
-			return true;
-		},
-		[commit],
-	);
+	const docActions = useTimelineDocActions(commit);
+	const clipActions = useTimelineClipActions({
+		commit,
+		mutate,
+		docRef,
+		clipboard,
+		setClipboard,
+	});
 
 	const durationMs = useMemo(() => timelineDuration(doc), [doc]);
 
@@ -682,19 +782,9 @@ export function useTimeline(projectId: string | null) {
 		revision,
 		dirty,
 		save: mutations.save,
-		addAsset,
-		addText,
-		addTrack,
-		removeClip,
-		rippleDelete,
-		updateClip,
-		updateTrack,
-		copyClip,
-		pasteClip,
-		duplicateClip,
-		moveClipToTrack,
+		...docActions,
+		...clipActions,
 		clipboardReady: clipboard !== null,
-		splitAt,
 		durationMs,
 	};
 }

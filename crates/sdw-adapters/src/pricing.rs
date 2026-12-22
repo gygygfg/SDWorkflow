@@ -757,6 +757,19 @@ mod tests {
         );
         assert_eq!(estimate.confidence, CostConfidence::Official);
         assert_eq!(estimate.total, 0.36);
+
+        for (model, expected) in [
+            ("doubao-seedream-5-5-261028", 0.13),
+            ("doubao-seedream-5-0-pro-260628", 0.30),
+            ("doubao-seedream-4-0-260415", 0.20),
+        ] {
+            let estimate = estimator.estimate_media(
+                &route("ark", model),
+                media(JobKind::Image, 1, 0.0, 1024, 1024, 24),
+            );
+            assert_eq!(estimate.confidence, CostConfidence::Official, "{model}");
+            assert_eq!(estimate.total, expected, "{model}");
+        }
     }
 
     #[test]

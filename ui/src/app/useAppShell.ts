@@ -21,32 +21,125 @@ import {
 	AGENT_DEFAULT,
 	AGENT_MAX,
 	AGENT_MIN,
+	AGENT_WIDTH_KEY,
+	computeDynamicBounds,
+	LAYOUT_WIDTHS_EVENT,
 	readStoredWidth,
 	SIDEBAR_DEFAULT,
 	SIDEBAR_MAX,
 	SIDEBAR_MIN,
+	SIDEBAR_WIDTH_KEY,
 } from "./Splitter";
 import { TAB_ORDER, type View } from "./tabs";
 
 type AccentWindow = Window & { sdwNative?: { accent?: string } };
 
-export function useLayoutWidths() {
+export function useLayoutWidths(agentCollapsed = false) {
 	const layoutRef = useRef<HTMLDivElement>(null);
 	const sidebarWidth = useRef(
-		readStoredWidth("sdw.sidebar.w", SIDEBAR_DEFAULT, SIDEBAR_MIN, SIDEBAR_MAX),
+		readStoredWidth(
+			SIDEBAR_WIDTH_KEY,
+			SIDEBAR_DEFAULT,
+			SIDEBAR_MIN,
+			SIDEBAR_MAX,
+		),
 	);
 	const agentWidth = useRef(
-		readStoredWidth("sdw.agent.w", AGENT_DEFAULT, AGENT_MIN, AGENT_MAX),
+		readStoredWidth(AGENT_WIDTH_KEY, AGENT_DEFAULT, AGENT_MIN, AGENT_MAX),
 	);
+	const [sidebarValue, setSidebarValue] = useState(sidebarWidth.current);
+	const [agentValue, setAgentValue] = useState(agentWidth.current);
+
+	const applyWidth = useCallback(
+		(side: "left" | "right", value: number, persist = true) => {
+			const layout = layoutRef.current;
+			const staticMin = side === "left" ? SIDEBAR_MIN : AGENT_MIN;
+			const staticMax = side === "left" ? SIDEBAR_MAX : AGENT_MAX;
+			const bounds = computeDynamicBounds(layout, side, staticMin, staticMax);
+			const clamped = Math.max(
+				bounds.min,
+				Math.min(bounds.max, Math.round(value)),
+			);
+			const widthRef = side === "left" ? sidebarWidth : agentWidth;
+			widthRef.current = clamped;
+			layout?.style.setProperty(
+				side === "left" ? "--sidebar-w" : "--agent-w",
+				`${clamped}px`,
+			);
+			if (persist) {
+				try {
+					window.localStorage.setItem(
+						side === "left" ? SIDEBAR_WIDTH_KEY : AGENT_WIDTH_KEY,
+						String(clamped),
+					);
+				} catch {
+					// 隐私模式写不进去就只在本次会话生效。
+				}
+			}
+			if (side === "left") setSidebarValue(clamped);
+			else setAgentValue(clamped);
+			return clamped;
+		},
+		[],
+	);
+
+	const clampWidths = useCallback(() => {
+		applyWidth("left", sidebarWidth.current, true);
+		if (window.innerWidth > 1180 && !agentCollapsed) {
+			applyWidth("right", agentWidth.current, true);
+		}
+	}, [agentCollapsed, applyWidth]);
 
 	useEffect(() => {
 		const layout = layoutRef.current;
 		if (!layout) return;
 		layout.style.setProperty("--sidebar-w", `${sidebarWidth.current}px`);
 		layout.style.setProperty("--agent-w", `${agentWidth.current}px`);
-	}, []);
+		clampWidths();
+		const onResize = () => clampWidths();
+		const syncStoredWidths = () => {
+			applyWidth(
+				"left",
+				readStoredWidth(
+					SIDEBAR_WIDTH_KEY,
+					SIDEBAR_DEFAULT,
+					SIDEBAR_MIN,
+					SIDEBAR_MAX,
+				),
+				false,
+			);
+			if (!agentCollapsed) {
+				applyWidth(
+					"right",
+					readStoredWidth(AGENT_WIDTH_KEY, AGENT_DEFAULT, AGENT_MIN, AGENT_MAX),
+					false,
+				);
+			}
+		};
+		window.addEventListener("resize", onResize);
+		window.addEventListener(LAYOUT_WIDTHS_EVENT, syncStoredWidths);
+		window.addEventListener("storage", syncStoredWidths);
+		return () => {
+			window.removeEventListener("resize", onResize);
+			window.removeEventListener(LAYOUT_WIDTHS_EVENT, syncStoredWidths);
+			window.removeEventListener("storage", syncStoredWidths);
+		};
+	}, [agentCollapsed, applyWidth, clampWidths]);
 
-	return { layoutRef, sidebarWidth, agentWidth };
+	const resetWidths = useCallback(() => {
+		applyWidth("left", SIDEBAR_DEFAULT, true);
+		applyWidth("right", AGENT_DEFAULT, true);
+	}, [applyWidth]);
+
+	return {
+		layoutRef,
+		sidebarWidth,
+		agentWidth,
+		sidebarValue,
+		agentValue,
+		applyWidth,
+		resetWidths,
+	};
 }
 
 export function useInitialProject(

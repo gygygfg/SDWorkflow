@@ -70,6 +70,21 @@ impl VideoComposer for FfmpegComposer {
         std::fs::read(self.root.join(rel_path)).map_err(|e| format!("{rel_path}: {e}"))
     }
 
+    fn write_export(&self, rel_path: &str, bytes: &[u8]) -> Result<(), String> {
+        if !is_safe_rel_path(rel_path) {
+            return Err("导出路径不合法".into());
+        }
+        let target = self.root.join(rel_path);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        std::fs::write(&target, bytes).map_err(|e| format!("{}: {e}", target.display()))
+    }
+
+    fn export_root(&self) -> Option<PathBuf> {
+        Some(self.root.clone())
+    }
+
     fn is_available(&self) -> bool {
         // 每次界面刷新都会检查导出条件；缓存探测结果，避免反复起 ffmpeg 子进程。
         *self
@@ -202,9 +217,7 @@ impl TimelineMap {
                 // 只有首尾相接的片段才应用转场；有空隙时不跨空隙叠化。
                 if clip.start_ms <= previous_end {
                     if let Some((_, duration)) = clip.transition {
-                        let duration = duration
-                            .min(previous.duration_ms)
-                            .min(clip.duration_ms);
+                        let duration = duration.min(previous.duration_ms).min(clip.duration_ms);
                         shift = shift.saturating_add(duration);
                     }
                 }
@@ -398,10 +411,7 @@ fn build_args(
             let fade_in = audio.fade_in_ms.min(audio.duration_ms);
             let fade_out = audio.fade_out_ms.min(audio.duration_ms);
             if fade_in > 0 {
-                chain.push_str(&format!(
-                    ",afade=t=in:st=0:d={}",
-                    ms_to_secs(fade_in)
-                ));
+                chain.push_str(&format!(",afade=t=in:st=0:d={}", ms_to_secs(fade_in)));
             }
             if fade_out > 0 {
                 let start_fade = audio.duration_ms.saturating_sub(fade_out);
@@ -414,17 +424,25 @@ fn build_args(
             chain.push_str(&format!("[a{index}]"));
             filters.push(chain);
         }
-        let inputs: String = (0..spec.audio.len())
-            .map(|index| format!("[a{index}]"))
-            .collect();
-        filters.push(format!(
-            "{inputs}amix=inputs={}:normalize=0:dropout_transition=0[aout]",
-            spec.audio.len()
-        ));
-        filters.push(format!(
-            "[aout]atrim=duration={},asetpts=PTS-STARTPTS[aout2]",
-            ms_to_secs(map.total_ms.max(1))
-        ));
+        if spec.audio.len() == 1 {
+            // 单轨音频不需要 amix：跳过混音器，也兼容不认识 normalize=0 的旧版 ffmpeg。
+            filters.push(format!(
+                "[a0]atrim=duration={},asetpts=PTS-STARTPTS[aout2]",
+                ms_to_secs(map.total_ms.max(1))
+            ));
+        } else {
+            let inputs: String = (0..spec.audio.len())
+                .map(|index| format!("[a{index}]"))
+                .collect();
+            filters.push(format!(
+                "{inputs}amix=inputs={}:normalize=0:dropout_transition=0[aout]",
+                spec.audio.len()
+            ));
+            filters.push(format!(
+                "[aout]atrim=duration={},asetpts=PTS-STARTPTS[aout2]",
+                ms_to_secs(map.total_ms.max(1))
+            ));
+        }
         audio_label = Some("aout2".to_string());
     }
 
@@ -507,9 +525,7 @@ fn build_video_chain(
     }
     let mut labels = Vec::new();
     let mut gap_count = 0usize;
-    let mut push_gap = |duration_ms: u64,
-                        labels: &mut Vec<String>,
-                        filters: &mut Vec<String>| {
+    let mut push_gap = |duration_ms: u64, labels: &mut Vec<String>, filters: &mut Vec<String>| {
         if duration_ms == 0 {
             return;
         }
@@ -561,10 +577,7 @@ fn build_video_chain(
         return Ok(labels.remove(0));
     }
     let inputs: String = labels.iter().map(|label| format!("[{label}]")).collect();
-    filters.push(format!(
-        "{inputs}concat=n={}:v=1:a=0[vcat]",
-        labels.len()
-    ));
+    filters.push(format!("{inputs}concat=n={}:v=1:a=0[vcat]", labels.len()));
     Ok("vcat".to_string())
 }
 
@@ -641,7 +654,8 @@ fn build_overlay_chain(
                 fps = spec.fps,
             )
         } else {
-            let source_sec = ms_to_secs(source_duration_ms(overlay.kind, overlay.duration_ms, speed));
+            let source_sec =
+                ms_to_secs(source_duration_ms(overlay.kind, overlay.duration_ms, speed));
             format!(
                 "[{input}:v]scale={width}:{height}:force_original_aspect_ratio=decrease,setsar=1,\
                  trim=duration={source_sec},setpts=(PTS-STARTPTS)/{speed}+{start_s}/TB,\
@@ -940,14 +954,27 @@ mod tests {
         let (args, _) = build_args(&root, &spec, &root.join("out.mp4")).unwrap();
         let joined = args.join(" ");
         assert!(joined.contains("-ss 0.500"), "{joined}");
-        assert!(joined.contains("trim=duration=2.000,setpts=(PTS-STARTPTS)/2"), "{joined}");
-        assert!(joined.contains("color=c=black:s=64x36:r=10:d=0.500"), "{joined}");
+        assert!(
+            joined.contains("trim=duration=2.000,setpts=(PTS-STARTPTS)/2"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("color=c=black:s=64x36:r=10:d=0.500"),
+            "{joined}"
+        );
         assert!(joined.contains("-ss 0.250"), "{joined}");
         assert!(
-            joined.contains("adelay=0|0,volume=0.5,afade=t=in:st=0:d=0.100,afade=t=out:st=0.800:d=0.200"),
+            joined.contains(
+                "adelay=0|0,volume=0.5,afade=t=in:st=0:d=0.100,afade=t=out:st=0.800:d=0.200"
+            ),
             "{joined}"
         );
         assert!(joined.contains("-t 2.500"), "{joined}");
+        assert!(!joined.contains("amix="), "单轨音频不应走 amix: {joined}");
+        assert!(
+            joined.contains("[a0]atrim=duration=2.500,asetpts=PTS-STARTPTS[aout2]"),
+            "{joined}"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

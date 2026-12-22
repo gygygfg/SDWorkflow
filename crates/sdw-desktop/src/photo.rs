@@ -10,7 +10,7 @@ use image::{ImageFormat, RgbaImage, imageops};
 use rune::Pixels;
 use skrifa::instance::{LocationRef, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
-use skrifa::{FontRef, MetadataProvider, GlyphId};
+use skrifa::{FontRef, GlyphId, MetadataProvider};
 use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Transform};
 
 const MAX_UNDO: usize = 24;
@@ -39,7 +39,13 @@ pub struct PhotoDoc {
 
 impl PhotoDoc {
     /// 测试/管线用：从已知 RGBA 构造。
-    pub fn from_rgba(asset_id: String, title: String, width: u32, height: u32, base: Vec<u8>) -> Self {
+    pub fn from_rgba(
+        asset_id: String,
+        title: String,
+        width: u32,
+        height: u32,
+        base: Vec<u8>,
+    ) -> Self {
         let ink = vec![0u8; base.len()];
         let pixels = build_pixels(width, height, &base, &ink);
         Self {
@@ -340,8 +346,7 @@ impl PhotoDoc {
                 for c in 0..3 {
                     let src = source[idx + c] as f32;
                     let dst = base[idx + c] as f32;
-                    base[idx + c] =
-                        (dst + (src - dst) * coverage).round().clamp(0.0, 255.0) as u8;
+                    base[idx + c] = (dst + (src - dst) * coverage).round().clamp(0.0, 255.0) as u8;
                 }
             }
         }
@@ -488,7 +493,9 @@ impl PhotoDoc {
         let crop_layer = |data: &[u8]| -> Vec<u8> {
             let img = RgbaImage::from_raw(self.width, self.height, data.to_vec())
                 .expect("layer size matches");
-            imageops::crop_imm(&img, x0, y0, nw, nh).to_image().into_raw()
+            imageops::crop_imm(&img, x0, y0, nw, nh)
+                .to_image()
+                .into_raw()
         };
         self.base = crop_layer(&self.base);
         self.ink = crop_layer(&self.ink);
@@ -588,10 +595,16 @@ impl PhotoDoc {
     /// 图层：底图 + 标注层（若有像素）。保存为真正的分层 PSD。
     pub fn layer_pngs(&self) -> Result<Vec<(String, Vec<u8>)>, String> {
         let mut layers = Vec::new();
-        layers.push(("底图".to_string(), encode_png(self.width, self.height, &self.base)?));
+        layers.push((
+            "底图".to_string(),
+            encode_png(self.width, self.height, &self.base)?,
+        ));
         let has_ink = self.ink.chunks_exact(4).any(|px| px[3] > 0);
         if has_ink {
-            layers.push(("标注层".to_string(), encode_png(self.width, self.height, &self.ink)?));
+            layers.push((
+                "标注层".to_string(),
+                encode_png(self.width, self.height, &self.ink)?,
+            ));
         }
         Ok(layers)
     }

@@ -77,6 +77,7 @@ macro_rules! id_type {
 }
 
 id_type!(ProjectId, "工程");
+id_type!(EpisodeId, "集数");
 id_type!(BranchId, "分支");
 id_type!(CharacterId, "角色");
 id_type!(AssetId, "素材");

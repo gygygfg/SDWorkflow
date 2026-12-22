@@ -42,6 +42,8 @@ pub struct Project {
     pub revision: i64,
     #[serde(default)]
     pub updated_at: i64,
+    #[serde(default)]
+    pub creative: serde_json::Value,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -205,6 +207,30 @@ pub struct Job {
     pub attempt: u32,
     #[serde(default)]
     pub error: Option<String>,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub updated_at: i64,
+    #[serde(default)]
+    pub input: serde_json::Value,
+    #[serde(default)]
+    pub output: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Episode {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub project_id: String,
+    #[serde(default)]
+    pub number: u32,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub status: String,
     #[serde(default)]
     pub created_at: i64,
     #[serde(default)]
@@ -480,11 +506,29 @@ pub struct Export {
     #[serde(default)]
     pub branch_id: Option<String>,
     #[serde(default)]
+    pub format: String,
+    #[serde(default)]
+    pub filename: String,
+    #[serde(default)]
     pub size_bytes: u64,
     #[serde(default)]
     pub sha256: String,
     #[serde(default)]
     pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct JianYingExport {
+    #[serde(default)]
+    pub export: Export,
+    #[serde(default)]
+    pub draft_name: String,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub clip_count: usize,
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -647,6 +691,18 @@ pub struct ModelItem {
     pub installed: bool,
     #[serde(default)]
     pub verified: bool,
+    #[serde(default)]
+    pub installed_bytes: u64,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub group_id: String,
+    #[serde(default)]
+    pub group_label: String,
+    #[serde(default)]
+    pub downloading: bool,
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -706,19 +762,49 @@ pub struct Diagnostics {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
-pub struct AgentIdentity {
+pub struct DiagnosticsLogCounts {
     #[serde(default)]
-    pub id: String,
+    pub error: usize,
     #[serde(default)]
-    pub name: String,
+    pub warn: usize,
     #[serde(default)]
-    pub summary: String,
+    pub info: usize,
     #[serde(default)]
-    pub greeting: String,
+    pub debug: usize,
     #[serde(default)]
-    pub suggestions: Vec<String>,
+    pub other: usize,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DiagnosticsLogEntry {
     #[serde(default)]
-    pub system_prompt: String,
+    pub ts: Option<i64>,
+    #[serde(default)]
+    pub level: String,
+    #[serde(default)]
+    pub event: String,
+    #[serde(default)]
+    pub fields: serde_json::Value,
+    #[serde(default)]
+    pub line: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DiagnosticsLogsResponse {
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub level: String,
+    #[serde(default)]
+    pub total: usize,
+    #[serde(default)]
+    pub returned: usize,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub counts: DiagnosticsLogCounts,
+    #[serde(default)]
+    pub entries: Vec<DiagnosticsLogEntry>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -729,8 +815,6 @@ pub struct AgentSession {
     pub project_id: Option<String>,
     #[serde(default)]
     pub title: String,
-    #[serde(default)]
-    pub identity: String,
     #[serde(default)]
     pub created_at: i64,
     #[serde(default)]
@@ -751,6 +835,32 @@ pub struct AgentMessage {
     pub created_at: i64,
     #[serde(default)]
     pub tool_calls: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub tool_call_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct AgentProgressEvent {
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub phase: String,
+    #[serde(default)]
+    pub step: Option<u32>,
+    #[serde(default)]
+    pub round: Option<u32>,
+    #[serde(default)]
+    pub tool: Option<String>,
+    #[serde(default)]
+    pub arguments: Option<serde_json::Value>,
+    #[serde(default)]
+    pub ok: Option<bool>,
+    #[serde(default)]
+    pub rejected: Option<bool>,
+    #[serde(default)]
+    pub elapsed_ms: Option<u64>,
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -796,9 +906,61 @@ pub struct CharacterCard {
     #[serde(default)]
     pub id: String,
     #[serde(default)]
+    pub scope: String,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
     pub name: String,
     #[serde(default)]
-    pub description: Option<String>,
+    pub appearance: String,
+    #[serde(default)]
+    pub wardrobe: String,
+    #[serde(default)]
+    pub consistency: String,
+    #[serde(default)]
+    pub negative: String,
+    #[serde(default)]
+    pub ref_asset_ids: Vec<String>,
+    #[serde(default)]
+    pub turnaround_asset_ids: Vec<String>,
+    #[serde(default)]
+    pub thumbnail_asset_id: Option<String>,
+    #[serde(default)]
+    pub has_thumbnail: bool,
+    #[serde(default)]
+    pub builtin: bool,
+    #[serde(default)]
+    pub readonly: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct PairingCode {
+    #[serde(default)]
+    pub code: String,
+    #[serde(default)]
+    pub expires_at: i64,
+    #[serde(default)]
+    pub qr_payload: String,
+    #[serde(default)]
+    pub public_url: Option<String>,
+    #[serde(default)]
+    pub qr_svg: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct LogUploadSettings {
+    #[serde(default)]
+    pub configured: bool,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub token_set: bool,
+    #[serde(default)]
+    pub token_hint: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub editable: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -830,7 +992,9 @@ pub struct Workflow {
     #[serde(default)]
     pub id: String,
     #[serde(default)]
-    pub project_id: String,
+    pub scope: String,
+    #[serde(default)]
+    pub project_id: Option<String>,
     #[serde(default)]
     pub name: String,
     #[serde(default)]
@@ -841,6 +1005,10 @@ pub struct Workflow {
     pub created_at: i64,
     #[serde(default)]
     pub updated_at: i64,
+    #[serde(default)]
+    pub builtin: bool,
+    #[serde(default)]
+    pub readonly: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

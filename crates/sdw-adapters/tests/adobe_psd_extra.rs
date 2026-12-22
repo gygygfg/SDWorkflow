@@ -52,7 +52,7 @@ fn merged_doc(width: u32, height: u32, channels: u16, mode: u16, planes: &[Vec<u
 fn rle_single_pixel_doc(packed: &[u8]) -> Vec<u8> {
     let mut layer_info = Vec::new();
     layer_info.extend_from_slice(&1i16.to_be_bytes()); // layer count
-    // rect top,left,bottom,right
+                                                       // rect top,left,bottom,right
     for value in [0i32, 0, 1, 1] {
         layer_info.extend_from_slice(&value.to_be_bytes());
     }
@@ -67,7 +67,7 @@ fn rle_single_pixel_doc(packed: &[u8]) -> Vec<u8> {
     layer_info.push(0); // flags
     layer_info.push(0); // filler
     layer_info.extend_from_slice(&0u32.to_be_bytes()); // extra len = 0
-    // channel data: RLE compression + 1 row count + packed row
+                                                       // channel data: RLE compression + 1 row count + packed row
     layer_info.extend_from_slice(&1u16.to_be_bytes());
     layer_info.extend_from_slice(&(packed.len() as u16).to_be_bytes());
     layer_info.extend_from_slice(packed);

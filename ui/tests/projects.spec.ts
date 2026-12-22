@@ -518,7 +518,6 @@ test("export timeline to mp4", async ({ page }) => {
 		buffer: png,
 	});
 	await page.getByRole("button", { name: "加入时间轴" }).click();
-	await page.getByTestId("editor-save").click();
 	await expect(page.locator(".editor-project")).toContainText("revision 1");
 	await page.getByTestId("tab-files").click();
 	await expect(page.getByText("可以导出")).toBeVisible();
@@ -531,6 +530,36 @@ test("export timeline to mp4", async ({ page }) => {
 		link.click(),
 	]);
 	expect(download.suggestedFilename()).toMatch(/\.mp4$/);
+});
+
+test("export timeline to a JianYing draft zip", async ({ page }) => {
+	await page.goto("/ui/");
+	const name = `JIANYING-${Date.now()}`;
+	await createProject(page, name);
+
+	const png = Buffer.from(
+		"iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAFElEQVR4nGP8z8Dwn4GBgYGJAQoAHxcCAk+Uzr4AAAAASUVORK5CYII=",
+		"base64",
+	);
+	await page.getByLabel("导入素材").setInputFiles({
+		name: "jianying.png",
+		mimeType: "image/png",
+		buffer: png,
+	});
+	await page.getByRole("button", { name: "加入时间轴" }).click();
+	await expect(page.locator(".editor-project")).toContainText("revision 1");
+
+	await page.getByTestId("tab-files").click();
+	await expect(page.getByText("可以导出")).toBeVisible();
+	const button = page.getByTestId("export-jianying");
+	await expect(button).toBeEnabled();
+	const [download] = await Promise.all([
+		page.waitForEvent("download"),
+		button.click(),
+	]);
+	expect(download.suggestedFilename()).toMatch(/\.zip$/);
+	await expect(page.getByText(/已生成剪映草稿/)).toBeVisible();
+	await expect(page.getByRole("link", { name: "下载 .zip" })).toBeVisible();
 });
 
 test("batch export selected projects", async ({ page }) => {
@@ -548,10 +577,14 @@ test("batch export selected projects", async ({ page }) => {
 		buffer: png,
 	});
 	await page.getByRole("button", { name: "加入时间轴" }).click();
-	await page.getByTestId("editor-save").click();
 	await expect(page.locator(".editor-project")).toContainText("revision 1");
 
+	await expect(page.getByTestId("tab-exports")).toBeVisible();
 	await page.getByTestId("tab-exports").click();
+	await expect(page.getByTestId("files-tab-exports")).toHaveAttribute(
+		"aria-selected",
+		"true",
+	);
 	await expect(page.getByRole("heading", { name: "批次导出" })).toBeVisible();
 	await expect(page.getByRole("checkbox", { name })).toBeChecked();
 	await page.getByRole("button", { name: "导出选中" }).click();
@@ -571,6 +604,7 @@ test("agent creates a session and reports a missing model without losing the mes
 	page,
 }) => {
 	await page.goto("/ui/");
+	await createProject(page, `AGENT-${Date.now()}`);
 	await expect(
 		page.getByRole("complementary", { name: "Agent 聊天栏" }),
 	).toBeVisible();
@@ -578,15 +612,16 @@ test("agent creates a session and reports a missing model without losing the mes
 	await page.getByRole("button", { name: "新对话" }).click();
 	await expect(page.getByText("可以直接说：")).toBeVisible();
 
-	await page.getByPlaceholder(/输入消息/).fill("列一下工程");
+	await page.getByPlaceholder(/输入消息/).fill("列出当前素材");
 	await page.getByRole("button", { name: "发送" }).click();
+	await page.getByRole("button", { name: /Agent 过程/ }).click();
 	await expect(page.getByText(/未配置 models\/text/)).toBeVisible();
 	await expect(
-		page.locator("p.agent-content", { hasText: "列一下工程" }),
+		page.locator(".agent-content", { hasText: "列出当前素材" }),
 	).toBeVisible();
 });
 
-test("add an asset to the timeline and save revision", async ({ page }) => {
+test("add an asset to the timeline and autosave revision", async ({ page }) => {
 	await page.goto("/ui/");
 	const name = `TIMELINE-${Date.now()}`;
 	await createProject(page, name);
@@ -597,7 +632,6 @@ test("add an asset to the timeline and save revision", async ({ page }) => {
 	);
 	await addAssetToTimeline(page, "shot.png", png, 1);
 
-	await page.getByTestId("editor-save").click();
 	await expect(page.locator(".editor-project")).toContainText("revision 1");
 
 	await page.reload();
@@ -631,7 +665,6 @@ test("edit timeline duration, transition and subtitle", async ({ page }) => {
 	);
 	await expect(page.locator(".timeline-clip.text")).toContainText("第一行字幕");
 
-	await page.getByTestId("editor-save").click();
 	await expect(page.locator(".editor-project")).toContainText("revision 1");
 
 	await page.reload();
@@ -681,7 +714,6 @@ test("add an overlay track with transform and persist it", async ({ page }) => {
 	await page.getByRole("button", { name: "加入时间轴" }).click();
 	await expect(page.locator(".timeline-clip")).toHaveCount(3);
 
-	await page.getByTestId("editor-save").click();
 	await expect(page.locator(".editor-project")).toContainText("revision 1");
 
 	await page.reload();
@@ -719,17 +751,27 @@ test("create a character card and compile it into a prompt", async ({
 
 	await page.getByTestId("tab-config").click();
 	await page.getByTestId("config-cat-characters").click();
+	await page.getByRole("button", { name: "工程", exact: true }).click();
+	await page.getByRole("button", { name: "新建角色卡", exact: true }).click();
 	await page.getByLabel("角色名").fill("林昭");
 	await page.getByLabel("角色外貌").fill("28 岁女性，黑色风衣");
 	await page.getByLabel("角色服装").fill("湿发贴脸");
 	await page.getByLabel("一致性约束").fill("左眉有疤");
-	await page.getByRole("button", { name: "新建角色" }).click();
-	await expect(page.locator(".character-list").getByText("林昭")).toBeVisible();
+	await page.getByRole("button", { name: "保存到项目" }).click();
+	await expect(
+		page.locator(".character-list").getByText("林昭", { exact: true }),
+	).toBeVisible();
 
 	await page.getByTestId("tab-config").click();
 	await page.getByTestId("config-cat-prompts").click();
 	await expect(page.getByRole("heading", { name: "提示词编译" })).toBeVisible();
-	await page.getByLabel("角色卡 林昭").check();
+	await page.getByTestId("open-prompt-editor").click();
+	await page.getByRole("button", { name: "选择角色卡" }).click();
+	const characterPicker = page.getByRole("dialog", { name: "选择角色卡" });
+	await characterPicker
+		.getByRole("button", { name: "林昭", exact: true })
+		.click();
+	await characterPicker.getByRole("button", { name: "确定选择" }).click();
 	await page.getByLabel("主体").fill("雨夜对峙");
 	await page.getByRole("button", { name: "编译提示词" }).click();
 	const positive = page.locator(".prompt-positive");
@@ -741,16 +783,30 @@ test("create a character card and compile it into a prompt", async ({
 
 test("style card applies prompt and negative", async ({ page }) => {
 	await page.goto("/ui/");
+	await createProject(page, `STYLE-PROMPT-${Date.now()}`);
 	await page.getByTestId("tab-config").click();
 	await page.getByTestId("config-cat-prompts").click();
 	await expect(page.getByRole("heading", { name: "提示词编译" })).toBeVisible();
+	await page.getByTestId("open-prompt-editor").click();
 
-	await page.getByLabel("风格卡").selectOption("ink-cinema");
+	await page.getByRole("button", { name: "选择风格卡" }).click();
+	const stylePicker = page.getByRole("dialog", { name: "选择风格卡" });
+	await stylePicker
+		.getByRole("button", { name: "国风影视", exact: true })
+		.click();
+	await stylePicker.getByRole("button", { name: "确定选择" }).click();
 	await expect(page.getByText("水墨的色与光", { exact: false })).toBeVisible();
 	await expect(page.locator(".style-swatch")).toHaveCount(6);
-	// E2E 临时目录里没有参考包：显示下载入口，帧图片不出现。
+	// 随包内置真实首帧可用；更大的完整参考包仍按需下载。
 	await expect(page.getByRole("button", { name: /下载参考包/ })).toBeVisible();
-	await expect(page.locator(".style-frame")).toHaveCount(0);
+	await expect(page.locator(".style-frame")).toBeVisible();
+	await expect
+		.poll(() =>
+			page
+				.locator(".style-frame")
+				.evaluate((image: HTMLImageElement) => image.naturalWidth),
+		)
+		.toBeGreaterThan(0);
 
 	await page.getByLabel("主体").fill("雨夜对峙");
 	await page.getByRole("button", { name: "编译提示词" }).click();
@@ -762,8 +818,10 @@ test("style card applies prompt and negative", async ({ page }) => {
 
 test("compile prompt preview", async ({ page }) => {
 	await page.goto("/ui/");
+	await createProject(page, `PROMPT-PREVIEW-${Date.now()}`);
 	await page.getByTestId("tab-config").click();
 	await page.getByTestId("config-cat-prompts").click();
+	await page.getByTestId("open-prompt-editor").click();
 
 	await page.getByLabel("主体").fill("雨夜女剑客");
 	await page.getByLabel("动作").fill("拔剑转身");
@@ -785,9 +843,10 @@ test("create, save and run a workflow", async ({ page }) => {
 
 	await page.getByTestId("tab-config").click();
 	await page.getByTestId("config-cat-workflows").click();
+	await page.getByRole("button", { name: "工程", exact: true }).click();
 	const name = `WF-E2E-${Date.now()}`;
 	await page.getByLabel("工作流名称").fill(name);
-	await page.getByRole("button", { name: "新建工作流" }).click();
+	await page.getByRole("button", { name: "新建工程工作流" }).click();
 	await expect(page.getByText("revision 1", { exact: true })).toBeVisible();
 	await expect(page.getByText("1 个节点")).toBeVisible();
 
@@ -795,7 +854,7 @@ test("create, save and run a workflow", async ({ page }) => {
 	await page.getByRole("button", { name: /添加节点/ }).click();
 	await page.getByLabel("节点 2 提示词").fill("续写 {{n1.text}}");
 	await page.getByLabel("节点 2 依赖 n1").check();
-	await page.getByRole("button", { name: "保存", exact: true }).click();
+	await page.getByRole("button", { name: "保存到项目", exact: true }).click();
 	await expect(page.getByText("revision 2", { exact: true })).toBeVisible();
 
 	// 输入用键值表单；E2E 服务没有 models/text，运行应明确失败。
@@ -811,6 +870,137 @@ test("create, save and run a workflow", async ({ page }) => {
 	await expect(page.getByRole("button", { name: "重试" })).toBeVisible();
 });
 
+test("workflow node drag persists its position", async ({ page, request }) => {
+	await page.goto("/ui/");
+	const project = `WFPOS-${Date.now()}`;
+	await createProject(page, project);
+
+	await page.getByTestId("tab-config").click();
+	await page.getByTestId("config-cat-workflows").click();
+	await page.getByRole("button", { name: "工程", exact: true }).click();
+	await page.getByLabel("工作流名称").fill("拖拽布局流程");
+	await page.getByRole("button", { name: "新建工程工作流" }).click();
+	await expect(page.getByText("1 个节点")).toBeVisible();
+
+	const node = page.getByTestId("workflow-node-n1");
+	await expect(node).toBeVisible();
+	const beforeX = Number(await node.getAttribute("data-x"));
+	await node.scrollIntoViewIfNeeded();
+	const box = await node.boundingBox();
+	expect(box).not.toBeNull();
+	if (!box) return;
+	await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+	await page.mouse.down();
+	await page.mouse.move(
+		box.x + box.width / 2 + 90,
+		box.y + box.height / 2 + 40,
+		{ steps: 6 },
+	);
+	await page.mouse.up();
+	await expect
+		.poll(async () => Number(await node.getAttribute("data-x")))
+		.toBeGreaterThan(beforeX);
+
+	await page.getByRole("button", { name: "保存到项目", exact: true }).click();
+	await expect(page.getByText("revision 2", { exact: true })).toBeVisible();
+
+	const projects = (
+		await (await request.get("/api/v1/projects?limit=100")).json()
+	).data as Array<{ id: string; name: string }>;
+	const projectId = must(projects.find((item) => item.name === project)).id;
+	const workflows = (
+		await (await request.get(`/api/v1/projects/${projectId}/workflows`)).json()
+	).data as Array<{
+		id: string;
+		name: string;
+		doc: { nodes: Array<{ position?: { x: number; y: number } }> };
+	}>;
+	const saved = must(workflows.find((item) => item.name === "拖拽布局流程"));
+	expect(saved.doc.nodes[0]?.position?.x).toBeGreaterThan(beforeX);
+});
+
+test("workflow node parameter details are editable and persisted", async ({
+	page,
+	request,
+}) => {
+	await page.goto("/ui/");
+	const project = `WFPARAM-${Date.now()}`;
+	await createProject(page, project);
+
+	await page.getByTestId("tab-config").click();
+	await page.getByTestId("config-cat-workflows").click();
+	await page.getByRole("button", { name: "工程", exact: true }).click();
+	await page.getByLabel("工作流名称").fill("参数明细流程");
+	await page.getByRole("button", { name: "新建工程工作流" }).click();
+	await expect(page.getByText("1 个节点")).toBeVisible();
+
+	await page.getByRole("button", { name: /添加节点/ }).click();
+	await page.getByRole("button", { name: /添加节点/ }).click();
+	await page.getByLabel("节点 2 提示词").fill("讨论 {{input.topic}}");
+	await page.getByLabel("节点 3 提示词").fill("画 {{style}}");
+
+	const node1 = page.locator(".workflow-node").nth(0);
+	await expect(node1.locator(".workflow-node-details")).toContainText(
+		"options",
+	);
+	await expect(node1.locator(".workflow-node-details")).toContainText("matrix");
+	await expect(node1.locator(".workflow-node-details")).toContainText("loop");
+	await expect(node1.locator(".workflow-node-details")).toContainText(
+		"discussion",
+	);
+	await expect(node1.locator(".workflow-node-details")).toContainText(
+		"position",
+	);
+	await node1.getByLabel("节点 1 标签").fill("关键帧");
+	await node1.getByLabel("节点 1 执行条件").fill("{{input.topic}} contains 猫");
+	await node1.getByLabel("节点 1 options").fill('{"width":1024,"height":576}');
+	await node1.getByLabel("节点 1 matrix").fill('{"style":["水彩","油画"]}');
+	await node1.getByRole("button", { name: "应用节点参数" }).click();
+	await expect(node1.locator(".workflow-node-details")).toContainText("关键帧");
+	await expect(node1.locator(".workflow-node-details")).toContainText("水彩");
+
+	const node2 = page.locator(".workflow-node").nth(1);
+	await node2.getByLabel("节点 2 讨论参与者").fill("编剧, 导演");
+	await node2.getByLabel("节点 2 讨论轮数").fill("3");
+	await node2.getByRole("button", { name: "应用节点参数" }).click();
+
+	const node3 = page.locator(".workflow-node").nth(2);
+	await node3.getByLabel("节点 3 循环变量").fill("style");
+	await node3.getByLabel("节点 3 循环取值").fill("水彩, 油画");
+	await node3.getByRole("button", { name: "应用节点参数" }).click();
+
+	await page.getByRole("button", { name: "保存到项目", exact: true }).click();
+	await expect(page.getByText("revision 2", { exact: true })).toBeVisible();
+
+	const projects = (
+		await (await request.get("/api/v1/projects?limit=100")).json()
+	).data as Array<{ id: string; name: string }>;
+	const projectId = must(projects.find((item) => item.name === project)).id;
+	const workflows = (
+		await (await request.get(`/api/v1/projects/${projectId}/workflows`)).json()
+	).data as Array<{
+		id: string;
+		name: string;
+		doc: {
+			nodes: Array<Record<string, unknown>>;
+		};
+	}>;
+	const saved = must(workflows.find((item) => item.name === "参数明细流程"));
+	expect(saved.doc.nodes[0]?.label).toBe("关键帧");
+	expect(saved.doc.nodes[0]?.when).toBe("{{input.topic}} contains 猫");
+	expect(saved.doc.nodes[0]?.options).toEqual({ width: 1024, height: 576 });
+	expect(saved.doc.nodes[0]?.matrix).toEqual({ style: ["水彩", "油画"] });
+	expect(saved.doc.nodes[1]?.discussion).toEqual({
+		participants: ["编剧", "导演"],
+		rounds: 3,
+		synthesis: true,
+	});
+	expect(saved.doc.nodes[2]?.loop).toEqual({
+		var: "style",
+		items: ["水彩", "油画"],
+	});
+});
+
 test("export a workflow and import it back as a bundle", async ({
 	page,
 	request,
@@ -821,8 +1011,9 @@ test("export a workflow and import it back as a bundle", async ({
 
 	await page.getByTestId("tab-config").click();
 	await page.getByTestId("config-cat-workflows").click();
+	await page.getByRole("button", { name: "工程", exact: true }).click();
 	await page.getByLabel("工作流名称").fill("导出源流程");
-	await page.getByRole("button", { name: "新建工作流" }).click();
+	await page.getByRole("button", { name: "新建工程工作流" }).click();
 	await expect(page.getByText("1 个节点")).toBeVisible();
 
 	const projects = (
@@ -845,8 +1036,10 @@ test("export a workflow and import it back as a bundle", async ({
 	};
 	await page.getByLabel("导入工作流").setInputFiles(file);
 	await expect(page.getByText("导入 1 个，跳过 0 个")).toBeVisible();
-	await expect(page.getByText("2 个节点")).toHaveCount(0);
-	await expect(page.getByText("1 个节点")).toHaveCount(2);
+	const imported = page.locator(".diagnostics-list li").filter({
+		has: page.getByRole("button", { name: "导入的流程" }),
+	});
+	await expect(imported).toContainText("1 个节点");
 	await expect(page.getByRole("link", { name: "导出" })).toBeVisible();
 
 	// 再导一次同一个包 → 同名跳过。
@@ -932,16 +1125,23 @@ test("agent approval settings and system panels", async ({ page, request }) => {
 	await expect(page.getByText("database", { exact: true })).toBeVisible();
 	await expect(page.getByText("data_dir", { exact: true })).toBeVisible();
 	await expect(page.getByText("log_upload", { exact: true })).toBeVisible();
-	// E2E 服务没有安装包里的 log_upload.json：要明确提示未配置，而不是报错。
+	// E2E 服务没有日志上传配置：诊断页可以直接填写地址/Token，并明确显示未配置。
+	const logSettings = page.locator(".log-upload-settings");
+	await expect(logSettings).toContainText("未配置");
+	await expect(logSettings.getByLabel("日志上传地址")).toBeEditable();
+	await expect(logSettings.getByLabel("日志上传 Token")).toBeEditable();
 	const logUpload = page.locator(".log-upload");
 	await expect(logUpload).toContainText("未配置");
-	await expect(logUpload).toContainText("config/log_upload.json");
+	await expect(logUpload).toContainText("上传地址与 Token");
+	await expect(
+		page.locator(".diagnostics-panel").locator(":scope > *").last(),
+	).toHaveAttribute("data-testid", "diagnostics-logs-card");
 });
 
 test("show provider status without leaking keys", async ({ page }) => {
 	await page.goto("/ui/");
 	await page.getByTestId("tab-config").click();
-	await page.getByTestId("config-cat-models").click();
+	await page.getByTestId("config-cat-providers").click();
 	await page.getByText("模型供应商（只读）").click();
 	const row = page
 		.locator(".diagnostics-list li")
@@ -951,16 +1151,15 @@ test("show provider status without leaking keys", async ({ page }) => {
 	await expect(row).toContainText("未设置");
 	await expect(page.getByText(/本地 6 · 云端 0/)).toBeVisible();
 
-	// 本地模型面板：只读清单，至少要有 H3 素材。
-	await page.locator(".local-models summary").click();
-	await expect(page.locator(".local-models summary")).toContainText("本地模型");
-	await expect(page.locator(".local-models li").first()).toBeVisible();
-	await expect(
-		page
-			.locator(".local-models")
-			.getByText(/h3-fl2va-int8|sd35/)
-			.first(),
-	).toBeVisible();
+	await page.getByTestId("config-cat-models").click();
+	// 本地模型按功能分组，每个模型都有真实下载按钮。
+	await expect(page.locator(".local-models .section-title")).toContainText(
+		"本地模型",
+	);
+	await expect(page.getByTestId("local-model-group-video")).toBeVisible();
+	await expect(page.getByTestId("local-model-group-image")).toBeVisible();
+	await expect(page.getByTestId("model-download-h3-fl2va-int8")).toBeVisible();
+	await expect(page.getByTestId("model-download-sd35-medium")).toBeVisible();
 });
 
 test("archive and restore a project", async ({ page }) => {

@@ -16,6 +16,8 @@ export type BlockoutViewerHandle = {
 		channel: BlockoutChannel;
 		pose?: CameraPose;
 	}) => Promise<Blob>;
+	getPose: () => CameraPose | null;
+	setPose: (pose: CameraPose) => void;
 };
 
 type CaptureOptions = {
@@ -27,13 +29,26 @@ type CaptureOptions = {
 
 export const BlockoutViewer = forwardRef<
 	BlockoutViewerHandle,
-	{ scene: BlockoutScene; previewTime?: number | null }
->(function BlockoutViewer({ scene, previewTime = null }, ref) {
+	{
+		scene: BlockoutScene;
+		previewTime?: number | null;
+		followCamera?: boolean;
+	}
+>(function BlockoutViewer(
+	{ scene, previewTime = null, followCamera = false },
+	ref,
+) {
 	const mountRef = useRef<HTMLDivElement>(null);
 	const captureRef = useRef<
 		((options: CaptureOptions) => Promise<Blob>) | null
 	>(null);
 	const applyPoseRef = useRef<((pose: CameraPose) => void) | null>(null);
+	const setPoseRef = useRef<((pose: CameraPose) => void) | null>(null);
+	const getPoseRef = useRef<(() => CameraPose) | null>(null);
+	const applyingPoseRef = useRef(false);
+	const freePoseRef = useRef<CameraPose | null>(null);
+	const controlsRef = useRef<OrbitControls | null>(null);
+	const followModeRef = useRef(false);
 
 	useImperativeHandle(
 		ref,
@@ -45,6 +60,8 @@ export const BlockoutViewer = forwardRef<
 				}
 				return capture(options);
 			},
+			getPose: () => getPoseRef.current?.() ?? null,
+			setPose: (pose) => setPoseRef.current?.(pose),
 		}),
 		[],
 	);
@@ -79,7 +96,52 @@ export const BlockoutViewer = forwardRef<
 			...((scene.camera?.target ?? [0, 1, 0]) as [number, number, number]),
 		);
 		controls.enableDamping = true;
+		controls.enableZoom = false;
 		controls.update();
+		controlsRef.current = controls;
+
+		const readPose = (): CameraPose => ({
+			position: [camera.position.x, camera.position.y, camera.position.z],
+			target: [controls.target.x, controls.target.y, controls.target.z],
+			fov: camera.fov,
+		});
+		freePoseRef.current = readPose();
+		getPoseRef.current = readPose;
+
+		const applyPose = (pose: CameraPose, rememberFree: boolean) => {
+			applyingPoseRef.current = true;
+			camera.position.set(...pose.position);
+			controls.target.set(...pose.target);
+			camera.fov = pose.fov;
+			camera.updateProjectionMatrix();
+			controls.update();
+			if (rememberFree) freePoseRef.current = readPose();
+			applyingPoseRef.current = false;
+		};
+		applyPoseRef.current = (pose) => applyPose(pose, false);
+		setPoseRef.current = (pose) => applyPose(pose, true);
+
+		const rememberFreePose = () => {
+			if (!applyingPoseRef.current && controls.enabled) {
+				freePoseRef.current = readPose();
+			}
+		};
+		controls.addEventListener("change", rememberFreePose);
+
+		const onWheel = (event: WheelEvent) => {
+			event.preventDefault();
+			const forward = controls.target.clone().sub(camera.position);
+			if (forward.lengthSq() < 1e-8) return;
+			forward.normalize();
+			const delta = Math.max(-3, Math.min(3, -event.deltaY * 0.01));
+			camera.position.addScaledVector(forward, delta);
+			controls.target.addScaledVector(forward, delta);
+			controls.update();
+			if (controls.enabled) freePoseRef.current = readPose();
+		};
+		renderer.domElement.addEventListener("wheel", onWheel, {
+			passive: false,
+		});
 
 		const grid = new THREE.GridHelper(40, 40, 0x334155, 0x1f2937);
 		view.add(grid);
@@ -239,8 +301,13 @@ export const BlockoutViewer = forwardRef<
 		return () => {
 			captureRef.current = null;
 			applyPoseRef.current = null;
+			setPoseRef.current = null;
+			getPoseRef.current = null;
+			controlsRef.current = null;
 			cancelAnimationFrame(frame);
 			observer.disconnect();
+			renderer.domElement.removeEventListener("wheel", onWheel);
+			controls.removeEventListener("change", rememberFreePose);
 			controls.dispose();
 			for (const item of trash) item.dispose();
 			grid.geometry.dispose();
@@ -251,10 +318,28 @@ export const BlockoutViewer = forwardRef<
 	}, [scene]);
 
 	useEffect(() => {
-		if (previewTime === null) return;
-		const pose = cameraAt(scene, previewTime);
-		if (pose) applyPoseRef.current?.(pose);
-	}, [previewTime, scene]);
+		const controls = controlsRef.current;
+		if (!controls) return;
+		const pose = followCamera
+			? (cameraAt(scene, previewTime ?? 0) ?? cameraAt(scene, 0))
+			: null;
+		const active = pose !== null;
+		const wasFollowing = followModeRef.current;
+		followModeRef.current = active;
+		controls.enabled = !active;
+		if (pose) {
+			applyPoseRef.current?.(pose);
+		} else if (wasFollowing && freePoseRef.current) {
+			applyPoseRef.current?.(freePoseRef.current);
+		}
+		controls.update();
+	}, [followCamera, previewTime, scene]);
 
-	return <div className="blockout-viewer" ref={mountRef} />;
+	return (
+		<div
+			className="blockout-viewer"
+			data-testid="blockout-viewer"
+			ref={mountRef}
+		/>
+	);
 });

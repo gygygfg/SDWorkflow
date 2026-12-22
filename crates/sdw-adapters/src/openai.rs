@@ -1019,11 +1019,11 @@ fn parse_tool_call(call: &Value) -> Result<ToolCall, GatewayError> {
 }
 
 fn brief(text: &str) -> String {
-    text.chars()
-        .take(300)
-        .collect::<String>()
-        .trim()
-        .to_string()
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return "响应体为空".into();
+    }
+    trimmed.chars().take(300).collect::<String>()
 }
 
 /// 图片 MIME → 上传文件名扩展名（OpenAI edits 只认几种常见图片格式）。

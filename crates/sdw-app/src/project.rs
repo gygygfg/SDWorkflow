@@ -1,9 +1,10 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use sdw_domain::branch::Branch;
 use sdw_domain::events::EventTopic;
 use sdw_domain::ids::ProjectId;
-use sdw_domain::project::{Project, ProjectStatus};
+use sdw_domain::project::{Project, ProjectCreative, ProjectStatus};
 
 use crate::error::AppError;
 use crate::page::{clamp_limit, finish};
@@ -21,12 +22,14 @@ pub struct NewProject {
 pub struct UpdateProject {
     pub name: Option<String>,
     pub status: Option<ProjectStatus>,
+    pub creative: Option<ProjectCreative>,
 }
 
 pub struct ProjectService {
     repo: Arc<dyn ProjectRepo>,
     branches: Arc<dyn BranchRepo>,
     events: Arc<dyn crate::ports::EventSink>,
+    default_root: Option<PathBuf>,
 }
 
 impl ProjectService {
@@ -39,11 +42,39 @@ impl ProjectService {
             repo,
             branches,
             events,
+            default_root: None,
         }
     }
 
+    /// 未显式填写工程目录时，落到桌面端应用数据目录。
+    pub fn with_default_root(mut self, root: PathBuf) -> Self {
+        self.default_root = Some(root);
+        self
+    }
+
     pub fn create(&self, input: NewProject) -> Result<Project, AppError> {
-        let project = Project::new(ProjectId::new(), input.name, input.root_path)?;
+        self.create_with_creative(input, ProjectCreative::default())
+    }
+
+    pub fn create_with_creative(
+        &self,
+        input: NewProject,
+        creative: ProjectCreative,
+    ) -> Result<Project, AppError> {
+        let id = ProjectId::new();
+        let root_path = if input.root_path.trim().is_empty() {
+            self.default_root
+                .as_ref()
+                .ok_or_else(|| {
+                    AppError::Domain(sdw_domain::DomainError::validation("工程目录不能为空"))
+                })?
+                .join(id.to_string())
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            input.root_path
+        };
+        let project = Project::new_with_creative(id, input.name, root_path, creative)?;
         self.repo.insert(&project)?;
         // 每个工程默认一条 main 分支。分支写失败时回滚工程，避免出现无分支工程。
         let main = Branch::main(project.id)?;
@@ -51,6 +82,19 @@ impl ProjectService {
             let _ = self.repo.delete(&project.id);
             return Err(error.into());
         }
+        self.events
+            .publish(EventTopic::Projects, Some(project.id.to_string()));
+        Ok(project)
+    }
+
+    pub fn update_creative(
+        &self,
+        id: ProjectId,
+        creative: ProjectCreative,
+    ) -> Result<Project, AppError> {
+        let mut project = self.get(id)?;
+        project.update_creative(creative)?;
+        self.repo.update(&project)?;
         self.events
             .publish(EventTopic::Projects, Some(project.id.to_string()));
         Ok(project)
@@ -74,7 +118,7 @@ impl ProjectService {
     }
 
     pub fn update(&self, id: ProjectId, input: UpdateProject) -> Result<Project, AppError> {
-        if input.name.is_none() && input.status.is_none() {
+        if input.name.is_none() && input.status.is_none() && input.creative.is_none() {
             return Err(AppError::Domain(sdw_domain::DomainError::validation(
                 "没有可更新的字段",
             )));
@@ -92,6 +136,10 @@ impl ProjectService {
                 (ProjectStatus::Archived, ProjectStatus::Active) => project.restore()?,
                 _ => {}
             }
+        }
+
+        if let Some(creative) = input.creative {
+            project.update_creative(creative)?;
         }
 
         self.repo.update(&project)?;
@@ -285,6 +333,38 @@ mod tests {
     }
 
     #[test]
+    fn create_with_creative_persists_scaffold() {
+        let (svc, _repo, _branches, _events) = service();
+        let p = svc
+            .create_with_creative(
+                NewProject {
+                    name: "创作工程".into(),
+                    root_path: "/tmp/p".into(),
+                },
+                ProjectCreative {
+                    genre: "悬疑".into(),
+                    scenes: vec!["雨夜天台".into()],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(p.creative.genre, "悬疑");
+        assert_eq!(p.creative.scenes, vec!["雨夜天台"]);
+
+        let updated = svc
+            .update_creative(
+                p.id,
+                ProjectCreative {
+                    genre: "科幻悬疑".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(updated.creative.genre, "科幻悬疑");
+        assert_eq!(updated.revision, p.revision + 1);
+    }
+
+    #[test]
     fn create_rejects_blank_name() {
         let (svc, _, _branches, events) = service();
         assert!(svc
@@ -310,6 +390,22 @@ mod tests {
         assert_eq!(list[0].name, "main");
         assert!(list[0].is_current);
         assert_eq!(list[0].project_id, p.id);
+    }
+
+    #[test]
+    fn blank_root_uses_application_data_projects_directory() {
+        let (svc, _repo, _branches, _events) = service();
+        let svc = svc.with_default_root(PathBuf::from("/var/appdata/SDWorkflow/projects"));
+        let project = svc
+            .create(NewProject {
+                name: "应用数据工程".into(),
+                root_path: String::new(),
+            })
+            .unwrap();
+        assert_eq!(
+            PathBuf::from(project.root_path),
+            PathBuf::from("/var/appdata/SDWorkflow/projects").join(project.id.to_string())
+        );
     }
 
     #[test]
@@ -380,6 +476,7 @@ mod tests {
                 UpdateProject {
                     name: Some("b".into()),
                     status: Some(ProjectStatus::Archived),
+                    creative: None,
                 },
             )
             .unwrap();

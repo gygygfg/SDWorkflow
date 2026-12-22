@@ -3,14 +3,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use futures_util::future::join_all;
 use serde_json::{json, Map, Value};
 
 use sdw_domain::events::EventTopic;
 use sdw_domain::ids::{JobId, ProjectId, WorkflowId, WorkflowRunId};
 use sdw_domain::job::Job;
+use sdw_domain::library::ResourceScope;
 use sdw_domain::workflow::{Workflow, WorkflowDoc, WorkflowNode, WorkflowRun, WorkflowRunState};
 
 use crate::error::AppError;
+use crate::library::BuiltinLibrary;
 use crate::page::{clamp_limit, finish, Page};
 use crate::ports::{
     ExecutorError, JobExecutor, ProjectRepo, SharedEventSink, WorkflowRepo, WorkflowRunRepo,
@@ -18,6 +21,13 @@ use crate::ports::{
 
 pub struct NewWorkflow {
     pub project_id: ProjectId,
+    pub name: String,
+    pub doc: WorkflowDoc,
+}
+
+pub struct NewScopedWorkflow {
+    pub scope: ResourceScope,
+    pub project_id: Option<ProjectId>,
     pub name: String,
     pub doc: WorkflowDoc,
 }
@@ -51,6 +61,7 @@ pub struct WorkflowService {
     projects: Arc<dyn ProjectRepo>,
     executor: Arc<dyn JobExecutor>,
     events: SharedEventSink,
+    builtins: Arc<BuiltinLibrary>,
 }
 
 impl WorkflowService {
@@ -67,16 +78,44 @@ impl WorkflowService {
             projects,
             executor,
             events,
+            builtins: Arc::new(BuiltinLibrary::empty()),
         }
     }
 
+    pub fn with_builtins(mut self, builtins: Arc<BuiltinLibrary>) -> Self {
+        self.builtins = builtins;
+        self
+    }
+
+    pub fn is_builtin(&self, id: WorkflowId) -> bool {
+        self.builtins.find_workflow(id).is_some()
+    }
+
     pub fn create(&self, input: NewWorkflow) -> Result<Workflow, AppError> {
-        self.projects
-            .get(&input.project_id)?
-            .ok_or_else(|| AppError::not_found(format!("工程 {} 不存在", input.project_id)))?;
-        let workflow = Workflow::new(WorkflowId::new(), input.project_id, input.name, input.doc)?;
+        self.create_scoped(NewScopedWorkflow {
+            scope: ResourceScope::Project,
+            project_id: Some(input.project_id),
+            name: input.name,
+            doc: input.doc,
+        })
+    }
+
+    pub fn create_scoped(&self, input: NewScopedWorkflow) -> Result<Workflow, AppError> {
+        input.scope.validate_project(input.project_id)?;
+        if let Some(project_id) = input.project_id {
+            self.projects
+                .get(&project_id)?
+                .ok_or_else(|| AppError::not_found(format!("工程 {project_id} 不存在")))?;
+        }
+        let workflow = Workflow::new_scoped(
+            WorkflowId::new(),
+            input.scope,
+            input.project_id,
+            input.name,
+            input.doc,
+        )?;
         self.workflows.insert(&workflow)?;
-        self.publish(Some(workflow.project_id));
+        self.publish(workflow.project_id);
         Ok(workflow)
     }
 
@@ -90,11 +129,58 @@ impl WorkflowService {
             .get(&project_id)?
             .ok_or_else(|| AppError::not_found(format!("工程 {project_id} 不存在")))?;
         let limit = clamp_limit(limit);
-        let items = self.workflows.list(&project_id, limit + 1, cursor)?;
+        let items = self.workflows.list(Some(&project_id), limit + 1, cursor)?;
+        Ok(finish(items, limit, |workflow| workflow.id.to_string()))
+    }
+
+    /// 列出全局/工程资源库（包含内置全局工作流）。
+    pub fn list_library(
+        &self,
+        scope: Option<ResourceScope>,
+        project_id: Option<ProjectId>,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<Page<Workflow>, AppError> {
+        if scope == Some(ResourceScope::Project) {
+            let project_id = project_id.ok_or_else(|| {
+                AppError::Domain(sdw_domain::DomainError::validation("工程资源必须指定工程"))
+            })?;
+            self.projects
+                .get(&project_id)?
+                .ok_or_else(|| AppError::not_found(format!("工程 {project_id} 不存在")))?;
+        } else if let Some(project_id) = project_id {
+            self.projects
+                .get(&project_id)?
+                .ok_or_else(|| AppError::not_found(format!("工程 {project_id} 不存在")))?;
+        }
+        let limit = clamp_limit(limit);
+        let fetch = limit.saturating_add(1);
+        let mut items = Vec::new();
+        // 全局（内置 + 自定义）始终对工程可见，工程无需复制即可直接使用。
+        items.extend(
+            self.builtins
+                .workflows()
+                .iter()
+                .filter(|workflow| {
+                    cursor.is_none_or(|cursor| workflow.id.to_string().as_str() < cursor)
+                })
+                .cloned(),
+        );
+        items.extend(self.workflows.list(None, fetch, cursor)?);
+        if scope != Some(ResourceScope::Global) {
+            if let Some(project_id) = project_id {
+                items.extend(self.workflows.list(Some(&project_id), fetch, cursor)?);
+            }
+        }
+        items.sort_by(|left, right| right.id.cmp(&left.id));
+        items.dedup_by(|left, right| left.id == right.id);
         Ok(finish(items, limit, |workflow| workflow.id.to_string()))
     }
 
     pub fn get(&self, id: WorkflowId) -> Result<Workflow, AppError> {
+        if let Some(workflow) = self.builtins.find_workflow(id) {
+            return Ok(workflow.clone());
+        }
         self.workflows
             .get(&id)?
             .ok_or_else(|| AppError::not_found(format!("工作流 {id} 不存在")))
@@ -107,23 +193,57 @@ impl WorkflowService {
         name: Option<String>,
         doc: Option<WorkflowDoc>,
     ) -> Result<Workflow, AppError> {
+        if self.builtins.find_workflow(id).is_some() {
+            return Err(AppError::conflict(
+                "内置工作流只读；请修改后保存为自定义全局或工程工作流",
+            ));
+        }
         let mut workflow = self.get(id)?;
         workflow.update(expected_revision, name, doc)?;
         if !self.workflows.update(&workflow, expected_revision)? {
             let current = self.get(id)?;
             return Err(AppError::revision_conflict(current.revision as u64));
         }
-        self.publish(Some(workflow.project_id));
+        self.publish(workflow.project_id);
         Ok(workflow)
     }
 
     pub fn delete(&self, id: WorkflowId) -> Result<bool, AppError> {
+        if self.builtins.find_workflow(id).is_some() {
+            return Err(AppError::conflict("内置工作流只读，不能删除"));
+        }
         let workflow = self.get(id)?;
         let deleted = self.workflows.delete(&id)?;
         if deleted {
-            self.publish(Some(workflow.project_id));
+            self.publish(workflow.project_id);
         }
         Ok(deleted)
+    }
+
+    pub fn copy_to_project(
+        &self,
+        id: WorkflowId,
+        project_id: ProjectId,
+        name: Option<String>,
+    ) -> Result<Workflow, AppError> {
+        self.projects
+            .get(&project_id)?
+            .ok_or_else(|| AppError::not_found(format!("工程 {project_id} 不存在")))?;
+        let source = self.get(id)?;
+        let name = name
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| format!("{} 副本", source.name));
+        let workflow = Workflow::new_scoped(
+            WorkflowId::new(),
+            ResourceScope::Project,
+            Some(project_id),
+            name,
+            source.doc,
+        )?;
+        self.workflows.insert(&workflow)?;
+        self.publish(Some(project_id));
+        Ok(workflow)
     }
 
     /// 导入工作流：逐项校验/建卡，同名或非法定义记入 `skipped`，不中断其它项。
@@ -148,7 +268,7 @@ impl WorkflowService {
 
         let mut names: std::collections::HashSet<String> = self
             .workflows
-            .list(&project_id, 10_000, None)?
+            .list(Some(&project_id), 10_000, None)?
             .into_iter()
             .map(|workflow| workflow.name)
             .collect();
@@ -206,8 +326,29 @@ impl WorkflowService {
         workflow_id: WorkflowId,
         input: Value,
     ) -> Result<WorkflowRun, AppError> {
+        self.start_run_in_project(workflow_id, None, input)
+    }
+
+    pub fn start_run_in_project(
+        &self,
+        workflow_id: WorkflowId,
+        project_id: Option<ProjectId>,
+        input: Value,
+    ) -> Result<WorkflowRun, AppError> {
         let workflow = self.get(workflow_id)?;
-        let run = WorkflowRun::new(WorkflowRunId::new(), &workflow, input)?;
+        let target = match (workflow.project_id, project_id) {
+            (Some(project_id), _) => project_id,
+            (None, Some(project_id)) => project_id,
+            (None, None) => {
+                return Err(AppError::Domain(sdw_domain::DomainError::validation(
+                    "运行全局工作流时必须指定工程",
+                )))
+            }
+        };
+        self.projects
+            .get(&target)?
+            .ok_or_else(|| AppError::not_found(format!("工程 {target} 不存在")))?;
+        let run = WorkflowRun::new_in_project(WorkflowRunId::new(), &workflow, target, input)?;
         self.runs.insert(&run)?;
         self.publish(Some(run.project_id));
         Ok(run)
@@ -225,11 +366,11 @@ impl WorkflowService {
         Ok(run)
     }
 
-    /// 用同一份定义快照和输入重新排队；只允许终态运行。
+    /// 用同一份定义快照和输入重新排队；只允许失败的运行重做。
     pub fn retry(&self, id: WorkflowRunId) -> Result<WorkflowRun, AppError> {
         let source = self.get_run(id)?;
-        if !source.state.is_terminal() {
-            return Err(AppError::conflict("只有已结束的运行可以重试"));
+        if source.state != WorkflowRunState::Failed {
+            return Err(AppError::conflict("只有失败的工作流运行可以重做"));
         }
         let retried = WorkflowRun::retry(WorkflowRunId::new(), &source)?;
         self.runs.insert(&retried)?;
@@ -366,7 +507,7 @@ impl WorkflowService {
                 .await;
         }
         let combos = node.matrix_combos()?;
-        let mut instances = Vec::with_capacity(combos.len());
+        let mut jobs = Vec::with_capacity(combos.len());
         for combo in combos {
             let mut scoped = vars.clone();
             for (key, value) in &combo {
@@ -400,14 +541,27 @@ impl WorkflowService {
                     ),
                 );
             }
-            let job = Job::new(JobId::new(), project_id, node.kind, Value::Object(input))?;
-            let output = self
-                .executor
-                .execute(&job)
-                .await
-                .map_err(|error| node_error(&node.id, error))?;
-            instances.push(output);
+            jobs.push(Job::new(
+                JobId::new(),
+                project_id,
+                node.kind,
+                Value::Object(input),
+            )?);
         }
+        let executions = jobs.iter().map(|job| {
+            let executor = self.executor.clone();
+            let node_id = node.id.clone();
+            async move {
+                executor
+                    .execute(job)
+                    .await
+                    .map_err(|error| node_error(&node_id, error))
+            }
+        });
+        let instances = join_all(executions)
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(summarize_instances(instances))
     }
 
@@ -605,7 +759,9 @@ fn node_error(node: &str, error: ExecutorError) -> AppError {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
+    use std::time::Duration;
 
     use async_trait::async_trait;
     use uuid::Uuid;
@@ -645,7 +801,7 @@ mod tests {
         }
         fn list(
             &self,
-            project_id: &ProjectId,
+            project_id: Option<&ProjectId>,
             limit: usize,
             _after: Option<&str>,
         ) -> RepoResult<Vec<Workflow>> {
@@ -654,7 +810,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .values()
-                .filter(|workflow| workflow.project_id == *project_id)
+                .filter(|workflow| workflow.project_id == project_id.copied())
                 .take(limit)
                 .cloned()
                 .collect())
@@ -918,6 +1074,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn matrix_combos_run_as_independent_concurrent_invocations() {
+        #[derive(Default)]
+        struct ConcurrentExecutor {
+            active: AtomicUsize,
+            max_active: AtomicUsize,
+            calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl JobExecutor for ConcurrentExecutor {
+            async fn execute(&self, job: &Job) -> Result<Value, ExecutorError> {
+                let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_active.fetch_max(active, Ordering::SeqCst);
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                self.active.fetch_sub(1, Ordering::SeqCst);
+                Ok(json!({"text": job.input["prompt"]}))
+            }
+        }
+
+        let executor = Arc::new(ConcurrentExecutor::default());
+        let workflows = Arc::new(Workflows::default());
+        let runs = Arc::new(Runs::default());
+        let project = project();
+        let project_id = project.id;
+        let service = WorkflowService::new(
+            workflows,
+            runs,
+            Arc::new(Projects { project }),
+            executor.clone(),
+            Arc::new(Events::default()),
+        );
+        let mut matrix = node("n1");
+        matrix.prompt = "画 {{style}}".into();
+        matrix.matrix.insert(
+            "style".into(),
+            vec!["水彩".into(), "油画".into(), "水墨".into(), "版画".into()],
+        );
+        let workflow = service
+            .create(NewWorkflow {
+                project_id,
+                name: "parallel-matrix".into(),
+                doc: WorkflowDoc {
+                    nodes: vec![matrix],
+                },
+            })
+            .unwrap();
+        let run = service.start_run(workflow.id, json!({})).unwrap();
+        let run = service.run(run.id).await.unwrap();
+
+        assert_eq!(run.state, WorkflowRunState::Succeeded);
+        assert_eq!(run.output["nodes"]["n1"]["count"], 4);
+        assert_eq!(executor.calls.load(Ordering::SeqCst), 4);
+        assert!(executor.max_active.load(Ordering::SeqCst) >= 2);
+    }
+
+    #[tokio::test]
     async fn options_templates_resolve_previous_assets() {
         let executor = Arc::new(Executor::default());
         let (service, p, _workflows, _runs) = service(executor.clone());
@@ -1064,7 +1277,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retry_requeues_terminal_run_with_snapshot() {
+    async fn retry_only_failed_run_and_keeps_snapshot() {
         let executor = Arc::new(Executor {
             fail_on: Some("boom".into()),
             ..Executor::default()
@@ -1091,6 +1304,20 @@ mod tests {
         assert!(service.retry(retried.id).is_err());
         let again = service.run(retried.id).await.unwrap();
         assert_eq!(again.state, WorkflowRunState::Failed);
+
+        let ok_workflow = service
+            .create(NewWorkflow {
+                project_id: p,
+                name: "done".into(),
+                doc: WorkflowDoc {
+                    nodes: vec![node("n1")],
+                },
+            })
+            .unwrap();
+        let done = service.start_run(ok_workflow.id, json!({"x": 2})).unwrap();
+        let done = service.run(done.id).await.unwrap();
+        assert_eq!(done.state, WorkflowRunState::Succeeded);
+        assert!(service.retry(done.id).is_err());
     }
 
     #[tokio::test]

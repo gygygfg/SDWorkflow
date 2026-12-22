@@ -1,9 +1,8 @@
 # v2 配置默认值（最低优先级）
 # 用户配置页写入的全局/工程值会覆盖这里；环境变量只用于密钥，不作为普通配置来源。
-# Agent 工具审批：默认不拦截。写入 tools: [project_create] 或 all: true 后，
+# Agent 工具审批：默认不拦截。写入 tools: [model_config_set] 或 all: true 后，
 # Agent 调用对应工具前会挂起，等待用户在界面确认。
-# Agent 身份（通用助手/编剧/导演/提示词工程师/素材审片）由程序内置，开箱即用，
-# 不需要在这里配置；界面右侧 Agent 栏可直接切换。
+# Agent 固定为通用助手身份，由程序内置，不提供身份切换，也不需要在这里配置。
 agent:
   approval:
     tools: []
@@ -14,22 +13,21 @@ desktop:
     close_behavior: tray
 
 models:
+  # 配置了模型但未写 enabled 时自动启用；只有显式 enabled: false 才禁用。
+  # 这里的本地占位路由在用户覆盖前不会被当成真实可用模型。
   text:
-    enabled: false
     provider: openai_compatible
     base_url: http://127.0.0.1:8080/v1
     model: local-text
     api_key_env: SDW_TEXT_KEY
     timeout_secs: 60
   image:
-    enabled: false
     provider: openai_compatible
     base_url: http://127.0.0.1:8080/v1
     model: local-image
     api_key_env: SDW_IMAGE_KEY
     timeout_secs: 120
   video:
-    enabled: false
     provider: comfyui
     base_url: http://127.0.0.1:8188
     model: local-video
@@ -38,21 +36,18 @@ models:
     # / __WIDTH__ / __HEIGHT__ / __FPS__ / __SECONDS__ / __COUNT__ 占位
     workflow: {}
   vision:
-    enabled: false
     provider: openai_compatible
     base_url: http://127.0.0.1:8080/v1
     model: local-vision
     api_key_env: SDW_VISION_KEY
     timeout_secs: 120
   asr:
-    enabled: false
     provider: openai_compatible
     base_url: http://127.0.0.1:8080/v1
     model: whisper-1
     api_key_env: SDW_ASR_KEY
     timeout_secs: 300
   audio:
-    enabled: false
     provider: openai_compatible
     base_url: http://127.0.0.1:8080/v1
     model: local-audio

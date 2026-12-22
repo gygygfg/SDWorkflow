@@ -72,7 +72,12 @@ pub fn from_app(error: AppError, request_id: &str) -> HttpError {
         AppError::Unavailable(message) => ApiError::new(ErrorCode::Unavailable, message),
         AppError::Upstream(message) => ApiError::new(ErrorCode::UpstreamError, message),
         AppError::Internal(message) => {
-            // 日志在后续接入结构化 logger；先保留原因便于本地排查。
+            // 服务端排障看结构化日志；对外只返回通用 500，不泄露内部细节。
+            crate::logging::log(
+                crate::logging::Level::Error,
+                "internal_error",
+                serde_json::json!({ "message": message }),
+            );
             eprintln!("internal error: {message}");
             ApiError::internal("服务内部错误")
         }

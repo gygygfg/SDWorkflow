@@ -13,6 +13,8 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use sdw_app::ports::ModelModality;
+
 const MAX_MODELS: usize = 2000;
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_MODEL_ID_CHARS: usize = 200;
@@ -21,7 +23,7 @@ const DISCOVERY_TIMEOUT_SECS: u64 = 15;
 pub const MODEL_CACHE_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 /// 抓取失败时的短缓存，避免每次打开页面都卡在失败的请求上。
 pub const MODEL_CACHE_ERROR_TTL_MS: i64 = 5 * 60 * 1000;
-const MODEL_CACHE_VERSION: u32 = 1;
+const MODEL_CACHE_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DefaultModel {
@@ -88,13 +90,43 @@ pub const PROVIDERS: [ProviderDefinition; 4] = [
                 id: "doubao-seedream-5-0-flash-260915",
                 model_type: "image",
                 call_method: "images_generations",
-                note: "Seedream 文生图",
+                note: "Seedream 5.0 Flash 快出图",
+            },
+            DefaultModel {
+                id: "doubao-seedream-5-5-261028",
+                model_type: "image",
+                call_method: "images_generations",
+                note: "Seedream 5.5 多参考图与风格一致性",
+            },
+            DefaultModel {
+                id: "doubao-seedream-5-0-pro-260628",
+                model_type: "image",
+                call_method: "images_generations",
+                note: "Seedream 5.0 Pro 高画质",
+            },
+            DefaultModel {
+                id: "doubao-seedream-4-0-260415",
+                model_type: "image",
+                call_method: "images_generations",
+                note: "Seedream 4.0 组图与分镜",
             },
             DefaultModel {
                 id: "doubao-seedance-2-0-fast-260128",
                 model_type: "video",
                 call_method: "ark_video_tasks",
-                note: "Seedance 视频生成任务",
+                note: "Seedance 2.0 Fast 视频生成",
+            },
+            DefaultModel {
+                id: "doubao-seedance-2-0-260128",
+                model_type: "video",
+                call_method: "ark_video_tasks",
+                note: "Seedance 2.0 标准视频生成",
+            },
+            DefaultModel {
+                id: "doubao-seedance-2-5-260628",
+                model_type: "video",
+                call_method: "ark_video_tasks",
+                note: "Seedance 2.5 高质量视频生成",
             },
         ],
         video_call_method: "ark_video_tasks",
@@ -125,6 +157,18 @@ pub const PROVIDERS: [ProviderDefinition; 4] = [
                 model_type: "video",
                 call_method: "minimax_video_v2",
                 note: "MiniMax H3 视频生成（v2 异步任务）",
+            },
+            DefaultModel {
+                id: "MiniMax-H3-Highspeed",
+                model_type: "video",
+                call_method: "minimax_video_v2",
+                note: "MiniMax H3 Highspeed 视频生成",
+            },
+            DefaultModel {
+                id: "MiniMax-H3-Lite",
+                model_type: "video",
+                call_method: "minimax_video_v2",
+                note: "MiniMax H3 Lite 视频生成",
             },
         ],
         video_call_method: "minimax_video_v2",
@@ -221,6 +265,10 @@ pub struct ClassifiedModel {
     pub confidence: u8,
     pub reason: String,
     pub capabilities: Vec<String>,
+    pub input_modalities: Vec<ModelModality>,
+    pub output_modalities: Vec<ModelModality>,
+    /// 输入 × 输出的完整二部图组合，例如 `text->image`、`image->image`。
+    pub capability_edges: Vec<String>,
     pub needs_review: bool,
 }
 
@@ -236,6 +284,12 @@ pub struct DiscoveredModel {
     pub confidence: u8,
     pub reason: String,
     pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub input_modalities: Vec<ModelModality>,
+    #[serde(default)]
+    pub output_modalities: Vec<ModelModality>,
+    #[serde(default)]
+    pub capability_edges: Vec<String>,
     pub needs_review: bool,
     /// `remote` 表示在线 /models 返回；`preset` 表示来自仓库价格表的已知默认模型。
     pub source: String,
@@ -314,18 +368,14 @@ pub fn save_provider_model_cache(path: &Path, cache: &ProviderModelCache) -> Res
     let Some(parent) = path.parent() else {
         return Err("缓存路径没有父目录".into());
     };
-    std::fs::create_dir_all(parent)
-        .map_err(|e| format!("创建模型缓存目录失败: {e}"))?;
-    let bytes = serde_json::to_vec_pretty(cache)
-        .map_err(|e| format!("序列化模型缓存失败: {e}"))?;
+    std::fs::create_dir_all(parent).map_err(|e| format!("创建模型缓存目录失败: {e}"))?;
+    let bytes = serde_json::to_vec_pretty(cache).map_err(|e| format!("序列化模型缓存失败: {e}"))?;
     let temp = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
     std::fs::write(&temp, bytes).map_err(|e| format!("写入模型缓存失败: {e}"))?;
     if let Err(first) = std::fs::rename(&temp, path) {
         if path.exists() {
-            std::fs::remove_file(path)
-                .map_err(|e| format!("替换模型缓存失败: {e}"))?;
-            std::fs::rename(&temp, path)
-                .map_err(|e| format!("替换模型缓存失败: {e}"))?;
+            std::fs::remove_file(path).map_err(|e| format!("替换模型缓存失败: {e}"))?;
+            std::fs::rename(&temp, path).map_err(|e| format!("替换模型缓存失败: {e}"))?;
         } else {
             let _ = std::fs::remove_file(&temp);
             return Err(format!("写入模型缓存失败: {first}"));
@@ -389,11 +439,11 @@ pub struct ResolvedKey {
     pub value: String,
 }
 
-/// 按供应商推荐顺序读取环境变量；不会把 key 输出到返回值之外。
-pub fn resolve_provider_key(
+/// 按供应商推荐顺序找出已设置的环境变量名；不读取、不返回 key 明文。
+pub fn provider_key_env_name(
     provider: &ProviderDefinition,
     extra_envs: &[String],
-) -> Option<ResolvedKey> {
+) -> Option<String> {
     let mut names: Vec<&str> = Vec::new();
     names.push(provider.key_env);
     names.extend(provider.fallback_key_envs.iter().copied());
@@ -404,16 +454,27 @@ pub fn resolve_provider_key(
         if name.is_empty() || !seen.insert(name) {
             continue;
         }
-        if let Ok(value) = std::env::var(name) {
-            if !value.trim().is_empty() {
-                return Some(ResolvedKey {
-                    env_name: name.to_string(),
-                    value: value.trim().to_string(),
-                });
-            }
+        if std::env::var(name)
+            .map(|value| !value.trim().is_empty())
+            .unwrap_or(false)
+        {
+            return Some(name.to_string());
         }
     }
     None
+}
+
+/// 按供应商推荐顺序读取环境变量；不会把 key 输出到返回值之外。
+pub fn resolve_provider_key(
+    provider: &ProviderDefinition,
+    extra_envs: &[String],
+) -> Option<ResolvedKey> {
+    let env_name = provider_key_env_name(provider, extra_envs)?;
+    let value = std::env::var(&env_name).ok()?.trim().to_string();
+    if value.is_empty() {
+        return None;
+    }
+    Some(ResolvedKey { env_name, value })
 }
 
 fn array_from_response(value: &Value) -> Option<&[Value]> {
@@ -426,7 +487,11 @@ fn array_from_response(value: &Value) -> Option<&[Value]> {
         }
         if let Some(nested) = value
             .get(key)
-            .and_then(|node| node.get("data").or_else(|| node.get("models")).or_else(|| node.get("items")))
+            .and_then(|node| {
+                node.get("data")
+                    .or_else(|| node.get("models"))
+                    .or_else(|| node.get("items"))
+            })
             .and_then(Value::as_array)
         {
             return Some(nested);
@@ -457,6 +522,20 @@ fn hints_text(hints: &ModelHints<'_>) -> String {
     .to_ascii_lowercase()
 }
 
+/// 生成输入 × 输出的完整二部图边列表。
+pub fn modality_edges(inputs: &[ModelModality], outputs: &[ModelModality]) -> Vec<String> {
+    let mut edges = Vec::with_capacity(inputs.len() * outputs.len());
+    for input in inputs {
+        for output in outputs {
+            let edge = format!("{}->{}", input.as_str(), output.as_str());
+            if !edges.contains(&edge) {
+                edges.push(edge);
+            }
+        }
+    }
+    edges
+}
+
 /// 纯函数：根据供应商、模型 ID 和可选元数据识别模型类型与调用方式。
 pub fn classify_model(provider: &str, id: &str, hints: &ModelHints<'_>) -> ClassifiedModel {
     let provider_id = normalize_provider_alias(provider).unwrap_or("");
@@ -466,11 +545,7 @@ pub fn classify_model(provider: &str, id: &str, hints: &ModelHints<'_>) -> Class
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    let modalities = hints
-        .modalities
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
+    let modalities = hints.modalities.unwrap_or("").trim().to_ascii_lowercase();
     let meta = hints_text(hints);
     let combined = format!("{model} {meta}");
 
@@ -485,7 +560,9 @@ pub fn classify_model(provider: &str, id: &str, hints: &ModelHints<'_>) -> Class
                  call_method: &str,
                  confidence: u8,
                  reason: String,
-                 caps: Vec<String>|
+                 caps: Vec<String>,
+                 inputs: Vec<ModelModality>,
+                 outputs: Vec<ModelModality>|
      -> ClassifiedModel {
         ClassifiedModel {
             model_type: model_type.into(),
@@ -493,6 +570,9 @@ pub fn classify_model(provider: &str, id: &str, hints: &ModelHints<'_>) -> Class
             confidence,
             reason,
             capabilities: caps,
+            capability_edges: modality_edges(&inputs, &outputs),
+            input_modalities: inputs,
+            output_modalities: outputs,
             // 当前模型角色没有 embedding 槽位，即使识别置信度高也必须让人确认，
             // 不能静默落到文本角色上。
             needs_review: model_type == "unknown" || model_type == "embedding" || confidence < 70,
@@ -504,7 +584,10 @@ pub fn classify_model(provider: &str, id: &str, hints: &ModelHints<'_>) -> Class
     let modalities_say = |needle: &str| modalities.contains(needle);
 
     // 1) 明确属于嵌入模型；现有模型角色里没有 embedding，因此标记需要人工确认。
-    if has_any(&combined, &["embedding", "embed-", "text-embed", "bge-", "m3e"]) {
+    if has_any(
+        &combined,
+        &["embedding", "embed-", "text-embed", "bge-", "m3e"],
+    ) {
         push_cap("embedding");
         return build(
             "embedding",
@@ -512,13 +595,22 @@ pub fn classify_model(provider: &str, id: &str, hints: &ModelHints<'_>) -> Class
             95,
             "模型名/元数据包含 embedding 特征".into(),
             capabilities,
+            vec![ModelModality::Text],
+            Vec::new(),
         );
     }
 
     // 2) 语音转写（先于通用水印，避免 speech-to-text 被认成 TTS）。
     if has_any(
         &combined,
-        &["whisper", "paraformer", "sensevoice", "transcribe", "speech-to-text", "asr"],
+        &[
+            "whisper",
+            "paraformer",
+            "sensevoice",
+            "transcribe",
+            "speech-to-text",
+            "asr",
+        ],
     ) || metadata_says("transcription")
     {
         push_cap("audio");
@@ -529,6 +621,8 @@ pub fn classify_model(provider: &str, id: &str, hints: &ModelHints<'_>) -> Class
             95,
             "模型名/元数据包含语音转写特征".into(),
             capabilities,
+            vec![ModelModality::Audio],
+            vec![ModelModality::Text],
         );
     }
 
@@ -566,7 +660,22 @@ pub fn classify_model(provider: &str, id: &str, hints: &ModelHints<'_>) -> Class
             "ark" => "火山方舟视频模型走 contents/generations/tasks 异步任务协议",
             _ => "模型名/元数据表明支持视频生成",
         };
-        return build("video", method, 94, reason.into(), capabilities);
+        let text_only = has_any(&combined, &["t2v", "text2video", "text-to-video"])
+            && !has_any(&combined, &["i2v", "image-to-video", "flf2v", "kf2v"]);
+        let inputs = if text_only {
+            vec![ModelModality::Text]
+        } else {
+            vec![ModelModality::Text, ModelModality::Image]
+        };
+        return build(
+            "video",
+            method,
+            94,
+            reason.into(),
+            capabilities,
+            inputs,
+            vec![ModelModality::Video],
+        );
     }
 
     // 4) 图片生成 / 编辑。
@@ -604,7 +713,14 @@ pub fn classify_model(provider: &str, id: &str, hints: &ModelHints<'_>) -> Class
         push_cap("image");
         let edit = has_any(
             &combined,
-            &["inpaint", "i2i", "image-edit", "image_edit", "edit_image", "images/edits"],
+            &[
+                "inpaint",
+                "i2i",
+                "image-edit",
+                "image_edit",
+                "edit_image",
+                "images/edits",
+            ],
         ) || metadata_says("inpaint")
             || metadata_says("image_edit")
             || metadata_says("image-edit");
@@ -613,13 +729,35 @@ pub fn classify_model(provider: &str, id: &str, hints: &ModelHints<'_>) -> Class
         } else {
             ("images_generations", "模型名/元数据表明支持图片生成")
         };
-        return build("image", method, 92, reason.into(), capabilities);
+        let inputs = if edit {
+            vec![ModelModality::Text, ModelModality::Image]
+        } else {
+            vec![ModelModality::Text]
+        };
+        return build(
+            "image",
+            method,
+            92,
+            reason.into(),
+            capabilities,
+            inputs,
+            vec![ModelModality::Image],
+        );
     }
 
     // 5) TTS / 音频生成。
     if has_any(
         &combined,
-        &["tts", "cosyvoice", "sambert", "speech-", "audio", "voice", "music", "sound"],
+        &[
+            "tts",
+            "cosyvoice",
+            "sambert",
+            "speech-",
+            "audio",
+            "voice",
+            "music",
+            "sound",
+        ],
     ) || metadata_says("audio")
         || metadata_says("speech")
     {
@@ -630,6 +768,8 @@ pub fn classify_model(provider: &str, id: &str, hints: &ModelHints<'_>) -> Class
             90,
             "模型名/元数据包含语音合成或音频生成特征".into(),
             capabilities,
+            vec![ModelModality::Text],
+            vec![ModelModality::Audio],
         );
     }
 
@@ -662,6 +802,8 @@ pub fn classify_model(provider: &str, id: &str, hints: &ModelHints<'_>) -> Class
             93,
             "模型名/元数据表明支持图像理解，可走 Chat Completions".into(),
             capabilities,
+            vec![ModelModality::Text, ModelModality::Image],
+            vec![ModelModality::Text],
         );
     }
 
@@ -702,6 +844,8 @@ pub fn classify_model(provider: &str, id: &str, hints: &ModelHints<'_>) -> Class
             88,
             "模型名/元数据表明是文本对话模型，走 Chat Completions".into(),
             capabilities,
+            vec![ModelModality::Text],
+            vec![ModelModality::Text],
         );
     }
 
@@ -711,6 +855,8 @@ pub fn classify_model(provider: &str, id: &str, hints: &ModelHints<'_>) -> Class
         20,
         "无法从模型名或响应元数据判断类型，请确认模型用途".into(),
         capabilities,
+        Vec::new(),
+        Vec::new(),
     )
 }
 
@@ -729,8 +875,14 @@ fn preset_models(provider: &ProviderDefinition) -> Vec<DiscoveredModel> {
                 model_type: model.model_type.to_string(),
                 call_method: model.call_method.to_string(),
                 confidence: classified.confidence.max(80),
-                reason: format!("{}（仓库价格表中的已知默认模型，非在线获取结果）", model.note),
+                reason: format!(
+                    "{}（仓库价格表中的已知默认模型，非在线获取结果）",
+                    model.note
+                ),
                 capabilities: classified.capabilities,
+                input_modalities: classified.input_modalities,
+                output_modalities: classified.output_modalities,
+                capability_edges: classified.capability_edges,
                 needs_review: classified.needs_review
                     || model.model_type == "embedding"
                     || model.model_type == "unknown",
@@ -768,7 +920,6 @@ impl ModelHintsOwned {
             owned_by: self.owned_by.as_deref(),
         }
     }
-
 }
 
 fn raw_models_from_value(value: &Value) -> Vec<RawModel> {
@@ -787,12 +938,18 @@ fn raw_models_from_value(value: &Value) -> Vec<RawModel> {
                 (id.to_string(), ModelHintsOwned::default(), Vec::new())
             }
             Value::Object(map) => {
-                let Some(id) = ["id", "model", "name", "model_name", "model_id", "endpoint_id"]
-                    .iter()
-                    .find_map(|key| map.get(*key).and_then(Value::as_str))
-                    .map(str::trim)
-                    .filter(|id| !id.is_empty())
-                else {
+                let Some(id) = [
+                    "id",
+                    "model",
+                    "name",
+                    "model_name",
+                    "model_id",
+                    "endpoint_id",
+                ]
+                .iter()
+                .find_map(|key| map.get(*key).and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|id| !id.is_empty()) else {
                     continue;
                 };
                 let string_or_join = |key: &str| -> Option<String> {
@@ -819,7 +976,10 @@ fn raw_models_from_value(value: &Value) -> Vec<RawModel> {
                         .map(str::to_string),
                     modalities: string_or_join("modalities"),
                     capabilities: string_or_join("capabilities"),
-                    owned_by: map.get("owned_by").and_then(Value::as_str).map(str::to_string),
+                    owned_by: map
+                        .get("owned_by")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
                 };
                 let caps = map
                     .get("capabilities")
@@ -873,6 +1033,9 @@ fn classify_raw(provider: &ProviderDefinition, raw: RawModel, source: &str) -> D
         confidence: classified.confidence,
         reason: classified.reason,
         capabilities,
+        input_modalities: classified.input_modalities,
+        output_modalities: classified.output_modalities,
+        capability_edges: classified.capability_edges,
         needs_review: classified.needs_review,
         source: source.to_string(),
     }
@@ -927,14 +1090,14 @@ async fn fetch_remote_raw(
                 "密钥无效或没有模型列表权限（HTTP {code}）：{}",
                 brief_body(&text)
             ),
-            404 | 405 => format!(
-                "该供应商未提供 /models 列表接口（HTTP {code}）；仅列出内置已知模型"
-            ),
+            404 | 405 => {
+                format!("该供应商未提供 /models 列表接口（HTTP {code}）；仅列出内置已知模型")
+            }
             _ => format!("供应商返回 HTTP {code}：{}", brief_body(&text)),
         });
     }
-    let value: Value = serde_json::from_str(&text)
-        .map_err(|e| format!("模型列表响应不是合法 JSON: {e}"))?;
+    let value: Value =
+        serde_json::from_str(&text).map_err(|e| format!("模型列表响应不是合法 JSON: {e}"))?;
     let parsed = raw_models_from_value(&value);
     if parsed.is_empty() {
         return Err("供应商返回成功，但模型列表为空或格式无法识别".into());
@@ -950,8 +1113,8 @@ pub async fn discover_models(
     provider_id: &str,
     extra_key_envs: &[String],
 ) -> Result<ProviderDiscovery, String> {
-    let provider = find_provider(provider_id)
-        .ok_or_else(|| format!("不支持的模型供应商: {provider_id}"))?;
+    let provider =
+        find_provider(provider_id).ok_or_else(|| format!("不支持的模型供应商: {provider_id}"))?;
     let resolved = resolve_provider_key(provider, extra_key_envs);
     let (key_present, key_env, key_hint) = match &resolved {
         Some(key) => (true, key.env_name.clone(), Some(mask_key(&key.value))),
@@ -1029,7 +1192,10 @@ mod tests {
         assert_eq!(find_provider("volcengine").unwrap().id, "ark");
         assert_eq!(find_provider("doubao").unwrap().id, "ark");
         assert_eq!(find_provider("minimax").unwrap().key_env, "MINIMAX_API_KEY");
-        assert_eq!(find_provider("deepseek").unwrap().key_env, "DEEPSEEK_API_KEY");
+        assert_eq!(
+            find_provider("deepseek").unwrap().key_env,
+            "DEEPSEEK_API_KEY"
+        );
     }
 
     #[test]
@@ -1060,7 +1226,11 @@ mod tests {
         assert_eq!(c.model_type, "image");
         assert_eq!(c.call_method, "images_generations");
 
-        let c = classify_model("ark", "doubao-seedance-2-0-fast-260128", &ModelHints::default());
+        let c = classify_model(
+            "ark",
+            "doubao-seedance-2-0-fast-260128",
+            &ModelHints::default(),
+        );
         assert_eq!(c.model_type, "video");
         assert_eq!(c.call_method, "ark_video_tasks");
 
@@ -1080,6 +1250,35 @@ mod tests {
         assert_eq!(c.model_type, "embedding");
         assert_eq!(c.call_method, "embeddings");
         assert!(c.needs_review, "embedding 没有对应角色，必须人工确认");
+    }
+
+    #[test]
+    fn classifier_builds_full_input_output_bipartite_edges() {
+        let vision = classify_model("bailian", "qwen-vl-max", &ModelHints::default());
+        assert_eq!(
+            vision.input_modalities,
+            vec![ModelModality::Text, ModelModality::Image]
+        );
+        assert_eq!(vision.output_modalities, vec![ModelModality::Text]);
+        assert_eq!(vision.capability_edges, vec!["text->text", "image->text"]);
+
+        let edit = classify_model("bailian", "qwen-image-edit", &ModelHints::default());
+        assert_eq!(edit.capability_edges, vec!["text->image", "image->image"]);
+
+        let text_to_video = classify_model("bailian", "wan2.2-t2v-plus", &ModelHints::default());
+        assert_eq!(text_to_video.capability_edges, vec!["text->video"]);
+
+        let image_to_video = classify_model("bailian", "wan2.2-i2v-flash", &ModelHints::default());
+        assert_eq!(
+            image_to_video.capability_edges,
+            vec!["text->video", "image->video"]
+        );
+
+        let asr = classify_model("bailian", "paraformer-v2", &ModelHints::default());
+        assert_eq!(asr.capability_edges, vec!["audio->text"]);
+
+        let tts = classify_model("bailian", "cosyvoice-v2", &ModelHints::default());
+        assert_eq!(tts.capability_edges, vec!["text->audio"]);
     }
 
     #[test]
@@ -1150,7 +1349,8 @@ mod tests {
 
     #[test]
     fn parses_openai_ark_and_minimax_model_shapes() {
-        let openai = json!({"object":"list","data":[{"id":"deepseek-chat"},{"id":"deepseek-chat"}]});
+        let openai =
+            json!({"object":"list","data":[{"id":"deepseek-chat"},{"id":"deepseek-chat"}]});
         let models = raw_models_from_value(&openai);
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].id, "deepseek-chat");
@@ -1160,7 +1360,8 @@ mod tests {
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].capabilities, vec!["chat"]);
 
-        let minimax = json!({"models":[{"model_name":"MiniMax-H3"},{"model_name":"MiniMax-M3.1-Flash"}]});
+        let minimax =
+            json!({"models":[{"model_name":"MiniMax-H3"},{"model_name":"MiniMax-M3.1-Flash"}]});
         let models = raw_models_from_value(&minimax);
         assert_eq!(models.len(), 2);
 
@@ -1185,10 +1386,7 @@ mod tests {
 
     #[test]
     fn model_cache_roundtrips_types_without_leaking_keys() {
-        let dir = std::env::temp_dir().join(format!(
-            "sdw-provider-cache-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let dir = std::env::temp_dir().join(format!("sdw-provider-cache-{}", uuid::Uuid::new_v4()));
         let path = provider_model_cache_path(&dir);
         let discovery = ProviderDiscovery {
             provider: "bailian".into(),
@@ -1204,6 +1402,9 @@ mod tests {
                 confidence: 93,
                 reason: "测试".into(),
                 capabilities: vec!["text".into(), "vision".into()],
+                input_modalities: vec![ModelModality::Text, ModelModality::Image],
+                output_modalities: vec![ModelModality::Text],
+                capability_edges: vec!["text->text".into(), "image->text".into()],
                 needs_review: false,
                 source: "remote".into(),
             }],
@@ -1227,7 +1428,10 @@ mod tests {
         let entry = loaded.providers.get("bailian").unwrap();
         assert_eq!(entry.models[0].model_type, "vision");
         assert_eq!(entry.models[0].call_method, "chat_completions");
-        assert!(provider_models_cache_fresh(entry, 1_760_000_000_000 + 1_000));
+        assert!(provider_models_cache_fresh(
+            entry,
+            1_760_000_000_000 + 1_000
+        ));
         assert!(!provider_models_cache_fresh(
             entry,
             1_760_000_000_000 + MODEL_CACHE_TTL_MS + 1
@@ -1249,6 +1453,9 @@ mod tests {
                 confidence: 93,
                 reason: "缓存".into(),
                 capabilities: vec!["vision".into()],
+                input_modalities: vec![ModelModality::Image],
+                output_modalities: vec![ModelModality::Text],
+                capability_edges: vec!["image->text".into()],
                 needs_review: false,
                 source: "remote".into(),
             }],
@@ -1285,10 +1492,8 @@ mod tests {
 
     #[test]
     fn corrupt_or_missing_cache_is_ignored() {
-        let dir = std::env::temp_dir().join(format!(
-            "sdw-provider-cache-bad-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("sdw-provider-cache-bad-{}", uuid::Uuid::new_v4()));
         let path = provider_model_cache_path(&dir);
         assert!(load_provider_model_cache(&path).providers.is_empty());
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1297,4 +1502,3 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
-

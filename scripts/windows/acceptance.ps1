@@ -46,6 +46,7 @@ if ($InstallDir -eq "") {
 # 默认入口：Rune 原生桌面端 SDWorkflow.exe；$Exe 是后台服务 / CLI / WebView2 回退 sdwd.exe。
 $DefaultExe = Join-Path $InstallDir "SDWorkflow.exe"
 $Exe = Join-Path $InstallDir "sdwd.exe"
+$Frpc = Join-Path $InstallDir "frpc.exe"
 if ($Artifacts -eq "") {
     if ($Repo -ne "") { $Artifacts = Join-Path $Repo "dist\acceptance" }
     else { $Artifacts = Join-Path $env:TEMP "sdw-acceptance" }
@@ -477,15 +478,22 @@ public class SdwCertDlg {
     if ($setupProc.ExitCode -ne 0) { Fail "安装退出码 $($setupProc.ExitCode)" }
     if (-not (Test-Path $DefaultExe)) { Fail "安装结束但没找到 $DefaultExe" }
     if (-not (Test-Path $Exe)) { Fail "安装结束但没找到 $Exe" }
+    if (-not (Test-Path $Frpc)) { Fail "安装结束但没找到随包 frpc.exe（可能被安全软件隔离）" }
     if ($verifySignatures) {
-        foreach ($bin in @($DefaultExe, $Exe)) {
+        foreach ($bin in @($DefaultExe, $Exe, $Frpc)) {
             $exeSig = Get-AuthenticodeSignature -FilePath $bin
             if ($exeSig.Status -ne "Valid") {
                 Fail "安装后 $([IO.Path]::GetFileName($bin)) 签名无效: $($exeSig.Status)"
             }
         }
-        Write-Ok "安装后两个 exe 签名有效"
+        Write-Ok "安装后三个 exe 签名有效"
     }
+    $frpcOutput = & $Frpc --version 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        Fail "随包 frpc 无法启动（可能被安全软件拦截）: $frpcOutput"
+    }
+    $frpcVersion = ($frpcOutput | Select-Object -First 1)
+    Write-Ok "随包 frpc 可运行: $frpcVersion"
     Write-Ok "安装完成"
 
     # 环境依赖：安装器自动装 WebView2 + ffmpeg/ffprobe；ffmpeg 放在 exe 同目录 bin。
@@ -1624,6 +1632,13 @@ if ((Test-Path $updateManifest) -and (Test-Path $updatePubkey)) {
             }
             Start-Sleep -Milliseconds 2000
             Write-Ok "已签名安装包：静默安装成功"
+            $autoStarted = Wait-Until {
+                @(Get-CimInstance Win32_Process -Filter "Name='SDWorkflow.exe'" -ErrorAction SilentlyContinue |
+                    Where-Object { $_.ExecutablePath -eq $DefaultExe }).Count -gt 0
+            } 30 "update autostart"
+            if (-not $autoStarted) { Fail "更新安装完成后没有自动启动新版本" }
+            Write-Ok "更新安装完成后已自动启动 SDWorkflow.exe"
+            Stop-AcceptanceProcess
         } else {
             # 没有测试签名包时，只验证测试开关能放行未签名安装包（日志会留痕）。
             $env:SDW_UPDATE_URL = $updateManifest
@@ -1650,6 +1665,13 @@ if ((Test-Path $updateManifest) -and (Test-Path $updatePubkey)) {
             }
             Start-Sleep -Milliseconds 2000
             Write-Ok "update apply（测试开关放行未签名）：静默安装成功"
+            $autoStarted = Wait-Until {
+                @(Get-CimInstance Win32_Process -Filter "Name='SDWorkflow.exe'" -ErrorAction SilentlyContinue |
+                    Where-Object { $_.ExecutablePath -eq $DefaultExe }).Count -gt 0
+            } 30 "update autostart"
+            if (-not $autoStarted) { Fail "更新安装完成后没有自动启动新版本" }
+            Write-Ok "更新安装完成后已自动启动 SDWorkflow.exe"
+            Stop-AcceptanceProcess
         }
     }
     finally {

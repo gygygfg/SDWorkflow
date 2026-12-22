@@ -35,10 +35,13 @@ pub async fn create(
 ) -> Result<(StatusCode, Json<Data<ProjectResponse>>), HttpError> {
     let project = state
         .projects
-        .create(sdw_app::project::NewProject {
-            name: body.name,
-            root_path: body.root_path,
-        })
+        .create_with_creative(
+            sdw_app::project::NewProject {
+                name: body.name,
+                root_path: body.root_path.unwrap_or_default(),
+            },
+            body.creative,
+        )
         .map_err(|e| from_app(e, &req.0))?;
     Ok((
         StatusCode::CREATED,
@@ -71,6 +74,7 @@ pub async fn update(
             sdw_app::project::UpdateProject {
                 name: body.name,
                 status: body.status,
+                creative: body.creative,
             },
         )
         .map_err(|e| from_app(e, &req.0))?;

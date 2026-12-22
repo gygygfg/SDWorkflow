@@ -62,18 +62,41 @@ systemctl daemon-reload && systemctl restart ssh-tunnel
 
 ## 发布
 
+`scripts/build-installers.sh` 默认在 Windows 安装包完成后自动发布。需要：
+
+- `SDW_UPDATE_URL_BASE`（或含 `/manifest.json` 的 `SDW_UPDATE_URL`）；
+- 代码签名证书：`SDW_CODESIGN_PFX`，或 `SDW_CODESIGN_CERT` + `SDW_CODESIGN_KEY`；
+- 清单签名密钥：`SDW_UPDATE_SIGNING_KEY`、`SDW_UPDATE_PUBKEY_FILE`；
+- 发布站点目录：`SDW_UPDATE_SITE`（默认 `/srv/sdw-update`）。
+
+常用命令：
+
 ```bash
-scripts/update/publish.sh dist/installers/SDWorkflow-<version>-setup.exe \
+scripts/build-installers.sh --notes "本次更新内容"
+scripts/build-installers.sh --windows-only --skip-ui --notes "本次更新内容"
+scripts/build-installers.sh --windows-only --skip-ui --no-publish   # 只打包不发布
+```
+
+也可以用 `SDW_UPDATE_NOTES` 设置默认发布说明。自动发布成功后会往
+`dist/installers/BUILD.txt` 追加 `published: true`；发布失败则整个打包脚本以非零退出，
+不会留下半发布的清单。
+
+## 手动发布
+
+```bash
+scripts/update/publish.sh dist/installers/SDWorkflow-setup.exe \
   --notes "本次更新内容"
 ```
 
 `publish.sh` 会：
 
-1. 从安装包文件名取版本（含 `+sdworkflow.<打包时间哈希>`）；
-2. 复制到 `/srv/sdw-update/SDWorkflow-<base>-<哈希>-setup.exe` 和 `releases/<version>/`；
-3. 计算 `sha256` / `size`、写 `manifest.json`；
+1. 从同目录 `BUILD.txt` 或安装包文件名取版本（含 `+sdworkflow.<打包时间哈希>`）；
+2. 强制校验安装包 Authenticode 签名/证书链并提取叶子证书指纹，配置
+   `SDW_UPDATE_SIGNER_SHA256` 时要求一致；
+3. 计算 `sha256` / `size`、写 `manifest.json`（含 `signer_sha256`）；
 4. 用 `/etc/sdw-update/update-key.pem` 签出 `manifest.json.sig`，并用公钥回验；
-5. 原子替换稳定入口，生成 `index.html`。
+5. 全部校验通过后再把安装包放进站点根和 `releases/<version>/`，随后替换稳定入口
+   `manifest.json.sig` → `manifest.json`，并生成 `index.html`。
 
 发布后自检：
 

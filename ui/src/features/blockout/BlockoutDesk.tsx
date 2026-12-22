@@ -1,4 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
+import { ComponentScope } from "../../app/ComponentScope";
 import { blockoutApi } from "../../shared/api/blockout";
 import { must } from "../../shared/must";
 import { BlockoutPanel } from "./BlockoutPanel";
@@ -72,9 +73,16 @@ export function BlockoutDesk({ projectId }: Props) {
 				)}
 			</aside>
 
-			<main className="content blockout-desk-content">
+			<ComponentScope
+				as="main"
+				componentId="blockout-desk"
+				label="3D 白模"
+				configCategory="models"
+				allowHide={false}
+				className="content blockout-desk-content"
+			>
 				<BlockoutPanel projectId={projectId} />
-			</main>
+			</ComponentScope>
 		</>
 	);
 }

@@ -1,5 +1,5 @@
 import { api, type Data, type List, queryString } from "./client";
-import type { BatchExport, Export, ExportCheck } from "./types";
+import type { BatchExport, Export, ExportCheck, JianYingExport } from "./types";
 
 export const exportsApi = {
 	list: (projectId: string) =>
@@ -11,6 +11,15 @@ export const exportsApi = {
 			`/api/v1/projects/${encodeURIComponent(projectId)}/exports${queryString({
 				branch_id: branchId,
 			})}`,
+			{},
+		),
+	exportJianying: (projectId: string, branchId?: string) =>
+		api.post<Data<JianYingExport>>(
+			`/api/v1/projects/${encodeURIComponent(projectId)}/exports/jianying${queryString(
+				{
+					branch_id: branchId,
+				},
+			)}`,
 			{},
 		),
 	batch: (projectIds: string[]) =>

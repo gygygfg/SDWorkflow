@@ -98,16 +98,7 @@ fn group_extra() -> Vec<u8> {
 
 fn valid_gray_layer(value: u8) -> Layer {
     // 1x1 灰度图层，channel id=0，raw 压缩，像素值 value。
-    let rec = record(
-        (0, 0, 1, 1),
-        &[(0, 3)],
-        b"8BIM",
-        b"norm",
-        255,
-        0,
-        0,
-        &[],
-    );
+    let rec = record((0, 0, 1, 1), &[(0, 3)], b"8BIM", b"norm", 255, 0, 0, &[]);
     let mut data = Vec::new();
     data.extend_from_slice(&0u16.to_be_bytes()); // raw
     data.push(value);
@@ -173,13 +164,7 @@ fn rejects_64bit_and_invalid_blend_signature_psd_rs_144() {
 fn rejects_zip_compressed_channel_psd_rs_189() {
     let rec = record((0, 0, 1, 1), &[(0, 2)], b"8BIM", b"norm", 255, 0, 0, &[]);
     let data = 2u16.to_be_bytes().to_vec(); // compression = 2 (ZIP)
-    let bytes = assemble(
-        1,
-        1,
-        3,
-        3,
-        layer_info(&[Layer { rec, data }]),
-    );
+    let bytes = assemble(1, 1, 3, 3, layer_info(&[Layer { rec, data }]));
     let error = read_psd(&bytes).unwrap_err();
     assert!(error.contains("ZIP 压缩暂不支持"), "{error}");
 }
@@ -232,13 +217,7 @@ fn unknown_channel_id_is_ignored_psd_rs_238() {
     let mut data = Vec::new();
     data.extend_from_slice(&0u16.to_be_bytes());
     data.push(9);
-    let bytes = assemble(
-        1,
-        1,
-        3,
-        3,
-        layer_info(&[Layer { rec, data }]),
-    );
+    let bytes = assemble(1, 1, 3, 3, layer_info(&[Layer { rec, data }]));
     let doc = read_psd(&bytes).unwrap();
     assert_eq!(doc.layers.len(), 1);
     assert_eq!(doc.layers[0].rgba, vec![0, 0, 0, 255]);
@@ -284,16 +263,7 @@ fn group_layer_is_flattened_with_warning_psd_rs_254() {
 
 #[test]
 fn clipping_layer_warns_clipped_mask_psd_rs_261() {
-    let clipped_rec = record(
-        (0, 0, 1, 1),
-        &[(0, 3)],
-        b"8BIM",
-        b"norm",
-        255,
-        1,
-        0,
-        &[],
-    );
+    let clipped_rec = record((0, 0, 1, 1), &[(0, 3)], b"8BIM", b"norm", 255, 1, 0, &[]);
     let mut data = Vec::new();
     data.extend_from_slice(&0u16.to_be_bytes());
     data.push(11);

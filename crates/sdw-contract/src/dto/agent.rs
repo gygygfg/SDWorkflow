@@ -11,45 +11,12 @@ pub struct CreateAgentSessionRequest {
     pub project_id: Option<ProjectId>,
     #[serde(default)]
     pub title: Option<String>,
-    /// 内置身份 ID；省略时使用默认身份 assistant。
-    #[serde(default)]
-    pub identity: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct UpdateAgentSessionRequest {
     #[serde(default)]
     pub title: Option<String>,
-    #[serde(default)]
-    pub identity: Option<String>,
-}
-
-/// 内置 Agent 身份（开箱即用，无需用户配置）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct AgentIdentityResponse {
-    pub id: String,
-    pub name: String,
-    pub summary: String,
-    pub greeting: String,
-    pub suggestions: Vec<String>,
-    pub system_prompt: String,
-}
-
-impl From<&sdw_domain::agent::AgentIdentity> for AgentIdentityResponse {
-    fn from(identity: &sdw_domain::agent::AgentIdentity) -> Self {
-        Self {
-            id: identity.id.to_string(),
-            name: identity.name.to_string(),
-            summary: identity.summary.to_string(),
-            greeting: identity.greeting.to_string(),
-            suggestions: identity
-                .suggestions
-                .iter()
-                .map(|item| (*item).to_string())
-                .collect(),
-            system_prompt: identity.prompt.to_string(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -195,6 +162,46 @@ pub struct ToolDecisionRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct ToolDecisionResponse {
+    pub accepted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct AgentUserAskOptionResponse {
+    pub value: String,
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub group: Option<String>,
+    #[serde(default)]
+    pub preview_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct AgentUserAskResponse {
+    pub id: String,
+    pub session_id: AgentSessionId,
+    pub project_id: Option<ProjectId>,
+    pub kind: String,
+    pub question: String,
+    #[serde(default)]
+    pub detail: String,
+    pub options: Vec<AgentUserAskOptionResponse>,
+    pub multiple: bool,
+    pub allow_cancel: bool,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct AgentUserAskAnswerRequest {
+    #[serde(default)]
+    pub selected: Vec<String>,
+    #[serde(default)]
+    pub cancelled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct AgentUserAskAnswerResponse {
     pub accepted: bool,
 }
 

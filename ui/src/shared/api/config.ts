@@ -3,6 +3,7 @@ import type {
 	ConfigItem,
 	ConfigScope,
 	ConfigVersion,
+	LocalModelInstall,
 	LocalModelsResponse,
 	ProviderCatalogResponse,
 	ProviderStatusResponse,
@@ -22,6 +23,8 @@ export const configApi = {
 	providerCatalog: () =>
 		api.get<Data<ProviderCatalogResponse>>("/api/v1/providers/catalog"),
 	localModels: () => api.get<Data<LocalModelsResponse>>("/api/v1/models"),
+	installModel: (id: string) =>
+		api.post<Data<LocalModelInstall>>("/api/v1/models/install", { id }),
 	list: (kind: string, scope: ConfigScope, projectId: string | null) =>
 		api.get<List<ConfigItem>>(
 			`/api/v1/config/${encodeURIComponent(kind)}${scopeQuery(scope, projectId)}`,

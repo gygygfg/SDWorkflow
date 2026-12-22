@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { ComponentScope } from "../../app/ComponentScope";
 import { jobsApi } from "../../shared/api/jobs";
 import type {
 	Job,
@@ -55,9 +56,21 @@ export function JobsDesk({ projectId }: Props) {
 	const [selectedIds, setSelectedIds] = useState<string[]>([]);
 	const [kind, setKind] = useState<JobKind>("text");
 	const [prompt, setPrompt] = useState("");
+	const [aiRefine, setAiRefine] = useState(true);
+	const [aiRefineRounds, setAiRefineRounds] = useState(2);
 	const [message, setMessage] = useState<string | null>(null);
 	const [runWorkflowId, setRunWorkflowId] = useState<string | null>(null);
 	const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
+	const [retryEditing, setRetryEditing] = useState(false);
+	const [retryInput, setRetryInput] = useState("{}");
+	const retryJobLocks = useRef(new Set<string>());
+	const retryRunLocks = useRef(new Set<string>());
+	const [retryingJobIds, setRetryingJobIds] = useState<Set<string>>(
+		() => new Set(),
+	);
+	const [retryingRunIds, setRetryingRunIds] = useState<Set<string>>(
+		() => new Set(),
+	);
 
 	const jobs = useAllJobsQuery(["jobs", "desk", projectId]);
 	const { names } = useProjectNames();
@@ -94,6 +107,14 @@ export function JobsDesk({ projectId }: Props) {
 	const active =
 		visible.find((job) => job.id === selected) ?? visible[0] ?? null;
 
+	const activeId = active?.id;
+	const activeInput = active?.input;
+	useEffect(() => {
+		void activeId;
+		setRetryEditing(false);
+		setRetryInput(activeInput ? pretty(activeInput) : "{}");
+	}, [activeId, activeInput]);
+
 	const runRows = runs.data?.data ?? [];
 	const activeRun =
 		runRows.find((run) => run.id === selectedRunId) ?? runRows[0] ?? null;
@@ -104,13 +125,43 @@ export function JobsDesk({ projectId }: Props) {
 
 	const refresh = () =>
 		queryClient.invalidateQueries({ queryKey: ["jobs", "desk", projectId] });
+	const beginJobRetry = (id: string) => {
+		if (retryJobLocks.current.has(id)) return false;
+		retryJobLocks.current.add(id);
+		setRetryingJobIds(new Set(retryJobLocks.current));
+		return true;
+	};
+	const endJobRetry = (id: string) => {
+		retryJobLocks.current.delete(id);
+		setRetryingJobIds(new Set(retryJobLocks.current));
+	};
+	const beginRunRetry = (id: string) => {
+		if (retryRunLocks.current.has(id)) return false;
+		retryRunLocks.current.add(id);
+		setRetryingRunIds(new Set(retryRunLocks.current));
+		return true;
+	};
+	const endRunRetry = (id: string) => {
+		retryRunLocks.current.delete(id);
+		setRetryingRunIds(new Set(retryRunLocks.current));
+	};
 
 	const create = useMutation({
 		mutationFn: () =>
 			jobsApi.create({
 				project_id: must(projectId),
 				kind,
-				input: kind === "text" ? { prompt } : { prompt, description: prompt },
+				input:
+					kind === "image" || kind === "video"
+						? {
+								prompt,
+								description: prompt,
+								ai_refine: aiRefine,
+								ai_refine_rounds: aiRefineRounds,
+							}
+						: kind === "text"
+							? { prompt }
+							: { prompt, description: prompt },
 			}),
 		onSuccess: (result) => {
 			setPrompt("");
@@ -151,6 +202,38 @@ export function JobsDesk({ projectId }: Props) {
 		mutationFn: (id: string) => jobsApi.fail(id, "E2E 失败"),
 		onSuccess: () => void refresh(),
 	});
+	const retryJob = useMutation({
+		mutationFn: ({ id, input }: { id: string; input?: unknown }) =>
+			jobsApi.retry(id, input),
+		onSuccess: (result) => {
+			setSelected(result.data.id);
+			setRetryEditing(false);
+			setMessage(
+				`已保留失败记录，并创建重做作业 ${result.data.id.slice(0, 8)}`,
+			);
+			void refresh();
+		},
+		onError: (error) =>
+			setMessage(error instanceof Error ? error.message : "重做失败"),
+		onSettled: (_result, _error, variables) => endJobRetry(variables.id),
+	});
+
+	const submitRetry = (useModifiedInput: boolean) => {
+		if (active?.state !== "failed") return;
+		let input: unknown;
+		if (useModifiedInput) {
+			try {
+				input = JSON.parse(retryInput);
+			} catch (error) {
+				setMessage(
+					`输入不是合法 JSON：${error instanceof Error ? error.message : String(error)}`,
+				);
+				return;
+			}
+		}
+		if (!beginJobRetry(active.id)) return;
+		retryJob.mutate({ id: active.id, input });
+	};
 
 	const refreshRuns = () =>
 		queryClient.invalidateQueries({
@@ -174,7 +257,13 @@ export function JobsDesk({ projectId }: Props) {
 		},
 		onError: (error) =>
 			setMessage(error instanceof Error ? error.message : "重试失败"),
+		onSettled: (_result, _error, id) => endRunRetry(id),
 	});
+	const submitRunRetry = () => {
+		if (activeRun?.state !== "failed") return;
+		if (!beginRunRetry(activeRun.id)) return;
+		retryRun.mutate(activeRun.id);
+	};
 
 	const toggle = (id: string) =>
 		setSelectedIds((current) =>
@@ -242,6 +331,28 @@ export function JobsDesk({ projectId }: Props) {
 									value={prompt}
 									onChange={(event) => setPrompt(event.target.value)}
 								/>
+								{kind === "image" || kind === "video" ? (
+									<label className="muted inline-check">
+										<input
+											type="checkbox"
+											checked={aiRefine}
+											onChange={(event) => setAiRefine(event.target.checked)}
+										/>
+										AI 循环细化
+										<select
+											aria-label="AI 细化轮数"
+											value={aiRefineRounds}
+											disabled={!aiRefine}
+											onChange={(event) =>
+												setAiRefineRounds(Number(event.target.value))
+											}
+										>
+											<option value={1}>1 轮</option>
+											<option value={2}>2 轮</option>
+											<option value={3}>3 轮</option>
+										</select>
+									</label>
+								) : null}
 								<button
 									type="submit"
 									disabled={!prompt.trim() || create.isPending}
@@ -384,7 +495,14 @@ export function JobsDesk({ projectId }: Props) {
 				)}
 			</aside>
 
-			<main className="content jobs-desk">
+			<ComponentScope
+				as="main"
+				componentId="jobs-desk"
+				label="任务台"
+				configCategory="models"
+				allowHide={false}
+				className="content jobs-desk"
+			>
 				{tab === "runs" ? (
 					!activeRun ? (
 						<div className="main empty">
@@ -416,16 +534,20 @@ export function JobsDesk({ projectId }: Props) {
 										>
 											取消运行
 										</button>
-									) : (
+									) : activeRun.state === "failed" ? (
 										<button
 											type="button"
 											className="ghost"
-											onClick={() => retryRun.mutate(activeRun.id)}
-											disabled={retryRun.isPending}
+											onClick={submitRunRetry}
+											disabled={
+												retryRun.isPending || retryingRunIds.has(activeRun.id)
+											}
 										>
-											重新排队
+											{retryingRunIds.has(activeRun.id) || retryRun.isPending
+												? "重做中…"
+												: "重做"}
 										</button>
-									)}
+									) : null}
 								</div>
 							</header>
 
@@ -491,6 +613,28 @@ export function JobsDesk({ projectId }: Props) {
 							</div>
 							<div className="desk-actions">
 								<span className={`state ${active.state}`}>{active.state}</span>
+								{active.state === "failed" ? (
+									<>
+										<button
+											type="button"
+											className="ghost"
+											onClick={() => setRetryEditing((value) => !value)}
+										>
+											修改
+										</button>
+										<button
+											type="button"
+											onClick={() => submitRetry(false)}
+											disabled={
+												retryJob.isPending || retryingJobIds.has(active.id)
+											}
+										>
+											{retryingJobIds.has(active.id) || retryJob.isPending
+												? "重做中…"
+												: "重做"}
+										</button>
+									</>
+								) : null}
 								<button
 									type="button"
 									className="ghost"
@@ -531,6 +675,51 @@ export function JobsDesk({ projectId }: Props) {
 
 						<JobTimeline job={active} />
 
+						{active.state === "failed" && retryEditing ? (
+							<section className="panel job-retry-panel">
+								<div className="section-title">
+									修改失败任务输入
+									<span>原失败记录会保留</span>
+								</div>
+								<textarea
+									aria-label="重做任务输入"
+									className="job-retry-input"
+									rows={8}
+									spellCheck={false}
+									value={retryInput}
+									onChange={(event) => setRetryInput(event.target.value)}
+								/>
+								<div className="config-actions">
+									<button
+										type="button"
+										className="primary"
+										onClick={() => submitRetry(true)}
+										disabled={
+											retryJob.isPending || retryingJobIds.has(active.id)
+										}
+									>
+										{retryingJobIds.has(active.id) || retryJob.isPending
+											? "重做中…"
+											: "按修改内容重做"}
+									</button>
+									<button
+										type="button"
+										className="ghost"
+										onClick={() => setRetryInput(pretty(active.input))}
+									>
+										恢复原输入
+									</button>
+									<button
+										type="button"
+										className="ghost"
+										onClick={() => setRetryEditing(false)}
+									>
+										取消
+									</button>
+								</div>
+							</section>
+						) : null}
+
 						<section className="panel">
 							<div className="section-title">输入</div>
 							<pre className="job-json">{pretty(active.input)}</pre>
@@ -549,9 +738,12 @@ export function JobsDesk({ projectId }: Props) {
 						{cancel.error instanceof Error ? (
 							<p className="form-error">{cancel.error.message}</p>
 						) : null}
+						{retryJob.error instanceof Error ? (
+							<p className="form-error">{retryJob.error.message}</p>
+						) : null}
 					</>
 				)}
-			</main>
+			</ComponentScope>
 		</>
 	);
 }

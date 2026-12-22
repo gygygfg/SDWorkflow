@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { ComponentScope } from "../../app/ComponentScope";
 import { adobeApi } from "../../shared/api/adobe";
 import { projectsApi } from "../../shared/api/projects";
 import type { Asset } from "../../shared/api/types";
@@ -330,7 +331,12 @@ export function EditorDesk({
 		return (
 			<>
 				<ProjectsSidebar selectedId={null} onSelect={onSelectProject} />
-				<main
+				<ComponentScope
+					as="main"
+					componentId="editor-workspace"
+					label="剪辑工作区"
+					configCategory="workflows"
+					allowHide={false}
 					className={`content editor-content${dropping ? " drop-active" : ""}`}
 					onDragOver={(event) => {
 						if (!isExternalFileDrag(event.dataTransfer)) return;
@@ -358,7 +364,7 @@ export function EditorDesk({
 							</p>
 						</div>
 					</div>
-				</main>
+				</ComponentScope>
 			</>
 		);
 	}
@@ -375,7 +381,14 @@ export function EditorDesk({
 				onOpen={openAsset}
 			/>
 
-			<main className="content editor-content">
+			<ComponentScope
+				as="main"
+				componentId="editor-workspace"
+				label="剪辑工作区"
+				configCategory="workflows"
+				allowHide={false}
+				className="content editor-content"
+			>
 				<header className="editor-bar">
 					<span className="editor-project">
 						{project.data?.data.name ?? "…"}
@@ -492,15 +505,6 @@ export function EditorDesk({
 					<button type="button" className="ghost small" onClick={onGoConfig}>
 						配置
 					</button>
-					<button
-						type="button"
-						className="primary small"
-						data-testid="editor-save"
-						onClick={() => timeline.save.mutate()}
-						disabled={!timeline.dirty || timeline.save.isPending}
-					>
-						{timeline.save.isPending ? "保存中…" : "保存"}
-					</button>
 					<GenerateButton projectId={projectId} onGoConfig={onGoConfig} />
 				</header>
 
@@ -578,7 +582,7 @@ export function EditorDesk({
 						/>
 					</>
 				)}
-			</main>
+			</ComponentScope>
 		</>
 	);
 }

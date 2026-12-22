@@ -324,4 +324,37 @@ mod tests {
         assert_eq!(running, 0);
         assert_eq!(queued, 1);
     }
+
+    struct BarrierExecutor {
+        barrier: Arc<tokio::sync::Barrier>,
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl JobExecutor for BarrierExecutor {
+        async fn execute(&self, _job: &Job) -> Result<serde_json::Value, ExecutorError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.barrier.wait().await;
+            Ok(json!({}))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn separate_workers_execute_claimed_jobs_in_parallel() {
+        let repo = Arc::new(FakeJobs::default());
+        let events = Arc::new(FakeEvents::default());
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let executor = Arc::new(BarrierExecutor {
+            barrier,
+            calls: AtomicUsize::new(0),
+        });
+        let worker = Arc::new(JobWorker::new(repo.clone(), executor.clone(), events));
+        JobRepo::insert(&*repo, &job()).unwrap();
+        JobRepo::insert(&*repo, &job()).unwrap();
+
+        let (left, right) = tokio::join!(worker.run_once(), worker.run_once());
+        assert!(matches!(left.unwrap(), WorkerOutcome::Succeeded(_)));
+        assert!(matches!(right.unwrap(), WorkerOutcome::Succeeded(_)));
+        assert_eq!(executor.calls.load(Ordering::SeqCst), 2);
+    }
 }

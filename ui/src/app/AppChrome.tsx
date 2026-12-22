@@ -4,8 +4,8 @@ import { AdobeOpenDialog } from "../features/adobe/AdobeOpenDialog";
 import { BlockoutDesk } from "../features/blockout/BlockoutDesk";
 import { ConfigDesk } from "../features/config/ConfigDesk";
 import { EditorDesk } from "../features/editor/EditorDesk";
-import { ExportsDesk } from "../features/exports/ExportsDesk";
 import { FilesDesk } from "../features/files/FilesDesk";
+import type { FilesMode } from "../features/files/FilesModeTabs";
 import { JobsDesk } from "../features/jobs/JobsDesk";
 import { PlatformsDesk } from "../features/platforms/PlatformsDesk";
 import { ReviewDesk } from "../features/review/ReviewDesk";
@@ -13,6 +13,7 @@ import { SourcesDesk } from "../features/sources/SourcesDesk";
 import type { AdobeImportResult } from "../shared/api/adobe";
 import type { RealtimeStatus } from "../shared/api/realtime";
 import type { Project } from "../shared/api/types";
+import type { ConfigCategory } from "./configCategories";
 import { TABS, type View } from "./tabs";
 
 type HeaderProps = {
@@ -23,6 +24,8 @@ type HeaderProps = {
 	onSelectProject: (id: string | null) => void;
 	view: View;
 	onSelectView: (view: View) => void;
+	exportActive: boolean;
+	onOpenExports: () => void;
 	queued: number;
 	running: number;
 	realtime: RealtimeStatus;
@@ -30,6 +33,7 @@ type HeaderProps = {
 	mobileAgent: boolean;
 	onToggleSidebar: () => void;
 	onToggleAgent: () => void;
+	onOpenLayout: () => void;
 };
 
 export function AppHeader({
@@ -40,6 +44,8 @@ export function AppHeader({
 	onSelectProject,
 	view,
 	onSelectView,
+	exportActive,
+	onOpenExports,
 	queued,
 	running,
 	realtime,
@@ -47,6 +53,7 @@ export function AppHeader({
 	mobileAgent,
 	onToggleSidebar,
 	onToggleAgent,
+	onOpenLayout,
 }: HeaderProps) {
 	return (
 		<header className="topbar">
@@ -54,6 +61,7 @@ export function AppHeader({
 				type="button"
 				className="ghost icon sidebar-toggle"
 				data-testid="sidebar-toggle"
+				data-guide-id="sidebar-toggle"
 				aria-label="切换左栏"
 				aria-expanded={mobileSidebar}
 				title="展开 / 收起左栏（窄屏抽屉）"
@@ -87,59 +95,6 @@ export function AppHeader({
 				</svg>
 			</button>
 			<div className="logo" role="img" aria-label="SDWorkflow">
-				<svg
-					className="brand-mark"
-					viewBox="0 0 32 32"
-					width="28"
-					height="28"
-					aria-hidden="true"
-				>
-					<defs>
-						<linearGradient
-							id="sdw-brand-grad"
-							x1="5"
-							y1="5"
-							x2="27"
-							y2="27"
-							gradientUnits="userSpaceOnUse"
-						>
-							<stop offset="0" stopColor="#7aa2f7" />
-							<stop offset="1" stopColor="#bb9af7" />
-						</linearGradient>
-					</defs>
-					<rect
-						x="1"
-						y="1"
-						width="30"
-						height="30"
-						rx="8"
-						fill="#11141c"
-						stroke="#2c3342"
-					/>
-					<rect
-						x="3.4"
-						y="3.4"
-						width="25.2"
-						height="25.2"
-						rx="5.8"
-						fill="none"
-						stroke="url(#sdw-brand-grad)"
-						strokeOpacity="0.28"
-						strokeWidth="0.9"
-					/>
-					<text
-						x="15.7"
-						y="22.1"
-						textAnchor="middle"
-						fontFamily="SimHei, '黑体', 'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', sans-serif"
-						fontSize="16.5"
-						fontWeight="600"
-						letterSpacing="0.2"
-					>
-						<tspan fill="#7aa2f7">S</tspan>
-						<tspan fill="#bb9af7">D</tspan>
-					</text>
-				</svg>
 				<span className="logo-word">
 					<span className="logo-sd">
 						<span className="logo-s">S</span>
@@ -151,6 +106,7 @@ export function AppHeader({
 			<select
 				className="proj-select"
 				data-testid="project-select"
+				data-guide-id="project-select"
 				aria-label="切换工程"
 				value={selectedId ?? ""}
 				onChange={(event) => onSelectProject(event.target.value || null)}
@@ -166,6 +122,7 @@ export function AppHeader({
 				type="button"
 				className="ghost"
 				data-testid="manage-projects"
+				data-guide-id="manage-projects"
 				title="管理工程 / 导入工程包"
 				onClick={() => onSelectView("files")}
 			>
@@ -175,6 +132,7 @@ export function AppHeader({
 				type="button"
 				className="ghost"
 				data-testid="new-project"
+				data-guide-id="new-project"
 				title="新建工程"
 				onClick={() => {
 					onSelectView("files");
@@ -197,12 +155,40 @@ export function AppHeader({
 			</span>
 
 			<nav className="views" aria-label="主视图">
-				{TABS.map((tab) => (
+				{TABS.slice(0, -1).map((tab) => (
+					<button
+						type="button"
+						key={tab.id}
+						className={`view-tab ${
+							view === tab.id && !(tab.id === "files" && exportActive)
+								? "on"
+								: ""
+						}`}
+						data-testid={`tab-${tab.id}`}
+						data-guide-id={`tab-${tab.id}`}
+						title={tab.title}
+						onClick={() => onSelectView(tab.id)}
+					>
+						{tab.label}
+					</button>
+				))}
+				<button
+					type="button"
+					className={`view-tab ${exportActive ? "on" : ""}`}
+					data-testid="tab-exports"
+					data-guide-id="tab-exports"
+					title="快捷打开：文件 → 导出"
+					onClick={onOpenExports}
+				>
+					导出
+				</button>
+				{TABS.slice(-1).map((tab) => (
 					<button
 						type="button"
 						key={tab.id}
 						className={`view-tab ${view === tab.id ? "on" : ""}`}
 						data-testid={`tab-${tab.id}`}
+						data-guide-id={`tab-${tab.id}`}
 						title={tab.title}
 						onClick={() => onSelectView(tab.id)}
 					>
@@ -214,8 +200,19 @@ export function AppHeader({
 			<div className="spacer" />
 			<button
 				type="button"
+				className="ghost"
+				data-testid="open-layout"
+				data-guide-id="open-layout"
+				title="自定义布局：分栏宽度、组件顺序与显示"
+				onClick={onOpenLayout}
+			>
+				布局
+			</button>
+			<button
+				type="button"
 				className="ghost agent-toggle"
 				data-testid="agent-toggle"
+				data-guide-id="agent-toggle"
 				aria-label="切换 Agent"
 				aria-expanded={mobileAgent}
 				title="展开 / 收起 Agent（窄屏抽屉）"
@@ -227,6 +224,7 @@ export function AppHeader({
 				type="button"
 				className="ghost queue-badge"
 				data-testid="queue-badge"
+				data-guide-id="queue-badge"
 				title="打开任务队列"
 				onClick={() => onSelectView("jobs")}
 			>
@@ -305,6 +303,10 @@ type DeskRouterProps = {
 	pendingAssetId: string | null;
 	onFocusConsumed: () => void;
 	onAdobeFile: (file: File) => void;
+	configCategory: ConfigCategory | null;
+	onConfigCategoryChange: (category: ConfigCategory) => void;
+	filesMode: FilesMode;
+	onFilesModeChange: (mode: FilesMode) => void;
 };
 
 export function DeskRouter({
@@ -316,6 +318,10 @@ export function DeskRouter({
 	pendingAssetId,
 	onFocusConsumed,
 	onAdobeFile,
+	configCategory,
+	onConfigCategoryChange,
+	filesMode,
+	onFilesModeChange,
 }: DeskRouterProps) {
 	switch (view) {
 		case "files":
@@ -325,6 +331,8 @@ export function DeskRouter({
 					onSelectProject={onSelectProject}
 					onOpenEditor={onOpenEditor}
 					onAdobeFile={onAdobeFile}
+					mode={filesMode}
+					onModeChange={onFilesModeChange}
 				/>
 			);
 		case "editor":
@@ -347,10 +355,14 @@ export function DeskRouter({
 			return <SourcesDesk projectId={projectId} />;
 		case "platforms":
 			return <PlatformsDesk projectId={projectId} />;
-		case "exports":
-			return <ExportsDesk projectId={projectId} />;
 		case "config":
-			return <ConfigDesk projectId={projectId} />;
+			return (
+				<ConfigDesk
+					projectId={projectId}
+					category={configCategory ?? undefined}
+					onCategoryChange={onConfigCategoryChange}
+				/>
+			);
 		default:
 			return null;
 	}

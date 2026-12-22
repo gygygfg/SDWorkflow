@@ -4,34 +4,29 @@
 //! 布局复用 V1 的外壳：顶栏（品牌/工程/工作台）→ 左栏 + 主区 + 右侧 Agent → 状态栏。
 
 use rune::{
-    Color, Cursor, Cx, El, Family, LineCap, Phase, ScrollSpec, Shape, SurfaceFit, TextEdit, TextStyle,
-    canvas_with, col, el, row, text, text_input,
+    Color, Cursor, Cx, DragPayload, El, LineCap, Phase, ScrollSpec, Shape, SurfaceFit, TextEdit,
+    TextStyle, Tx, canvas_with, col, el, row, text as rune_text, text_input,
 };
 use rune_kit_core::{ScrollBar, ScrollBarStyle};
 use serde_json::Value;
 
 use crate::api::Action;
 use crate::app::{
-    ASSET_KINDS, ConfigCat, EditorView, JOB_FILTERS, PHOTO_BRUSHES, PHOTO_COLORS,
-    PHOTO_TEXT_SIZES, PHOTO_TOOLS, PROMPT_LANGUAGES, PROMPT_PROVIDERS, PhotoTool, QUALITY_FILTERS,
-    REVIEW_FILTERS, SOURCE_KINDS, State, Tab, TimelineDrag, TimelineDragMode, TimelineTool,
+    ASSET_KINDS, AgentRunTrace, AssetDragPayload, CREATIVE_FIELDS, ConfigCat, EPISODE_STATUSES,
+    EditorView, JOB_FILTERS, PHOTO_BRUSHES, PHOTO_COLORS, PHOTO_TEXT_SIZES, PHOTO_TOOLS,
+    PROMPT_LANGUAGES, PROMPT_PROVIDERS, PhotoTool, QUALITY_FILTERS, REVIEW_FILTERS,
+    ResourcePickerTarget, SOURCE_KINDS, STYLE_FAMILIES, State, Tab, TimelineDrag, TimelineDragMode,
+    TimelineTool, default_style_image_models, default_style_video_models, style_family_label,
 };
 use crate::model::*;
 use crate::photo::Adjust;
 use crate::theme::{self, Palette, palette};
 use crate::{scene3d, timeline, workflow};
 
-const AGENT_WIDTH: f32 = 312.0;
-const SIDEBAR_WIDTH: f32 = 236.0;
+const SESSION_DRAWER_WIDTH: f32 = 248.0;
 
 fn c(r: u8, g: u8, b: u8) -> Color {
     Color::srgb_u8(r, g, b)
-}
-
-fn brand_icon_style() -> TextStyle {
-    TextStyle::new(11.5, 700.0).family(Family::Named(
-        "SimHei, Heiti SC, Microsoft YaHei, Noto Sans CJK SC",
-    ))
 }
 
 fn brand_word_style(size: f32, weight: f32) -> TextStyle {
@@ -39,7 +34,9 @@ fn brand_word_style(size: f32, weight: f32) -> TextStyle {
 }
 
 fn scroll_col() -> El {
-    col().scroll(ScrollSpec { stick_bottom: false })
+    col().scroll(ScrollSpec {
+        stick_bottom: false,
+    })
 }
 
 /// 原生滚动条：始终显示（内容溢出时），右侧预留独立槽位，不压在卡片文字上。
@@ -61,6 +58,356 @@ fn with_scroll_bar(el: El, p: &Palette) -> El {
     el.scroll_bar_styled(scroll_bar_style(p))
 }
 
+/// 界面标签、数字和按钮文字默认不可划选，避免整页都像可编辑文档。
+fn text(content: impl rune::IntoTextStr) -> El {
+    rune_text(content)
+}
+
+/// 仅对 Agent 消息、错误、诊断、日志与工作流参数等值得复制的正文启用划选和右键复制。
+fn copy_text(content: impl rune::IntoTextStr) -> El {
+    rune_text(content).selectable(true)
+}
+
+fn copy_muted(text_value: impl Into<String>, p: &Palette) -> El {
+    copy_text(text_value.into())
+        .font(theme::LABEL)
+        .color(p.muted)
+}
+
+enum MarkdownBlock {
+    Paragraph(String),
+    Heading { level: usize, text: String },
+    Quote(String),
+    Code(String),
+    List { ordered: bool, items: Vec<String> },
+    Divider,
+}
+
+fn markdown_heading(line: &str) -> Option<(usize, String)> {
+    let trimmed = line.trim_start();
+    let count = trimmed.bytes().take_while(|byte| *byte == b'#').count();
+    if !(1..=6).contains(&count) || !trimmed[count..].starts_with(' ') {
+        return None;
+    }
+    let text = trimmed[count..]
+        .trim()
+        .trim_end_matches('#')
+        .trim_end()
+        .to_string();
+    Some((count, text))
+}
+
+fn markdown_list_item(line: &str) -> Option<(bool, String)> {
+    let trimmed = line.trim_start();
+    for prefix in ["- ", "* ", "+ "] {
+        if let Some(item) = trimmed.strip_prefix(prefix) {
+            return Some((false, item.to_string()));
+        }
+    }
+    let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 {
+        return None;
+    }
+    let rest = &trimmed[digits..];
+    if let Some(item) = rest.strip_prefix(". ").or_else(|| rest.strip_prefix(") ")) {
+        return Some((true, item.to_string()));
+    }
+    None
+}
+
+fn markdown_divider(line: &str) -> bool {
+    let mut marker = None;
+    let mut count = 0usize;
+    for ch in line.chars().filter(|ch| !ch.is_whitespace()) {
+        if !matches!(ch, '-' | '*' | '_') {
+            return false;
+        }
+        match marker {
+            Some(existing) if existing != ch => return false,
+            None => marker = Some(ch),
+            _ => {}
+        }
+        count += 1;
+    }
+    count >= 3
+}
+
+fn markdown_starts_block(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    markdown_heading(line).is_some()
+        || trimmed.starts_with("```")
+        || trimmed.starts_with("~~~")
+        || trimmed.starts_with('>')
+        || markdown_list_item(line).is_some()
+        || markdown_divider(line)
+}
+
+fn parse_markdown(source: &str) -> Vec<MarkdownBlock> {
+    let lines: Vec<&str> = source.lines().collect();
+    let mut blocks = Vec::new();
+    let mut index = 0usize;
+    while index < lines.len() {
+        let line = lines[index];
+        if line.trim().is_empty() {
+            index += 1;
+            continue;
+        }
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            let marker = trimmed.chars().next().unwrap_or('`');
+            let mut body = Vec::new();
+            index += 1;
+            while index < lines.len() {
+                let next = lines[index].trim_start();
+                if next.chars().take_while(|ch| *ch == marker).count() >= 3 {
+                    index += 1;
+                    break;
+                }
+                body.push(lines[index]);
+                index += 1;
+            }
+            blocks.push(MarkdownBlock::Code(body.join("\n")));
+            continue;
+        }
+        if let Some((level, text)) = markdown_heading(line) {
+            blocks.push(MarkdownBlock::Heading { level, text });
+            index += 1;
+            continue;
+        }
+        if markdown_divider(line) {
+            blocks.push(MarkdownBlock::Divider);
+            index += 1;
+            continue;
+        }
+        if trimmed.starts_with('>') {
+            let mut quote = Vec::new();
+            while index < lines.len() {
+                let next = lines[index].trim_start();
+                let Some(text) = next.strip_prefix('>') else {
+                    break;
+                };
+                quote.push(text.trim_start());
+                index += 1;
+            }
+            blocks.push(MarkdownBlock::Quote(quote.join("\n")));
+            continue;
+        }
+        if let Some((ordered, first)) = markdown_list_item(line) {
+            let mut items = vec![first];
+            index += 1;
+            while index < lines.len() {
+                let Some((next_ordered, item)) = markdown_list_item(lines[index]) else {
+                    break;
+                };
+                if next_ordered != ordered {
+                    break;
+                }
+                items.push(item);
+                index += 1;
+            }
+            blocks.push(MarkdownBlock::List { ordered, items });
+            continue;
+        }
+        let mut paragraph = vec![line];
+        index += 1;
+        while index < lines.len()
+            && !lines[index].trim().is_empty()
+            && !markdown_starts_block(lines[index])
+        {
+            paragraph.push(lines[index]);
+            index += 1;
+        }
+        blocks.push(MarkdownBlock::Paragraph(paragraph.join("\n")));
+    }
+    blocks
+}
+
+fn markdown_inline(source: &str, p: &Palette) -> El {
+    let has_markup = source.contains("**")
+        || source.contains("__")
+        || source.contains("~~")
+        || source.contains('`')
+        || source.contains('*')
+        || source.contains('_')
+        || source.contains('[');
+    if !has_markup {
+        return copy_text(source.to_string())
+            .w_full()
+            .font(theme::BODY)
+            .color(p.text)
+            .wrap();
+    }
+
+    let mut line = row().w_full().gap(0.0).flex_wrap();
+    let mut plain = String::new();
+    let mut index = 0usize;
+    let mut segment = 0usize;
+    let flush_plain = |line: El, plain: &mut String, segment: &mut usize| -> El {
+        if plain.is_empty() {
+            return line;
+        }
+        let value = std::mem::take(plain);
+        let child = copy_text(value)
+            .key(format!("md-inline-{segment}"))
+            .font(theme::BODY)
+            .color(p.text)
+            .wrap();
+        *segment += 1;
+        line.child(child)
+    };
+    while index < source.len() {
+        let rest = &source[index..];
+        let styled: Option<(usize, El)> = if rest.starts_with("**") {
+            rest[2..].find("**").map(|end| {
+                let text = rest[2..2 + end].to_string();
+                (
+                    end + 4,
+                    copy_text(text)
+                        .key(format!("md-inline-{segment}"))
+                        .font(theme::LABEL)
+                        .color(p.text),
+                )
+            })
+        } else if rest.starts_with("__") {
+            rest[2..].find("__").map(|end| {
+                let text = rest[2..2 + end].to_string();
+                (
+                    end + 4,
+                    copy_text(text)
+                        .key(format!("md-inline-{segment}"))
+                        .font(theme::LABEL)
+                        .color(p.text),
+                )
+            })
+        } else if rest.starts_with("~~") {
+            rest[2..].find("~~").map(|end| {
+                let text = rest[2..2 + end].to_string();
+                (
+                    end + 4,
+                    copy_text(text)
+                        .key(format!("md-inline-{segment}"))
+                        .font(theme::BODY)
+                        .color(p.muted),
+                )
+            })
+        } else if let Some(after) = rest.strip_prefix('`') {
+            after.find('`').map(|end| {
+                let text = after[..end].to_string();
+                (
+                    end + 2,
+                    copy_text(text)
+                        .key(format!("md-inline-{segment}"))
+                        .font(theme::MONO)
+                        .color(p.accent),
+                )
+            })
+        } else if rest.starts_with('*') {
+            rest[1..].find('*').map(|end| {
+                let text = rest[1..1 + end].to_string();
+                (
+                    end + 2,
+                    copy_text(text)
+                        .key(format!("md-inline-{segment}"))
+                        .font(theme::BODY)
+                        .color(p.text),
+                )
+            })
+        } else if rest.starts_with('_') {
+            rest[1..].find('_').map(|end| {
+                let text = rest[1..1 + end].to_string();
+                (
+                    end + 2,
+                    copy_text(text)
+                        .key(format!("md-inline-{segment}"))
+                        .font(theme::BODY)
+                        .color(p.text),
+                )
+            })
+        } else if let Some(after_open) = rest.strip_prefix('[') {
+            after_open.find("](").and_then(|label_end| {
+                let label = after_open[..label_end].to_string();
+                let url_part = &after_open[label_end + 2..];
+                let url_end = url_part.find(')')?;
+                let url = &url_part[..url_end];
+                Some((
+                    label_end + url_end + 4,
+                    copy_text(format!("{label} ({url})"))
+                        .key(format!("md-inline-{segment}"))
+                        .font(theme::BODY)
+                        .color(p.accent)
+                        .wrap(),
+                ))
+            })
+        } else {
+            None
+        };
+        if let Some((consumed, child)) = styled {
+            line = flush_plain(line, &mut plain, &mut segment);
+            line = line.child(child);
+            segment += 1;
+            index += consumed;
+            continue;
+        }
+        let ch = rest.chars().next().unwrap_or(' ');
+        plain.push(ch);
+        index += ch.len_utf8();
+    }
+    flush_plain(line, &mut plain, &mut segment)
+}
+
+fn agent_markdown_card(source: &str, p: &Palette) -> El {
+    let mut card = col().w_full().gap(5.0);
+    for (index, block) in parse_markdown(source).into_iter().enumerate() {
+        let child = match block {
+            MarkdownBlock::Paragraph(text) => markdown_inline(&text, p),
+            MarkdownBlock::Heading { level, text } => copy_text(text)
+                .w_full()
+                .font(if level <= 2 {
+                    theme::heading()
+                } else {
+                    theme::TITLE
+                })
+                .color(p.text)
+                .wrap(),
+            MarkdownBlock::Quote(text) => col()
+                .w_full()
+                .padding(6.0)
+                .border_sides([0.0, 0.0, 0.0, 3.0], p.accent)
+                .fill(p.accent.alpha(0.06))
+                .child(markdown_inline(&text, p)),
+            MarkdownBlock::Code(text) => copy_text(text)
+                .w_full()
+                .font(theme::MONO)
+                .color(p.text)
+                .wrap()
+                .padding(6.0)
+                .radius(5.0)
+                .fill(p.input),
+            MarkdownBlock::List { ordered, items } => {
+                let mut list = col().w_full().gap(3.0);
+                for (item_index, item) in items.into_iter().enumerate() {
+                    let marker = if ordered {
+                        format!("{}.", item_index + 1)
+                    } else {
+                        "•".into()
+                    };
+                    list = list.child(
+                        row()
+                            .w_full()
+                            .gap(5.0)
+                            .child(text(marker).font(theme::BODY).color(p.muted))
+                            .child(el().grow(1.0).min_w(0.0).child(markdown_inline(&item, p))),
+                    );
+                }
+                list
+            }
+            MarkdownBlock::Divider => el().w_full().h(1.0).fill(p.border),
+        };
+        card = card.child(child.key(format!("md-block-{index}")));
+    }
+    card
+}
+
 fn muted(text_value: impl Into<String>, p: &Palette) -> El {
     text(text_value.into()).font(theme::LABEL).color(p.muted)
 }
@@ -80,11 +427,14 @@ fn mono(text_value: impl Into<String>, p: &Palette) -> El {
 fn button(key: impl Into<String>, label: impl Into<String>, p: &Palette, primary: bool) -> El {
     let key = key.into();
     let label = label.into();
-    let fill = if primary { p.accent.alpha(0.18) } else { p.panel2 };
+    let fill = if primary {
+        p.accent.alpha(0.18)
+    } else {
+        p.panel2
+    };
     let border = if primary { p.accent } else { p.border };
     let ink = if primary { p.text } else { p.text };
-    el()
-        .key(key)
+    el().key(key)
         .role("button")
         .label(label.clone())
         .help(label.clone())
@@ -97,16 +447,19 @@ fn button(key: impl Into<String>, label: impl Into<String>, p: &Palette, primary
         .radius(7.0)
         .fill(fill)
         .border(1.0, border)
-        .hover_fill(if primary { p.accent.alpha(0.28) } else { p.hover })
+        .hover_fill(if primary {
+            p.accent.alpha(0.28)
+        } else {
+            p.hover
+        })
         .press_fill(p.press)
-        .child(text(label).font(theme::LABEL).color(ink))
+        .child(rune_text(label).font(theme::LABEL).color(ink))
 }
 
 fn purple_button(key: impl Into<String>, label: impl Into<String>, p: &Palette) -> El {
     let key = key.into();
     let label = label.into();
-    el()
-        .key(key)
+    el().key(key)
         .role("button")
         .label(label.clone())
         .help(label.clone())
@@ -121,14 +474,17 @@ fn purple_button(key: impl Into<String>, label: impl Into<String>, p: &Palette) 
         .border(1.0, p.accent_alt)
         .hover_fill(c(0x4d, 0x41, 0x7f))
         .press_fill(c(0x32, 0x2a, 0x56))
-        .child(text(label).font(theme::LABEL).color(c(0xf2, 0xed, 0xff)))
+        .child(
+            rune_text(label)
+                .font(theme::LABEL)
+                .color(c(0xf2, 0xed, 0xff)),
+        )
 }
 
 fn danger_button(key: impl Into<String>, label: impl Into<String>, p: &Palette) -> El {
     let key = key.into();
     let label = label.into();
-    el()
-        .key(key)
+    el().key(key)
         .role("button")
         .label(label.clone())
         .focusable(true)
@@ -142,7 +498,7 @@ fn danger_button(key: impl Into<String>, label: impl Into<String>, p: &Palette) 
         .border(1.0, p.danger.alpha(0.55))
         .hover_fill(p.danger.alpha(0.22))
         .press_fill(p.press)
-        .child(text(label).font(theme::LABEL).color(p.danger))
+        .child(rune_text(label).font(theme::LABEL).color(p.danger))
 }
 
 fn badge(label: impl Into<String>, color: Color, _p: &Palette) -> El {
@@ -159,8 +515,8 @@ fn badge(label: impl Into<String>, color: Color, _p: &Palette) -> El {
 fn state_color(state: &str, p: &Palette) -> Color {
     match state {
         "ok" | "pass" | "approved" | "succeeded" | "logged_in" | "published" | "active"
-        | "ready" => p.ok,
-        "warn" | "rework" | "pending" | "queued" | "running" | "unchecked" => p.warn,
+        | "ready" | "done" => p.ok,
+        "warn" | "rework" | "pending" | "planned" | "queued" | "running" | "unchecked" => p.warn,
         "fail" | "rejected" | "failed" | "missing" | "error" | "offline" => p.danger,
         "archived" | "cancelled" => p.muted,
         _ => p.accent,
@@ -245,9 +601,89 @@ fn section_title(left: impl Into<String>, right: Option<String>, p: &Palette) ->
     r
 }
 
-fn sidebar_box(p: &Palette) -> El {
+fn dialog_shell(box_col: El) -> El {
+    el().absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .center()
+        .fill(Color::BLACK.alpha(0.64))
+        .child(box_col)
+}
+
+fn preview_thumb(
+    pixels: Option<&rune::Pixels>,
+    key: impl Into<String> + rune::IntoMemoKey,
+    empty: &str,
+    width: f32,
+    height: f32,
+    p: &Palette,
+) -> El {
+    let mut frame = el()
+        .key(key)
+        .w(width)
+        .h(height)
+        .radius(8.0)
+        .fill(c(0x0b, 0x0e, 0x12))
+        .border(1.0, p.border)
+        .clip_rounded(8.0)
+        .center();
+    if let Some(pixels) = pixels {
+        frame = frame.child(el().w_full().h_full().pixels_fit(pixels, SurfaceFit::Fit));
+    } else {
+        frame = frame.child(
+            muted(empty.to_string(), p)
+                .font(theme::small())
+                .wrap()
+                .padding(8.0),
+        );
+    }
+    frame
+}
+
+fn asset_label(s: &State, id: &str) -> String {
+    s.assets
+        .iter()
+        .find(|asset| asset.id == id)
+        .map(|asset| asset.file_name().to_string())
+        .unwrap_or_else(|| short_id(id))
+}
+
+fn character_preview_key(card: &CharacterCard) -> Option<String> {
+    card.thumbnail_asset_id
+        .clone()
+        .filter(|id| !id.is_empty())
+        .or_else(|| {
+            card.turnaround_asset_ids
+                .iter()
+                .find(|id| !id.is_empty())
+                .cloned()
+        })
+        .or_else(|| card.ref_asset_ids.first().cloned())
+        .or_else(|| {
+            card.has_thumbnail
+                .then(|| State::character_thumbnail_key(&card.id))
+        })
+}
+
+fn style_preview_key(style: &Value) -> Option<String> {
+    style
+        .get("thumbnail_asset_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            let id = style.get("id").and_then(Value::as_str)?;
+            style
+                .get("has_frame")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                .then(|| State::style_frame_key(id))
+        })
+}
+
+fn sidebar_box(s: &State, p: &Palette) -> El {
     col()
-        .w(SIDEBAR_WIDTH)
+        .w(s.layout.sidebar_width)
         .h_full()
         .min_h(0.0)
         .shrink()
@@ -304,7 +740,11 @@ fn fmt_time(ms: i64) -> String {
 }
 
 fn short_id(id: &str) -> String {
-    if id.len() > 8 { id[..8].to_string() } else { id.to_string() }
+    if id.len() > 8 {
+        id[..8].to_string()
+    } else {
+        id.to_string()
+    }
 }
 
 fn project_name<'a>(s: &'a State, project_id: &'a str) -> &'a str {
@@ -328,17 +768,48 @@ pub fn view(s: &State, _cx: &mut Cx<State>) -> El {
     };
     let parts = desk(s, &p);
     let sidebar = parts.sidebar.key(format!("desk-sidebar-{}", s.tab.id()));
-    let main = parts.main;
-    let body = row()
+    let fraction = (s.layout.main_width_pct as f32 / 100.0).clamp(0.6, 1.0);
+    let main = if fraction < 0.9995 {
+        parts.main.max_w_frac(fraction)
+    } else {
+        parts.main
+    };
+    let main_row = match s.layout.main_align.as_str() {
+        "center" => row().justify_center(),
+        "end" => row().justify_end(),
+        _ => row().justify_start(),
+    }
+    .key("desk-main-host")
+    .grow(1.0)
+    .min_w(0.0)
+    .h_full()
+    .min_h(0.0)
+    .child(main);
+    let agent = agent_dock(s, &p);
+    let session_drawer =
+        (s.agent_sessions_open && !s.agent_collapsed).then(|| agent_session_drawer(s, &p));
+    let mut body = row()
         .key("root-body")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .fill(p.bg)
-        .child(sidebar)
-        .child(main)
-        .child(agent_dock(s, &p));
+        .fill(p.bg);
+    if s.layout.agent_position == "left" {
+        body = body.child(agent);
+        if let Some(drawer) = session_drawer {
+            body = body.child(drawer);
+        }
+        body = body.child(sidebar).child(main_row);
+    } else {
+        body = body.child(sidebar).child(main_row);
+        if let Some(drawer) = session_drawer {
+            body = body.child(drawer);
+        }
+        body = body.child(agent);
+    }
     let mut root = col()
+        .selection_group(true)
+        .freeze_while_selected(true)
         .w_full()
         .h_full()
         .fill(p.bg)
@@ -346,12 +817,36 @@ pub fn view(s: &State, _cx: &mut Cx<State>) -> El {
     if let Some(bar) = project_bar {
         root = root.child(bar);
     }
-    let mut root = root
-        .child(body)
-        .child(statusbar(s, &p))
-        .clip_rounded(0.0);
+    let mut root = root.child(body).child(statusbar(s, &p)).clip_rounded(0.0);
     if s.adobe_dialog_open {
         root = root.child(adobe_dialog(s, &p).key("adobe-dialog"));
+    }
+    if s.prompt_editor_open {
+        root = root.child(prompt_dialog(s, &p).key("prompt-dialog"));
+    }
+    if s.workflow_editor_open {
+        root = root.child(workflow_dialog(s, &p).key("workflow-dialog"));
+    }
+    if s.character_editor_open {
+        root = root.child(character_dialog(s, &p).key("character-dialog"));
+    }
+    if s.style_editor_open {
+        root = root.child(style_dialog(s, &p).key("style-dialog"));
+    }
+    if s.effect_editor_open {
+        root = root.child(effect_dialog(s, &p).key("effect-dialog"));
+    }
+    if s.creative_editor_open {
+        root = root.child(creative_dialog(s, &p).key("creative-dialog"));
+    }
+    if s.episode_editor_open {
+        root = root.child(episode_dialog(s, &p).key("episode-dialog"));
+    }
+    if s.job_retry_open {
+        root = root.child(job_retry_dialog(s, &p).key("job-retry-dialog"));
+    }
+    if s.resource_picker.is_some() {
+        root = root.child(resource_picker_dialog(s, &p).key("resource-picker-dialog"));
     }
     root
 }
@@ -362,15 +857,16 @@ pub struct DeskParts {
 }
 
 /// 统一给主区挂 key；可滚动主区在 key 之外追加常显滚动条，key 仍留在滚动视口上。
-fn desk_parts(
-    s: &State,
-    p: &Palette,
-    sidebar: El,
-    main: El,
-    scrollable: bool,
-) -> DeskParts {
-    let main = main.key(format!("desk-main-{}", s.tab.id()));
-    let main = if scrollable { with_scroll_bar(main, p) } else { main };
+fn desk_parts(s: &State, p: &Palette, sidebar: El, main: El, scrollable: bool) -> DeskParts {
+    let main = main
+        .padding(s.layout.main_padding)
+        .gap(s.layout.main_gap)
+        .key(format!("desk-main-{}", s.tab.id()));
+    let main = if scrollable {
+        with_scroll_bar(main, p)
+    } else {
+        main
+    };
     DeskParts { sidebar, main }
 }
 
@@ -378,21 +874,6 @@ fn desk_parts(
 // 顶栏 / 品牌 / 工作台
 // ================================================================
 fn brand(p: &Palette) -> El {
-    let icon_style = brand_icon_style();
-    let icon = col()
-        .size(30.0, 30.0)
-        .center()
-        .radius(8.0)
-        .fill(c(0x11, 0x14, 0x1c))
-        .border(1.0, p.border)
-        .shadow(1.0, 3.0, p.shadow)
-        .child(
-            row()
-                .gap(0.0)
-                .center_y()
-                .child(text("S").font(icon_style).color(p.accent))
-                .child(text("D").font(icon_style).color(p.accent_alt_strong)),
-        );
     let word = row()
         .gap(0.0)
         .center_y()
@@ -415,9 +896,8 @@ fn brand(p: &Palette) -> El {
         .key("brand")
         .role("img")
         .label("SDWorkflow")
-        .gap(9.0)
+        .gap(0.0)
         .center_y()
-        .child(icon)
         .child(word)
 }
 
@@ -440,18 +920,25 @@ fn topbar(s: &State, p: &Palette) -> El {
         .center()
         .radius(7.0)
         .fill(p.panel2)
-        .border(1.0, if s.project_menu_open { p.accent } else { p.border })
+        .border(
+            1.0,
+            if s.project_menu_open {
+                p.accent
+            } else {
+                p.border
+            },
+        )
         .hover_fill(p.hover)
         .on_press(|s: &mut State| s.project_menu_open = !s.project_menu_open)
         .child(
-            row()
-                .center_y()
-                .gap(5.0)
-                .child(muted("工程", p))
-                .child(text(format!("{project} ▾")).font(theme::LABEL).color(p.text)),
+            row().center_y().gap(5.0).child(muted("工程", p)).child(
+                text(format!("{project} ▾"))
+                    .font(theme::LABEL)
+                    .color(p.text),
+            ),
         );
-    let manage = button("manage-projects", "管理", p, false)
-        .on_press(|s: &mut State| s.set_tab(Tab::Files));
+    let manage =
+        button("manage-projects", "管理", p, false).on_press(|s: &mut State| s.set_tab(Tab::Files));
     let new_project = button("new-project", "＋ 新工程", p, false).on_press(
         |s: &mut State, tx: &mut rune::Tx| {
             s.set_tab(Tab::Files);
@@ -465,19 +952,23 @@ fn topbar(s: &State, p: &Palette) -> El {
     } else {
         "服务离线".to_string()
     };
-    let health_badge = badge(
-        health_text,
-        if healthy { p.ok } else { p.danger },
-        p,
-    )
-    .key("stage-badge");
+    let health_badge =
+        badge(health_text, if healthy { p.ok } else { p.danger }, p).key("stage-badge");
 
     let mut nav = row().gap(3.0).center_y();
     for tab in Tab::ALL {
         let active = s.tab == tab;
         let color = if active { p.text } else { p.muted };
-        let fill = if active { p.accent.alpha(0.16) } else { Color::TRANSPARENT };
-        let border = if active { p.accent.alpha(0.7) } else { Color::TRANSPARENT };
+        let fill = if active {
+            p.accent.alpha(0.16)
+        } else {
+            Color::TRANSPARENT
+        };
+        let border = if active {
+            p.accent.alpha(0.7)
+        } else {
+            Color::TRANSPARENT
+        };
         let btn = el()
             .key(format!("tab-{}", tab.id()))
             .role("tab")
@@ -499,7 +990,11 @@ fn topbar(s: &State, p: &Palette) -> El {
         nav = nav.child(btn);
     }
 
-    let agent_label = if s.agent_collapsed { "Agent ›" } else { "Agent ‹" };
+    let agent_label = if s.agent_collapsed {
+        "Agent ›"
+    } else {
+        "Agent ‹"
+    };
     let agent_toggle = el()
         .key("agent-toggle")
         .role("button")
@@ -514,8 +1009,17 @@ fn topbar(s: &State, p: &Palette) -> El {
         .fill(p.panel2)
         .border(1.0, p.accent_alt.alpha(0.55))
         .hover_fill(c(0x2b, 0x25, 0x48))
-        .on_press(|s: &mut State| s.agent_collapsed = !s.agent_collapsed)
-        .child(text(agent_label).font(theme::LABEL).color(p.accent_alt_strong));
+        .on_press(|s: &mut State| {
+            s.agent_collapsed = !s.agent_collapsed;
+            if s.agent_collapsed {
+                s.agent_sessions_open = false;
+            }
+        })
+        .child(
+            text(agent_label)
+                .font(theme::LABEL)
+                .color(p.accent_alt_strong),
+        );
     let queue_btn = el()
         .key("queue-badge")
         .role("button")
@@ -540,7 +1044,7 @@ fn topbar(s: &State, p: &Palette) -> El {
     row()
         .key("topbar")
         .w_full()
-        .h(54.0)
+        .h(s.layout.topbar_height)
         .px(12.0)
         .gap(8.0)
         .center_y()
@@ -560,12 +1064,7 @@ fn topbar(s: &State, p: &Palette) -> El {
 }
 
 fn project_menu(s: &State, p: &Palette) -> El {
-    let mut list = row()
-        .gap(6.0)
-        .center_y()
-        .scroll_x()
-        .grow(1.0)
-        .min_w(0.0);
+    let mut list = row().gap(6.0).center_y().scroll_x().grow(1.0).min_w(0.0);
     for project in &s.projects {
         let id = project.id.clone();
         let active = s.project_id.as_deref() == Some(project.id.as_str());
@@ -580,7 +1079,11 @@ fn project_menu(s: &State, p: &Palette) -> El {
             .px(9.0)
             .center()
             .radius(7.0)
-            .fill(if active { p.accent.alpha(0.18) } else { p.panel2 })
+            .fill(if active {
+                p.accent.alpha(0.18)
+            } else {
+                p.panel2
+            })
             .border(1.0, if active { p.accent } else { p.border })
             .hover_fill(p.hover)
             .on_press(move |s: &mut State| {
@@ -628,37 +1131,62 @@ fn statusbar(s: &State, p: &Palette) -> El {
         .size(7.0, 7.0)
         .radius(3.5)
         .fill(if healthy { p.ok } else { p.danger });
-    let mut bar = row()
+    let message = if let Some(err) = &s.action_error {
+        copy_text(err.clone())
+            .font(theme::small())
+            .color(p.danger)
+            .truncate()
+    } else if let Some(toast) = &s.toast {
+        copy_text(toast.clone())
+            .font(theme::small())
+            .color(p.accent_alt_strong)
+            .truncate()
+    } else {
+        el()
+    };
+    row()
         .key("statusbar")
         .w_full()
-        .h(27.0)
+        .h(s.layout.statusbar_height)
         .px(12.0)
         .gap(14.0)
         .center_y()
         .fill(p.panel)
         .border(1.0, p.border)
         .child(
-            row()
-                .gap(5.0)
-                .center_y()
-                .child(dot)
-                .child(text(if healthy { "服务在线" } else { "服务离线" }).font(theme::small()).color(if healthy { p.ok } else { p.danger })),
+            row().gap(5.0).center_y().child(dot).child(
+                text(if healthy {
+                    "服务在线"
+                } else {
+                    "服务离线"
+                })
+                .font(theme::small())
+                .color(if healthy { p.ok } else { p.danger }),
+            ),
         )
         .child(
-            row()
-                .gap(4.0)
-                .center_y()
-                .child(muted("工程", p))
-                .child(text(format!("{}", s.projects.len())).font(theme::small()).color(p.text)),
+            row().gap(4.0).center_y().child(muted("工程", p)).child(
+                text(format!("{}", s.projects.len()))
+                    .font(theme::small())
+                    .color(p.text),
+            ),
         )
         .child(
             row()
                 .gap(4.0)
                 .center_y()
                 .child(muted("等待", p))
-                .child(text(format!("{}", s.queued_jobs())).font(theme::small()).color(p.text))
+                .child(
+                    text(format!("{}", s.queued_jobs()))
+                        .font(theme::small())
+                        .color(p.text),
+                )
                 .child(muted("· 正在工作", p))
-                .child(text(format!("{}", s.running_jobs())).font(theme::small()).color(p.text)),
+                .child(
+                    text(format!("{}", s.running_jobs()))
+                        .font(theme::small())
+                        .color(p.text),
+                ),
         )
         .child(
             row()
@@ -666,29 +1194,994 @@ fn statusbar(s: &State, p: &Palette) -> El {
                 .center_y()
                 .child(muted("当前", p))
                 .child(text(project).font(theme::small()).color(p.text)),
-        );
-    if let Some(err) = &s.action_error {
-        bar = bar.child(text(err.clone()).font(theme::small()).color(p.danger).truncate());
-    } else if let Some(toast) = &s.toast {
-        bar = bar.child(text(toast.clone()).font(theme::small()).color(p.accent_alt_strong).truncate());
-    }
-    bar.child(el().grow(1.0))
-        .child(
-            text(format!("版本 {}", if version.is_empty() { "…".into() } else { format!("v{version}") }))
-                .font(theme::small())
-                .color(p.muted),
         )
         .child(
-            text(format!("schema {}", if schema == 0 { "…".into() } else { schema.to_string() }))
-                .font(theme::small())
-                .color(p.muted),
+            row()
+                .key("status-message")
+                .grow(1.0)
+                .min_w(0.0)
+                .min_h(0.0)
+                .h(18.0)
+                .center_y()
+                .instant_changes()
+                .child(message),
         )
-        .child(text("UI Rune 原生").font(theme::small()).color(p.accent_alt_strong))
+        .child(
+            text(format!(
+                "版本 {}",
+                if version.is_empty() {
+                    "…".into()
+                } else {
+                    format!("v{version}")
+                }
+            ))
+            .font(theme::small())
+            .color(p.muted),
+        )
+        .child(
+            text(format!(
+                "schema {}",
+                if schema == 0 {
+                    "…".into()
+                } else {
+                    schema.to_string()
+                }
+            ))
+            .font(theme::small())
+            .color(p.muted),
+        )
+        .child(
+            text("UI Rune 原生")
+                .font(theme::small())
+                .color(p.accent_alt_strong),
+        )
 }
 
 // ================================================================
 // 右侧 Agent 栏
 // ================================================================
+const AGENT_TOOL_LABELS: [(&str, &str); 11] = [
+    ("project_list", "读取工程"),
+    ("project_create", "创建工程"),
+    ("asset_list", "读取素材"),
+    ("job_list", "读取作业"),
+    ("job_create", "创建作业"),
+    ("prompt_compile", "编译提示词"),
+    ("timeline_get", "读取时间轴"),
+    ("config_resolve", "读取配置"),
+    ("model_config_set", "修改模型配置"),
+    ("db_query", "查询数据库"),
+    ("python_run", "运行 Python"),
+];
+
+fn agent_tool_label(name: Option<&str>) -> String {
+    let Some(name) = name else {
+        return "工具".into();
+    };
+    AGENT_TOOL_LABELS
+        .iter()
+        .find(|(id, _)| *id == name)
+        .map(|(_, label)| (*label).to_string())
+        .unwrap_or_else(|| name.to_string())
+}
+
+fn fmt_elapsed(ms: Option<u64>) -> String {
+    let Some(ms) = ms else {
+        return String::new();
+    };
+    if ms < 1000 {
+        format!("{ms}ms")
+    } else {
+        format!("{:.1}s", ms as f64 / 1000.0)
+    }
+}
+
+fn agent_run_summary(run: &AgentRunTrace) -> String {
+    let active_step = run.steps.iter().rev().find(|item| item.status == "running");
+    if !run.active && run.ok == Some(true) {
+        let elapsed = fmt_elapsed(run.final_elapsed_ms);
+        let failures = agent_run_failures(run);
+        format!(
+            "已完成 · {} 步{}{}",
+            run.steps.len(),
+            if failures == 0 {
+                String::new()
+            } else {
+                format!(" · {failures} 个工具失败")
+            },
+            if elapsed.is_empty() {
+                String::new()
+            } else {
+                format!(" · {elapsed}")
+            }
+        )
+    } else if !run.active {
+        let elapsed = fmt_elapsed(run.final_elapsed_ms);
+        format!(
+            "运行失败{}",
+            if elapsed.is_empty() {
+                String::new()
+            } else {
+                format!(" · {elapsed}")
+            }
+        )
+    } else if let Some(step) = active_step {
+        if step.kind == "tool" {
+            format!("正在{}…", agent_tool_label(step.tool.as_deref()))
+        } else {
+            "正在思考…".into()
+        }
+    } else {
+        "正在准备…".into()
+    }
+}
+
+fn agent_run_failures(run: &AgentRunTrace) -> usize {
+    run.steps
+        .iter()
+        .filter(|step| step.kind == "tool" && step.status != "done")
+        .count()
+}
+
+fn agent_run_is_persisted(s: &State, run: &AgentRunTrace) -> bool {
+    !run.active
+        && run.ok == Some(true)
+        && s.agent_detail.as_ref().is_some_and(|detail| {
+            detail.messages.iter().any(|message| {
+                message.role == "assistant"
+                    && message.tool_calls.is_empty()
+                    && message.created_at >= run.started_at_ms
+            })
+        })
+}
+
+fn agent_run_card(s: &State, p: &Palette) -> Option<El> {
+    let run = s.agent_run.as_ref()?;
+    if agent_run_is_persisted(s, run) {
+        return None;
+    }
+    let summary = agent_run_summary(run);
+    let failures = agent_run_failures(run);
+    let tone = if run.active {
+        p.accent_alt
+    } else if run.ok == Some(true) && failures == 0 {
+        p.ok
+    } else {
+        p.danger
+    };
+    let state_label = if run.active {
+        format!("运行中 · {}", fmt_elapsed(Some(run.elapsed_ms())))
+    } else if run.ok == Some(true) && failures == 0 {
+        "完成".into()
+    } else if run.ok == Some(true) {
+        format!("{failures} 个失败")
+    } else {
+        "失败".into()
+    };
+    let mut card = col()
+        .key("agent-run-card")
+        .w_full()
+        .padding(9.0)
+        .gap(5.0)
+        .radius(8.0)
+        .fill(if run.active {
+            c(0x17, 0x16, 0x2a)
+        } else {
+            p.card2
+        })
+        .border(1.0, tone.alpha(0.55))
+        .child(
+            el().key("agent-run")
+                .role("button")
+                .label(format!("Agent 过程：{summary}"))
+                .focusable(true)
+                .press_on_return()
+                .cursor(Cursor::Pointer)
+                .w_full()
+                .radius(5.0)
+                .px(4.0)
+                .py(2.0)
+                .hover_fill(p.hover)
+                .on_press(|s: &mut State| s.agent_run_expanded = !s.agent_run_expanded)
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(6.0)
+                        .child(
+                            text(if s.agent_run_expanded { "▾" } else { "▸" })
+                                .font(theme::small())
+                                .color(p.muted),
+                        )
+                        .child(text("Agent 过程").font(theme::LABEL).color(p.text))
+                        .child(
+                            text(summary)
+                                .font(theme::small())
+                                .color(p.muted)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .truncate(),
+                        )
+                        .child(text(state_label).font(theme::small()).color(tone)),
+                ),
+        );
+    if s.agent_run_expanded {
+        if let Some(error) = &run.error {
+            card = card.child(
+                copy_text(error.clone())
+                    .key("agent-run-error")
+                    .font(theme::small())
+                    .color(p.danger)
+                    .wrap(),
+            );
+        }
+        let mut ordered: Vec<_> = run.steps.iter().collect();
+        ordered.sort_by_key(|step| step.step);
+        if ordered.is_empty() {
+            card = card.child(muted("准备请求…", p));
+        }
+        for step in ordered {
+            let detail_key = format!("run:step:{}", step.step);
+            let detail_expanded = s.agent_tool_detail_expanded.contains(&detail_key);
+            let mark = match step.status.as_str() {
+                "running" => "…",
+                "done" => "✓",
+                "rejected" => "–",
+                _ => "×",
+            };
+            let detail = match step.status.as_str() {
+                "running" => "进行中".to_string(),
+                "rejected" => "已拒绝".into(),
+                "failed" => "失败".into(),
+                _ => {
+                    let elapsed = fmt_elapsed(step.elapsed_ms);
+                    if elapsed.is_empty() {
+                        "完成".into()
+                    } else {
+                        elapsed
+                    }
+                }
+            };
+            let step_tone = match step.status.as_str() {
+                "running" => p.accent_alt,
+                "done" => p.ok,
+                _ => p.danger,
+            };
+            let thinking = step.kind == "thinking";
+            let name = if thinking {
+                match step.round {
+                    Some(round) => format!("思考 · 第 {round} 轮"),
+                    None => "思考".into(),
+                }
+            } else {
+                agent_tool_label(step.tool.as_deref())
+            };
+            let item_key = if thinking {
+                format!("agent-run-thinking-{}", step.step)
+            } else {
+                format!("agent-run-tool-{}", step.step)
+            };
+            let toggle_key = if thinking {
+                format!("agent-run-thinking-toggle-{}", step.step)
+            } else {
+                format!("agent-run-tool-toggle-{}", step.step)
+            };
+            let mut item = col()
+                .key(item_key)
+                .w_full()
+                .gap(2.0)
+                .radius(5.0)
+                .fill(p.card)
+                .border(1.0, p.border)
+                .child(
+                    el().key(toggle_key)
+                        .role("button")
+                        .label(format!("展开{name}"))
+                        .focusable(true)
+                        .press_on_return()
+                        .cursor(Cursor::Pointer)
+                        .w_full()
+                        .radius(4.0)
+                        .fill(p.card)
+                        .hover_fill(p.hover)
+                        .on_press(move |s: &mut State| {
+                            if !s.agent_tool_detail_expanded.insert(detail_key.clone()) {
+                                s.agent_tool_detail_expanded.remove(&detail_key);
+                            }
+                        })
+                        .child(
+                            row()
+                                .w_full()
+                                .center_y()
+                                .gap(6.0)
+                                .px(6.0)
+                                .py(4.0)
+                                .child(
+                                    text(if detail_expanded { "▾" } else { "▸" })
+                                        .font(theme::small())
+                                        .color(p.muted),
+                                )
+                                .child(text(mark).font(theme::small()).color(step_tone))
+                                .child(
+                                    text(name)
+                                        .font(theme::LABEL)
+                                        .color(p.text)
+                                        .grow(1.0)
+                                        .min_w(0.0)
+                                        .truncate(),
+                                )
+                                .child(muted(detail, p)),
+                        ),
+                );
+            if detail_expanded {
+                if let Some(error) = &step.error {
+                    item = item.child(
+                        copy_text(error.clone())
+                            .key(if thinking {
+                                format!("agent-run-thinking-error-{}", step.step)
+                            } else {
+                                format!("agent-run-tool-error-{}", step.step)
+                            })
+                            .font(theme::small())
+                            .color(p.danger)
+                            .wrap()
+                            .px(6.0)
+                            .pb(5.0),
+                    );
+                }
+                if thinking {
+                    item = item.child(
+                        muted("本轮思考已完成。", p)
+                            .key(format!("agent-run-thinking-body-{}", step.step)),
+                    );
+                } else {
+                    let args = step
+                        .arguments
+                        .as_ref()
+                        .map(pretty_json)
+                        .unwrap_or_else(|| "{}".to_string());
+                    item = item.child(label("参数", p)).child(
+                        copy_text(args)
+                            .key(format!("agent-run-tool-args-{}", step.step))
+                            .font(theme::MONO)
+                            .color(p.text)
+                            .wrap()
+                            .padding(6.0)
+                            .radius(4.0)
+                            .fill(p.input),
+                    );
+                }
+            }
+            card = card.child(item);
+        }
+    }
+    Some(card)
+}
+
+fn tool_call_field(call: &Value, field: &str) -> String {
+    call.get(field)
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string()
+}
+
+fn tool_call_id(call: &Value, index: usize) -> String {
+    let id = tool_call_field(call, "id");
+    if id.trim().is_empty() {
+        format!("call-{index}")
+    } else {
+        id
+    }
+}
+
+fn json_error(value: Option<&Value>) -> Option<String> {
+    let value = value?;
+    if value.is_null() {
+        return None;
+    }
+    let text = value
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| value.to_string());
+    (!text.trim().is_empty()).then_some(text)
+}
+
+fn tool_result_error(content: &str) -> Option<String> {
+    serde_json::from_str::<Value>(content)
+        .ok()
+        .and_then(|value| json_error(value.get("error")))
+}
+
+fn tool_call_result_error(messages: &[AgentMessage], call_id: &str) -> Option<String> {
+    messages
+        .iter()
+        .find(|message| message.role == "tool" && message.tool_call_id.as_deref() == Some(call_id))
+        .and_then(|message| tool_result_error(&message.content))
+}
+
+fn tool_call_result_content(messages: &[AgentMessage], call_id: &str) -> Option<String> {
+    let content = messages
+        .iter()
+        .find(|message| message.role == "tool" && message.tool_call_id.as_deref() == Some(call_id))?
+        .content
+        .clone();
+    Some(
+        serde_json::from_str::<Value>(&content)
+            .map(|value| pretty_json(&value))
+            .unwrap_or(content),
+    )
+}
+
+fn pretty_json(value: &Value) -> String {
+    serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
+}
+
+fn tool_call_arguments(call: &Value) -> String {
+    call.get("arguments")
+        .map(pretty_json)
+        .unwrap_or_else(|| "{}".to_string())
+}
+
+fn agent_process_group_card(
+    s: &State,
+    p: &Palette,
+    group: &[AgentMessage],
+    all_messages: &[AgentMessage],
+) -> El {
+    enum ProcessItem<'a> {
+        Thinking {
+            message: &'a AgentMessage,
+            round: usize,
+        },
+        Tool {
+            call: &'a Value,
+            index: usize,
+        },
+    }
+
+    let group_id = group
+        .first()
+        .map(|message| message.id.clone())
+        .unwrap_or_else(|| "process".into());
+    let primary_key = format!("agent-process-{group_id}");
+    let primary_expanded = s.agent_tool_expanded.contains(&primary_key);
+    let mut items = Vec::new();
+    let mut round = 0usize;
+    let mut call_count = 0usize;
+    let mut copy_body = String::from("Agent 过程");
+    for message in group.iter().filter(|message| message.role == "assistant") {
+        round += 1;
+        copy_body.push_str(&format!(
+            "\n\n思考 · 第 {round} 轮\n{}",
+            if message.content.trim().is_empty() {
+                "模型本轮直接请求工具。"
+            } else {
+                message.content.trim()
+            }
+        ));
+        items.push(ProcessItem::Thinking { message, round });
+        for call in &message.tool_calls {
+            let index = call_count;
+            let call_id = tool_call_id(call, index);
+            let name = tool_call_field(call, "name");
+            let label = if name.trim().is_empty() {
+                "工具".to_string()
+            } else {
+                name
+            };
+            copy_body.push_str(&format!(
+                "\n\n工具 · {label}\n参数：\n{}",
+                tool_call_arguments(call)
+            ));
+            if let Some(error) = tool_call_result_error(all_messages, &call_id) {
+                copy_body.push_str(&format!("\n错误：\n{error}"));
+            } else if let Some(result) = tool_call_result_content(all_messages, &call_id) {
+                copy_body.push_str(&format!("\n结果：\n{result}"));
+            } else {
+                copy_body.push_str("\n结果：等待结果");
+            }
+            items.push(ProcessItem::Tool { call, index });
+            call_count += 1;
+        }
+    }
+    let failure_count = items
+        .iter()
+        .filter(|item| match item {
+            ProcessItem::Tool { call, index } => {
+                tool_call_result_error(all_messages, &tool_call_id(call, *index)).is_some()
+            }
+            ProcessItem::Thinking { .. } => false,
+        })
+        .count();
+    let summary = format!("{round} 轮思考 · {call_count} 次工具调用");
+    let tone = if failure_count == 0 {
+        p.border
+    } else {
+        p.danger
+    };
+    let state_label = if failure_count == 0 {
+        "已结束".to_string()
+    } else {
+        format!("{failure_count} 个失败")
+    };
+    let mut card = col()
+        .key(format!("agent-process-card-{group_id}"))
+        .on_secondary_press(
+            move |_s: &mut State, _press: rune::PointerPress, tx: &mut Tx| {
+                tx.copy(copy_body.clone());
+            },
+        )
+        .w_full()
+        .padding(9.0)
+        .gap(5.0)
+        .radius(8.0)
+        .fill(p.card2)
+        .border(1.0, tone.alpha(0.55))
+        .child(
+            el().key(primary_key.clone())
+                .role("button")
+                .label(format!("Agent 过程：{summary}"))
+                .focusable(true)
+                .press_on_return()
+                .cursor(Cursor::Pointer)
+                .w_full()
+                .radius(5.0)
+                .px(4.0)
+                .py(2.0)
+                .hover_fill(p.hover)
+                .on_press(move |s: &mut State| {
+                    if !s.agent_tool_expanded.insert(primary_key.clone()) {
+                        s.agent_tool_expanded.remove(&primary_key);
+                    }
+                })
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(6.0)
+                        .child(
+                            text(if primary_expanded { "▾" } else { "▸" })
+                                .font(theme::small())
+                                .color(p.muted),
+                        )
+                        .child(text("Agent 过程").font(theme::LABEL).color(p.text))
+                        .child(
+                            text(summary)
+                                .font(theme::small())
+                                .color(p.muted)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .truncate(),
+                        )
+                        .child(text(state_label).font(theme::small()).color(
+                            if failure_count == 0 {
+                                p.muted
+                            } else {
+                                p.danger
+                            },
+                        )),
+                ),
+        );
+
+    if !primary_expanded {
+        return card;
+    }
+
+    for (item_index, item) in items.iter().enumerate() {
+        let detail_key = format!("agent-process-detail:{group_id}:{item_index}");
+        let detail_expanded = s.agent_tool_detail_expanded.contains(&detail_key);
+        let (toggle_key, header, status, tone, mark) = match item {
+            ProcessItem::Thinking { message, round } => {
+                let content_ready = !message.content.trim().is_empty();
+                (
+                    format!("agent-process-thinking-toggle-{group_id}-{}", round - 1),
+                    format!("思考 · 第 {round} 轮"),
+                    if content_ready {
+                        "完成"
+                    } else {
+                        "直接调用工具"
+                    }
+                    .to_string(),
+                    if content_ready { p.ok } else { p.muted },
+                    if content_ready { "✓" } else { "→" },
+                )
+            }
+            ProcessItem::Tool { call, index } => {
+                let call_id = tool_call_id(call, *index);
+                let name = tool_call_field(call, "name");
+                let tool_name =
+                    agent_tool_label((!name.trim().is_empty()).then_some(name.as_str()));
+                let error = tool_call_result_error(all_messages, &call_id);
+                let result = tool_call_result_content(all_messages, &call_id);
+                (
+                    format!("agent-process-tool-toggle-{group_id}-{index}"),
+                    tool_name,
+                    if error.is_some() {
+                        "失败"
+                    } else if result.is_some() {
+                        "完成"
+                    } else {
+                        "等待结果"
+                    }
+                    .to_string(),
+                    if error.is_some() {
+                        p.danger
+                    } else if result.is_some() {
+                        p.ok
+                    } else {
+                        p.muted
+                    },
+                    if error.is_some() {
+                        "×"
+                    } else if result.is_some() {
+                        "✓"
+                    } else {
+                        "…"
+                    },
+                )
+            }
+        };
+        let mut item_card = col()
+            .key(format!("agent-process-item-{group_id}-{item_index}"))
+            .w_full()
+            .gap(2.0)
+            .radius(5.0)
+            .fill(p.card)
+            .border(1.0, p.border)
+            .child(
+                el().key(toggle_key)
+                    .role("button")
+                    .label(format!("展开{header}"))
+                    .focusable(true)
+                    .press_on_return()
+                    .cursor(Cursor::Pointer)
+                    .w_full()
+                    .radius(4.0)
+                    .fill(p.card)
+                    .hover_fill(p.hover)
+                    .on_press(move |s: &mut State| {
+                        if !s.agent_tool_detail_expanded.insert(detail_key.clone()) {
+                            s.agent_tool_detail_expanded.remove(&detail_key);
+                        }
+                    })
+                    .child(
+                        row()
+                            .w_full()
+                            .center_y()
+                            .gap(6.0)
+                            .px(6.0)
+                            .py(4.0)
+                            .child(
+                                text(if detail_expanded { "▾" } else { "▸" })
+                                    .font(theme::small())
+                                    .color(p.muted),
+                            )
+                            .child(text(mark).font(theme::small()).color(tone))
+                            .child(
+                                text(header)
+                                    .font(theme::LABEL)
+                                    .color(p.text)
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .truncate(),
+                            )
+                            .child(muted(status, p)),
+                    ),
+            );
+        if detail_expanded {
+            match item {
+                ProcessItem::Thinking { message, round } => {
+                    let content = message.content.trim();
+                    item_card = item_card.child(
+                        if content.is_empty() {
+                            muted("模型本轮直接请求工具。", p)
+                        } else {
+                            copy_text(content.to_string())
+                                .font(theme::LABEL)
+                                .color(p.text)
+                                .wrap()
+                        }
+                        .key(format!("agent-process-thinking-{group_id}-{}", round - 1))
+                        .padding(6.0)
+                        .radius(4.0)
+                        .fill(p.input),
+                    );
+                }
+                ProcessItem::Tool { call, index } => {
+                    let call_id = tool_call_id(call, *index);
+                    let error = tool_call_result_error(all_messages, &call_id);
+                    let result = tool_call_result_content(all_messages, &call_id);
+                    let has_error = error.is_some();
+                    if let Some(error) = error {
+                        item_card = item_card.child(
+                            copy_text(error)
+                                .key(format!("agent-process-tool-error-{group_id}-{index}"))
+                                .font(theme::small())
+                                .color(p.danger)
+                                .wrap(),
+                        );
+                    }
+                    item_card = item_card.child(label("参数", p)).child(
+                        copy_text(tool_call_arguments(call))
+                            .key(format!("agent-process-tool-args-{group_id}-{index}"))
+                            .font(theme::MONO)
+                            .color(p.text)
+                            .wrap()
+                            .padding(6.0)
+                            .radius(4.0)
+                            .fill(p.input),
+                    );
+                    if let Some(result) = result {
+                        item_card = item_card.child(label("结果", p)).child(
+                            copy_text(result)
+                                .key(format!("agent-process-tool-result-{group_id}-{index}"))
+                                .font(theme::MONO)
+                                .color(p.text)
+                                .wrap()
+                                .padding(6.0)
+                                .radius(4.0)
+                                .fill(p.input),
+                        );
+                    } else if !has_error {
+                        item_card = item_card.child(muted("工具尚未返回结果", p));
+                    }
+                }
+            }
+        }
+        card = card.child(item_card);
+    }
+    card
+}
+
+fn agent_message_row(s: &State, p: &Palette, message: &AgentMessage) -> El {
+    let card = agent_message_card(s, p, message);
+    let wrapper = row().w_full().items_start().child(card);
+    if message.role == "user" {
+        wrapper.justify_end()
+    } else {
+        wrapper.justify_start()
+    }
+}
+
+fn agent_message_card(s: &State, p: &Palette, message: &AgentMessage) -> El {
+    let role_label = match message.role.as_str() {
+        "system" => "系统",
+        "user" => "你",
+        "assistant" => "助手",
+        "tool" => "工具",
+        _ => "消息",
+    };
+    let is_user = message.role == "user";
+    let fill = if is_user {
+        c(0x18, 0x16, 0x26)
+    } else {
+        p.card2
+    };
+    let border = if is_user {
+        p.accent_alt.alpha(0.55)
+    } else {
+        p.border
+    };
+    let role_color = if is_user {
+        p.accent_alt_strong
+    } else {
+        p.accent
+    };
+    let message_key = if message.id == "pending-user" {
+        "agent-pending-user".to_string()
+    } else {
+        format!("agent-msg-{}", message.id)
+    };
+    let raw_message = message.content.clone();
+    let mut card = col()
+        .key(message_key)
+        .on_secondary_press(
+            move |_s: &mut State, _press: rune::PointerPress, tx: &mut Tx| {
+                tx.copy(raw_message.clone());
+            },
+        )
+        .max_w(if is_user { 248.0 } else { 282.0 })
+        .padding(9.0)
+        .gap(4.0)
+        .radius(8.0)
+        .fill(fill)
+        .border(1.0, border)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .child(text(role_label).font(theme::small()).color(role_color))
+                .child(
+                    text(fmt_time(message.created_at))
+                        .font(theme::small())
+                        .color(p.muted),
+                ),
+        );
+
+    if !message.content.is_empty() {
+        if message.role == "tool" {
+            match serde_json::from_str::<Value>(&message.content) {
+                Ok(value) => {
+                    let error = json_error(value.get("error"));
+                    let has_error = error.is_some();
+                    if let Some(error) = error.clone() {
+                        card = card.child(
+                            col()
+                                .key(format!("agent-tool-error-{}", message.id))
+                                .w_full()
+                                .padding(6.0)
+                                .gap(2.0)
+                                .radius(5.0)
+                                .fill(p.danger.alpha(0.10))
+                                .border(1.0, p.danger.alpha(0.42))
+                                .child(text("工具执行失败").font(theme::small()).color(p.danger))
+                                .child(copy_text(error).font(theme::LABEL).color(p.danger).wrap()),
+                        );
+                    }
+                    let detail_key = format!("result:{}", message.id);
+                    let expanded = s.agent_tool_detail_expanded.contains(&detail_key);
+                    let label = if has_error {
+                        "查看完整结果"
+                    } else {
+                        "查看工具结果"
+                    };
+                    card = card.child(
+                        el().key(format!("agent-tool-result-toggle-{}", message.id))
+                            .role("button")
+                            .label(label)
+                            .focusable(true)
+                            .press_on_return()
+                            .cursor(Cursor::Pointer)
+                            .w_full()
+                            .radius(5.0)
+                            .px(4.0)
+                            .py(2.0)
+                            .hover_fill(p.hover)
+                            .on_press(move |s: &mut State| {
+                                if !s.agent_tool_detail_expanded.insert(detail_key.clone()) {
+                                    s.agent_tool_detail_expanded.remove(&detail_key);
+                                }
+                            })
+                            .child(muted(
+                                format!("{} {label}", if expanded { "▾" } else { "▸" }),
+                                p,
+                            )),
+                    );
+                    if expanded {
+                        card = card.child(
+                            copy_text(pretty_json(&value))
+                                .key(format!("agent-tool-result-{}", message.id))
+                                .font(theme::MONO)
+                                .color(p.text)
+                                .wrap()
+                                .padding(6.0)
+                                .radius(5.0)
+                                .fill(p.input),
+                        );
+                    }
+                }
+                Err(_) => {
+                    card = card.child(
+                        copy_text(message.content.clone())
+                            .font(theme::LABEL)
+                            .color(p.text)
+                            .wrap(),
+                    );
+                }
+            }
+        } else {
+            card = card.child(agent_markdown_card(&message.content, p));
+        }
+    }
+
+    card
+}
+
+fn agent_session_drawer(s: &State, p: &Palette) -> El {
+    let mut list = col()
+        .key("agent-session-list")
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(5.0);
+    if s.agent_sessions.is_empty() {
+        list = list.child(muted("还没有会话，点「新对话」开始。", p).wrap());
+    }
+    for session in &s.agent_sessions {
+        let active = s.agent_session_id.as_deref() == Some(session.id.as_str());
+        let title = if session.title.trim().is_empty() {
+            "未命名会话".to_string()
+        } else {
+            session.title.clone()
+        };
+        let select_id = session.id.clone();
+        let delete_id = session.id.clone();
+        let select = el()
+            .key(format!("agent-session-item-{}", session.id))
+            .role("button")
+            .label(format!("切换到会话 {title}"))
+            .focusable(true)
+            .press_on_return()
+            .cursor(Cursor::Pointer)
+            .grow(1.0)
+            .min_w(0.0)
+            .h(34.0)
+            .px(8.0)
+            .center_y()
+            .radius(6.0)
+            .fill(if active {
+                p.accent_alt.alpha(0.20)
+            } else {
+                p.card2
+            })
+            .border(1.0, if active { p.accent_alt } else { p.border })
+            .hover_fill(p.hover)
+            .on_press(move |s: &mut State| s.select_agent_session(select_id.clone()))
+            .child(
+                text(format!("{title}  ·  {}", fmt_time(session.updated_at)))
+                    .font(theme::LABEL)
+                    .color(if active { p.text } else { p.muted })
+                    .truncate(),
+            );
+        let delete = button(
+            format!("agent-session-delete-{}", session.id),
+            "×",
+            p,
+            false,
+        )
+        .help(format!("删除会话 {title}"))
+        .disabled(s.action_pending)
+        .on_press(move |s: &mut State| {
+            s.request_action(Action::DeleteAgentSession {
+                id: delete_id.clone(),
+            });
+        });
+        list = list.child(
+            row()
+                .w_full()
+                .gap(5.0)
+                .center_y()
+                .child(select)
+                .child(delete),
+        );
+    }
+    let new_session = button("agent-session-drawer-new", "＋ 新对话", p, false)
+        .disabled(s.project_id.is_none() || s.action_pending)
+        .on_press(|s: &mut State| {
+            s.request_action(Action::CreateAgentSession {
+                project_id: s.project_id.clone(),
+            });
+        });
+    let header = row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(title("会话", p))
+        .child(muted(format!("{} 个", s.agent_sessions.len()), p))
+        .child(el().grow(1.0))
+        .child(new_session)
+        .child(
+            button("agent-session-drawer-close", "×", p, false)
+                .help("关闭会话侧栏")
+                .on_press(|s: &mut State| s.agent_sessions_open = false),
+        );
+    col()
+        .key("agent-session-drawer")
+        .w(SESSION_DRAWER_WIDTH)
+        .h_full()
+        .min_h(0.0)
+        .padding(9.0)
+        .gap(7.0)
+        .fill(p.panel2)
+        .border(1.0, p.accent_alt.alpha(0.55))
+        .child(header)
+        .child(list)
+}
+
 fn agent_dock(s: &State, p: &Palette) -> El {
     if s.agent_collapsed {
         return col()
@@ -700,22 +2193,27 @@ fn agent_dock(s: &State, p: &Palette) -> El {
             .fill(p.panel)
             .border(1.0, p.accent_alt.alpha(0.42))
             .child(
-                el()
-                    .key("agent-rail")
+                el().key("agent-rail")
                     .role("button")
                     .label("展开 Agent")
                     .focusable(true)
                     .press_on_return()
                     .cursor(Cursor::Pointer)
-                    .w(26.0)
-                    .py(10.0)
+                    .w(28.0)
+                    .h_full()
+                    .grow(1.0)
+                    .min_h(0.0)
                     .center()
                     .radius(7.0)
                     .fill(p.panel2)
                     .border(1.0, p.accent_alt.alpha(0.45))
                     .hover_fill(c(0x2b, 0x25, 0x48))
                     .on_press(|s: &mut State| s.agent_collapsed = false)
-                    .child(text("Agent").font(theme::small()).color(p.accent_alt_strong)),
+                    .child(
+                        text("Agent")
+                            .font(theme::small())
+                            .color(p.accent_alt_strong),
+                    ),
             );
     }
     let session_title = s
@@ -724,76 +2222,10 @@ fn agent_dock(s: &State, p: &Palette) -> El {
         .and_then(|id| s.agent_sessions.iter().find(|x| &x.id == id))
         .map(|x| x.title.clone())
         .unwrap_or_else(|| "选择或新建会话".into());
-    let session_count = s.agent_sessions.len();
-    let current_identity = s
-        .agent_identities
-        .iter()
-        .find(|item| item.id == s.agent_identity);
-    let identity_name = current_identity
-        .map(|item| item.name.clone())
-        .unwrap_or_else(|| "通用助手".into());
-    let identity_help = current_identity
-        .map(|item| format!("{}（点击切换）", item.summary))
-        .unwrap_or_else(|| "点击切换 Agent 身份".into());
-    let identity_button = el()
-        .key("agent-identity")
-        .role("button")
-        .label(format!("切换 Agent 身份：{identity_name}"))
-        .help(identity_help)
-        .focusable(true)
-        .press_on_return()
-        .cursor(Cursor::Pointer)
-        .h(26.0)
-        .grow(1.0)
-        .min_w(0.0)
-        .px(8.0)
-        .center_y()
-        .radius(6.0)
-        .fill(p.input)
-        .border(1.0, p.border)
-        .hover_fill(p.hover)
-        .on_press(|s: &mut State| {
-            let ids: Vec<String> = s
-                .agent_identities
-                .iter()
-                .map(|item| item.id.clone())
-                .collect();
-            if ids.is_empty() {
-                return;
-            }
-            let current = s.agent_identity.clone();
-            let next = ids
-                .iter()
-                .position(|id| id == &current)
-                .map(|index| (index + 1) % ids.len())
-                .unwrap_or(0);
-            let next_id = ids[next].clone();
-            if let Some(session_id) = s.agent_session_id.clone() {
-                s.request_action(Action::UpdateAgentSession {
-                    session_id,
-                    identity: next_id,
-                });
-            } else {
-                s.agent_identity = next_id;
-            }
-        })
-        .child(
-            text(format!("身份 · {identity_name}（点击切换）"))
-                .font(theme::small())
-                .color(p.accent_alt_strong)
-                .truncate(),
-        );
-    let identity_bar = row()
-        .w_full()
-        .px(10.0)
-        .py(6.0)
-        .center_y()
-        .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
-        .child(identity_button);
-    let cycle_session = el()
+    let session_select = el()
         .key("agent-session-select")
         .role("button")
-        .label(format!("切换 Agent 会话：{session_title}"))
+        .label(format!("选择 Agent 会话：{session_title}"))
         .focusable(true)
         .press_on_return()
         .cursor(Cursor::Pointer)
@@ -803,45 +2235,36 @@ fn agent_dock(s: &State, p: &Palette) -> El {
         .px(8.0)
         .center_y()
         .radius(6.0)
-        .fill(p.input)
-        .border(1.0, p.border)
-        .hover_fill(p.hover)
-        .on_press(move |s: &mut State| {
-            if s.agent_sessions.is_empty() {
-                return;
-            }
-            let next = match &s.agent_session_id {
-                Some(id) => s
-                    .agent_sessions
-                    .iter()
-                    .position(|x| &x.id == id)
-                    .map(|i| (i + 1) % s.agent_sessions.len())
-                    .unwrap_or(0),
-                None => 0,
-            };
-            s.agent_session_id = Some(s.agent_sessions[next].id.clone());
-            s.agent_detail = None;
-            s.start_refresh();
+        .fill(if s.agent_sessions_open {
+            p.accent_alt.alpha(0.16)
+        } else {
+            p.input
         })
-        .child(
-            text(if session_count > 1 {
-                format!("{session_title} · 切换")
+        .border(
+            1.0,
+            if s.agent_sessions_open {
+                p.accent_alt
             } else {
-                session_title.clone()
-            })
+                p.border
+            },
+        )
+        .hover_fill(p.hover)
+        .on_press(|s: &mut State| s.agent_sessions_open = !s.agent_sessions_open)
+        .child(
+            text(format!(
+                "{session_title}  {}",
+                if s.agent_sessions_open { "▴" } else { "▾" }
+            ))
             .font(theme::LABEL)
             .color(p.accent_alt_strong)
             .truncate(),
         );
     let new_session = button("agent-new-session", "＋", p, false)
         .help("新建 Agent 会话")
+        .disabled(s.project_id.is_none() || s.action_pending)
         .on_press(|s: &mut State| {
             let project_id = s.project_id.clone();
-            let identity = Some(s.agent_identity.clone());
-            s.request_action(Action::CreateAgentSession {
-                project_id,
-                identity,
-            });
+            s.request_action(Action::CreateAgentSession { project_id });
         });
     let header = row()
         .w_full()
@@ -851,130 +2274,196 @@ fn agent_dock(s: &State, p: &Palette) -> El {
         .center_y()
         .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
         .child(text("Agent").font(theme::TITLE).color(p.accent_alt_strong))
-        .child(cycle_session)
+        .child(session_select)
         .child(new_session)
         .child(
             button("agent-collapse", "‹", p, false)
                 .help("收起 Agent 栏")
-                .on_press(|s: &mut State| s.agent_collapsed = true),
+                .on_press(|s: &mut State| {
+                    s.agent_collapsed = true;
+                    s.agent_sessions_open = false;
+                }),
         );
 
-    let mut messages = scroll_col()
+    let mut messages = col()
+        .scroll(ScrollSpec::stick_bottom())
         .key("agent-messages")
+        .selection_group(true)
+        .freeze_while_selected(true)
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .padding(10.0)
         .gap(8.0);
+    let pending_visible = s.agent_pending_user.as_ref().filter(|pending| {
+        let same_session = s.agent_session_id.as_deref() == Some(pending.session_id.as_str());
+        let persisted = s.agent_detail.as_ref().is_some_and(|detail| {
+            detail.messages.iter().any(|message| {
+                message.role == "user"
+                    && message.content == pending.content
+                    && message.created_at >= pending.created_at
+            })
+        });
+        same_session && !persisted
+    });
     if let Some(detail) = &s.agent_detail {
-        if detail.messages.is_empty() {
+        if detail.messages.is_empty() && pending_visible.is_none() && s.agent_run.is_none() {
             let mut card = inset_card(p);
-            if let Some(identity) = current_identity {
-                if !identity.greeting.is_empty() {
-                    card = card.child(label(&identity.greeting, p));
-                }
-            }
+            card = card.child(label(
+                "我是当前工程的助手，可以整理素材、创建作业或检查时间轴。",
+                p,
+            ));
             card = card.child(label("可以直接说：", p));
-            let suggestions: Vec<String> = current_identity
-                .map(|identity| identity.suggestions.clone())
-                .filter(|items| !items.is_empty())
-                .unwrap_or_else(|| {
-                    vec![
-                        "列出当前工程和素材".into(),
-                        "帮我为工程建一个图像作业".into(),
-                        "读一下时间轴并告诉我还缺什么".into(),
-                    ]
-                });
+            let suggestions = [
+                "列出当前工程的素材",
+                "帮我创建一个图像作业",
+                "读一下时间轴并告诉我还缺什么",
+            ];
             for suggestion in suggestions {
                 card = card.child(muted(format!("• {suggestion}"), p));
             }
             messages = messages.child(card);
         }
-        for message in &detail.messages {
-            let role_label = match message.role.as_str() {
-                "system" => "系统",
-                "user" => "你",
-                "assistant" => "助手",
-                "tool" => "工具",
-                _ => "消息",
-            };
-            let is_user = message.role == "user";
-            let fill = if is_user { c(0x18, 0x16, 0x26) } else { p.card2 };
-            let border = if is_user { p.accent_alt.alpha(0.55) } else { p.border };
-            let role_color = if is_user { p.accent_alt_strong } else { p.accent };
-            let mut card = col()
-                .key(format!("agent-msg-{}", message.id))
-                .w_full()
-                .padding(9.0)
-                .gap(4.0)
-                .radius(8.0)
-                .fill(fill)
-                .border(1.0, border)
-                .child(
-                    row()
-                        .w_full()
-                        .justify_between()
-                        .center_y()
-                        .child(text(role_label).font(theme::small()).color(role_color))
-                        .child(text(fmt_time(message.created_at)).font(theme::small()).color(p.muted)),
-                );
-            if !message.content.is_empty() {
-                card = card.child(
-                    text(message.content.clone())
-                        .font(theme::LABEL)
-                        .color(p.text)
-                        .wrap(),
-                );
+        let mut index = 0;
+        while index < detail.messages.len() {
+            let message = &detail.messages[index];
+            if message.role == "assistant" && !message.tool_calls.is_empty() {
+                let start = index;
+                index += 1;
+                while index < detail.messages.len() {
+                    let next = &detail.messages[index];
+                    if next.role == "tool"
+                        || (next.role == "assistant" && !next.tool_calls.is_empty())
+                    {
+                        index += 1;
+                    } else {
+                        break;
+                    }
+                }
+                messages = messages.child(agent_process_group_card(
+                    s,
+                    p,
+                    &detail.messages[start..index],
+                    &detail.messages,
+                ));
+            } else {
+                messages = messages.child(agent_message_row(s, p, message));
+                index += 1;
             }
-            if !message.tool_calls.is_empty() {
-                card = card.child(
-                    muted(format!("工具调用 {}", message.tool_calls.len()), p),
-                );
-            }
-            messages = messages.child(card);
         }
+        if let Some(pending) = pending_visible {
+            let message = AgentMessage {
+                id: "pending-user".into(),
+                session_id: pending.session_id.clone(),
+                role: "user".into(),
+                content: pending.content.clone(),
+                created_at: pending.created_at,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            };
+            messages = messages.child(agent_message_row(s, p, &message));
+        }
+        if let Some(run_card) = agent_run_card(s, p) {
+            messages = messages.child(run_card);
+        }
+    } else if let Some(pending) = pending_visible {
+        let message = AgentMessage {
+            id: "pending-user".into(),
+            session_id: pending.session_id.clone(),
+            role: "user".into(),
+            content: pending.content.clone(),
+            created_at: pending.created_at,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        };
+        messages = messages.child(agent_message_row(s, p, &message));
+    } else if s.project_id.is_none() {
+        messages = messages.child(muted("先从文件页选择或创建一个工程。", p));
     } else if s.agent_session_id.is_some() {
         messages = messages.child(muted("加载会话…", p));
     } else {
         messages = messages.child(muted("选择或新建一个会话。", p));
     }
 
-    let send_disabled = s.agent_session_id.is_none()
+    let send_disabled = s.project_id.is_none()
+        || s.agent_session_id.is_none()
         || s.agent_input.text.trim().is_empty()
         || s.action_pending;
-    let composer = col()
+    let mut composer = col()
+        .key("agent-composer")
         .w_full()
         .padding(10.0)
         .gap(6.0)
-        .border_sides([1.0, 0.0, 0.0, 0.0], p.border)
-        .child(
-            area_field(
-                &s.agent_input,
-                "agent-input",
-                "输入消息，Enter 发送",
-                66.0,
-                p,
-            )
-            .on_edit(|s: &mut State| &mut s.agent_input)
-            .on_submit(|s: &mut State, _| send_agent_message(s)),
+        .fill(if s.agent_drag_over {
+            p.accent_alt.alpha(0.10)
+        } else {
+            Color::TRANSPARENT
+        })
+        .border(
+            1.0,
+            if s.agent_drag_over {
+                p.accent_alt
+            } else {
+                Color::TRANSPARENT
+            },
         )
+        .border_sides([1.0, 0.0, 0.0, 0.0], p.border);
+    if s.agent_drag_over {
+        composer = composer.child(muted("松开以引用素材到输入框", p));
+    }
+    let composer = composer
         .child(
-            row()
+            el().key("agent-composer-field")
                 .w_full()
-                .justify_end()
+                .h(84.0)
+                .child(
+                    area_field(
+                        &s.agent_input,
+                        "agent-input",
+                        "输入消息，Ctrl+Space 发送，Enter 换行；拖入素材可引用",
+                        84.0,
+                        p,
+                    )
+                    .w_full()
+                    .h(84.0)
+                    .pb(38.0)
+                    .wrap_anywhere()
+                    .return_inserts_newline(true)
+                    .on_edit(|s: &mut State| &mut s.agent_input)
+                    .on_input_key(|s: &mut State, event, _| {
+                        if is_ctrl_space(event) {
+                            send_agent_message(s);
+                            true
+                        } else {
+                            false
+                        }
+                    }),
+                )
                 .child(
                     purple_button(
                         "agent-send",
-                        if s.action_pending { "思考中…" } else { "发送" },
+                        if s.agent_sending {
+                            "思考中…"
+                        } else {
+                            "发送"
+                        },
                         p,
                     )
+                    .pin(None, None, Some(6.0), Some(6.0))
                     .disabled(send_disabled)
                     .on_press(|s: &mut State| send_agent_message(s)),
                 ),
-        );
+        )
+        .accepts_payload(|_: &State, payload| payload.is::<AssetDragPayload>())
+        .on_payload_hover(|s: &mut State, hover, _| {
+            s.agent_drag_over = hover.over();
+        })
+        .on_payload_drop_as(|s: &mut State, payload: &AssetDragPayload, _, _| {
+            s.insert_agent_asset_ref(payload);
+        });
     col()
         .key("agent-dock")
-        .w(AGENT_WIDTH)
+        .w(s.layout.agent_width)
         .h_full()
         .min_h(0.0)
         .shrink()
@@ -982,7 +2471,6 @@ fn agent_dock(s: &State, p: &Palette) -> El {
         .border(1.0, p.accent_alt.alpha(0.42))
         .shadow(2.0, 10.0, p.shadow_alt)
         .child(header)
-        .child(identity_bar)
         .child(with_scroll_bar(messages, p))
         .child(composer)
 }
@@ -996,10 +2484,20 @@ fn send_agent_message(s: &mut State) {
         return;
     }
     s.agent_input.replace_text("");
+    s.queue_agent_user_message(session_id.clone(), content.clone());
     s.request_action(Action::SendAgentMessage {
         session_id,
         content,
     });
+}
+
+fn is_ctrl_space(event: &rune::KeyEvent) -> bool {
+    event.mods.ctrl
+        && !event.mods.alt
+        && !event.mods.shift
+        && !event.mods.logo
+        && (matches!(&event.key, rune::Key::Text(text) if text == " ")
+            || event.key == rune::Key::Command(' '))
 }
 
 // ================================================================
@@ -1023,7 +2521,7 @@ fn desk(s: &State, p: &Palette) -> DeskParts {
 // 文件
 // ================================================================
 fn files_desk(s: &State, p: &Palette) -> DeskParts {
-    let mut side = sidebar_box(p);
+    let mut side = sidebar_box(s, p);
     side = side.child(section_title(
         "工程",
         Some(format!("{}", s.projects.len())),
@@ -1043,13 +2541,22 @@ fn files_desk(s: &State, p: &Palette) -> DeskParts {
         )
         .child(label("工程目录", p))
         .child(
-            text_field(&s.create_root, "new-project-root", "/tmp/sdw-projects", p)
-                .on_edit(|s: &mut State| &mut s.create_root),
+            text_field(
+                &s.create_root,
+                "new-project-root",
+                "留空则保存到应用数据目录 projects/",
+                p,
+            )
+            .on_edit(|s: &mut State| &mut s.create_root),
         )
         .child(
             button(
                 "create-project",
-                if s.action_pending { "创建中…" } else { "创建工程" },
+                if s.action_pending {
+                    "创建中…"
+                } else {
+                    "创建工程"
+                },
                 p,
                 true,
             )
@@ -1057,7 +2564,7 @@ fn files_desk(s: &State, p: &Palette) -> DeskParts {
             .on_press(|s: &mut State| {
                 let name = s.create_name.text.trim().to_owned();
                 let root_path = s.create_root.text.trim().to_owned();
-                if name.is_empty() || root_path.is_empty() {
+                if name.is_empty() {
                     return;
                 }
                 s.create_name.replace_text("");
@@ -1065,7 +2572,12 @@ fn files_desk(s: &State, p: &Palette) -> DeskParts {
             }),
         );
     side = side.child(form);
-    let mut list = scroll_col().key("project-list").w_full().grow(1.0).min_h(0.0).gap(4.0);
+    let mut list = scroll_col()
+        .key("project-list")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(4.0);
     for project in &s.projects {
         let id = project.id.clone();
         let active = s.project_id.as_deref() == Some(project.id.as_str());
@@ -1082,8 +2594,19 @@ fn files_desk(s: &State, p: &Palette) -> DeskParts {
             .center_y()
             .gap(6.0)
             .radius(6.0)
-            .fill(if active { p.accent.alpha(0.16) } else { Color::TRANSPARENT })
-            .border(1.0, if active { p.accent.alpha(0.65) } else { Color::TRANSPARENT })
+            .fill(if active {
+                p.accent.alpha(0.16)
+            } else {
+                Color::TRANSPARENT
+            })
+            .border(
+                1.0,
+                if active {
+                    p.accent.alpha(0.65)
+                } else {
+                    Color::TRANSPARENT
+                },
+            )
             .hover_fill(p.hover)
             .on_press(move |s: &mut State| s.select_project(id.clone()))
             .child(
@@ -1095,9 +2618,13 @@ fn files_desk(s: &State, p: &Palette) -> DeskParts {
                     .min_w(0.0),
             )
             .child(
-                text(if project.status == "archived" { "已归档" } else { "进行中" })
-                    .font(theme::small())
-                    .color(state_color(&project.status, p)),
+                text(if project.status == "archived" {
+                    "已归档"
+                } else {
+                    "进行中"
+                })
+                .font(theme::small())
+                .color(state_color(&project.status, p)),
             );
         list = list.child(row_btn);
     }
@@ -1106,7 +2633,14 @@ fn files_desk(s: &State, p: &Palette) -> DeskParts {
     }
     side = side.child(with_scroll_bar(list, p));
 
-    let mut main = scroll_col().w_full().grow(1.0).min_w(0.0).h_full().min_h(0.0).padding(12.0).gap(8.0);
+    let mut main = scroll_col()
+        .w_full()
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .min_h(0.0)
+        .padding(12.0)
+        .gap(8.0);
     let Some(project) = s.project() else {
         return desk_parts(
             s,
@@ -1151,14 +2685,26 @@ fn files_desk(s: &State, p: &Palette) -> DeskParts {
                     .gap(6.0)
                     .center_y()
                     .child(badge(
-                        if project.status == "archived" { "已归档" } else { "进行中" },
+                        if project.status == "archived" {
+                            "已归档"
+                        } else {
+                            "进行中"
+                        },
                         state_color(&project.status, p),
                         p,
                     ))
                     .child({
                         let id = project_id.clone();
-                        let next = if project.status == "archived" { "active" } else { "archived" };
-                        let text_label = if project.status == "archived" { "取消归档" } else { "归档" };
+                        let next = if project.status == "archived" {
+                            "active"
+                        } else {
+                            "archived"
+                        };
+                        let text_label = if project.status == "archived" {
+                            "取消归档"
+                        } else {
+                            "归档"
+                        };
                         button("archive-project", text_label, p, false)
                             .disabled(s.action_pending)
                             .on_press(move |s: &mut State| {
@@ -1168,32 +2714,32 @@ fn files_desk(s: &State, p: &Palette) -> DeskParts {
                                 });
                             })
                     })
-                    .child(if s.delete_confirm.as_deref() == Some(project_id.as_str()) {
-                        row()
-                            .key("delete-confirm-group")
-                            .gap(4.0)
-                            .child(
-                                danger_button("delete-project-confirm", "确认删除", p).on_press(
-                                    move |s: &mut State| {
-                                        let id = s.project_id.clone().unwrap_or_default();
-                                        s.delete_confirm = None;
-                                        if !id.is_empty() {
-                                            s.request_action(Action::DeleteProject { id });
-                                        }
-                                    },
-                                ),
-                            )
-                            .child(
-                                button("delete-project-cancel", "取消", p, false).on_press(
-                                    |s: &mut State| s.delete_confirm = None,
-                                ),
-                            )
-                    } else {
-                        danger_button("delete-project", "删除", p).on_press({
-                            let id = project_id.clone();
-                            move |s: &mut State| s.delete_confirm = Some(id.clone())
-                        })
-                    }),
+                    .child(
+                        if s.delete_confirm.as_deref() == Some(project_id.as_str()) {
+                            row()
+                                .key("delete-confirm-group")
+                                .gap(4.0)
+                                .child(
+                                    danger_button("delete-project-confirm", "确认删除", p)
+                                        .on_press(move |s: &mut State| {
+                                            let id = s.project_id.clone().unwrap_or_default();
+                                            s.delete_confirm = None;
+                                            if !id.is_empty() {
+                                                s.request_action(Action::DeleteProject { id });
+                                            }
+                                        }),
+                                )
+                                .child(
+                                    button("delete-project-cancel", "取消", p, false)
+                                        .on_press(|s: &mut State| s.delete_confirm = None),
+                                )
+                        } else {
+                            danger_button("delete-project", "删除", p).on_press({
+                                let id = project_id.clone();
+                                move |s: &mut State| s.delete_confirm = Some(id.clone())
+                            })
+                        },
+                    ),
             ),
     );
     main = main.child(header);
@@ -1222,15 +2768,112 @@ fn files_desk(s: &State, p: &Palette) -> DeskParts {
     }
     main = main.child(
         panel(p)
-            .child(section_title("概览", Some(format!("revision {}", project.revision)), p))
+            .child(section_title(
+                "概览",
+                Some(format!("revision {}", project.revision)),
+                p,
+            ))
             .child(stats_row),
     );
 
-    let mut recent = panel(p).child(section_title(
-        "最近素材",
-        Some("点击进剪辑查看".into()),
-        p,
-    ));
+    let mut episodes_panel = panel(p)
+        .key("project-episodes")
+        .child(section_title(
+            "集数",
+            Some(format!("{} 集", s.episodes.len())),
+            p,
+        ))
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(6.0)
+                .child(
+                    button("episode-new", "添加集数", p, true)
+                        .disabled(s.project_id.is_none() || s.action_pending)
+                        .on_press(|s: &mut State| s.new_episode()),
+                )
+                .child(muted(
+                    "集数属于当前工程，可在弹窗中编辑标题、简介和制作状态。",
+                    p,
+                )),
+        );
+    if s.episodes.is_empty() {
+        episodes_panel = episodes_panel.child(muted("当前工程还没有集数。", p));
+    } else {
+        let mut episode_list = col().w_full().gap(5.0);
+        for episode in &s.episodes {
+            let id = episode.id.clone();
+            let status_label = EPISODE_STATUSES
+                .iter()
+                .find(|(value, _)| *value == episode.status)
+                .map(|(_, label)| *label)
+                .unwrap_or(episode.status.as_str());
+            let edit_id = id.clone();
+            let delete_id = id.clone();
+            let mut item = inset_card(p)
+                .key(format!("episode-row-{}", episode.id))
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(7.0)
+                        .child(badge(format!("第 {} 集", episode.number), p.accent, p))
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(2.0)
+                                .child(
+                                    text(episode.title.clone())
+                                        .font(theme::TITLE)
+                                        .color(p.text)
+                                        .truncate(),
+                                )
+                                .child(
+                                    muted(
+                                        if episode.summary.trim().is_empty() {
+                                            "暂无简介".into()
+                                        } else {
+                                            episode.summary.clone()
+                                        },
+                                        p,
+                                    )
+                                    .truncate(),
+                                ),
+                        )
+                        .child(badge(status_label, state_color(&episode.status, p), p))
+                        .child(
+                            button(
+                                format!("episode-edit-{}", episode.id),
+                                "编辑",
+                                p,
+                                s.episode_selected.as_deref() == Some(episode.id.as_str()),
+                            )
+                            .on_press(move |s: &mut State| s.edit_episode(&edit_id)),
+                        )
+                        .child(
+                            danger_button(format!("episode-delete-{}", episode.id), "删除", p)
+                                .disabled(s.action_pending)
+                                .on_press(move |s: &mut State| s.delete_episode(delete_id.clone())),
+                        ),
+                );
+            if let Some(message) = &s.episode_message
+                && s.episode_selected.as_deref() == Some(episode.id.as_str())
+            {
+                item = item.child(
+                    copy_text(message.clone())
+                        .font(theme::small())
+                        .color(p.muted),
+                );
+            }
+            episode_list = episode_list.child(item);
+        }
+        episodes_panel = episodes_panel.child(episode_list);
+    }
+    main = main.child(episodes_panel);
+
+    let mut recent = panel(p).child(section_title("最近素材", Some("点击进剪辑查看".into()), p));
     if s.assets.is_empty() {
         recent = recent.child(muted("还没有素材；进剪辑导入或生成。", p));
     } else {
@@ -1257,7 +2900,11 @@ fn files_desk(s: &State, p: &Palette) -> DeskParts {
                     s.selected_asset_id = Some(id.clone());
                     s.set_tab(Tab::Editor);
                 })
-                .child(text(asset.kind.clone()).font(theme::small()).color(p.accent))
+                .child(
+                    text(asset.kind.clone())
+                        .font(theme::small())
+                        .color(p.accent),
+                )
                 .child(
                     text(asset.file_name().to_string())
                         .font(theme::LABEL)
@@ -1282,6 +2929,120 @@ fn files_desk(s: &State, p: &Palette) -> DeskParts {
     main = main.child(export_panel(s, p));
 
     desk_parts(s, p, side, main, true)
+}
+
+fn episode_dialog(s: &State, p: &Palette) -> El {
+    let selected = s
+        .episode_selected
+        .as_deref()
+        .and_then(|id| s.episodes.iter().find(|episode| episode.id == id));
+    let status = EPISODE_STATUSES[s.episode_status.min(EPISODE_STATUSES.len() - 1)].1;
+    let field_box = |label_text: &'static str, field: El| -> El {
+        col()
+            .w_full()
+            .gap(3.0)
+            .child(label(label_text, p))
+            .child(field)
+    };
+    let mut body = scroll_col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(8.0)
+        .child(muted("集数归属当前工程；留空序号时由服务端按顺序生成。", p))
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .flex_wrap()
+                .items_start()
+                .child(
+                    field_box(
+                        "集数序号",
+                        text_field(&s.episode_number, "episode-number", "留空自动编号", p)
+                            .on_edit(|s: &mut State| &mut s.episode_number),
+                    )
+                    .w(180.0),
+                )
+                .child(
+                    field_box(
+                        "标题",
+                        text_field(&s.episode_title, "episode-title", "集数标题", p)
+                            .on_edit(|s: &mut State| &mut s.episode_title),
+                    )
+                    .grow(1.0),
+                )
+                .child(col().gap(3.0).child(label("制作状态", p)).child(
+                    button("episode-status", status, p, false).on_press(|s: &mut State| {
+                        s.episode_status = (s.episode_status + 1) % EPISODE_STATUSES.len();
+                    }),
+                )),
+        )
+        .child(field_box(
+            "简介",
+            area_field(
+                &s.episode_summary,
+                "episode-summary",
+                "本集剧情 / 制作说明",
+                110.0,
+                p,
+            )
+            .on_edit(|s: &mut State| &mut s.episode_summary),
+        ));
+    if let Some(message) = &s.episode_message {
+        body = body.child(copy_text(message.clone()).font(theme::LABEL).color(
+            if message.contains("不能") || message.contains("必须") {
+                p.danger
+            } else {
+                p.muted
+            },
+        ));
+    }
+    body = body.child(
+        row()
+            .w_full()
+            .gap(6.0)
+            .center_y()
+            .child(
+                purple_button("episode-save", "保存集数", p)
+                    .disabled(s.action_pending || s.episode_title.text.trim().is_empty())
+                    .on_press(|s: &mut State| s.save_episode()),
+            )
+            .child(
+                button("episode-cancel", "取消", p, false)
+                    .on_press(|s: &mut State| s.episode_editor_open = false),
+            ),
+    );
+    let box_col = col()
+        .key("episode-dialog-box")
+        .w(640.0)
+        .h(540.0)
+        .padding(14.0)
+        .gap(9.0)
+        .radius(12.0)
+        .fill(p.card)
+        .border(1.0, p.accent.alpha(0.65))
+        .shadow(4.0, 18.0, p.shadow_alt)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(title(
+                    selected
+                        .map(|episode| format!("编辑第 {} 集", episode.number))
+                        .unwrap_or_else(|| "添加集数".into()),
+                    p,
+                ))
+                .child(muted("悬浮编辑", p))
+                .child(el().grow(1.0))
+                .child(
+                    button("episode-close", "关闭", p, false)
+                        .on_press(|s: &mut State| s.episode_editor_open = false),
+                ),
+        )
+        .child(body);
+    dialog_shell(box_col)
 }
 
 fn adobe_panel(s: &State, p: &Palette) -> El {
@@ -1402,11 +3163,19 @@ fn adobe_dialog(s: &State, p: &Palette) -> El {
                 ),
         );
     if !s.adobe_filename.is_empty() {
-        box_col = box_col.child(muted(format!("文件：{}", s.adobe_filename), p).truncate().key("adobe-filename"));
+        box_col = box_col.child(
+            muted(format!("文件：{}", s.adobe_filename), p)
+                .truncate()
+                .key("adobe-filename"),
+        );
     }
     if let Some(err) = &s.adobe_error {
         box_col = box_col.child(
-            text(err.clone()).font(theme::LABEL).color(p.danger).wrap().key("adobe-error"),
+            copy_text(err.clone())
+                .font(theme::LABEL)
+                .color(p.danger)
+                .wrap()
+                .key("adobe-error"),
         );
     }
     if let Some(doc) = &s.adobe_document {
@@ -1416,7 +3185,12 @@ fn adobe_dialog(s: &State, p: &Palette) -> El {
             "prproj" => "Premiere (.prproj)",
             other => other,
         };
-        let mut summary = row().key("adobe-summary").w_full().gap(6.0).center_y().flex_wrap()
+        let mut summary = row()
+            .key("adobe-summary")
+            .w_full()
+            .gap(6.0)
+            .center_y()
+            .flex_wrap()
             .child(badge(format_label.to_string(), p.accent_alt, p))
             .child(muted(format!("{} × {}", doc.width, doc.height), p));
         if doc.fps > 0.0 {
@@ -1426,7 +3200,10 @@ fn adobe_dialog(s: &State, p: &Palette) -> El {
             summary = summary.child(muted(format!("{} 个可编辑图层", doc.layer_count), p));
         }
         if doc.format == "fla" {
-            summary = summary.child(muted(format!("{} 帧 · {} 库位图", doc.clips.len(), doc.bitmaps.len()), p));
+            summary = summary.child(muted(
+                format!("{} 帧 · {} 库位图", doc.clips.len(), doc.bitmaps.len()),
+                p,
+            ));
         }
         if doc.format == "prproj" {
             summary = summary.child(muted(format!("{} 个序列", doc.sequences.len()), p));
@@ -1439,14 +3216,18 @@ fn adobe_dialog(s: &State, p: &Palette) -> El {
                 .take(6)
                 .map(|l| format!("{}{}", l.name, if l.visible { "" } else { "（隐藏）" }))
                 .collect();
-            box_col = box_col.child(muted(
-                format!(
-                    "图层：{}{}；保存时用「保存为 PSD」写回真正分层 PSD。",
-                    layers.join(" / "),
-                    if doc.layers.len() > 6 { " …" } else { "" }
-                ),
-                p,
-            ).wrap().key("adobe-psd-note"));
+            box_col = box_col.child(
+                muted(
+                    format!(
+                        "图层：{}{}；保存时用「保存为 PSD」写回真正分层 PSD。",
+                        layers.join(" / "),
+                        if doc.layers.len() > 6 { " …" } else { "" }
+                    ),
+                    p,
+                )
+                .wrap()
+                .key("adobe-psd-note"),
+            );
         }
         if doc.format == "prproj" && !doc.sequences.is_empty() {
             let current = doc
@@ -1455,10 +3236,15 @@ fn adobe_dialog(s: &State, p: &Palette) -> El {
                 .find(|seq| seq.index == s.adobe_sequence)
                 .or_else(|| doc.sequences.first());
             let label = current
-                .map(|s| format!("序列：{} · {} 片段 · {} 轨", s.name, s.clip_count, s.track_count))
+                .map(|s| {
+                    format!(
+                        "序列：{} · {} 片段 · {} 轨",
+                        s.name, s.clip_count, s.track_count
+                    )
+                })
                 .unwrap_or_else(|| "选择序列".into());
-            box_col = box_col.child(
-                button("adobe-cycle-sequence", label, p, false).on_press(|s: &mut State| {
+            box_col = box_col.child(button("adobe-cycle-sequence", label, p, false).on_press(
+                |s: &mut State| {
                     if let Some(doc) = &s.adobe_document {
                         if !doc.sequences.is_empty() {
                             let pos = doc
@@ -1470,8 +3256,8 @@ fn adobe_dialog(s: &State, p: &Palette) -> El {
                             s.adobe_sequence = doc.sequences[pos].index;
                         }
                     }
-                }),
-            );
+                },
+            ));
         }
         for (wi, warning) in doc.warnings.iter().take(4).enumerate() {
             box_col = box_col.child(
@@ -1514,12 +3300,10 @@ fn adobe_dialog(s: &State, p: &Palette) -> El {
         if let Some(result) = &s.adobe_import_result {
             box_col = box_col.child(
                 inset_card(p).key("adobe-import-result").child(
-                    text(
-                        format!(
-                            "已导入分支「{}」：{} 轨 / {} 片段",
-                            result.branch_name, result.track_count, result.clip_count
-                        ),
-                    )
+                    text(format!(
+                        "已导入分支「{}」：{} 轨 / {} 片段",
+                        result.branch_name, result.track_count, result.clip_count
+                    ))
                     .font(theme::LABEL)
                     .color(p.ok),
                 ),
@@ -1530,12 +3314,12 @@ fn adobe_dialog(s: &State, p: &Palette) -> El {
                     .w_full()
                     .gap(6.0)
                     .center_y()
-                    .child(
-                        purple_button("adobe-go-editor", "去剪辑查看", p).on_press(|s: &mut State| {
+                    .child(purple_button("adobe-go-editor", "去剪辑查看", p).on_press(
+                        |s: &mut State| {
                             s.adobe_dialog_open = false;
                             s.set_tab(Tab::Editor);
-                        }),
-                    )
+                        },
+                    ))
                     .child(
                         button("adobe-close-result", "关闭", p, false)
                             .on_press(|s: &mut State| s.adobe_dialog_open = false),
@@ -1543,7 +3327,10 @@ fn adobe_dialog(s: &State, p: &Palette) -> El {
             );
         }
     }
-    if s.adobe_document.as_ref().is_some_and(|d| d.format == "psd" && d.layer_count > 0) {
+    if s.adobe_document
+        .as_ref()
+        .is_some_and(|d| d.format == "psd" && d.layer_count > 0)
+    {
         box_col = box_col.child(
             row()
                 .key("adobe-psd-actions")
@@ -1574,8 +3361,7 @@ fn adobe_dialog(s: &State, p: &Palette) -> El {
                 ),
         );
     }
-    el()
-        .key("adobe-scrim")
+    el().key("adobe-scrim")
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
@@ -1603,7 +3389,11 @@ fn pack_panel(s: &State, p: &Palette) -> El {
                 .radius(6.0)
                 .fill(p.panel2)
                 .border(1.0, p.border)
-                .child(text(format!("{}…", short_id(&pack.id))).font(theme::MONO).color(p.text))
+                .child(
+                    text(format!("{}…", short_id(&pack.id)))
+                        .font(theme::MONO)
+                        .color(p.text),
+                )
                 .child(muted(fmt_bytes(pack.size_bytes), p))
                 .child(muted(fmt_time(pack.created_at), p))
                 .child(el().grow(1.0))
@@ -1614,7 +3404,11 @@ fn pack_panel(s: &State, p: &Palette) -> El {
         list = list.child(muted("还没有打包记录", p));
     }
     panel(p)
-        .child(section_title("工程打包", Some(format!("{}", s.packs.len())), p))
+        .child(section_title(
+            "工程打包",
+            Some(format!("{}", s.packs.len())),
+            p,
+        ))
         .child(
             row()
                 .w_full()
@@ -1623,7 +3417,11 @@ fn pack_panel(s: &State, p: &Palette) -> El {
                 .child(
                     button(
                         "create-pack",
-                        if s.action_pending { "打包中…" } else { "打包工程" },
+                        if s.action_pending {
+                            "打包中…"
+                        } else {
+                            "打包工程"
+                        },
                         p,
                         true,
                     )
@@ -1647,8 +3445,13 @@ fn export_panel(s: &State, p: &Palette) -> El {
         .current_branch()
         .map(|b| b.name.clone())
         .unwrap_or_else(|| "主分支".into());
+    let jianying_ready = s
+        .export_check
+        .as_ref()
+        .and_then(|check| check.timeline.as_ref())
+        .is_some();
     let mut body = panel(p).child(section_title(
-        "导出 MP4",
+        "导出",
         Some(format!("{} 条记录", s.exports.len())),
         p,
     ));
@@ -1656,10 +3459,15 @@ fn export_panel(s: &State, p: &Palette) -> El {
         .w_full()
         .gap(8.0)
         .center_y()
+        .flex_wrap()
         .child(
             button(
                 "create-export",
-                if s.action_pending { "导出中…" } else { "导出 MP4" },
+                if s.action_pending {
+                    "导出中…"
+                } else {
+                    "导出 MP4"
+                },
                 p,
                 true,
             )
@@ -1680,21 +3488,57 @@ fn export_panel(s: &State, p: &Palette) -> El {
             }),
         )
         .child(
+            button(
+                "create-jianying-export",
+                if s.action_pending {
+                    "生成剪映草稿中…"
+                } else {
+                    "一键导出到剪映"
+                },
+                p,
+                false,
+            )
+            .disabled(branch_id.is_none() || s.action_pending || !jianying_ready)
+            .help("时间轴 → 剪映草稿包 ZIP（不需要 ffmpeg）")
+            .on_press(move |s: &mut State| {
+                let Some(project_id) = s.project_id.clone() else {
+                    return;
+                };
+                let branch_id = s.current_branch().map(|b| b.id.clone());
+                s.request_action(Action::CreateJianYingExport {
+                    project_id,
+                    branch_id,
+                });
+            }),
+        )
+        .child(
             button("refresh-export", "重新检查", p, false)
                 .on_press(|s: &mut State| s.start_refresh()),
         )
-        .child(text(format!("当前分支：{branch_name}")).font(theme::LABEL).color(p.text))
-        .child(muted("时间轴图片/视频 clip → H.264 MP4", p));
+        .child(
+            text(format!("当前分支：{branch_name}"))
+                .font(theme::LABEL)
+                .color(p.text),
+        )
+        .child(muted(
+            "时间轴 → H.264 MP4 或剪映草稿包 ZIP（剪映不需要 ffmpeg）",
+            p,
+        ));
     body = body.child(actions);
+    if let Some(msg) = &s.export_message {
+        body = body.child(
+            inset_card(p)
+                .key("export-message")
+                .child(text(msg.clone()).font(theme::LABEL).color(p.ok).wrap()),
+        );
+    }
     if let Some(check) = &s.export_check {
         body = body.child(
-            text(
-                if check.ok {
-                    "可以导出".to_string()
-                } else {
-                    format!("有 {} 个问题会阻止导出", check.blockers.len())
-                },
-            )
+            text(if check.ok {
+                "可以导出".to_string()
+            } else {
+                format!("有 {} 个问题会阻止导出", check.blockers.len())
+            })
             .font(theme::LABEL)
             .color(if check.ok { p.ok } else { p.danger }),
         );
@@ -1732,6 +3576,16 @@ fn export_panel(s: &State, p: &Palette) -> El {
     }
     let mut list = col().w_full().gap(5.0);
     for record in &s.exports {
+        let format = if record.format.is_empty() {
+            "mp4"
+        } else {
+            record.format.as_str()
+        };
+        let filename = if record.filename.is_empty() {
+            format!("{}.{format}", short_id(&record.id))
+        } else {
+            record.filename.clone()
+        };
         list = list.child(
             row()
                 .w_full()
@@ -1742,20 +3596,25 @@ fn export_panel(s: &State, p: &Palette) -> El {
                 .radius(6.0)
                 .fill(p.panel2)
                 .border(1.0, p.border)
-                .child(text(format!("{}…", short_id(&record.id))).font(theme::MONO).color(p.text))
+                .child(
+                    text(format!("{}…", short_id(&record.id)))
+                        .font(theme::MONO)
+                        .color(p.text),
+                )
+                .child(badge(format!(".{format}"), p.accent, p))
+                .child(muted(filename, p).truncate())
                 .child(muted(fmt_bytes(record.size_bytes), p))
                 .child(muted(fmt_time(record.created_at), p))
                 .child(el().grow(1.0))
                 .child(
                     muted(
                         format!(
-                            "分支 {} · /api/v1/exports/{}/file",
+                            "分支 {}",
                             record
                                 .branch_id
                                 .as_deref()
                                 .map(short_id)
-                                .unwrap_or_else(|| "—".into()),
-                            record.id
+                                .unwrap_or_else(|| "—".into())
                         ),
                         p,
                     )
@@ -1773,7 +3632,7 @@ fn export_panel(s: &State, p: &Palette) -> El {
 // 剪辑
 // ================================================================
 fn editor_desk(s: &State, p: &Palette) -> DeskParts {
-    let mut side = sidebar_box(p);
+    let mut side = sidebar_box(s, p);
     let Some(project_id) = s.project_id.clone() else {
         side = side.child(section_title("素材库", Some("0".into()), p));
         side = side.child(muted("先选一个工程。", p));
@@ -1816,28 +3675,45 @@ fn editor_desk(s: &State, p: &Palette) -> DeskParts {
                     }),
             )
             .child(
-                button("asset-review-filter", format!("审阅：{review_label}"), p, false)
-                    .w_full()
-                    .on_press(|s: &mut State| {
-                        s.asset_review = (s.asset_review + 1) % REVIEW_FILTERS.len();
-                    }),
+                button(
+                    "asset-review-filter",
+                    format!("审阅：{review_label}"),
+                    p,
+                    false,
+                )
+                .w_full()
+                .on_press(|s: &mut State| {
+                    s.asset_review = (s.asset_review + 1) % REVIEW_FILTERS.len();
+                }),
             )
             .child(
-                button("asset-quality-filter", format!("体检：{quality_label}"), p, false)
-                    .w_full()
-                    .on_press(|s: &mut State| {
-                        s.asset_quality = (s.asset_quality + 1) % QUALITY_FILTERS.len();
-                    }),
+                button(
+                    "asset-quality-filter",
+                    format!("体检：{quality_label}"),
+                    p,
+                    false,
+                )
+                .w_full()
+                .on_press(|s: &mut State| {
+                    s.asset_quality = (s.asset_quality + 1) % QUALITY_FILTERS.len();
+                }),
             ),
     );
 
-    let mut asset_list = scroll_col().key("asset-list").w_full().grow(1.0).min_h(0.0).gap(6.0);
+    let mut asset_list = scroll_col()
+        .key("asset-list")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(6.0);
     for asset in &visible {
         let id = asset.id.clone();
         let fname = asset.file_name().to_string();
         let is_psd = asset.rel_path.to_lowercase().ends_with(".psd");
         let photo_capable = asset.kind == "image" || is_psd;
         let active = s.selected_asset_id.as_deref() == Some(asset.id.as_str());
+        let drag_id = id.clone();
+        let drag_name = fname.clone();
         let btn = el()
             .key(format!("asset-{}", asset.id))
             .role("button")
@@ -1845,6 +3721,16 @@ fn editor_desk(s: &State, p: &Palette) -> DeskParts {
             .focusable(true)
             .press_on_return()
             .cursor(Cursor::Pointer)
+            .on_drag_payload(move |_: &State| {
+                Some(
+                    DragPayload::new(AssetDragPayload {
+                        id: drag_id.clone(),
+                        name: drag_name.clone(),
+                    })
+                    .with_tag("text/asset-id"),
+                )
+            })
+            .drag_preview_label(format!("素材：{}", asset.file_name()))
             .w_full()
             .padding(7.0)
             .gap(5.0)
@@ -1870,7 +3756,10 @@ fn editor_desk(s: &State, p: &Palette) -> DeskParts {
                     )
                     .child(
                         muted(
-                            format!("{} · {} · {}", asset.kind, asset.review_state, asset.quality),
+                            format!(
+                                "{} · {} · {}",
+                                asset.kind, asset.review_state, asset.quality
+                            ),
                             p,
                         )
                         .truncate(),
@@ -1891,10 +3780,7 @@ fn editor_desk(s: &State, p: &Palette) -> DeskParts {
         .min_h(0.0)
         .padding(12.0)
         .gap(8.0);
-    let project_name = s
-        .project()
-        .map(|pr| pr.name.clone())
-        .unwrap_or_default();
+    let project_name = s.project().map(|pr| pr.name.clone()).unwrap_or_default();
     let branch_name = s
         .current_branch()
         .map(|b| b.name.clone())
@@ -1907,21 +3793,24 @@ fn editor_desk(s: &State, p: &Palette) -> DeskParts {
         .unwrap_or(0);
     let timeline_mode = s.editor_view == EditorView::Timeline;
     let photo_mode = s.editor_view == EditorView::Photo;
-    let mode_timeline = button("editor-mode-timeline", "剪辑 / 时间轴", p, timeline_mode)
-        .on_press(|s: &mut State| {
+    let mode_timeline = button("editor-mode-timeline", "剪辑 / 时间轴", p, timeline_mode).on_press(
+        |s: &mut State| {
             s.editor_view = EditorView::Timeline;
-        });
-    let mode_photo = button("editor-mode-photo", "P 图", p, photo_mode)
-        .on_press(|s: &mut State| {
+        },
+    );
+    let mode_photo =
+        button("editor-mode-photo", "P 图", p, photo_mode).on_press(|s: &mut State| {
             s.editor_view = EditorView::Photo;
-            let target = s.selected_asset().cloned().filter(|a| {
-                a.kind == "image" || a.rel_path.to_lowercase().ends_with(".psd")
-            }).or_else(|| {
-                s.assets
-                    .iter()
-                    .find(|a| a.kind == "image" || a.rel_path.to_lowercase().ends_with(".psd"))
-                    .cloned()
-            });
+            let target = s
+                .selected_asset()
+                .cloned()
+                .filter(|a| a.kind == "image" || a.rel_path.to_lowercase().ends_with(".psd"))
+                .or_else(|| {
+                    s.assets
+                        .iter()
+                        .find(|a| a.kind == "image" || a.rel_path.to_lowercase().ends_with(".psd"))
+                        .cloned()
+                });
             if let Some(asset) = target {
                 let is_psd = asset.rel_path.to_lowercase().ends_with(".psd");
                 let title = asset.file_name().to_string();
@@ -1951,11 +3840,8 @@ fn editor_desk(s: &State, p: &Palette) -> DeskParts {
 
     let selected = s.selected_asset();
     let mut preview = panel(p).key("editor-preview").h(250.0).shrink();
-    let photo_ready = selected.is_some_and(|a| {
-        s.photo_doc
-            .as_ref()
-            .is_some_and(|d| d.asset_id == a.id)
-    });
+    let photo_ready =
+        selected.is_some_and(|a| s.photo_doc.as_ref().is_some_and(|d| d.asset_id == a.id));
     preview = preview.child(
         row()
             .w_full()
@@ -1978,31 +3864,44 @@ fn editor_desk(s: &State, p: &Palette) -> DeskParts {
                     .center_y()
                     .child(if let Some(asset) = selected {
                         let id = asset.id.clone();
-                        button("editor-to-review", "去审阅", p, false).on_press(move |s: &mut State| {
-                            s.review_detail_id = Some(id.clone());
-                            s.set_tab(Tab::Review);
-                        })
+                        button("editor-to-review", "去审阅", p, false).on_press(
+                            move |s: &mut State| {
+                                s.review_detail_id = Some(id.clone());
+                                s.set_tab(Tab::Review);
+                            },
+                        )
                     } else {
                         el()
                     })
-                    .child(if selected.is_some_and(|a| a.kind == "image" || a.rel_path.to_lowercase().ends_with(".psd")) {
-                        button("preview-open-photo", "在 P 图中编辑", p, true).on_press(|s: &mut State| {
-                            s.editor_view = EditorView::Photo;
-                            if let Some(asset) = s.selected_asset().cloned() {
-                                let is_psd = asset.rel_path.to_lowercase().ends_with(".psd");
-                                let title = asset.file_name().to_string();
-                                s.open_photo_asset(asset.id, title, is_psd);
-                            }
-                        })
-                    } else {
-                        el()
-                    })
-                    .child(if selected.is_some_and(|a| matches!(a.kind.as_str(), "image" | "video" | "audio")) {
-                        button("preview-add-timeline", "＋ 加入时间轴", p, false)
-                            .on_press(|s: &mut State| s.add_selected_asset_to_timeline())
-                    } else {
-                        el()
-                    })
+                    .child(
+                        if selected.is_some_and(|a| {
+                            a.kind == "image" || a.rel_path.to_lowercase().ends_with(".psd")
+                        }) {
+                            button("preview-open-photo", "在 P 图中编辑", p, true).on_press(
+                                |s: &mut State| {
+                                    s.editor_view = EditorView::Photo;
+                                    if let Some(asset) = s.selected_asset().cloned() {
+                                        let is_psd =
+                                            asset.rel_path.to_lowercase().ends_with(".psd");
+                                        let title = asset.file_name().to_string();
+                                        s.open_photo_asset(asset.id, title, is_psd);
+                                    }
+                                },
+                            )
+                        } else {
+                            el()
+                        },
+                    )
+                    .child(
+                        if selected
+                            .is_some_and(|a| matches!(a.kind.as_str(), "image" | "video" | "audio"))
+                        {
+                            button("preview-add-timeline", "＋ 加入时间轴", p, false)
+                                .on_press(|s: &mut State| s.add_selected_asset_to_timeline())
+                        } else {
+                            el()
+                        },
+                    )
                     .child(muted("素材模式", p)),
             ),
     );
@@ -2017,16 +3916,13 @@ fn editor_desk(s: &State, p: &Palette) -> DeskParts {
         .border(1.0, p.border);
     if photo_ready {
         if let Some(doc) = &s.photo_doc {
-            screen = screen
-                .padding(6.0)
-                .child(
-                    el()
-                        .w_full()
-                        .grow(1.0)
-                        .min_h(0.0)
-                        .clip_rounded(6.0)
-                        .pixels_fit(doc.pixels(), SurfaceFit::Fit),
-                );
+            screen = screen.padding(6.0).child(
+                el().w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .clip_rounded(6.0)
+                    .pixels_fit(doc.pixels(), SurfaceFit::Fit),
+            );
         }
     } else if let Some(asset) = selected {
         screen = screen
@@ -2052,15 +3948,35 @@ fn editor_desk(s: &State, p: &Palette) -> DeskParts {
                     .gap(6.0)
                     .center_y()
                     .child(badge(asset.kind.clone(), p.accent, p))
-                    .child(badge(asset.review_state.clone(), state_color(&asset.review_state, p), p))
-                    .child(badge(asset.quality.clone(), state_color(&asset.quality, p), p))
-                    .child(badge(asset.media_state.clone(), state_color(&asset.media_state, p), p)),
+                    .child(badge(
+                        asset.review_state.clone(),
+                        state_color(&asset.review_state, p),
+                        p,
+                    ))
+                    .child(badge(
+                        asset.quality.clone(),
+                        state_color(&asset.quality, p),
+                        p,
+                    ))
+                    .child(badge(
+                        asset.media_state.clone(),
+                        state_color(&asset.media_state, p),
+                        p,
+                    )),
             )
-            .child(muted(format!("{} · /api/v1/assets/{}/file", fmt_bytes(asset.size_bytes), asset.id), p));
+            .child(muted(
+                format!(
+                    "{} · /api/v1/assets/{}/file",
+                    fmt_bytes(asset.size_bytes),
+                    asset.id
+                ),
+                p,
+            ));
     } else {
-        screen = screen
-            .child(title("点左边的素材开始编辑", p))
-            .child(muted("图片 / 视频 / 音频 / 文本素材都会显示在这里；P 图在右上角切换。", p));
+        screen = screen.child(title("点左边的素材开始编辑", p)).child(muted(
+            "图片 / 视频 / 音频 / 文本素材都会显示在这里；P 图在右上角切换。",
+            p,
+        ));
     }
     preview = preview.child(screen);
     main = main.child(preview);
@@ -2070,11 +3986,21 @@ fn editor_desk(s: &State, p: &Palette) -> DeskParts {
 }
 
 fn photo_view(s: &State, p: &Palette) -> El {
-    let mut view = col().key("photo-view").w_full().grow(1.0).min_h(0.0).gap(8.0);
+    let mut view = col()
+        .key("photo-view")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(8.0);
     let doc_info = s
         .photo_doc
         .as_ref()
-        .map(|d| format!("{} · {}×{} · 图层：底图 + 标注层", d.title, d.width, d.height))
+        .map(|d| {
+            format!(
+                "{} · {}×{} · 图层：底图 + 标注层",
+                d.title, d.width, d.height
+            )
+        })
         .unwrap_or_else(|| {
             if s.photo_loading {
                 "正在加载图片…".to_string()
@@ -2125,12 +4051,12 @@ fn photo_view(s: &State, p: &Palette) -> El {
                     .gap(8.0)
                     .flex_wrap()
                     .child(
-                        text(s.photo_message.clone().unwrap_or_default())
+                        copy_text(s.photo_message.clone().unwrap_or_default())
                             .font(theme::small())
                             .color(p.ok),
                     )
                     .child(
-                        text(s.photo_error.clone().unwrap_or_default())
+                        copy_text(s.photo_error.clone().unwrap_or_default())
                             .font(theme::small())
                             .color(p.danger),
                     ),
@@ -2142,15 +4068,10 @@ fn photo_view(s: &State, p: &Palette) -> El {
     for (tool, label, shortcut) in PHOTO_TOOLS {
         let active = s.photo_tool == tool;
         tools = tools.child(
-            button(
-                format!("photo-tool-{tool:?}"),
-                label,
-                p,
-                active,
-            )
-            .help(format!("{label}（{shortcut}）"))
-            .disabled(!has_doc)
-            .on_press(move |s: &mut State| s.choose_photo_tool(tool)),
+            button(format!("photo-tool-{tool:?}"), label, p, active)
+                .help(format!("{label}（{shortcut}）"))
+                .disabled(!has_doc)
+                .on_press(move |s: &mut State| s.choose_photo_tool(tool)),
         );
     }
     tools = tools.child(el().w(8.0));
@@ -2158,8 +4079,7 @@ fn photo_view(s: &State, p: &Palette) -> El {
         let color = crate::photo::parse_hex(hex).unwrap_or([255, 255, 255, 255]);
         let active = s.photo_picked_color.is_none() && s.photo_color % PHOTO_COLORS.len() == idx;
         tools = tools.child(
-            el()
-                .key(format!("photo-color-{idx}"))
+            el().key(format!("photo-color-{idx}"))
                 .role("button")
                 .label(format!("颜色 {hex}"))
                 .focusable(true)
@@ -2177,8 +4097,7 @@ fn photo_view(s: &State, p: &Palette) -> El {
     }
     if let Some([r, g, b, _]) = s.photo_picked_color {
         tools = tools.child(
-            el()
-                .key("photo-picked-color")
+            el().key("photo-picked-color")
                 .role("button")
                 .label(format!("吸管取色 #{r:02x}{g:02x}{b:02x}"))
                 .help("当前使用吸管取到的颜色；点色板可切回预设色")
@@ -2197,7 +4116,10 @@ fn photo_view(s: &State, p: &Palette) -> El {
         .child(
             button(
                 "photo-brush-size",
-                format!("笔刷 {}px", PHOTO_BRUSHES[s.photo_brush.min(PHOTO_BRUSHES.len() - 1)] as i32),
+                format!(
+                    "笔刷 {}px",
+                    PHOTO_BRUSHES[s.photo_brush.min(PHOTO_BRUSHES.len() - 1)] as i32
+                ),
                 p,
                 false,
             )
@@ -2209,7 +4131,10 @@ fn photo_view(s: &State, p: &Palette) -> El {
         .child(
             button(
                 "photo-text-size",
-                format!("字号 {}px", PHOTO_TEXT_SIZES[s.photo_text_size.min(PHOTO_TEXT_SIZES.len() - 1)] as i32),
+                format!(
+                    "字号 {}px",
+                    PHOTO_TEXT_SIZES[s.photo_text_size.min(PHOTO_TEXT_SIZES.len() - 1)] as i32
+                ),
                 p,
                 false,
             )
@@ -2282,43 +4207,40 @@ fn photo_view(s: &State, p: &Palette) -> El {
     view = view.child(panel(p).key("photo-tools").child(tools));
 
     view = view.child(
-        panel(p)
-            .key("photo-text-row")
-            .child(
-                row()
-                    .w_full()
-                    .center_y()
-                    .gap(6.0)
-                    .child(
-                        text_field(
-                            &s.photo_text,
-                            "photo-text",
-                            "文字内容（选择文字工具后点击画布定位，支持中文）",
-                            p,
-                        )
-                        .on_edit(|s: &mut State| &mut s.photo_text)
-                        .grow(1.0)
-                        .on_submit(|s: &mut State, _| s.photo_add_text()),
-                    )
-                    .child(
-                        button("photo-add-text", "添加文字图层", p, true)
-                            .disabled(!has_doc)
-                            .on_press(|s: &mut State| s.photo_add_text()),
-                    )
-                    .child(muted(
-                        format!(
-                            "锚点 {:.0}% / {:.0}%",
-                            s.photo_anchor[0] * 100.0,
-                            s.photo_anchor[1] * 100.0
-                        ),
+        panel(p).key("photo-text-row").child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(6.0)
+                .child(
+                    text_field(
+                        &s.photo_text,
+                        "photo-text",
+                        "文字内容（选择文字工具后点击画布定位，支持中文）",
                         p,
-                    )),
-            ),
+                    )
+                    .on_edit(|s: &mut State| &mut s.photo_text)
+                    .grow(1.0)
+                    .on_submit(|s: &mut State, _| s.photo_add_text()),
+                )
+                .child(
+                    button("photo-add-text", "添加文字图层", p, true)
+                        .disabled(!has_doc)
+                        .on_press(|s: &mut State| s.photo_add_text()),
+                )
+                .child(muted(
+                    format!(
+                        "锚点 {:.0}% / {:.0}%",
+                        s.photo_anchor[0] * 100.0,
+                        s.photo_anchor[1] * 100.0
+                    ),
+                    p,
+                )),
+        ),
     );
 
     let canvas_area = if let Some(doc) = &s.photo_doc {
-        el()
-            .key("photo-canvas")
+        el().key("photo-canvas")
             .role("img")
             .label("P 图画布")
             .w_full()
@@ -2345,10 +4267,14 @@ fn photo_view(s: &State, p: &Palette) -> El {
             .min_h(260.0)
             .center()
             .child(title("图片没有打开", p))
-            .child(text(err.clone()).font(theme::LABEL).color(p.danger).wrap())
             .child(
-                button("photo-reload", "重试", p, true)
-                    .on_press(|s: &mut State| s.reload_photo()),
+                copy_text(err.clone())
+                    .font(theme::LABEL)
+                    .color(p.danger)
+                    .wrap(),
+            )
+            .child(
+                button("photo-reload", "重试", p, true).on_press(|s: &mut State| s.reload_photo()),
             )
     } else {
         panel(p)
@@ -2550,8 +4476,7 @@ fn track_toggle(
     p: &Palette,
 ) -> El {
     let tid = track_id.to_string();
-    el()
-        .key(key)
+    el().key(key)
         .role("button")
         .label(tip)
         .help(format!("{tip}轨道 {track_id}"))
@@ -2561,7 +4486,11 @@ fn track_toggle(
         .size(20.0, 20.0)
         .center()
         .radius(4.0)
-        .fill(if active { p.accent.alpha(0.24) } else { p.panel2 })
+        .fill(if active {
+            p.accent.alpha(0.24)
+        } else {
+            p.panel2
+        })
         .border(1.0, if active { p.accent } else { p.border })
         .hover_fill(p.hover)
         .child(
@@ -2613,9 +4542,7 @@ fn clip_drag_move(
                 .timeline_doc
                 .as_ref()
                 .and_then(|doc| timeline::clip_value(doc, &clip_id))
-                .map(|clip| {
-                    timeline::clip_start(&clip) + ((d.x / pps) * 1000.0).round() as i64
-                });
+                .map(|clip| timeline::clip_start(&clip) + ((d.x / pps) * 1000.0).round() as i64);
             let Some(at) = at else {
                 return;
             };
@@ -2696,7 +4623,10 @@ fn clip_drag_move(
             }
         }
         Phase::Up => {
-            if s.timeline_drag.as_ref().is_some_and(|d| d.clip_id == clip_id) {
+            if s.timeline_drag
+                .as_ref()
+                .is_some_and(|d| d.clip_id == clip_id)
+            {
                 s.timeline_drag = None;
             }
         }
@@ -2707,21 +4637,26 @@ fn timeline_panel(s: &State, p: &Palette) -> El {
     let pal = *p;
     let pps = 56.0 * s.timeline_zoom.clamp(0.5, 3.0);
     let mut panel_box = panel(p).key("timeline-panel").grow(1.0).min_h(0.0);
-    let dirty_text = if s.timeline_dirty { "未保存" } else { "已保存" };
+    let dirty_text = if s.timeline_dirty {
+        "未保存"
+    } else {
+        "已保存"
+    };
     let mut tools = row().w_full().center_y().gap(5.0).flex_wrap();
     tools = tools
         .child(text("时间轴").font(theme::TITLE).color(p.text))
-        .child(
-            badge(
-                format!(
-                    "{} · {} 片段",
-                    dirty_text,
-                    s.timeline_doc.as_ref().map(timeline::clip_count).unwrap_or(0)
-                ),
-                if s.timeline_dirty { p.warn } else { p.ok },
-                p,
+        .child(badge(
+            format!(
+                "{} · {} 片段",
+                dirty_text,
+                s.timeline_doc
+                    .as_ref()
+                    .map(timeline::clip_count)
+                    .unwrap_or(0)
             ),
-        )
+            if s.timeline_dirty { p.warn } else { p.ok },
+            p,
+        ))
         .child(
             button("timeline-undo", "撤销", p, false)
                 .disabled(s.timeline_undo.is_empty())
@@ -2784,20 +4719,20 @@ fn timeline_panel(s: &State, p: &Palette) -> El {
             button("timeline-zoom-in", "放大", p, false)
                 .on_press(|s: &mut State| s.timeline_zoom = (s.timeline_zoom + 0.25).min(3.0)),
         )
-        .child(el().grow(1.0))
-        .child(
-            purple_button("timeline-save", "保存时间轴", p)
-                .disabled(s.timeline_doc.is_none() || s.action_pending)
-                .on_press(|s: &mut State| s.save_timeline()),
-        );
+        .child(el().grow(1.0));
     panel_box = panel_box.child(tools.key("timeline-tools"));
     let mut sub_row = row().key("timeline-sub-row").w_full().center_y().gap(6.0);
     sub_row = sub_row
         .child(
-            text_field(&s.subtitle_input, "subtitle-input", "字幕文本（回车或点 + 字幕）", p)
-                .on_edit(|s: &mut State| &mut s.subtitle_input)
-                .on_submit(|s: &mut State, _| s.add_subtitle())
-                .grow(1.0),
+            text_field(
+                &s.subtitle_input,
+                "subtitle-input",
+                "字幕文本（回车或点 + 字幕）",
+                p,
+            )
+            .on_edit(|s: &mut State| &mut s.subtitle_input)
+            .on_submit(|s: &mut State, _| s.add_subtitle())
+            .grow(1.0),
         )
         .child(
             button("timeline-add-subtitle", "+ 字幕", p, true)
@@ -2810,12 +4745,9 @@ fn timeline_panel(s: &State, p: &Palette) -> El {
         ))
         .child(
             muted(
-                s.timeline_message
-                    .clone()
-                    .unwrap_or_else(|| {
-                        "拖动移动 · 拖两端修剪 · 剃刀点击切开 · 轨道头 M/L/H 静音/锁定/隐藏"
-                            .into()
-                    }),
+                s.timeline_message.clone().unwrap_or_else(|| {
+                    "拖动移动 · 拖两端修剪 · 剃刀点击切开 · 轨道头 M/L/H 静音/锁定/隐藏".into()
+                }),
                 p,
             )
             .truncate(),
@@ -2842,7 +4774,11 @@ fn timeline_panel(s: &State, p: &Palette) -> El {
                 [x, 24.0],
                 1.0,
                 LineCap::Butt,
-                if (t as i32) % 5 == 0 { pal.muted } else { pal.border },
+                if (t as i32) % 5 == 0 {
+                    pal.muted
+                } else {
+                    pal.border
+                },
             );
             t += step;
         }
@@ -2850,34 +4786,41 @@ fn timeline_panel(s: &State, p: &Palette) -> El {
         let px = 8.0 + (playhead_ms.max(0) as f32 / 1000.0) * pps;
         shape = shape
             .line([px, 0.0], [px, 24.0], 2.0, LineCap::Butt, pal.danger)
-            .fill(
-                [[px - 5.0, 0.0], [px + 5.0, 0.0], [px, 7.0]],
-                pal.danger,
-            );
+            .fill([[px - 5.0, 0.0], [px + 5.0, 0.0], [px, 7.0]], pal.danger);
         shape
     })
     .key("timeline-ruler")
     .w(width)
     .h(24.0)
     .cursor(Cursor::Pointer)
-    .on_drag(move |s: &mut State, d: &mut rune::Drag, _tx: &mut rune::Tx| {
-        if d.phase == Phase::Down {
-            let ms = (((d.x - 8.0).max(0.0) / pps) * 1000.0).round() as i64;
-            let max_ms = s
-                .timeline_doc
-                .as_ref()
-                .map(timeline::duration_ms)
-                .unwrap_or(6000)
-                .max(6000);
-            s.playhead_ms = ms.clamp(0, max_ms);
-            s.select_clip(None);
-        }
-    });
+    .on_drag(
+        move |s: &mut State, d: &mut rune::Drag, _tx: &mut rune::Tx| {
+            if d.phase == Phase::Down {
+                let ms = (((d.x - 8.0).max(0.0) / pps) * 1000.0).round() as i64;
+                let max_ms = s
+                    .timeline_doc
+                    .as_ref()
+                    .map(timeline::duration_ms)
+                    .unwrap_or(6000)
+                    .max(6000);
+                s.playhead_ms = ms.clamp(0, max_ms);
+                s.select_clip(None);
+            }
+        },
+    );
 
     let mut rows = col().w(width).gap(6.0).child(ruler);
     for track in timeline::tracks(doc) {
-        let track_id = track.get("id").and_then(|v| v.as_str()).unwrap_or("?").to_string();
-        let kind = track.get("kind").and_then(|v| v.as_str()).unwrap_or("video").to_string();
+        let track_id = track
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("?")
+            .to_string();
+        let kind = track
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .unwrap_or("video")
+            .to_string();
         let kind_color = clip_track_color(&kind, p);
         let letter = match kind.as_str() {
             "video" => "V",
@@ -2897,29 +4840,38 @@ fn timeline_panel(s: &State, p: &Palette) -> El {
             .fill(if hidden { p.input.alpha(0.55) } else { p.input })
             .border(1.0, if locked { p.warn.alpha(0.55) } else { p.border })
             .cursor(Cursor::Pointer)
-            .on_drag(move |s: &mut State, d: &mut rune::Drag, _tx: &mut rune::Tx| {
-                if d.phase == Phase::Down {
-                    let ms = (((d.x - 8.0).max(0.0) / pps) * 1000.0).round() as i64;
-                    let max_ms = s
-                        .timeline_doc
-                        .as_ref()
-                        .map(timeline::duration_ms)
-                        .unwrap_or(6000)
-                        .max(6000);
-                    s.playhead_ms = ms.clamp(0, max_ms);
-                    s.select_clip(None);
-                }
-            });
-        let clips = track.get("clips").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            .on_drag(
+                move |s: &mut State, d: &mut rune::Drag, _tx: &mut rune::Tx| {
+                    if d.phase == Phase::Down {
+                        let ms = (((d.x - 8.0).max(0.0) / pps) * 1000.0).round() as i64;
+                        let max_ms = s
+                            .timeline_doc
+                            .as_ref()
+                            .map(timeline::duration_ms)
+                            .unwrap_or(6000)
+                            .max(6000);
+                        s.playhead_ms = ms.clamp(0, max_ms);
+                        s.select_clip(None);
+                    }
+                },
+            );
+        let clips = track
+            .get("clips")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
         if clips.is_empty() {
             lane = lane.child(
-                el()
-                    .absolute(10.0, 17.0)
+                el().absolute(10.0, 17.0)
                     .child(muted("空轨道：从上方＋加入素材或字幕", p)),
             );
         }
         for clip in clips {
-            let cid = clip.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let cid = clip
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
             let start = timeline::clip_start(&clip);
             let dur = timeline::clip_duration(&clip);
             let left = 8.0 + (start as f32 / 1000.0) * pps;
@@ -2978,10 +4930,16 @@ fn timeline_panel(s: &State, p: &Palette) -> El {
                     },
                 )
                 .shadow(1.0, 4.0, p.shadow_alt)
-                .cursor(if locked { Cursor::NotAllowed } else { Cursor::Pointer })
-                .on_drag(move |s: &mut State, d: &mut rune::Drag, _tx: &mut rune::Tx| {
-                    clip_drag_move(s, d, TimelineDragMode::Move, clip_id_move.clone(), pps);
+                .cursor(if locked {
+                    Cursor::NotAllowed
+                } else {
+                    Cursor::Pointer
                 })
+                .on_drag(
+                    move |s: &mut State, d: &mut rune::Drag, _tx: &mut rune::Tx| {
+                        clip_drag_move(s, d, TimelineDragMode::Move, clip_id_move.clone(), pps);
+                    },
+                )
                 .child(
                     col()
                         .w_full()
@@ -2993,49 +4951,51 @@ fn timeline_panel(s: &State, p: &Palette) -> El {
                                 .color(p.text)
                                 .truncate(),
                         )
-                        .child(
-                            muted(
-                                time_text,
-                                p,
-                            )
-                            .truncate(),
-                        ),
+                        .child(muted(time_text, p).truncate()),
                 );
             if s.timeline_tool == TimelineTool::Select && !locked {
                 clip_el = clip_el.child(
-                    el()
-                        .key(format!("clip-left-{clip_id}"))
+                    el().key(format!("clip-left-{clip_id}"))
                         .absolute(0.0, 0.0)
                         .w(7.0)
                         .h(46.0)
                         .fill(kind_color.alpha(0.45))
                         .cursor(Cursor::ResizeEw)
-                        .on_drag(move |s: &mut State, d: &mut rune::Drag, _tx: &mut rune::Tx| {
-                            clip_drag_move(s, d, TimelineDragMode::TrimLeft, clip_id_l.clone(), pps);
-                        }),
+                        .on_drag(
+                            move |s: &mut State, d: &mut rune::Drag, _tx: &mut rune::Tx| {
+                                clip_drag_move(
+                                    s,
+                                    d,
+                                    TimelineDragMode::TrimLeft,
+                                    clip_id_l.clone(),
+                                    pps,
+                                );
+                            },
+                        ),
                 );
                 clip_el = clip_el.child(
-                    el()
-                        .key(format!("clip-right-{clip_id}"))
+                    el().key(format!("clip-right-{clip_id}"))
                         .absolute((cwidth - 7.0).max(0.0), 0.0)
                         .w(7.0)
                         .h(46.0)
                         .fill(kind_color.alpha(0.45))
                         .cursor(Cursor::ResizeEw)
-                        .on_drag(move |s: &mut State, d: &mut rune::Drag, _tx: &mut rune::Tx| {
-                            clip_drag_move(s, d, TimelineDragMode::TrimRight, clip_id_r.clone(), pps);
-                        }),
+                        .on_drag(
+                            move |s: &mut State, d: &mut rune::Drag, _tx: &mut rune::Tx| {
+                                clip_drag_move(
+                                    s,
+                                    d,
+                                    TimelineDragMode::TrimRight,
+                                    clip_id_r.clone(),
+                                    pps,
+                                );
+                            },
+                        ),
                 );
             }
             lane = lane.child(clip_el);
         }
-        lane = lane.child(
-            el()
-                .absolute(playhead_x, 0.0)
-                .w(1.5)
-                .h(54.0)
-                .fill(p.danger),
-        );
+        lane = lane.child(el().absolute(playhead_x, 0.0).w(1.5).h(54.0).fill(p.danger));
         let header = row()
             .w(118.0)
             .center_y()
@@ -3221,16 +5181,17 @@ fn timeline_panel(s: &State, p: &Palette) -> El {
                         .on_press(|s: &mut State| s.timeline_delete_selected()),
                 );
             if track_kind == "text" {
-                inspector = inspector.child(
-                    text_field(&s.clip_text_edit, "clip-text", "字幕文本", p)
-                        .on_edit(|s: &mut State| &mut s.clip_text_edit)
-                        .on_submit(|s: &mut State, _| s.apply_clip_text())
-                        .grow(1.0),
-                )
-                .child(
-                    button("clip-text-apply", "应用字幕", p, true)
-                        .on_press(|s: &mut State| s.apply_clip_text()),
-                );
+                inspector = inspector
+                    .child(
+                        text_field(&s.clip_text_edit, "clip-text", "字幕文本", p)
+                            .on_edit(|s: &mut State| &mut s.clip_text_edit)
+                            .on_submit(|s: &mut State, _| s.apply_clip_text())
+                            .grow(1.0),
+                    )
+                    .child(
+                        button("clip-text-apply", "应用字幕", p, true)
+                            .on_press(|s: &mut State| s.apply_clip_text()),
+                    );
             }
             panel_box = panel_box.child(inspector);
         }
@@ -3242,7 +5203,7 @@ fn timeline_panel(s: &State, p: &Palette) -> El {
 // 审阅
 // ================================================================
 fn review_desk(s: &State, p: &Palette) -> DeskParts {
-    let mut side = sidebar_box(p);
+    let mut side = sidebar_box(s, p);
     let counts = [
         s.review_summary.pending
             + s.review_summary.approved
@@ -3270,20 +5231,43 @@ fn review_desk(s: &State, p: &Palette) -> DeskParts {
             .center_y()
             .justify_between()
             .radius(6.0)
-            .fill(if active { p.accent.alpha(0.16) } else { Color::TRANSPARENT })
-            .border(1.0, if active { p.accent.alpha(0.65) } else { Color::TRANSPARENT })
+            .fill(if active {
+                p.accent.alpha(0.16)
+            } else {
+                Color::TRANSPARENT
+            })
+            .border(
+                1.0,
+                if active {
+                    p.accent.alpha(0.65)
+                } else {
+                    Color::TRANSPARENT
+                },
+            )
             .hover_fill(p.hover)
             .on_press(move |s: &mut State| {
                 s.review_filter = idx;
                 s.review_picked.clear();
             })
-            .child(text(*name).font(theme::LABEL).color(if active { p.text } else { p.muted }))
-            .child(text(format!("{}", counts[idx])).font(theme::LABEL).color(p.text));
+            .child(
+                text(*name)
+                    .font(theme::LABEL)
+                    .color(if active { p.text } else { p.muted }),
+            )
+            .child(
+                text(format!("{}", counts[idx]))
+                    .font(theme::LABEL)
+                    .color(p.text),
+            );
         filters = filters.child(btn);
     }
     side = side.child(filters);
     side = side.child(
-        muted("通过 = 可进剪辑；返工/打回需要填写原因，素材文件不会删除。", p).wrap(),
+        muted(
+            "通过 = 可进剪辑；返工/打回需要填写原因，素材文件不会删除。",
+            p,
+        )
+        .wrap(),
     );
 
     let mut main = col()
@@ -3353,7 +5337,8 @@ fn review_desk(s: &State, p: &Palette) -> DeskParts {
                     button("review-select-all", "全选", p, false)
                         .disabled(rows.is_empty())
                         .on_press(|s: &mut State| {
-                            s.review_picked = s.review_assets().iter().map(|a| a.id.clone()).collect();
+                            s.review_picked =
+                                s.review_assets().iter().map(|a| a.id.clone()).collect();
                         }),
                 )
                 .child(
@@ -3376,25 +5361,37 @@ fn review_desk(s: &State, p: &Palette) -> DeskParts {
                         .disabled(s.review_picked.is_empty() || s.action_pending)
                         .on_press(|s: &mut State| submit_batch_review(s, "reject")),
                 )
-                .child(muted(format!("当前工程：{}", s.project().map(|pr| pr.name.as_str()).unwrap_or("—")), p)),
+                .child(muted(
+                    format!(
+                        "当前工程：{}",
+                        s.project().map(|pr| pr.name.as_str()).unwrap_or("—")
+                    ),
+                    p,
+                )),
         );
     main = main.child(header);
 
-    let mut body = row()
-        .w_full()
+    let mut body = row().w_full().grow(1.0).min_h(0.0).gap(8.0);
+    let mut grid = scroll_col()
+        .key("review-grid")
         .grow(1.0)
+        .min_w(0.0)
         .min_h(0.0)
         .gap(8.0);
-    let mut grid = scroll_col().key("review-grid").grow(1.0).min_w(0.0).min_h(0.0).gap(8.0);
     if rows.is_empty() {
-        grid = grid.child(panel(p).key("review-empty").child(title("这里还没有素材", p)).child(muted(
-            if s.review_filter == 1 {
-                "待审队列是空的，去剪辑页生成或导入素材。"
-            } else {
-                "换个分组或搜索词试试。"
-            },
-            p,
-        )));
+        grid = grid.child(
+            panel(p)
+                .key("review-empty")
+                .child(title("这里还没有素材", p))
+                .child(muted(
+                    if s.review_filter == 1 {
+                        "待审队列是空的，去剪辑页生成或导入素材。"
+                    } else {
+                        "换个分组或搜索词试试。"
+                    },
+                    p,
+                )),
+        );
     }
     for asset in &rows {
         let picked = s.review_picked.contains(&asset.id);
@@ -3412,8 +5409,23 @@ fn review_desk(s: &State, p: &Palette) -> DeskParts {
             .gap(7.0)
             .radius(10.0)
             .fill(if detail_on { p.card2 } else { p.card })
-            .border(1.0, if detail_on || picked { p.accent_alt } else { p.border })
-            .shadow(1.0, 6.0, if detail_on || picked { p.shadow_alt } else { p.shadow });
+            .border(
+                1.0,
+                if detail_on || picked {
+                    p.accent_alt
+                } else {
+                    p.border
+                },
+            )
+            .shadow(
+                1.0,
+                6.0,
+                if detail_on || picked {
+                    p.shadow_alt
+                } else {
+                    p.shadow
+                },
+            );
         let card = card
             .child(
                 row()
@@ -3421,8 +5433,7 @@ fn review_desk(s: &State, p: &Palette) -> DeskParts {
                     .center_y()
                     .gap(8.0)
                     .child(
-                        el()
-                            .key(format!("review-pick-{}", asset.id))
+                        el().key(format!("review-pick-{}", asset.id))
                             .role("checkbox")
                             .label(format!("选择素材 {}", asset.id))
                             .focusable(true)
@@ -3431,7 +5442,11 @@ fn review_desk(s: &State, p: &Palette) -> DeskParts {
                             .size(22.0, 22.0)
                             .center()
                             .radius(5.0)
-                            .fill(if picked { p.accent_alt.alpha(0.35) } else { p.input })
+                            .fill(if picked {
+                                p.accent_alt.alpha(0.35)
+                            } else {
+                                p.input
+                            })
                             .border(1.0, if picked { p.accent_alt } else { p.border })
                             .hover_fill(p.hover)
                             .on_press(move |s: &mut State| toggle_review_pick(s, &pick_id))
@@ -3472,15 +5487,11 @@ fn review_desk(s: &State, p: &Palette) -> DeskParts {
                         p,
                     ))
                     .child(
-                        button(
-                            format!("review-detail-{}", asset.id),
-                            "详情",
-                            p,
-                            false,
-                        )
-                        .on_press(move |s: &mut State| {
-                            s.review_detail_id = Some(detail_id.clone());
-                        }),
+                        button(format!("review-detail-{}", asset.id), "详情", p, false).on_press(
+                            move |s: &mut State| {
+                                s.review_detail_id = Some(detail_id.clone());
+                            },
+                        ),
                     ),
             )
             .child(
@@ -3539,7 +5550,17 @@ fn review_desk(s: &State, p: &Palette) -> DeskParts {
     body = body.child(with_scroll_bar(grid, p));
 
     if let Some(detail) = s.review_detail() {
-        let mut pane = scroll_col().key("review-detail-pane").w(276.0).shrink().min_h(0.0).padding(12.0).gap(7.0).radius(10.0).fill(p.card2).border(1.0, p.accent_alt).shadow(2.0, 10.0, p.shadow_alt);
+        let mut pane = scroll_col()
+            .key("review-detail-pane")
+            .w(276.0)
+            .shrink()
+            .min_h(0.0)
+            .padding(12.0)
+            .gap(7.0)
+            .radius(10.0)
+            .fill(p.card2)
+            .border(1.0, p.accent_alt)
+            .shadow(2.0, 10.0, p.shadow_alt);
         pane = pane
             .child(
                 row()
@@ -3552,7 +5573,12 @@ fn review_desk(s: &State, p: &Palette) -> DeskParts {
                             .on_press(|s: &mut State| s.review_detail_id = None),
                     ),
             )
-            .child(text(detail.file_name().to_string()).font(theme::TITLE).color(p.accent).wrap())
+            .child(
+                text(detail.file_name().to_string())
+                    .font(theme::TITLE)
+                    .color(p.accent)
+                    .wrap(),
+            )
             .child(mono(detail.rel_path.clone(), p).wrap())
             .child(
                 row()
@@ -3560,9 +5586,21 @@ fn review_desk(s: &State, p: &Palette) -> DeskParts {
                     .gap(5.0)
                     .flex_wrap()
                     .child(badge(detail.kind.clone(), p.accent, p))
-                    .child(badge(detail.review_state.clone(), state_color(&detail.review_state, p), p))
-                    .child(badge(detail.quality.clone(), state_color(&detail.quality, p), p))
-                    .child(badge(detail.media_state.clone(), state_color(&detail.media_state, p), p)),
+                    .child(badge(
+                        detail.review_state.clone(),
+                        state_color(&detail.review_state, p),
+                        p,
+                    ))
+                    .child(badge(
+                        detail.quality.clone(),
+                        state_color(&detail.quality, p),
+                        p,
+                    ))
+                    .child(badge(
+                        detail.media_state.clone(),
+                        state_color(&detail.media_state, p),
+                        p,
+                    )),
             )
             .child(muted(format!("大小 {}", fmt_bytes(detail.size_bytes)), p))
             .child(muted(format!("创建 {}", fmt_time(detail.created_at)), p))
@@ -3666,7 +5704,7 @@ fn submit_batch_review(s: &mut State, action: &str) {
 const JOB_KINDS: [&str; 6] = ["text", "image", "video", "audio", "asr", "vision"];
 
 fn jobs_desk(s: &State, p: &Palette) -> DeskParts {
-    let mut side = sidebar_box(p);
+    let mut side = sidebar_box(s, p);
     side = side.child(section_title("任务", Some(format!("{}", s.jobs.len())), p));
     let filters = JOB_FILTERS;
     let mut list = col().w_full().gap(4.0);
@@ -3690,11 +5728,26 @@ fn jobs_desk(s: &State, p: &Palette) -> DeskParts {
             .center_y()
             .justify_between()
             .radius(6.0)
-            .fill(if active { p.accent.alpha(0.16) } else { Color::TRANSPARENT })
-            .border(1.0, if active { p.accent.alpha(0.65) } else { Color::TRANSPARENT })
+            .fill(if active {
+                p.accent.alpha(0.16)
+            } else {
+                Color::TRANSPARENT
+            })
+            .border(
+                1.0,
+                if active {
+                    p.accent.alpha(0.65)
+                } else {
+                    Color::TRANSPARENT
+                },
+            )
             .hover_fill(p.hover)
             .on_press(move |s: &mut State| s.job_filter = idx)
-            .child(text(*name).font(theme::LABEL).color(if active { p.text } else { p.muted }))
+            .child(
+                text(*name)
+                    .font(theme::LABEL)
+                    .color(if active { p.text } else { p.muted }),
+            )
             .child(text(format!("{count}")).font(theme::LABEL).color(p.text));
         list = list.child(btn);
     }
@@ -3807,7 +5860,7 @@ fn jobs_desk(s: &State, p: &Palette) -> DeskParts {
                 .fill(if active { p.card2 } else { p.card2 })
                 .border(1.0, if active { p.accent_alt } else { p.border })
                 .hover_fill(p.hover)
-                .on_press(move |s: &mut State| s.job_selected = Some(id.clone()))
+                .on_press(move |s: &mut State| s.select_job(id.clone()))
                 .child(badge(job.kind.clone(), p.accent, p))
                 .child(
                     col()
@@ -3815,10 +5868,14 @@ fn jobs_desk(s: &State, p: &Palette) -> DeskParts {
                         .min_w(0.0)
                         .gap(2.0)
                         .child(
-                            text(format!("{} · {}", short_id(&job.id), project_name(s, &job.project_id)))
-                                .font(theme::LABEL)
-                                .color(p.text)
-                                .truncate(),
+                            text(format!(
+                                "{} · {}",
+                                short_id(&job.id),
+                                project_name(s, &job.project_id)
+                            ))
+                            .font(theme::LABEL)
+                            .color(p.text)
+                            .truncate(),
                         )
                         .child(
                             muted(
@@ -3847,7 +5904,12 @@ fn jobs_desk(s: &State, p: &Palette) -> DeskParts {
                 });
             list = list.child(card);
             if let Some(error) = &job.error {
-                list = list.child(text(format!("错误：{error}")).font(theme::LABEL).color(p.danger).wrap());
+                list = list.child(
+                    copy_text(format!("错误：{error}"))
+                        .font(theme::LABEL)
+                        .color(p.danger)
+                        .wrap(),
+                );
             }
         }
         job_list = job_list.child(list);
@@ -3859,43 +5921,184 @@ fn jobs_desk(s: &State, p: &Palette) -> DeskParts {
         .as_ref()
         .and_then(|id| s.jobs.iter().find(|j| &j.id == id))
     {
-        main = main.child(
-            panel(p)
-                .key("jobs-detail")
-                .child(section_title("作业详情", Some(short_id(&job.id)), p))
+        let failed = job.state == "failed";
+        let retrying = s.retrying_job_id.as_deref() == Some(job.id.as_str());
+        let mut actions = row()
+            .w_full()
+            .gap(6.0)
+            .flex_wrap()
+            .center_y()
+            .child(badge(job.kind.clone(), p.accent, p))
+            .child(badge(job.state.clone(), state_color(&job.state, p), p))
+            .child(el().grow(1.0));
+        if failed {
+            actions = actions
                 .child(
-                    row()
-                        .w_full()
-                        .gap(6.0)
-                        .flex_wrap()
-                        .child(badge(job.kind.clone(), p.accent, p))
-                        .child(badge(job.state.clone(), state_color(&job.state, p), p)),
+                    button("job-retry-edit", "修改", p, false)
+                        .disabled(s.action_pending)
+                        .on_press(|s: &mut State| s.job_retry_open = true),
                 )
-                .child(muted(format!("id {}", job.id), p).truncate())
-                .child(muted(format!("project {}", job.project_id), p).truncate())
-                .child(muted(format!("attempt {}", job.attempt), p))
-                .child(muted(
-                    format!(
-                        "创建 {} · 更新 {}",
-                        fmt_time(job.created_at),
-                        fmt_time(job.updated_at)
+                .child(
+                    purple_button(
+                        "job-retry-again",
+                        if retrying { "重做中…" } else { "重做" },
+                        p,
+                    )
+                    .disabled(s.action_pending || retrying)
+                    .on_press(|s: &mut State| s.submit_job_retry(false)),
+                );
+        }
+        let mut detail = panel(p)
+            .key("jobs-detail")
+            .child(section_title("作业详情", Some(short_id(&job.id)), p))
+            .child(actions)
+            .child(muted(format!("id {}", job.id), p).truncate())
+            .child(muted(format!("project {}", job.project_id), p).truncate())
+            .child(muted(format!("attempt {}", job.attempt), p))
+            .child(muted(
+                format!(
+                    "创建 {} · 更新 {}",
+                    fmt_time(job.created_at),
+                    fmt_time(job.updated_at)
+                ),
+                p,
+            ))
+            .child(match &job.error {
+                Some(err) => copy_text(err.clone())
+                    .font(theme::LABEL)
+                    .color(p.danger)
+                    .wrap(),
+                None => muted("没有错误记录", p),
+            })
+            .child(
+                inset_card(p)
+                    .key("job-input-detail")
+                    .child(label("输入参数", p))
+                    .child(
+                        copy_text(workflow::pretty_json(&job.input))
+                            .font(theme::MONO)
+                            .color(p.text)
+                            .w_full()
+                            .wrap(),
                     ),
-                    p,
-                ))
-                .child(match &job.error {
-                    Some(err) => text(err.clone()).font(theme::LABEL).color(p.danger).wrap(),
-                    None => muted("没有错误记录", p),
-                }),
-        );
+            );
+        if !job.output.is_null() && job.output != serde_json::json!({}) {
+            detail = detail.child(
+                inset_card(p)
+                    .key("job-output-detail")
+                    .child(label("输出结果", p))
+                    .child(
+                        copy_text(workflow::pretty_json(&job.output))
+                            .font(theme::MONO)
+                            .color(p.text)
+                            .w_full()
+                            .wrap(),
+                    ),
+            );
+        }
+        main = main.child(detail);
     }
     desk_parts(s, p, side, main, true)
+}
+
+fn job_retry_dialog(s: &State, p: &Palette) -> El {
+    let Some(job) = s
+        .job_selected
+        .as_deref()
+        .and_then(|id| s.jobs.iter().find(|job| job.id == id))
+    else {
+        return dialog_shell(
+            col()
+                .key("job-retry-dialog-empty")
+                .w(560.0)
+                .padding(14.0)
+                .gap(8.0)
+                .radius(12.0)
+                .fill(p.card)
+                .border(1.0, p.border)
+                .child(title("作业重做", p))
+                .child(muted("找不到选中的作业。", p))
+                .child(
+                    button("job-retry-empty-close", "关闭", p, false)
+                        .on_press(|s: &mut State| s.job_retry_open = false),
+                ),
+        );
+    };
+    let body = scroll_col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(8.0)
+        .child(muted(
+            "修改后的参数会创建一个新的重做作业；原失败记录保留，不覆盖。",
+            p,
+        ))
+        .child(
+            area_field(
+                &s.job_retry_input,
+                "job-retry-input",
+                "作业输入 JSON",
+                250.0,
+                p,
+            )
+            .on_edit(|s: &mut State| &mut s.job_retry_input),
+        );
+    let mut box_col = col()
+        .key("job-retry-dialog-box")
+        .w(760.0)
+        .h(520.0)
+        .padding(14.0)
+        .gap(9.0)
+        .radius(12.0)
+        .fill(p.card)
+        .border(1.0, p.warn.alpha(0.65))
+        .shadow(4.0, 18.0, p.shadow_alt)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(title(format!("修改并重做 · {}", short_id(&job.id)), p))
+                .child(badge(job.kind.clone(), p.accent, p))
+                .child(el().grow(1.0))
+                .child(
+                    button("job-retry-close", "关闭", p, false)
+                        .on_press(|s: &mut State| s.job_retry_open = false),
+                ),
+        );
+    if let Some(error) = &job.error {
+        box_col = box_col.child(
+            copy_text(error.clone())
+                .font(theme::LABEL)
+                .color(p.danger)
+                .wrap(),
+        );
+    }
+    box_col = box_col.child(body).child(
+        row()
+            .w_full()
+            .gap(6.0)
+            .center_y()
+            .child(
+                purple_button("job-retry-submit", "保存修改并重做", p)
+                    .disabled(s.action_pending)
+                    .on_press(|s: &mut State| s.submit_job_retry(true)),
+            )
+            .child(
+                button("job-retry-submit-original", "按原参数重做", p, false)
+                    .disabled(s.action_pending)
+                    .on_press(|s: &mut State| s.submit_job_retry(false)),
+            )
+            .child(el().grow(1.0)),
+    );
+    dialog_shell(box_col)
 }
 
 // ================================================================
 // 3D 白模
 // ================================================================
 fn blockout_desk(s: &State, p: &Palette) -> DeskParts {
-    let mut side = sidebar_box(p);
+    let mut side = sidebar_box(s, p);
     let objects = s
         .blockout_scene
         .as_ref()
@@ -3903,15 +6106,27 @@ fn blockout_desk(s: &State, p: &Palette) -> DeskParts {
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
-    side = side.child(section_title("白模", Some(format!("{} 个对象", objects.len())), p));
+    side = side.child(section_title(
+        "白模",
+        Some(format!("{} 个对象", objects.len())),
+        p,
+    ));
     if s.project_id.is_none() {
         side = side.child(muted("先选一个工程。", p));
     } else {
         side = side.child(label("对象", p));
         let mut list = col().w_full().gap(4.0);
         for object in &objects {
-            let id = object.get("id").and_then(|v| v.as_str()).unwrap_or("?").to_string();
-            let shape = object.get("type").and_then(|v| v.as_str()).unwrap_or("box").to_string();
+            let id = object
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("?")
+                .to_string();
+            let shape = object
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("box")
+                .to_string();
             let name = object
                 .get("name")
                 .and_then(|v| v.as_str())
@@ -3965,13 +6180,17 @@ fn blockout_desk(s: &State, p: &Palette) -> DeskParts {
         }
         side = side.child(list);
         side = side.child(label("灯光 · 机位", p));
-        let scene_val = s.blockout_scene.as_ref();
+        let display_scene = s.blockout_display_scene();
+        let scene_val = display_scene.as_ref();
         let lights = scene_val
             .and_then(|sc| sc.get("lights"))
             .and_then(|v| v.as_array())
             .map(Vec::len)
             .unwrap_or(0);
-        let camera = scene_val.and_then(|sc| sc.get("camera")).cloned().unwrap_or(Value::Null);
+        let camera = scene_val
+            .and_then(|sc| sc.get("camera"))
+            .cloned()
+            .unwrap_or(Value::Null);
         let fov = camera.get("fov").and_then(Value::as_f64).unwrap_or(45.0);
         let cam_pos = camera
             .get("position")
@@ -4046,7 +6265,13 @@ fn blockout_desk(s: &State, p: &Palette) -> DeskParts {
             } else {
                 "模板场景"
             },
-            if dirty { p.warn } else if exists { p.ok } else { p.warn },
+            if dirty {
+                p.warn
+            } else if exists {
+                p.ok
+            } else {
+                p.warn
+            },
             p,
         ))
         .child(muted(format!("revision {revision}"), p))
@@ -4056,16 +6281,19 @@ fn blockout_desk(s: &State, p: &Palette) -> DeskParts {
                 .on_press(|s: &mut State| s.blockout_mutate(|sc| scene3d::add_object(sc, "box"))),
         )
         .child(
-            button("blockout-add-cylinder", "＋ 圆柱", p, false)
-                .on_press(|s: &mut State| s.blockout_mutate(|sc| scene3d::add_object(sc, "cylinder"))),
+            button("blockout-add-cylinder", "＋ 圆柱", p, false).on_press(|s: &mut State| {
+                s.blockout_mutate(|sc| scene3d::add_object(sc, "cylinder"))
+            }),
         )
         .child(
             button("blockout-add-plane", "＋ 平面", p, false)
                 .on_press(|s: &mut State| s.blockout_mutate(|sc| scene3d::add_object(sc, "plane"))),
         )
         .child(
-            button("blockout-reset-camera", "重置机位", p, false)
-                .on_press(|s: &mut State| s.blockout_mutate(scene3d::reset_camera)),
+            button("blockout-reset-camera", "重置机位", p, false).on_press(|s: &mut State| {
+                s.stop_blockout_playback();
+                s.blockout_mutate(scene3d::reset_camera);
+            }),
         )
         .child(el().grow(1.0))
         .child(
@@ -4075,12 +6303,16 @@ fn blockout_desk(s: &State, p: &Palette) -> DeskParts {
         );
     let mut viewer_panel = panel(p).key("blockout-viewer").child(controls);
     if let Some(msg) = &s.blockout_message {
-        viewer_panel = viewer_panel.child(
-            text(msg.clone()).font(theme::small()).color(if dirty { p.warn } else { p.ok }),
-        );
+        viewer_panel = viewer_panel.child(text(msg.clone()).font(theme::small()).color(if dirty {
+            p.warn
+        } else {
+            p.ok
+        }));
     }
     if let Some(scene_val) = &s.blockout_scene {
-        let scene_draw = scene_val.clone();
+        let scene_draw = s
+            .blockout_display_scene()
+            .unwrap_or_else(|| scene_val.clone());
         let canvas = canvas_with(move |size, _| scene3d::draw_scene(&scene_draw, size[0], size[1]))
             .key("blockout-canvas")
             .role("img")
@@ -4091,8 +6323,8 @@ fn blockout_desk(s: &State, p: &Palette) -> DeskParts {
             .fill(c(0x0b, 0x0e, 0x12))
             .border(1.0, p.border)
             .cursor(Cursor::Pointer)
-            .on_drag(|s: &mut State, d: &mut rune::Drag, _tx: &mut rune::Tx| {
-                match d.phase {
+            .on_drag(
+                |s: &mut State, d: &mut rune::Drag, _tx: &mut rune::Tx| match d.phase {
                     Phase::Down => d.set_data_xy([0.0, 0.0]),
                     Phase::Move => {
                         let prev = d.data_xy();
@@ -4100,11 +6332,22 @@ fn blockout_desk(s: &State, p: &Palette) -> DeskParts {
                         let dy = d.dy - prev[1];
                         d.set_data_xy([d.dx, d.dy]);
                         if dx.abs() + dy.abs() > 0.01 {
+                            s.stop_blockout_playback();
                             s.blockout_mutate(|sc| scene3d::orbit(sc, dx, dy));
                         }
                     }
                     Phase::Up => {}
+                },
+            )
+            .on_wheel(|s: &mut State, ev, _tx: &mut rune::Tx| {
+                let amount = (-f64::from(ev.dy) * 0.02).clamp(-2.5, 2.5);
+                if amount.abs() > 0.001 {
+                    s.stop_blockout_playback();
+                    s.blockout_mutate(|sc| {
+                        scene3d::dolly(sc, amount);
+                    });
                 }
+                true
             });
         viewer_panel = viewer_panel
             .child(canvas)
@@ -4113,7 +6356,10 @@ fn blockout_desk(s: &State, p: &Palette) -> DeskParts {
                     .w_full()
                     .gap(8.0)
                     .center_y()
-                    .child(muted("拖动视口环绕机位；机位写回 scene.camera 并随白模保存。", p))
+                    .child(muted(
+                        "拖动视口环绕机位，鼠标滚轮沿视线前进 / 后退；机位写回 scene.camera 并随白模保存。",
+                        p,
+                    ))
                     .child(el().grow(1.0))
                     .child(muted(
                         format!(
@@ -4132,6 +6378,9 @@ fn blockout_desk(s: &State, p: &Palette) -> DeskParts {
         viewer_panel = viewer_panel.child(muted("正在读取白模场景…", p));
     }
     main = main.child(viewer_panel);
+    if s.blockout_scene.is_some() {
+        main = main.child(blockout_animation_panel(s, p));
+    }
 
     if let Some(scene_val) = &s.blockout_scene {
         let objects = scene_val
@@ -4141,13 +6390,25 @@ fn blockout_desk(s: &State, p: &Palette) -> DeskParts {
             .unwrap_or_default();
         let mut obj_panel = panel(p).key("blockout-objects").child(section_title(
             "对象编辑",
-            Some(if s.blockout_selected.is_some() { "点击对象或左栏选择".into() } else { "先选中一个对象".into() }),
+            Some(if s.blockout_selected.is_some() {
+                "点击对象或左栏选择".into()
+            } else {
+                "先选中一个对象".into()
+            }),
             p,
         ));
         let mut list = col().w_full().gap(5.0);
         for object in &objects {
-            let id = object.get("id").and_then(|v| v.as_str()).unwrap_or("?").to_string();
-            let shape = object.get("type").and_then(|v| v.as_str()).unwrap_or("box").to_string();
+            let id = object
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("?")
+                .to_string();
+            let shape = object
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("box")
+                .to_string();
             let name = object
                 .get("name")
                 .and_then(|v| v.as_str())
@@ -4174,9 +6435,16 @@ fn blockout_desk(s: &State, p: &Palette) -> DeskParts {
                             .gap(6.0)
                             .child(badge(shape, p.accent, p))
                             .child(
-                                text(name).font(theme::LABEL).color(p.text).grow(1.0).min_w(0.0),
+                                text(name)
+                                    .font(theme::LABEL)
+                                    .color(p.text)
+                                    .grow(1.0)
+                                    .min_w(0.0),
                             )
-                            .child(muted(format!("位置 {} · 尺寸 {} · {}", pos, size, colr), p).truncate()),
+                            .child(
+                                muted(format!("位置 {} · 尺寸 {} · {}", pos, size, colr), p)
+                                    .truncate(),
+                            ),
                     ),
             );
         }
@@ -4193,7 +6461,10 @@ fn blockout_desk(s: &State, p: &Palette) -> DeskParts {
                 let sel_for_del = sel.clone();
                 let mut edit_row = row().w_full().gap(5.0).center_y().flex_wrap();
                 edit_row = edit_row.child(badge(
-                    obj.get("name").and_then(|v| v.as_str()).unwrap_or(&sel).to_string(),
+                    obj.get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(&sel)
+                        .to_string(),
                     p.accent_alt_strong,
                     p,
                 ));
@@ -4238,36 +6509,40 @@ fn blockout_desk(s: &State, p: &Palette) -> DeskParts {
                 let id_rot_l = sel.clone();
                 let id_rot_r = sel.clone();
                 edit_row = edit_row
-                    .child(
-                        button("blockout-rot-minus", "绕Y -15°", p, false).on_press(move |s: &mut State| {
+                    .child(button("blockout-rot-minus", "绕Y -15°", p, false).on_press(
+                        move |s: &mut State| {
                             let id = id_rot_l.clone();
                             s.blockout_mutate(|sc| {
                                 scene3d::adjust_object(sc, &id, "rotation", 1, -15.0);
                             });
-                        }),
-                    )
-                    .child(
-                        button("blockout-rot-plus", "绕Y +15°", p, false).on_press(move |s: &mut State| {
+                        },
+                    ))
+                    .child(button("blockout-rot-plus", "绕Y +15°", p, false).on_press(
+                        move |s: &mut State| {
                             let id = id_rot_r.clone();
                             s.blockout_mutate(|sc| {
                                 scene3d::adjust_object(sc, &id, "rotation", 1, 15.0);
                             });
-                        }),
-                    )
+                        },
+                    ))
                     .child(
-                        danger_button("blockout-remove-object", "删除对象", p).on_press(move |s: &mut State| {
-                            let id = sel_for_del.clone();
-                            s.blockout_mutate(|sc| {
-                                scene3d::remove_object(sc, &id);
-                            });
-                            s.blockout_selected = None;
-                        }),
+                        danger_button("blockout-remove-object", "删除对象", p).on_press(
+                            move |s: &mut State| {
+                                let id = sel_for_del.clone();
+                                s.blockout_mutate(|sc| {
+                                    scene3d::remove_object(sc, &id);
+                                });
+                                s.blockout_selected = None;
+                            },
+                        ),
                     );
                 obj_panel = obj_panel.child(edit_row);
             }
         }
         main = main.child(obj_panel);
-        let mut env = panel(p).key("blockout-env").child(section_title("灯光与机位", None, p));
+        let mut env = panel(p)
+            .key("blockout-env")
+            .child(section_title("灯光与机位", None, p));
         env = env.child(
             muted(
                 format!(
@@ -4276,8 +6551,14 @@ fn blockout_desk(s: &State, p: &Palette) -> DeskParts {
                         .pointer("/camera/fov")
                         .and_then(Value::as_f64)
                         .unwrap_or(45.0),
-                    scene_val.pointer("/camera/position").cloned().unwrap_or(Value::Null),
-                    scene_val.pointer("/camera/target").cloned().unwrap_or(Value::Null)
+                    scene_val
+                        .pointer("/camera/position")
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                    scene_val
+                        .pointer("/camera/target")
+                        .cloned()
+                        .unwrap_or(Value::Null)
                 ),
                 p,
             )
@@ -4289,7 +6570,10 @@ fn blockout_desk(s: &State, p: &Palette) -> DeskParts {
                     format!(
                         "灯光 位置 {} · 强度 {:.2} · 颜色 {}",
                         light.get("position").cloned().unwrap_or(Value::Null),
-                        light.get("intensity").and_then(Value::as_f64).unwrap_or(1.2),
+                        light
+                            .get("intensity")
+                            .and_then(Value::as_f64)
+                            .unwrap_or(1.2),
                         light.get("color").and_then(Value::as_str).unwrap_or("白")
                     ),
                     p,
@@ -4301,13 +6585,207 @@ fn blockout_desk(s: &State, p: &Palette) -> DeskParts {
     desk_parts(s, p, side, main, true)
 }
 
+fn blockout_animation_panel(s: &State, p: &Palette) -> El {
+    let has_anim = s
+        .blockout_scene
+        .as_ref()
+        .is_some_and(scene3d::has_animation);
+    let keys = s
+        .blockout_scene
+        .as_ref()
+        .map(scene3d::animation_keys)
+        .unwrap_or_default();
+    let duration = s
+        .blockout_scene
+        .as_ref()
+        .map(scene3d::animation_duration_s)
+        .unwrap_or(0.0);
+    let fps = s
+        .blockout_scene
+        .as_ref()
+        .map(scene3d::animation_fps)
+        .unwrap_or(24);
+    let preview_time = s.blockout_preview_ms as f64 / 1000.0;
+    let mut controls = row().w_full().gap(6.0).center_y().flex_wrap();
+    controls = controls
+        .child(
+            button(
+                "blockout-play",
+                if s.blockout_playing {
+                    "暂停"
+                } else {
+                    "播放"
+                },
+                p,
+                s.blockout_playing,
+            )
+            .disabled(!has_anim)
+            .on_press(|s: &mut State| s.toggle_blockout_playback()),
+        )
+        .child(
+            button("blockout-preview-minus", "时间 -0.1s", p, false)
+                .on_press(|s: &mut State| s.seek_blockout_preview(-100)),
+        )
+        .child(
+            text(format!("{preview_time:.2}s / {duration:.2}s"))
+                .font(theme::LABEL)
+                .color(p.text)
+                .w(112.0),
+        )
+        .child(
+            button("blockout-preview-plus", "时间 +0.1s", p, false)
+                .on_press(|s: &mut State| s.seek_blockout_preview(100)),
+        )
+        .child(
+            button(
+                "blockout-follow-camera",
+                "跟随视角",
+                p,
+                s.blockout_follow_camera,
+            )
+            .disabled(!has_anim)
+            .on_press(|s: &mut State| s.set_blockout_camera_mode(true)),
+        )
+        .child(
+            button(
+                "blockout-fixed-camera",
+                "固定视角",
+                p,
+                !s.blockout_follow_camera,
+            )
+            .on_press(|s: &mut State| s.set_blockout_camera_mode(false)),
+        )
+        .child(
+            button("blockout-cycle-fps", format!("帧率 {fps} fps"), p, false)
+                .on_press(|s: &mut State| s.cycle_blockout_fps()),
+        )
+        .child(
+            purple_button("blockout-capture-key", "捕获当前视角", p)
+                .on_press(|s: &mut State| s.capture_blockout_key()),
+        );
+
+    let mut panel_box = panel(p)
+        .key("blockout-animation")
+        .child(section_title(
+            "相机动画",
+            Some(format!("{} 个关键帧 · {} fps", keys.len(), fps)),
+            p,
+        ))
+        .child(controls);
+    if keys.is_empty() {
+        return panel_box.child(muted(
+            "调整机位后点「捕获当前视角」创建第一个关键帧，再播放跟随 / 固定视角。",
+            p,
+        ));
+    }
+
+    let mut key_list = row().w_full().gap(5.0).flex_wrap();
+    for (index, key) in keys.iter().enumerate() {
+        let time_s = key.get("time_s").and_then(Value::as_f64).unwrap_or(0.0);
+        let fov = key.get("fov").and_then(Value::as_f64).unwrap_or(45.0);
+        let active = s.blockout_selected_key == Some(index);
+        key_list = key_list.child(
+            button(
+                format!("blockout-key-{index}"),
+                format!("帧 {} · {time_s:.2}s · FOV {fov:.0}°", index + 1),
+                p,
+                active,
+            )
+            .on_press(move |s: &mut State| s.select_blockout_key(index)),
+        );
+    }
+    panel_box = panel_box.child(key_list);
+
+    let Some(index) = s.blockout_selected_key.filter(|index| *index < keys.len()) else {
+        return panel_box.child(muted("点选一个关键帧后可编辑时间、FOV、机位和看向点。", p));
+    };
+    let key = &keys[index];
+    let time_s = key.get("time_s").and_then(Value::as_f64).unwrap_or(0.0);
+    let fov = key.get("fov").and_then(Value::as_f64).unwrap_or(45.0);
+    let vector_text = |field: &str| {
+        key.get(field)
+            .and_then(Value::as_array)
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(Value::as_f64)
+                    .map(|value| format!("{value:.1}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_else(|| "—".into())
+    };
+    let mut editor = row().w_full().gap(5.0).center_y().flex_wrap();
+    editor = editor
+        .child(badge(
+            format!("编辑帧 {} · {time_s:.2}s · FOV {fov:.0}°", index + 1),
+            p.accent_alt_strong,
+            p,
+        ))
+        .child(
+            button("blockout-key-time-minus", "时间 -0.1s", p, false)
+                .on_press(|s: &mut State| s.adjust_blockout_key_time(-0.1)),
+        )
+        .child(
+            button("blockout-key-time-plus", "时间 +0.1s", p, false)
+                .on_press(|s: &mut State| s.adjust_blockout_key_time(0.1)),
+        )
+        .child(
+            button("blockout-key-fov-minus", "FOV -5°", p, false)
+                .on_press(|s: &mut State| s.adjust_blockout_key("fov", 0, -5.0)),
+        )
+        .child(
+            button("blockout-key-fov-plus", "FOV +5°", p, false)
+                .on_press(|s: &mut State| s.adjust_blockout_key("fov", 0, 5.0)),
+        );
+    for (field, label_text) in [("position", "机位"), ("target", "看向")] {
+        for (axis, axis_name) in ["X", "Y", "Z"].iter().enumerate() {
+            editor = editor
+                .child(
+                    button(
+                        format!("blockout-key-{field}-{axis}-minus"),
+                        format!("{label_text}{axis_name}-"),
+                        p,
+                        false,
+                    )
+                    .on_press(move |s: &mut State| {
+                        s.adjust_blockout_key(field, axis, -0.5);
+                    }),
+                )
+                .child(
+                    button(
+                        format!("blockout-key-{field}-{axis}-plus"),
+                        format!("{label_text}{axis_name}+"),
+                        p,
+                        false,
+                    )
+                    .on_press(move |s: &mut State| {
+                        s.adjust_blockout_key(field, axis, 0.5);
+                    }),
+                );
+        }
+    }
+    editor = editor.child(
+        danger_button("blockout-key-delete", "删除关键帧", p)
+            .on_press(|s: &mut State| s.delete_blockout_key()),
+    );
+    panel_box.child(col().w_full().gap(5.0).child(editor).child(muted(
+        format!(
+            "机位 {} · 看向 {}",
+            vector_text("position"),
+            vector_text("target")
+        ),
+        p,
+    )))
+}
+
 // ================================================================
 // 素材源
 // ================================================================
 fn sources_desk(s: &State, p: &Palette) -> DeskParts {
     let sites = s.sources.as_ref().map(|d| d.sites.len()).unwrap_or(0);
     let visible = s.filtered_sources();
-    let mut side = sidebar_box(p);
+    let mut side = sidebar_box(s, p);
     side = side.child(section_title(
         "素材源",
         Some(format!("{}/{}", visible.len(), sites)),
@@ -4320,7 +6798,11 @@ fn sources_desk(s: &State, p: &Palette) -> DeskParts {
     side = side.child(
         button(
             "sources-verified-only",
-            if s.source_verified_only { "只看已实测 ✓" } else { "只看已实测" },
+            if s.source_verified_only {
+                "只看已实测 ✓"
+            } else {
+                "只看已实测"
+            },
             p,
             s.source_verified_only,
         )
@@ -4329,8 +6811,7 @@ fn sources_desk(s: &State, p: &Palette) -> DeskParts {
     );
     let all_active = s.source_site.is_none();
     side = side.child(
-        el()
-            .key("source-all")
+        el().key("source-all")
             .role("button")
             .label("全部站点")
             .focusable(true)
@@ -4342,18 +6823,41 @@ fn sources_desk(s: &State, p: &Palette) -> DeskParts {
             .center_y()
             .justify_between()
             .radius(6.0)
-            .fill(if all_active { p.accent.alpha(0.16) } else { Color::TRANSPARENT })
-            .border(1.0, if all_active { p.accent.alpha(0.65) } else { Color::TRANSPARENT })
+            .fill(if all_active {
+                p.accent.alpha(0.16)
+            } else {
+                Color::TRANSPARENT
+            })
+            .border(
+                1.0,
+                if all_active {
+                    p.accent.alpha(0.65)
+                } else {
+                    Color::TRANSPARENT
+                },
+            )
             .hover_fill(p.hover)
             .on_press(|s: &mut State| s.source_site = None)
-            .child(text("全部站点").font(theme::LABEL).color(if all_active { p.text } else { p.muted }))
+            .child(text("全部站点").font(theme::LABEL).color(if all_active {
+                p.text
+            } else {
+                p.muted
+            }))
             .child(
-                text(format!("{}", s.sources.as_ref().map(|d| d.ranked_count).unwrap_or(0)))
-                    .font(theme::LABEL)
-                    .color(p.text),
+                text(format!(
+                    "{}",
+                    s.sources.as_ref().map(|d| d.ranked_count).unwrap_or(0)
+                ))
+                .font(theme::LABEL)
+                .color(p.text),
             ),
     );
-    let mut site_list = scroll_col().key("source-site-list").w_full().grow(1.0).min_h(0.0).gap(4.0);
+    let mut site_list = scroll_col()
+        .key("source-site-list")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(4.0);
     for site in &visible {
         let id = site.id.clone();
         let active = s.source_site.as_deref() == Some(site.id.as_str());
@@ -4380,8 +6884,19 @@ fn sources_desk(s: &State, p: &Palette) -> DeskParts {
             .justify_between()
             .gap(6.0)
             .radius(6.0)
-            .fill(if active { p.accent.alpha(0.16) } else { Color::TRANSPARENT })
-            .border(1.0, if active { p.accent.alpha(0.65) } else { Color::TRANSPARENT })
+            .fill(if active {
+                p.accent.alpha(0.16)
+            } else {
+                Color::TRANSPARENT
+            })
+            .border(
+                1.0,
+                if active {
+                    p.accent.alpha(0.65)
+                } else {
+                    Color::TRANSPARENT
+                },
+            )
             .hover_fill(p.hover)
             .on_press(move |s: &mut State| s.source_site = Some(id.clone()))
             .child(
@@ -4392,11 +6907,11 @@ fn sources_desk(s: &State, p: &Palette) -> DeskParts {
                     .grow(1.0)
                     .min_w(0.0),
             )
-            .child(
-                text(score)
-                    .font(theme::small())
-                    .color(if site.unverified { p.muted } else { p.ok }),
-            );
+            .child(text(score).font(theme::small()).color(if site.unverified {
+                p.muted
+            } else {
+                p.ok
+            }));
         site_list = site_list.child(btn);
     }
     if visible.is_empty() {
@@ -4440,7 +6955,14 @@ fn sources_desk(s: &State, p: &Palette) -> DeskParts {
                 .child(muted(
                     s.sources
                         .as_ref()
-                        .map(|d| format!("{} 个站点 · 已实测排名 {} · 未实测 {}", d.sites.len(), d.ranked_count, d.unverified_count))
+                        .map(|d| {
+                            format!(
+                                "{} 个站点 · 已实测排名 {} · 未实测 {}",
+                                d.sites.len(),
+                                d.ranked_count,
+                                d.unverified_count
+                            )
+                        })
                         .unwrap_or_else(|| "加载中…".into()),
                     p,
                 )),
@@ -4456,9 +6978,14 @@ fn sources_desk(s: &State, p: &Palette) -> DeskParts {
                 .flex_wrap()
                 .center_y()
                 .child(
-                    text_field(&s.source_search_query, "source-search-input", "英文关键词，例如 sunset beach", p)
-                        .w(300.0)
-                        .on_edit(|s: &mut State| &mut s.source_search_query),
+                    text_field(
+                        &s.source_search_query,
+                        "source-search-input",
+                        "英文关键词，例如 sunset beach",
+                        p,
+                    )
+                    .w(300.0)
+                    .on_edit(|s: &mut State| &mut s.source_search_query),
                 )
                 .child(
                     button("source-kind-cycle", format!("类型：{kind_label}"), p, false).on_press(
@@ -4471,7 +6998,11 @@ fn sources_desk(s: &State, p: &Palette) -> DeskParts {
                 .child(
                     button(
                         "source-search-btn",
-                        if s.action_pending { "搜索中…" } else { "搜索" },
+                        if s.action_pending {
+                            "搜索中…"
+                        } else {
+                            "搜索"
+                        },
                         p,
                         true,
                     )
@@ -4528,16 +7059,16 @@ fn sources_desk(s: &State, p: &Palette) -> DeskParts {
                 p,
                 true,
             )
-                .disabled(s.project_id.is_none() || s.action_pending)
-                .on_press(move |s: &mut State| {
-                    let Some(project_id) = s.project_id.clone() else {
-                        return;
-                    };
-                    s.request_action(Action::ImportSource {
-                        project_id,
-                        hit: hit_for_import.clone(),
-                    });
+            .disabled(s.project_id.is_none() || s.action_pending)
+            .on_press(move |s: &mut State| {
+                let Some(project_id) = s.project_id.clone() else {
+                    return;
+                };
+                s.request_action(Action::ImportSource {
+                    project_id,
+                    hit: hit_for_import.clone(),
                 });
+            });
             let mut card = inset_card(p)
                 .child(
                     row()
@@ -4562,7 +7093,11 @@ fn sources_desk(s: &State, p: &Palette) -> DeskParts {
                         .flex_wrap()
                         .child(badge(hit.site.clone(), p.accent_alt, p))
                         .child(badge(
-                            if hit.commercial_ok { "可商用" } else { "需核对许可" },
+                            if hit.commercial_ok {
+                                "可商用"
+                            } else {
+                                "需核对许可"
+                            },
                             if hit.commercial_ok { p.ok } else { p.warn },
                             p,
                         ))
@@ -4587,21 +7122,35 @@ fn sources_desk(s: &State, p: &Palette) -> DeskParts {
                         .w_full()
                         .gap(8.0)
                         .center_y()
-                        .child(muted(hit.page_url.clone(), p).truncate().grow(1.0).min_w(0.0))
+                        .child(
+                            muted(hit.page_url.clone(), p)
+                                .truncate()
+                                .grow(1.0)
+                                .min_w(0.0),
+                        )
                         .child(import_btn),
                 );
             if s.project_id.is_none() {
                 card = card.child(muted("先在左侧选择一个工程，搜索结果才能导入素材库。", p));
             }
-            result_panel = result_panel.child(card.key(format!("source-hit-{}-{}", hit.site, hit.id)));
+            result_panel =
+                result_panel.child(card.key(format!("source-hit-{}-{}", hit.site, hit.id)));
         }
         main = main.child(result_panel.key("sources-results"));
     }
     if let Some(msg) = &s.source_message {
-        main = main.child(panel(p).key("sources-message").child(text(msg.clone()).font(theme::LABEL).color(p.ok)));
+        main = main.child(
+            panel(p)
+                .key("sources-message")
+                .child(text(msg.clone()).font(theme::LABEL).color(p.ok)),
+        );
     }
 
-    let mut catalog = panel(p).key("sources-catalog").child(section_title("站点目录", Some("已实测排名 / 未实测".into()), p));
+    let mut catalog = panel(p).key("sources-catalog").child(section_title(
+        "站点目录",
+        Some("已实测排名 / 未实测".into()),
+        p,
+    ));
     let catalog_sites: Vec<&SourceSite> = s
         .sources
         .as_ref()
@@ -4617,17 +7166,13 @@ fn sources_desk(s: &State, p: &Palette) -> DeskParts {
     }
     for site in catalog_sites {
         let mut card = inset_card(p).key(format!("source-catalog-{}", site.id));
-        let mut head = row()
-            .w_full()
-            .center_y()
-            .gap(6.0)
-            .child(
-                text(site.name.clone())
-                    .font(theme::TITLE)
-                    .color(p.text)
-                    .grow(1.0)
-                    .min_w(0.0),
-            );
+        let mut head = row().w_full().center_y().gap(6.0).child(
+            text(site.name.clone())
+                .font(theme::TITLE)
+                .color(p.text)
+                .grow(1.0)
+                .min_w(0.0),
+        );
         if site.unverified {
             head = head.child(badge("未实测", p.muted, p));
         } else if let Some(score) = &site.score {
@@ -4646,7 +7191,11 @@ fn sources_desk(s: &State, p: &Palette) -> DeskParts {
         }
         tags = tags.child(badge(site.access.clone(), p.panel2, p));
         tags = tags.child(badge(
-            if site.commercial_ok { "可商用" } else { "需核对许可" },
+            if site.commercial_ok {
+                "可商用"
+            } else {
+                "需核对许可"
+            },
             if site.commercial_ok { p.ok } else { p.warn },
             p,
         ));
@@ -4663,10 +7212,7 @@ fn sources_desk(s: &State, p: &Palette) -> DeskParts {
             ));
         }
         if let Some(auth_env) = &site.auth_env {
-            card = card.child(muted(
-                format!("需要 key：{auth_env}（只能自己粘贴）"),
-                p,
-            ));
+            card = card.child(muted(format!("需要 key：{auth_env}（只能自己粘贴）"), p));
         }
         if !site.notes.is_empty() {
             card = card.child(muted(site.notes.clone(), p).wrap());
@@ -4691,7 +7237,7 @@ fn sources_desk(s: &State, p: &Palette) -> DeskParts {
 fn platforms_desk(s: &State, p: &Palette) -> DeskParts {
     let connected = s.platforms.iter().filter(|x| x.connected).count();
     let visible = s.filtered_platforms();
-    let mut side = sidebar_box(p);
+    let mut side = sidebar_box(s, p);
     side = side.child(section_title(
         "平台",
         Some(format!("已连接 {connected}/{}", s.platforms.len())),
@@ -4704,14 +7250,23 @@ fn platforms_desk(s: &State, p: &Palette) -> DeskParts {
     side = side.child(
         button(
             "platforms-connected-only",
-            if s.platforms_connected_only { "只看已连接 ✓" } else { "只看已连接" },
+            if s.platforms_connected_only {
+                "只看已连接 ✓"
+            } else {
+                "只看已连接"
+            },
             p,
             s.platforms_connected_only,
         )
         .w_full()
         .on_press(|s: &mut State| s.platforms_connected_only = !s.platforms_connected_only),
     );
-    let mut list = scroll_col().key("platform-list").w_full().grow(1.0).min_h(0.0).gap(4.0);
+    let mut list = scroll_col()
+        .key("platform-list")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(4.0);
     for platform in &visible {
         let id = platform.id.clone();
         let active = s.platform_id.as_deref() == Some(platform.id.as_str());
@@ -4733,19 +7288,29 @@ fn platforms_desk(s: &State, p: &Palette) -> DeskParts {
             .center_y()
             .gap(6.0)
             .radius(6.0)
-            .fill(if active { p.accent.alpha(0.16) } else { Color::TRANSPARENT })
-            .border(1.0, if active { p.accent.alpha(0.65) } else { Color::TRANSPARENT })
+            .fill(if active {
+                p.accent.alpha(0.16)
+            } else {
+                Color::TRANSPARENT
+            })
+            .border(
+                1.0,
+                if active {
+                    p.accent.alpha(0.65)
+                } else {
+                    Color::TRANSPARENT
+                },
+            )
             .hover_fill(p.hover)
             .on_press(move |s: &mut State| {
                 s.platform_id = Some(id.clone());
                 s.start_refresh();
             })
-            .child(
-                el()
-                    .size(7.0, 7.0)
-                    .radius(3.5)
-                    .fill(if platform.connected { p.ok } else { p.muted }),
-            )
+            .child(el().size(7.0, 7.0).radius(3.5).fill(if platform.connected {
+                p.ok
+            } else {
+                p.muted
+            }))
             .child(
                 text(platform.label.clone())
                     .font(theme::LABEL)
@@ -4754,7 +7319,11 @@ fn platforms_desk(s: &State, p: &Palette) -> DeskParts {
                     .grow(1.0)
                     .min_w(0.0),
             )
-            .child(if platform.unverified { muted("未实测", p) } else { el() })
+            .child(if platform.unverified {
+                muted("未实测", p)
+            } else {
+                el()
+            })
             .child(text(account_text).font(theme::small()).color(p.muted));
         list = list.child(btn);
     }
@@ -4827,13 +7396,16 @@ fn platforms_desk(s: &State, p: &Palette) -> DeskParts {
                     .w_full()
                     .justify_between()
                     .center_y()
-                    .child(text(platform.label.clone()).font(theme::TITLE).color(p.text))
                     .child(
-                        el()
-                            .size(8.0, 8.0)
-                            .radius(4.0)
-                            .fill(if platform.connected { p.ok } else { p.muted }),
-                    ),
+                        text(platform.label.clone())
+                            .font(theme::TITLE)
+                            .color(p.text),
+                    )
+                    .child(el().size(8.0, 8.0).radius(4.0).fill(if platform.connected {
+                        p.ok
+                    } else {
+                        p.muted
+                    })),
             )
             .child(muted(
                 if platform.connected {
@@ -4885,7 +7457,11 @@ fn platforms_desk(s: &State, p: &Palette) -> DeskParts {
                             .grow(1.0)
                             .min_w(0.0)
                             .gap(3.0)
-                            .child(text(active.label.clone()).font(theme::heading()).color(p.text))
+                            .child(
+                                text(active.label.clone())
+                                    .font(theme::heading())
+                                    .color(p.text),
+                            )
                             .child(muted(format!("登录页 {}", active.login_url), p).truncate()),
                     )
                     .child(
@@ -4896,7 +7472,11 @@ fn platforms_desk(s: &State, p: &Palette) -> DeskParts {
                             .child(
                                 button(
                                     "platform-login",
-                                    if active.connected { "重新登录" } else { "登录" },
+                                    if active.connected {
+                                        "重新登录"
+                                    } else {
+                                        "登录"
+                                    },
                                     p,
                                     true,
                                 )
@@ -4935,7 +7515,11 @@ fn platforms_desk(s: &State, p: &Palette) -> DeskParts {
                     .gap(8.0)
                     .flex_wrap()
                     .child(badge(
-                        if active.connected { "已连接（本机 profile）" } else { "未登录 / 未连接" },
+                        if active.connected {
+                            "已连接（本机 profile）"
+                        } else {
+                            "未登录 / 未连接"
+                        },
                         if active.connected { p.ok } else { p.muted },
                         p,
                     ))
@@ -4943,15 +7527,27 @@ fn platforms_desk(s: &State, p: &Palette) -> DeskParts {
                         active
                             .account
                             .as_ref()
-                            .map(|a| format!(
-                                "登录时间 {} · Cookie {} 条",
-                                fmt_time(a.last_login_at.unwrap_or(0)),
-                                a.cookie_count
-                            ))
+                            .map(|a| {
+                                format!(
+                                    "登录时间 {} · Cookie {} 条",
+                                    fmt_time(a.last_login_at.unwrap_or(0)),
+                                    a.cookie_count
+                                )
+                            })
                             .unwrap_or_else(|| "无账号会话".into()),
                         p,
                     ))
-                    .child(muted(format!("数据源 {}", if active.data_source.is_empty() { "—" } else { &active.data_source }), p)),
+                    .child(muted(
+                        format!(
+                            "数据源 {}",
+                            if active.data_source.is_empty() {
+                                "—"
+                            } else {
+                                &active.data_source
+                            }
+                        ),
+                        p,
+                    )),
             );
         if !active.login_methods.is_empty() {
             detail = detail.child(muted(
@@ -5007,7 +7603,10 @@ fn platforms_desk(s: &State, p: &Palette) -> DeskParts {
         if s.project_id.is_none() {
             publish_panel = publish_panel.child(muted("先在左侧选择一个工程。", p));
         } else if !active.publish_enabled {
-            publish_panel = publish_panel.child(muted("该平台没有普通发布页（v1 也没有），这一轮不提供发布。", p));
+            publish_panel = publish_panel.child(muted(
+                "该平台没有普通发布页（v1 也没有），这一轮不提供发布。",
+                p,
+            ));
         } else if !active.connected {
             publish_panel = publish_panel.child(muted("先登录平台账号，再填写发布表单。", p));
         } else {
@@ -5058,16 +7657,15 @@ fn platforms_desk(s: &State, p: &Palette) -> DeskParts {
                                 }
                                 s.publish_cover_id = match &s.publish_cover_id {
                                     None => Some(ids_for_cover[0].clone()),
-                                    Some(id) => ids_for_cover
-                                        .iter()
-                                        .position(|x| x == id)
-                                        .and_then(|i| {
+                                    Some(id) => {
+                                        ids_for_cover.iter().position(|x| x == id).and_then(|i| {
                                             if i + 1 < ids_for_cover.len() {
                                                 Some(ids_for_cover[i + 1].clone())
                                             } else {
                                                 None
                                             }
-                                        }),
+                                        })
+                                    }
                                 };
                             }),
                         ),
@@ -5119,18 +7717,29 @@ fn platforms_desk(s: &State, p: &Palette) -> DeskParts {
                         ))
                         .child(el().grow(1.0))
                         .child(
-                            purple_button("publish-submit", if s.action_pending { "提交中…" } else { "发布" }, p)
-                                .disabled(
-                                    s.action_pending
-                                        || s.publish_asset_id.is_none()
-                                        || s.publish_title.text.trim().is_empty(),
-                                )
-                                .on_press(|s: &mut State| s.submit_publish()),
+                            purple_button(
+                                "publish-submit",
+                                if s.action_pending {
+                                    "提交中…"
+                                } else {
+                                    "发布"
+                                },
+                                p,
+                            )
+                            .disabled(
+                                s.action_pending
+                                    || s.publish_asset_id.is_none()
+                                    || s.publish_title.text.trim().is_empty(),
+                            )
+                            .on_press(|s: &mut State| s.submit_publish()),
                         ),
                 );
             if let Some(msg) = &s.publish_message {
                 publish_panel = publish_panel.child(
-                    text(msg.clone()).font(theme::LABEL).color(p.text).wrap(),
+                    copy_text(msg.clone())
+                        .font(theme::LABEL)
+                        .color(p.text)
+                        .wrap(),
                 );
             }
         }
@@ -5150,7 +7759,8 @@ fn platforms_desk(s: &State, p: &Palette) -> DeskParts {
             .map(|w| w.works.clone())
             .unwrap_or_default();
         if works.is_empty() {
-            works_panel = works_panel.child(muted("还没有缓存的作品；点「同步作品」从平台接口读取。", p));
+            works_panel =
+                works_panel.child(muted("还没有缓存的作品；点「同步作品」从平台接口读取。", p));
         }
         for work in works {
             works_panel = works_panel.child(
@@ -5160,12 +7770,16 @@ fn platforms_desk(s: &State, p: &Palette) -> DeskParts {
                         .center_y()
                         .gap(8.0)
                         .child(
-                            text(if work.title.is_empty() { work.id.clone() } else { work.title.clone() })
-                                .font(theme::LABEL)
-                                .color(p.text)
-                                .truncate()
-                                .grow(1.0)
-                                .min_w(0.0),
+                            text(if work.title.is_empty() {
+                                work.id.clone()
+                            } else {
+                                work.title.clone()
+                            })
+                            .font(theme::LABEL)
+                            .color(p.text)
+                            .truncate()
+                            .grow(1.0)
+                            .min_w(0.0),
                         )
                         .child(mono(short_id(&work.id), p)),
                 ),
@@ -5199,11 +7813,20 @@ fn platforms_desk(s: &State, p: &Palette) -> DeskParts {
                         .grow(1.0)
                         .min_w(0.0),
                     )
-                    .child(badge(record.state.clone(), state_color(&record.state, p), p))
+                    .child(badge(
+                        record.state.clone(),
+                        state_color(&record.state, p),
+                        p,
+                    ))
                     .child(muted(fmt_time(record.created_at), p)),
             );
             if let Some(err) = &record.error {
-                card = card.child(text(err.clone()).font(theme::LABEL).color(p.danger).wrap());
+                card = card.child(
+                    copy_text(err.clone())
+                        .font(theme::LABEL)
+                        .color(p.danger)
+                        .wrap(),
+                );
             }
             pubs_panel = pubs_panel.child(card);
         }
@@ -5218,10 +7841,14 @@ fn platforms_desk(s: &State, p: &Palette) -> DeskParts {
 // ================================================================
 fn exports_desk(s: &State, p: &Palette) -> DeskParts {
     let visible = s.filtered_export_projects();
-    let mut side = sidebar_box(p);
+    let mut side = sidebar_box(s, p);
     side = side.child(section_title(
         "工程",
-        Some(format!("{} 已选 / {}", s.export_picked.len(), s.projects.len())),
+        Some(format!(
+            "{} 已选 / {}",
+            s.export_picked.len(),
+            s.projects.len()
+        )),
         p,
     ));
     side = side.child(
@@ -5236,7 +7863,11 @@ fn exports_desk(s: &State, p: &Palette) -> DeskParts {
                 button("exports-select-all", "全选", p, false)
                     .disabled(visible.is_empty())
                     .on_press(|s: &mut State| {
-                        let ids: Vec<String> = s.filtered_export_projects().iter().map(|p| p.id.clone()).collect();
+                        let ids: Vec<String> = s
+                            .filtered_export_projects()
+                            .iter()
+                            .map(|p| p.id.clone())
+                            .collect();
                         for id in ids {
                             if !s.export_picked.contains(&id) {
                                 s.export_picked.push(id);
@@ -5250,7 +7881,12 @@ fn exports_desk(s: &State, p: &Palette) -> DeskParts {
                     .on_press(|s: &mut State| s.export_picked.clear()),
             ),
     );
-    let mut list = scroll_col().key("export-project-list").w_full().grow(1.0).min_h(0.0).gap(4.0);
+    let mut list = scroll_col()
+        .key("export-project-list")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(4.0);
     for project in &visible {
         let id = project.id.clone();
         let picked = s.export_picked.contains(&project.id);
@@ -5267,8 +7903,19 @@ fn exports_desk(s: &State, p: &Palette) -> DeskParts {
             .center_y()
             .gap(6.0)
             .radius(6.0)
-            .fill(if picked { p.accent.alpha(0.14) } else { Color::TRANSPARENT })
-            .border(1.0, if picked { p.accent.alpha(0.6) } else { Color::TRANSPARENT })
+            .fill(if picked {
+                p.accent.alpha(0.14)
+            } else {
+                Color::TRANSPARENT
+            })
+            .border(
+                1.0,
+                if picked {
+                    p.accent.alpha(0.6)
+                } else {
+                    Color::TRANSPARENT
+                },
+            )
             .hover_fill(p.hover)
             .on_press(move |s: &mut State| {
                 if let Some(pos) = s.export_picked.iter().position(|x| x == &id) {
@@ -5277,7 +7924,11 @@ fn exports_desk(s: &State, p: &Palette) -> DeskParts {
                     s.export_picked.push(id.clone());
                 }
             })
-            .child(text(if picked { "✓" } else { "○" }).font(theme::LABEL).color(if picked { p.accent } else { p.muted }))
+            .child(
+                text(if picked { "✓" } else { "○" })
+                    .font(theme::LABEL)
+                    .color(if picked { p.accent } else { p.muted }),
+            )
             .child(
                 text(project.name.clone())
                     .font(theme::LABEL)
@@ -5339,7 +7990,11 @@ fn exports_desk(s: &State, p: &Palette) -> DeskParts {
             ),
     );
     if s.project_id.is_none() {
-        main = main.child(empty_panel("先选一个工程", "在左侧选择工程后可以查看导出检查与记录。", p));
+        main = main.child(empty_panel(
+            "先选一个工程",
+            "在左侧选择工程后可以查看导出检查与记录。",
+            p,
+        ));
     } else {
         main = main.child(export_panel(s, p));
         main = main.child(pack_panel(s, p));
@@ -5350,8 +8005,74 @@ fn exports_desk(s: &State, p: &Palette) -> DeskParts {
 // ================================================================
 // 配置
 // ================================================================
+fn library_scope_bar(
+    s: &State,
+    p: &Palette,
+    global_count: usize,
+    project_count: usize,
+    reset_workflow: bool,
+) -> El {
+    let mut bar = row().w_full().gap(6.0).center_y().flex_wrap();
+    if s.project_id.is_none() {
+        return bar
+            .child(badge("全局资源", p.accent_alt, p))
+            .child(muted("未选择工程，仅显示全局内置与自定义资源。", p));
+    }
+    let active_global = s.library_global;
+    bar = bar
+        .child(
+            button(
+                "library-scope-global",
+                format!("全局 {global_count}"),
+                p,
+                active_global,
+            )
+            .on_press(move |s: &mut State| {
+                if s.library_global {
+                    return;
+                }
+                s.library_global = true;
+                if reset_workflow {
+                    s.workflow_id = None;
+                    s.workflow_loaded_id = None;
+                    s.workflow_doc = None;
+                }
+                s.start_refresh();
+            }),
+        )
+        .child(
+            button(
+                "library-scope-project",
+                format!("当前工程 {project_count}"),
+                p,
+                !active_global,
+            )
+            .on_press(move |s: &mut State| {
+                if !s.library_global {
+                    return;
+                }
+                s.library_global = false;
+                if reset_workflow {
+                    s.workflow_id = None;
+                    s.workflow_loaded_id = None;
+                    s.workflow_doc = None;
+                }
+                s.start_refresh();
+            }),
+        )
+        .child(muted(
+            if active_global {
+                "全局资源可被所有工程自动使用；内置项编辑后保存为自定义副本。"
+            } else {
+                "当前工程列表自动包含全局资源；可直接编辑并保存到全局或项目。"
+            },
+            p,
+        ));
+    bar
+}
+
 fn config_desk(s: &State, p: &Palette) -> DeskParts {
-    let mut side = sidebar_box(p);
+    let mut side = sidebar_box(s, p);
     side = side.child(section_title("配置", None, p));
     for group in ["制作", "模型", "系统"] {
         let mut group_box = col().w_full().gap(4.0).child(label(group, p));
@@ -5373,22 +8094,46 @@ fn config_desk(s: &State, p: &Palette) -> DeskParts {
                 .px(9.0)
                 .center_y()
                 .radius(6.0)
-                .fill(if active { p.accent.alpha(0.16) } else { Color::TRANSPARENT })
-                .border(1.0, if active { p.accent.alpha(0.65) } else { Color::TRANSPARENT })
+                .fill(if active {
+                    p.accent.alpha(0.16)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .border(
+                    1.0,
+                    if active {
+                        p.accent.alpha(0.65)
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                )
                 .hover_fill(p.hover)
                 .on_press(move |s: &mut State| {
                     if s.config_cat != cat {
                         s.config_cat = cat;
                         s.agent_approval_dirty = false;
+                        if cat == ConfigCat::Diagnostics {
+                            s.log_upload_loaded = false;
+                        }
                         s.start_refresh();
                     }
                 })
-                .child(text(cat.label()).font(theme::LABEL).color(if active { p.text } else { p.muted }));
+                .child(text(cat.label()).font(theme::LABEL).color(if active {
+                    p.text
+                } else {
+                    p.muted
+                }));
             group_box = group_box.child(btn);
         }
         side = side.child(group_box);
     }
-    side = side.child(muted("常用配置按「制作 / 模型 / 系统」分开；原生版不再提供通用 JSON 编辑器。", p).wrap());
+    side = side.child(
+        muted(
+            "常用配置按「制作 / 模型 / 系统」分开；原生版不再提供通用 JSON 编辑器。",
+            p,
+        )
+        .wrap(),
+    );
 
     let mut main = scroll_col()
         .w_full()
@@ -5405,7 +8150,7 @@ fn config_desk(s: &State, p: &Palette) -> DeskParts {
             side,
             main.child(empty_panel(
                 "先选一个工程",
-                "提示词、工作流和角色卡都按工程保存。",
+                "项目设定和提示词编译需要绑定当前工程；工作流、角色卡、风格卡和特效模板可先浏览全局资源。",
                 p,
             )),
             true,
@@ -5413,21 +8158,184 @@ fn config_desk(s: &State, p: &Palette) -> DeskParts {
     }
     let content = match s.config_cat {
         ConfigCat::Models => config_models(s, p),
+        ConfigCat::Providers => config_providers(s, p),
         ConfigCat::Diagnostics => config_diagnostics(s, p),
         ConfigCat::Agent => config_agent(s, p),
+        ConfigCat::Layout => config_layout(s, p),
         ConfigCat::Desktop => config_desktop(s, p),
         ConfigCat::Cost => config_cost(s, p),
         ConfigCat::Devices => config_devices(s, p),
         ConfigCat::Update => config_update(s, p),
+        ConfigCat::Creative => config_creative(s, p),
         ConfigCat::Prompts => config_prompts(s, p),
         ConfigCat::Workflows => config_workflows(s, p),
         ConfigCat::Characters => config_characters(s, p),
+        ConfigCat::Styles => config_styles(s, p),
+        ConfigCat::Effects => config_effects(s, p),
     };
     main = main.child(content);
     desk_parts(s, p, side, main, true)
 }
 
 fn config_models(s: &State, p: &Palette) -> El {
+    let mut col_box = col().w_full().gap(8.0);
+    let mut models_panel = panel(p).child(section_title(
+        "本地模型",
+        s.models.as_ref().map(|m| m.root.clone()),
+        p,
+    ));
+    let models = s
+        .models
+        .as_ref()
+        .map(|m| m.items.clone())
+        .unwrap_or_default();
+    if models.is_empty() {
+        models_panel = models_panel.child(muted("清单为空或尚未加载。", p));
+    }
+    models_panel = models_panel.child(muted(
+        "按功能分组；点「下载」由本机服务真实下载、续传并校验。",
+        p,
+    ));
+    let group_defs = [
+        ("video", "视频生成"),
+        ("image", "图像生成"),
+        ("repair", "素材修复"),
+        ("segment", "抠图与分割"),
+        ("asr", "语音识别"),
+        ("vlm", "本地视觉理解"),
+        ("svg", "位图转矢量"),
+        ("other", "其他模型"),
+    ];
+    for (group_id, group_label) in group_defs {
+        let items: Vec<&ModelItem> = models
+            .iter()
+            .filter(|item| {
+                let id = if item.group_id.is_empty() {
+                    "other"
+                } else {
+                    item.group_id.as_str()
+                };
+                id == group_id
+            })
+            .collect();
+        if items.is_empty() {
+            continue;
+        }
+        let label = items
+            .first()
+            .map(|item| item.group_label.as_str())
+            .filter(|value| !value.is_empty())
+            .unwrap_or(group_label);
+        let mut group = col()
+            .key(format!("model-group-{group_id}"))
+            .w_full()
+            .gap(6.0)
+            .child(section_title(label, Some(format!("{} 项", items.len())), p));
+        for item in items {
+            let state_label = if item.downloading {
+                "下载中"
+            } else if item.error.is_some() {
+                "下载失败"
+            } else if item.installed && item.verified {
+                "已安装 · 校验通过"
+            } else if item.installed {
+                "已安装 · 未校验"
+            } else if item.state == "partial" {
+                "可续传"
+            } else if item.state == "broken" {
+                "文件异常"
+            } else {
+                "未安装"
+            };
+            let state_color_value = if item.downloading {
+                p.accent
+            } else if item.error.is_some() || item.state == "broken" {
+                p.danger
+            } else if item.installed && item.verified {
+                p.ok
+            } else {
+                p.muted
+            };
+            let button_label = if item.downloading {
+                "下载中…"
+            } else if item.installed && item.verified {
+                "已安装"
+            } else if item.installed {
+                "校验并完成"
+            } else if item.state == "partial" || item.error.is_some() {
+                "继续下载"
+            } else {
+                "下载"
+            };
+            let install_id = item.id.clone();
+            let mut card = inset_card(p)
+                .key(format!("model-item-{}", item.id))
+                .child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .center_y()
+                        .gap(8.0)
+                        .child(
+                            text(if item.title.is_empty() {
+                                item.id.clone()
+                            } else {
+                                item.title.clone()
+                            })
+                            .font(theme::LABEL)
+                            .color(p.text)
+                            .truncate()
+                            .grow(1.0)
+                            .min_w(0.0),
+                        )
+                        .child(badge(state_label, state_color_value, p)),
+                )
+                .child(muted(
+                    format!("{} · {}", item.target, fmt_bytes(item.size_bytes)),
+                    p,
+                ));
+            if item.downloading || item.state == "partial" {
+                card = card.child(muted(
+                    format!(
+                        "已写入 {} / {}",
+                        fmt_bytes(item.installed_bytes),
+                        fmt_bytes(item.size_bytes)
+                    ),
+                    p,
+                ));
+            }
+            if let Some(error) = &item.error {
+                card = card.child(
+                    copy_text(error.clone())
+                        .font(theme::LABEL)
+                        .color(p.danger)
+                        .wrap(),
+                );
+            }
+            card = card.child(
+                row().w_full().justify_end().center_y().child(
+                    button(format!("model-download-{}", item.id), button_label, p, true)
+                        .disabled(
+                            item.downloading
+                                || (item.installed && item.verified)
+                                || s.action_pending,
+                        )
+                        .on_press(move |s: &mut State| {
+                            s.request_action(Action::InstallModel {
+                                id: install_id.clone(),
+                            });
+                        }),
+                ),
+            );
+            group = group.child(card);
+        }
+        models_panel = models_panel.child(group);
+    }
+    col_box = col_box.child(models_panel);
+    col_box
+}
+
+fn config_providers(s: &State, p: &Palette) -> El {
     let mut col_box = col().w_full().gap(8.0);
     let providers = s
         .providers
@@ -5441,10 +8349,12 @@ fn config_models(s: &State, p: &Palette) -> El {
             .justify_between()
             .center_y()
             .gap(8.0)
-            .child(title("模型与供应商", p))
-            .child(row().gap(6.0).child(
-                badge(format!("{enabled} / {} 已启用", providers.len()), p.accent, p),
-            )),
+            .child(title("供应商", p))
+            .child(row().gap(6.0).child(badge(
+                format!("{enabled} / {} 已启用", providers.len()),
+                p.accent,
+                p,
+            ))),
     );
     provider_panel = provider_panel.child(muted(
         "模型列表自动读取并缓存，自动识别参数类型与调用方式；密钥只从系统环境变量读取。",
@@ -5454,47 +8364,7 @@ fn config_models(s: &State, p: &Palette) -> El {
         provider_panel = provider_panel.child(muted("还没有供应商状态。", p));
     }
     col_box = col_box.child(provider_panel);
-    col_box = col_box.child(provider_catalog_panel(s, p));
-
-    let mut models_panel = panel(p).child(section_title(
-        "本地模型清单",
-        s.models.as_ref().map(|m| m.root.clone()),
-        p,
-    ));
-    let models = s.models.as_ref().map(|m| m.items.clone()).unwrap_or_default();
-    if models.is_empty() {
-        models_panel = models_panel.child(muted("清单为空或尚未加载。", p));
-    }
-    for item in models {
-        models_panel = models_panel.child(
-            inset_card(p)
-                .key(format!("model-item-{}", item.id))
-                .child(
-                    row()
-                        .w_full()
-                        .justify_between()
-                        .center_y()
-                        .gap(8.0)
-                        .child(
-                            text(if item.title.is_empty() { item.id.clone() } else { item.title.clone() })
-                                .font(theme::LABEL)
-                                .color(p.text)
-                                .truncate()
-                                .grow(1.0)
-                                .min_w(0.0),
-                        )
-                        .child(if item.verified {
-                            badge("已安装 · 校验通过", p.ok, p)
-                        } else if item.installed {
-                            badge("已安装 · 未校验", p.warn, p)
-                        } else {
-                            badge("未安装", p.muted, p)
-                        }),
-                )
-                .child(muted(format!("{} · {}", item.target, fmt_bytes(item.size_bytes)), p)),
-        );
-    }
-    col_box.child(models_panel)
+    col_box.child(provider_catalog_panel(s, p))
 }
 
 fn provider_catalog_panel(s: &State, p: &Palette) -> El {
@@ -5540,11 +8410,7 @@ fn provider_catalog_panel(s: &State, p: &Palette) -> El {
             .flex_wrap()
             .center_y()
             .child(key_badge)
-            .child(badge(
-                format!("模型 {}", provider.models.len()),
-                p.muted,
-                p,
-            ));
+            .child(badge(format!("模型 {}", provider.models.len()), p.muted, p));
         if provider.models_from_cache {
             tags = tags.child(badge("本地缓存", p.ok, p));
         }
@@ -5557,16 +8423,13 @@ fn provider_catalog_panel(s: &State, p: &Palette) -> El {
         }
         card = card
             .child(
-                row()
-                    .center_y()
-                    .gap(8.0)
-                    .child(
-                        row()
-                            .gap(6.0)
-                            .center_y()
-                            .child(text(provider.name.clone()).font(theme::TITLE).color(p.text))
-                            .child(muted(provider.id.clone(), p)),
-                    ),
+                row().center_y().gap(8.0).child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(text(provider.name.clone()).font(theme::TITLE).color(p.text))
+                        .child(muted(provider.id.clone(), p)),
+                ),
             )
             .child(body(provider.summary.clone(), p).wrap())
             .child(tags)
@@ -5575,14 +8438,18 @@ fn provider_catalog_panel(s: &State, p: &Palette) -> El {
 
         if let Some(error) = &provider.models_error {
             card = card.child(
-                el()
-                    .w_full()
+                el().w_full()
                     .px(8.0)
                     .py(6.0)
                     .radius(6.0)
                     .fill(p.warn.alpha(0.1))
                     .border(1.0, p.warn.alpha(0.45))
-                    .child(text(error.clone()).font(theme::LABEL).color(p.warn).wrap()),
+                    .child(
+                        copy_text(error.clone())
+                            .font(theme::LABEL)
+                            .color(p.warn)
+                            .wrap(),
+                    ),
             );
         }
         let remote = provider
@@ -5614,8 +8481,7 @@ fn provider_catalog_panel(s: &State, p: &Palette) -> El {
                 provider.models.len()
             );
             card = card.child(
-                el()
-                    .key(format!("provider-models-toggle-{}", provider.id))
+                el().key(format!("provider-models-toggle-{}", provider.id))
                     .role("button")
                     .label(toggle_label.clone())
                     .help(toggle_label)
@@ -5694,9 +8560,19 @@ fn provider_catalog_panel(s: &State, p: &Palette) -> El {
 
 fn config_diagnostics(s: &State, p: &Palette) -> El {
     let Some(diag) = &s.diagnostics else {
-        return panel(p).child(title("诊断", p)).child(muted("诊断信息尚未加载。", p));
+        return panel(p)
+            .key("config-diagnostics")
+            .selection_group(true)
+            .freeze_while_selected(true)
+            .child(title("诊断", p))
+            .child(muted("诊断信息尚未加载。", p));
     };
-    let mut out = col().w_full().gap(8.0);
+    let mut out = col()
+        .key("config-diagnostics")
+        .selection_group(true)
+        .freeze_while_selected(true)
+        .w_full()
+        .gap(8.0);
     out = out.child(
         panel(p)
             .child(section_title(
@@ -5709,7 +8585,11 @@ fn config_diagnostics(s: &State, p: &Palette) -> El {
                     .w_full()
                     .gap(8.0)
                     .flex_wrap()
-                    .child(badge(format!("schema {}", diag.schema_version), p.accent, p))
+                    .child(badge(
+                        format!("schema {}", diag.schema_version),
+                        p.accent,
+                        p,
+                    ))
                     .child(badge(format!("platform {}", diag.platform), p.panel2, p))
                     .child(if diag.token_configured {
                         badge("token 已配置", p.ok, p)
@@ -5732,10 +8612,162 @@ fn config_diagnostics(s: &State, p: &Palette) -> El {
                         badge("日志上传未配置", p.muted, p)
                     }),
             )
-            .child(inset_card(p).child(muted(format!("home {}", diag.home), p).truncate()))
-            .child(inset_card(p).child(muted(format!("db {}", diag.db_path), p).truncate()))
-            .child(inset_card(p).child(muted(format!("log {}", diag.log_path), p).truncate())),
+            .child(inset_card(p).child(copy_muted(format!("home {}", diag.home), p).truncate()))
+            .child(inset_card(p).child(copy_muted(format!("db {}", diag.db_path), p).truncate()))
+            .child(inset_card(p).child(copy_muted(format!("log {}", diag.log_path), p).truncate())),
     );
+    let mut upload = panel(p).key("log-upload-panel").child(section_title(
+        "日志上传设置",
+        s.log_upload_settings
+            .as_ref()
+            .map(|settings| log_upload_source_label(&settings.source).to_string()),
+        p,
+    ));
+    if let Some(settings) = &s.log_upload_settings {
+        upload = upload
+            .child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .flex_wrap()
+                    .child(if settings.configured {
+                        badge("已配置", p.ok, p)
+                    } else {
+                        badge("未配置", p.muted, p)
+                    })
+                    .child(if settings.token_set {
+                        badge(format!("Token {}", settings.token_hint), p.accent_alt, p)
+                    } else {
+                        badge("Token 未设置", p.muted, p)
+                    }),
+            )
+            .child(muted(
+                "日志上传只用于排障：上传本机 sdwd.log 尾部 + 诊断快照；Token 只保存并打码显示。",
+                p,
+            ));
+        if settings.editable {
+            upload = upload
+                .child(
+                    col()
+                        .w_full()
+                        .gap(3.0)
+                        .child(label("上传地址（http/https）", p))
+                        .child(
+                            text_field(
+                                &s.log_upload_url,
+                                "log-upload-url",
+                                "https://logs.example.com/upload",
+                                p,
+                            )
+                            .on_edit(|s: &mut State| &mut s.log_upload_url)
+                            .w_full(),
+                        ),
+                )
+                .child(
+                    col()
+                        .w_full()
+                        .gap(3.0)
+                        .child(label("Token（留空保持已保存的 Token）", p))
+                        .child(
+                            text_field(
+                                &s.log_upload_token,
+                                "log-upload-token",
+                                if settings.token_set {
+                                    "已保存 Token；粘贴新 Token 才会替换"
+                                } else {
+                                    "粘贴日志上传 Token"
+                                },
+                                p,
+                            )
+                            .secure()
+                            .on_edit(|s: &mut State| &mut s.log_upload_token)
+                            .w_full(),
+                        ),
+                );
+            let mut setting_actions = row().w_full().gap(6.0).center_y().flex_wrap().child(
+                purple_button("log-upload-save", "保存日志上传设置", p)
+                    .disabled(s.action_pending || s.log_upload_url.text.trim().is_empty())
+                    .on_press(|s: &mut State| {
+                        let url = s.log_upload_url.text.trim().to_owned();
+                        let token = s.log_upload_token.text.trim().to_owned();
+                        s.request_action(Action::SaveLogUploadSettings { url, token });
+                    }),
+            );
+            if settings.source == "file" {
+                setting_actions = setting_actions.child(
+                    button("log-upload-clear", "清除本机设置", p, false)
+                        .disabled(s.action_pending)
+                        .on_press(|s: &mut State| {
+                            s.request_action(Action::ClearLogUploadSettings);
+                        }),
+                );
+            }
+            upload = upload.child(setting_actions);
+        } else {
+            upload = upload.child(muted(
+                "当前配置由环境变量或安装包提供，界面只读；修改 .env 后重启服务或重新打包。",
+                p,
+            ));
+        }
+        if settings.configured {
+            upload = upload.child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .flex_wrap()
+                    .child(
+                        text_field(
+                            &s.log_upload_note,
+                            "log-upload-note",
+                            "备注，例如：更新检查失败 / 时间轴打不开",
+                            p,
+                        )
+                        .on_edit(|s: &mut State| &mut s.log_upload_note)
+                        .grow(1.0)
+                        .min_w(220.0),
+                    )
+                    .child(
+                        button(
+                            "log-upload-submit",
+                            if s.action_pending {
+                                "上传中…"
+                            } else {
+                                "上传日志"
+                            },
+                            p,
+                            true,
+                        )
+                        .disabled(s.action_pending)
+                        .on_press(|s: &mut State| {
+                            let note = s.log_upload_note.text.trim().to_owned();
+                            s.request_action(Action::UploadLogs { note });
+                        }),
+                    ),
+            );
+        } else {
+            upload = upload.child(muted(
+                if settings.source == "env" {
+                    "环境变量已显式关闭日志上传；移除空值或重新配置后即可上传。"
+                } else if !settings.url.is_empty() {
+                    "已检测到上传地址（可能来自环境变量），请补充 Token 并保存后即可上传。"
+                } else {
+                    "填写并保存上传地址与 Token 后即可上传本机日志。"
+                },
+                p,
+            ));
+        }
+    } else {
+        upload = upload.child(muted("日志上传设置尚未加载。", p));
+    }
+    if let Some(msg) = &s.log_upload_message {
+        upload = upload.child(
+            inset_card(p)
+                .key("log-upload-message")
+                .child(copy_text(msg.clone()).font(theme::LABEL).color(p.ok).wrap()),
+        );
+    }
+    out = out.child(upload);
     let mut checks = panel(p).child(section_title(
         "健康检查",
         Some(format!("{} 项", diag.checks.len())),
@@ -5757,15 +8789,144 @@ fn config_diagnostics(s: &State, p: &Palette) -> El {
                     if check.ok { p.ok } else { p.danger },
                     p,
                 ))
-                .child(text(check.name.clone()).font(theme::LABEL).color(p.text))
+                .child(
+                    copy_text(check.name.clone())
+                        .font(theme::LABEL)
+                        .color(p.text),
+                )
                 .child(el().grow(1.0))
-                .child(muted(check.detail.clone(), p).truncate()),
+                .child(copy_muted(check.detail.clone(), p).truncate()),
         );
     }
     if diag.checks.is_empty() {
         checks = checks.child(muted("没有检查项。", p));
     }
-    out.child(checks)
+    out = out.child(checks);
+    out.child(diagnostics_logs_card(s, p))
+}
+
+fn diagnostics_logs_card(s: &State, p: &Palette) -> El {
+    const LEVELS: [(&str, &str); 5] = [
+        ("all", "全部"),
+        ("error", "错误"),
+        ("warn", "警告"),
+        ("info", "信息"),
+        ("debug", "调试"),
+    ];
+    let counts = s.diagnostics_logs.as_ref().map(|logs| &logs.counts);
+    let selected_level = LEVELS[s.diagnostics_log_level.min(LEVELS.len() - 1)].0;
+    let count_for = |value: &str| -> usize {
+        let Some(counts) = counts else {
+            return 0;
+        };
+        match value {
+            "all" => counts.error + counts.warn + counts.info + counts.debug + counts.other,
+            "error" => counts.error,
+            "warn" => counts.warn,
+            "info" => counts.info,
+            "debug" => counts.debug,
+            _ => 0,
+        }
+    };
+
+    let mut toolbar = row().w_full().gap(5.0).flex_wrap().center_y();
+    for (idx, (value, label)) in LEVELS.iter().enumerate() {
+        let active = s.diagnostics_log_level == idx;
+        toolbar = toolbar.child(
+            button(
+                format!("diagnostics-log-level-{value}"),
+                format!("{label} {}", count_for(value)),
+                p,
+                active,
+            )
+            .on_press(move |s: &mut State| s.diagnostics_log_level = idx),
+        );
+    }
+    toolbar = toolbar.child(
+        button("diagnostics-log-refresh", "刷新日志", p, false)
+            .disabled(s.loading)
+            .on_press(|s: &mut State| s.start_refresh()),
+    );
+
+    let mut card = panel(p)
+        .key("diagnostics-logs-card")
+        .child(section_title(
+            "运行日志",
+            Some(match &s.diagnostics_logs {
+                Some(logs) => format!(
+                    "{} / {}{}",
+                    logs.returned,
+                    logs.total,
+                    if logs.truncated {
+                        "（已截断）"
+                    } else {
+                        ""
+                    }
+                ),
+                None => "未加载".into(),
+            }),
+            p,
+        ))
+        .child(toolbar);
+
+    let Some(logs) = &s.diagnostics_logs else {
+        return card.child(muted("日志尚未加载。", p));
+    };
+    card = card.child(copy_muted(format!("路径 {}", logs.path), p).truncate());
+    let entries: Vec<_> = logs
+        .entries
+        .iter()
+        .filter(|entry| selected_level == "all" || entry.level == selected_level)
+        .collect();
+    if entries.is_empty() {
+        return card.child(muted("当前级别没有日志。", p));
+    }
+    let mut list = col().w_full().gap(5.0);
+    for (idx, entry) in entries.into_iter().enumerate() {
+        let color = match entry.level.as_str() {
+            "error" => p.danger,
+            "warn" => p.warn,
+            "info" => p.accent,
+            _ => p.muted,
+        };
+        let ts = entry.ts.map(fmt_time).unwrap_or_else(|| "—".into());
+        list = list.child(
+            inset_card(p)
+                .key(format!("diagnostics-log-{idx}"))
+                .child(
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .center_y()
+                        .child(badge(entry.level.clone(), color, p))
+                        .child(
+                            copy_text(entry.event.clone())
+                                .font(theme::LABEL)
+                                .color(p.text)
+                                .truncate()
+                                .grow(1.0)
+                                .min_w(0.0),
+                        )
+                        .child(muted(ts, p)),
+                )
+                .child(
+                    copy_text(entry.line.clone())
+                        .font(theme::MONO)
+                        .color(p.muted)
+                        .wrap(),
+                ),
+        );
+    }
+    card.child(list)
+}
+
+fn log_upload_source_label(source: &str) -> &'static str {
+    match source {
+        "env" => "环境变量 / 安装包 .env（只读）",
+        "package" => "安装包 config/log_upload.json（只读）",
+        "file" => "本机设置",
+        _ => "未配置",
+    }
 }
 
 fn config_agent(s: &State, p: &Palette) -> El {
@@ -5782,16 +8943,36 @@ fn config_agent(s: &State, p: &Palette) -> El {
                 .justify_between()
                 .center_y()
                 .child(title("Agent 审批", p))
-                .child(badge(summary, if s.agent_approval_mode == "none" { p.muted } else { p.accent_alt }, p)),
+                .child(badge(
+                    summary,
+                    if s.agent_approval_mode == "none" {
+                        p.muted
+                    } else {
+                        p.accent_alt
+                    },
+                    p,
+                )),
         )
         .child(muted(
             "默认不拦截；开启后 Agent 调用对应工具前会挂起，等你在界面确认。",
             p,
         ));
     let choices = [
-        ("none", "不拦截", "Agent 直接执行工具；适合只读、低风险操作。"),
-        ("all", "全部工具", "每次工具调用都先确认；最安全，但操作会慢一些。"),
-        ("tools", "指定工具", "只拦截下面勾选的工具，其它工具照常执行。"),
+        (
+            "none",
+            "不拦截",
+            "Agent 直接执行工具；适合只读、低风险操作。",
+        ),
+        (
+            "all",
+            "全部工具",
+            "每次工具调用都先确认；最安全，但操作会慢一些。",
+        ),
+        (
+            "tools",
+            "指定工具",
+            "只拦截下面勾选的工具，其它工具照常执行。",
+        ),
     ];
     let mut cards = row().w_full().gap(8.0).flex_wrap();
     for (mode, name, desc) in choices {
@@ -5830,8 +9011,13 @@ fn config_agent(s: &State, p: &Palette) -> El {
             p,
         ));
         tools_panel = tools_panel.child(
-            text_field(&s.agent_approval_filter, "agent-tool-filter", "筛选工具名 / 说明", p)
-                .on_edit(|s: &mut State| &mut s.agent_approval_filter),
+            text_field(
+                &s.agent_approval_filter,
+                "agent-tool-filter",
+                "筛选工具名 / 说明",
+                p,
+            )
+            .on_edit(|s: &mut State| &mut s.agent_approval_filter),
         );
         let tools: Vec<&AgentTool> = s
             .agent_tools
@@ -5897,7 +9083,11 @@ fn config_agent(s: &State, p: &Palette) -> El {
             .child(
                 button(
                     "agent-approval-save",
-                    if s.action_pending { "保存中…" } else { "保存审批范围" },
+                    if s.action_pending {
+                        "保存中…"
+                    } else {
+                        "保存审批范围"
+                    },
                     p,
                     true,
                 )
@@ -5921,6 +9111,628 @@ fn config_agent(s: &State, p: &Palette) -> El {
     )
 }
 
+struct ResourcePickerEntry {
+    id: String,
+    name: String,
+    description: String,
+    meta: String,
+    preview_key: Option<String>,
+}
+
+fn resource_picker_dialog(s: &State, p: &Palette) -> El {
+    let Some(target) = s.resource_picker else {
+        return el();
+    };
+    let dialog_title = match target {
+        ResourcePickerTarget::CreativeStyle | ResourcePickerTarget::PromptStyle => {
+            "选择风格卡".to_string()
+        }
+        ResourcePickerTarget::CreativeCharacters | ResourcePickerTarget::PromptCharacters => {
+            "选择角色卡".to_string()
+        }
+        ResourcePickerTarget::CharacterThumbnail => "选择角色缩略图".to_string(),
+        ResourcePickerTarget::CharacterTurnaround(slot) => format!(
+            "选择{}三视图",
+            ["正面", "侧面", "背面"]
+                .get(slot)
+                .copied()
+                .unwrap_or("角色")
+        ),
+        ResourcePickerTarget::StyleThumbnail => "选择风格卡缩略图".to_string(),
+    };
+    let mut entries = Vec::new();
+    match target {
+        ResourcePickerTarget::CreativeStyle | ResourcePickerTarget::PromptStyle => {
+            for style in &s.styles {
+                let Some(id) = style.get("id").and_then(Value::as_str) else {
+                    continue;
+                };
+                let family = style.get("family").and_then(Value::as_str).unwrap_or("");
+                let scope = style.get("scope").and_then(Value::as_str).unwrap_or("");
+                entries.push(ResourcePickerEntry {
+                    id: id.to_string(),
+                    name: style
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("风格卡")
+                        .to_string(),
+                    description: style
+                        .get("summary")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    meta: [family, scope]
+                        .into_iter()
+                        .filter(|value| !value.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" · "),
+                    preview_key: style_preview_key(style),
+                });
+            }
+        }
+        ResourcePickerTarget::CreativeCharacters | ResourcePickerTarget::PromptCharacters => {
+            for card in &s.characters {
+                entries.push(ResourcePickerEntry {
+                    id: card.id.clone(),
+                    name: card.name.clone(),
+                    description: card.appearance.clone(),
+                    meta: format!(
+                        "三视图 {} / 3 · 参考 {} 张",
+                        card.turnaround_asset_ids
+                            .iter()
+                            .filter(|id| !id.is_empty())
+                            .count(),
+                        card.ref_asset_ids.len()
+                    ),
+                    preview_key: character_preview_key(card),
+                });
+            }
+        }
+        ResourcePickerTarget::CharacterThumbnail
+        | ResourcePickerTarget::CharacterTurnaround(_)
+        | ResourcePickerTarget::StyleThumbnail => {
+            for asset in s.assets.iter().filter(|asset| asset.kind == "image") {
+                entries.push(ResourcePickerEntry {
+                    id: asset.id.clone(),
+                    name: asset.file_name().to_string(),
+                    description: asset.rel_path.clone(),
+                    meta: fmt_bytes(asset.size_bytes),
+                    preview_key: Some(asset.id.clone()),
+                });
+            }
+        }
+    }
+    let query = s.resource_picker_query.text.trim().to_lowercase();
+    if !query.is_empty() {
+        entries.retain(|entry| {
+            format!("{} {} {}", entry.name, entry.description, entry.meta)
+                .to_lowercase()
+                .contains(&query)
+        });
+    }
+    let selected_count = s.resource_picker_selected.len();
+    let mut grid = row().w_full().gap(8.0).items_start().flex_wrap();
+    for entry in &entries {
+        let active = s.resource_picker_selected.contains(&entry.id);
+        let pixels = entry
+            .preview_key
+            .as_deref()
+            .and_then(|key| s.thumbnail(key));
+        let mut copy = col().grow(1.0).min_w(0.0).gap(3.0).child(
+            text(entry.name.clone())
+                .font(theme::LABEL)
+                .color(p.text)
+                .truncate(),
+        );
+        if !entry.description.is_empty() {
+            copy = copy.child(
+                muted(entry.description.clone(), p)
+                    .font(theme::small())
+                    .wrap(),
+            );
+        }
+        if !entry.meta.is_empty() {
+            copy = copy.child(muted(entry.meta.clone(), p).truncate());
+        }
+        let pick_id = entry.id.clone();
+        let card = row()
+            .key(format!("resource-picker-item-{}", entry.id))
+            .role("button")
+            .label(entry.name.clone())
+            .focusable(true)
+            .press_on_return()
+            .cursor(Cursor::Pointer)
+            .w(270.0)
+            .padding(8.0)
+            .gap(8.0)
+            .items_start()
+            .radius(8.0)
+            .fill(if active {
+                p.accent.alpha(0.16)
+            } else {
+                p.card2
+            })
+            .border(1.0, if active { p.accent } else { p.border })
+            .hover_fill(p.hover)
+            .on_press(move |s: &mut State| {
+                s.toggle_resource_picker_choice(pick_id.clone());
+            })
+            .child(preview_thumb(
+                pixels,
+                format!("resource-picker-thumb-{}", entry.id),
+                "无缩略图",
+                68.0,
+                52.0,
+                p,
+            ))
+            .child(copy)
+            .child(
+                text(if active { "✓" } else { "" })
+                    .font(theme::LABEL)
+                    .color(p.accent_alt_strong),
+            );
+        grid = grid.child(card);
+    }
+    if entries.is_empty() {
+        grid = grid.child(muted(
+            if query.is_empty() {
+                "当前工程没有可选择的条目。"
+            } else {
+                "没有匹配搜索内容的条目。"
+            },
+            p,
+        ));
+    }
+
+    let body = scroll_col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(8.0)
+        .child(
+            text_field(
+                &s.resource_picker_query,
+                "resource-picker-search",
+                "搜索名称或说明",
+                p,
+            )
+            .w_full()
+            .on_edit(|s: &mut State| &mut s.resource_picker_query),
+        )
+        .child(grid);
+    let box_col = col()
+        .key("resource-picker-box")
+        .w(900.0)
+        .h(620.0)
+        .padding(14.0)
+        .gap(9.0)
+        .radius(12.0)
+        .fill(p.card)
+        .border(1.0, p.accent.alpha(0.7))
+        .shadow(4.0, 18.0, p.shadow_alt)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(title(dialog_title, p))
+                .child(muted(
+                    if target.is_multiple() {
+                        format!("可多选 · 已选 {selected_count}")
+                    } else if selected_count > 0 {
+                        "已选 1 项".into()
+                    } else {
+                        "未选择".into()
+                    },
+                    p,
+                ))
+                .child(el().grow(1.0))
+                .child(
+                    button("resource-picker-close", "关闭", p, false)
+                        .on_press(|s: &mut State| s.close_resource_picker()),
+                ),
+        )
+        .child(body)
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    button("resource-picker-clear", "清空选择", p, false)
+                        .on_press(|s: &mut State| s.clear_resource_picker()),
+                )
+                .child(el().grow(1.0))
+                .child(
+                    button("resource-picker-cancel", "取消", p, false)
+                        .on_press(|s: &mut State| s.close_resource_picker()),
+                )
+                .child(
+                    purple_button("resource-picker-confirm", "确定选择", p)
+                        .on_press(|s: &mut State| s.confirm_resource_picker()),
+                ),
+        );
+    dialog_shell(box_col)
+}
+
+const LAYOUT_PREVIEW_SCALE: f32 = 0.55;
+
+#[derive(Clone, Copy)]
+enum LayoutDragHandle {
+    Sidebar,
+    Agent,
+    Topbar,
+    Statusbar,
+    MainWidth,
+    Padding,
+    Gap,
+}
+
+fn layout_drag(s: &mut State, d: &mut rune::Drag, handle: LayoutDragHandle) {
+    match d.phase {
+        Phase::Down => {
+            s.layout_drag_base = Some(s.layout.clone());
+        }
+        Phase::Move => {
+            let Some(base) = s.layout_drag_base.clone() else {
+                return;
+            };
+            let mut next = base.clone();
+            let dx = d.dx / LAYOUT_PREVIEW_SCALE;
+            let dy = d.dy / LAYOUT_PREVIEW_SCALE;
+            match handle {
+                LayoutDragHandle::Sidebar => next.sidebar_width = base.sidebar_width + dx,
+                LayoutDragHandle::Agent => {
+                    next.agent_width = base.agent_width
+                        + if base.agent_position == "left" {
+                            dx
+                        } else {
+                            -dx
+                        };
+                }
+                LayoutDragHandle::Topbar => next.topbar_height = base.topbar_height + dy,
+                LayoutDragHandle::Statusbar => next.statusbar_height = base.statusbar_height - dy,
+                LayoutDragHandle::MainWidth => {
+                    next.main_width_pct = (base.main_width_pct as i32 + (d.dx / 4.0).round() as i32)
+                        .clamp(60, 100) as u32;
+                }
+                LayoutDragHandle::Padding => {
+                    next.main_padding = base.main_padding + (dx + dy) * 0.5;
+                }
+                LayoutDragHandle::Gap => next.main_gap = base.main_gap + dy,
+            }
+            next.clamp();
+            s.layout = next;
+            s.layout_dirty = true;
+            s.layout_message = Some("布局已实时更新，保存后写入统一配置".into());
+        }
+        Phase::Up => {
+            s.layout_drag_base = None;
+        }
+    }
+}
+
+fn layout_drag_grip(
+    p: &Palette,
+    key: &'static str,
+    label_text: &'static str,
+    handle: LayoutDragHandle,
+    width: f32,
+    height: f32,
+    cursor: Cursor,
+) -> El {
+    let mut grip = el()
+        .key(key)
+        .role("button")
+        .label(label_text)
+        .help(label_text)
+        .focusable(true)
+        .cursor(cursor)
+        .w(width)
+        .h(height)
+        .radius(4.0)
+        .fill(p.accent.alpha(0.32))
+        .border(1.0, p.accent.alpha(0.8))
+        .on_drag(move |s: &mut State, d: &mut rune::Drag, _| layout_drag(s, d, handle));
+    if width >= 40.0 {
+        grip = grip
+            .center()
+            .child(text("⋮⋮").font(theme::small()).color(p.accent_alt_strong));
+    }
+    grip
+}
+
+fn layout_preview(s: &State, p: &Palette) -> El {
+    let topbar_height = (s.layout.topbar_height * LAYOUT_PREVIEW_SCALE).clamp(24.0, 40.0);
+    let statusbar_height = (s.layout.statusbar_height * LAYOUT_PREVIEW_SCALE).clamp(15.0, 22.0);
+    let sidebar_width = (s.layout.sidebar_width * LAYOUT_PREVIEW_SCALE).clamp(100.0, 198.0);
+    let agent_width = (s.layout.agent_width * LAYOUT_PREVIEW_SCALE).clamp(143.0, 286.0);
+    let main_padding = (s.layout.main_padding * LAYOUT_PREVIEW_SCALE).clamp(3.0, 15.0);
+    let main_gap = (s.layout.main_gap * LAYOUT_PREVIEW_SCALE).clamp(4.0, 13.0);
+
+    let topbar = row()
+        .key("layout-preview-topbar")
+        .w_full()
+        .h(topbar_height)
+        .px(10.0)
+        .center_y()
+        .justify_between()
+        .fill(c(0x20, 0x25, 0x34))
+        .border(1.0, p.border)
+        .cursor(Cursor::ResizeNs)
+        .on_drag(|s: &mut State, d: &mut rune::Drag, _| layout_drag(s, d, LayoutDragHandle::Topbar))
+        .child(text("顶栏").font(theme::LABEL).color(p.text))
+        .child(muted("上下拖动", p));
+
+    let sidebar = col()
+        .key("layout-preview-sidebar")
+        .w(sidebar_width)
+        .h_full()
+        .padding(8.0)
+        .gap(4.0)
+        .fill(c(0x18, 0x1d, 0x29))
+        .border(1.0, p.border)
+        .cursor(Cursor::ResizeEw)
+        .on_drag(|s: &mut State, d: &mut rune::Drag, _| {
+            layout_drag(s, d, LayoutDragHandle::Sidebar)
+        })
+        .child(text("左侧栏").font(theme::LABEL).color(p.text))
+        .child(muted("左右拖动", p))
+        .child(
+            el().w_full()
+                .grow(1.0)
+                .min_h(20.0)
+                .radius(5.0)
+                .fill(p.card2),
+        );
+
+    let main_content = col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .padding(main_padding)
+        .gap(main_gap)
+        .fill(c(0x14, 0x19, 0x23))
+        .border(1.0, p.border)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(6.0)
+                .child(layout_drag_grip(
+                    p,
+                    "layout-drag-padding",
+                    "拖动调整主工作区内边距",
+                    LayoutDragHandle::Padding,
+                    16.0,
+                    16.0,
+                    Cursor::ResizeNwse,
+                ))
+                .child(text("主工作区").font(theme::LABEL).color(p.text))
+                .child(el().grow(1.0))
+                .child(muted("拖动边角调内边距", p)),
+        )
+        .child(
+            el().w_full()
+                .grow(1.0)
+                .min_h(20.0)
+                .radius(6.0)
+                .fill(p.card)
+                .center()
+                .child(text("内容区域 A").font(theme::small()).color(p.muted)),
+        )
+        .child(
+            row()
+                .w_full()
+                .h(main_gap.max(8.0))
+                .center_y()
+                .justify_center()
+                .cursor(Cursor::ResizeNs)
+                .on_drag(|s: &mut State, d: &mut rune::Drag, _| {
+                    layout_drag(s, d, LayoutDragHandle::Gap)
+                })
+                .child(el().w_full().h(4.0).radius(2.0).fill(p.accent.alpha(0.28))),
+        )
+        .child(
+            el().w_full()
+                .grow(1.0)
+                .min_h(20.0)
+                .radius(6.0)
+                .fill(p.card)
+                .center()
+                .child(text("内容区域 B").font(theme::small()).color(p.muted)),
+        );
+
+    let main_fraction = (s.layout.main_width_pct as f32 / 100.0).clamp(0.6, 1.0);
+    let main_host = match s.layout.main_align.as_str() {
+        "center" => row().justify_center(),
+        "end" => row().justify_end(),
+        _ => row().justify_start(),
+    }
+    .key("layout-preview-main-host")
+    .grow(1.0)
+    .min_w(0.0)
+    .h_full()
+    .min_h(0.0)
+    .gap(0.0)
+    .child(
+        row()
+            .grow(1.0)
+            .min_w(0.0)
+            .h_full()
+            .max_w_frac(main_fraction)
+            .child(main_content)
+            .child(layout_drag_grip(
+                p,
+                "layout-drag-main-width",
+                "左右拖动调整主工作区宽度",
+                LayoutDragHandle::MainWidth,
+                9.0,
+                170.0,
+                Cursor::ResizeEw,
+            )),
+    );
+
+    let agent = col()
+        .key("layout-preview-agent")
+        .w(agent_width)
+        .h_full()
+        .padding(8.0)
+        .gap(4.0)
+        .fill(c(0x20, 0x1b, 0x2a))
+        .border(1.0, p.accent_alt.alpha(0.55))
+        .cursor(Cursor::ResizeEw)
+        .on_drag(|s: &mut State, d: &mut rune::Drag, _| layout_drag(s, d, LayoutDragHandle::Agent))
+        .child(text("Agent").font(theme::LABEL).color(p.text))
+        .child(muted("左右拖动调宽", p))
+        .child(
+            el().w_full()
+                .grow(1.0)
+                .min_h(20.0)
+                .radius(5.0)
+                .fill(p.card2),
+        );
+
+    let mut body = row()
+        .key("layout-preview-body")
+        .w_full()
+        .h(190.0)
+        .gap(0.0)
+        .min_h(0.0);
+    if s.layout.agent_position == "left" {
+        body = body.child(agent).child(sidebar).child(main_host);
+    } else {
+        body = body.child(sidebar).child(main_host).child(agent);
+    }
+    let statusbar = row()
+        .key("layout-preview-statusbar")
+        .w_full()
+        .h(statusbar_height)
+        .px(10.0)
+        .center_y()
+        .justify_between()
+        .fill(c(0x18, 0x1c, 0x24))
+        .border(1.0, p.border)
+        .cursor(Cursor::ResizeNs)
+        .on_drag(|s: &mut State, d: &mut rune::Drag, _| {
+            layout_drag(s, d, LayoutDragHandle::Statusbar)
+        })
+        .child(text("状态栏").font(theme::small()).color(p.text))
+        .child(muted("上下拖动", p));
+    col()
+        .key("layout-preview-window")
+        .w_full()
+        .gap(0.0)
+        .radius(10.0)
+        .fill(c(0x0b, 0x0e, 0x12))
+        .border(1.0, p.border)
+        .clip_rounded(10.0)
+        .child(topbar)
+        .child(body)
+        .child(statusbar)
+}
+
+fn config_layout(s: &State, p: &Palette) -> El {
+    let mut out = col().w_full().gap(8.0);
+    let mut header = panel(p)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .child(title("布局", p))
+                .child(badge(
+                    if s.layout_dirty {
+                        "有未保存修改"
+                    } else {
+                        "已保存"
+                    },
+                    if s.layout_dirty { p.warn } else { p.ok },
+                    p,
+                )),
+        )
+        .child(muted(
+            "直接拖动下方实时窗口的栏位、边缘和间距；主界面会同步变化，保存后写入统一桌面配置。",
+            p,
+        ));
+    header = header.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                purple_button(
+                    "layout-save",
+                    if s.action_pending {
+                        "保存中…"
+                    } else {
+                        "保存布局"
+                    },
+                    p,
+                )
+                .disabled(s.action_pending || !s.layout_dirty)
+                .on_press(|s: &mut State| s.save_layout()),
+            )
+            .child(
+                button("layout-reset", "恢复默认", p, false)
+                    .disabled(s.action_pending)
+                    .on_press(|s: &mut State| s.reset_layout()),
+            )
+            .child(muted(
+                s.layout_message
+                    .clone()
+                    .unwrap_or_else(|| "拖动即预览，不需要输入数值".into()),
+                p,
+            )),
+    );
+    out = out.child(header);
+
+    out = out.child(
+        panel(p)
+            .child(section_title("实时布局窗口", Some("鼠标拖动".into()), p))
+            .child(layout_preview(s, p)),
+    );
+
+    let positions = panel(p).child(section_title("组件位置", Some("左右 / 对齐".into()), p));
+    let mut agent_positions = row().w_full().gap(8.0).center_y();
+    agent_positions = agent_positions.child(
+        text("Agent 栏位置")
+            .font(theme::LABEL)
+            .color(p.text)
+            .grow(1.0)
+            .min_w(120.0),
+    );
+    for (value, label) in [("left", "左侧"), ("right", "右侧")] {
+        let active = s.layout.agent_position == value;
+        agent_positions = agent_positions.child(
+            button(format!("layout-agent-position-{value}"), label, p, active).on_press(
+                move |s: &mut State| {
+                    s.adjust_layout(|layout| layout.agent_position = value.into());
+                },
+            ),
+        );
+    }
+    let mut main_align = row().w_full().gap(8.0).center_y();
+    main_align = main_align.child(
+        text("主工作区位置")
+            .font(theme::LABEL)
+            .color(p.text)
+            .grow(1.0)
+            .min_w(120.0),
+    );
+    for (value, label) in [("start", "靠左"), ("center", "居中"), ("end", "靠右")] {
+        let active = s.layout.main_align == value;
+        main_align = main_align.child(
+            button(format!("layout-main-align-{value}"), label, p, active).on_press(
+                move |s: &mut State| {
+                    s.adjust_layout(|layout| layout.main_align = value.into());
+                },
+            ),
+        );
+    }
+    out.child(positions.child(agent_positions).child(main_align))
+}
+
 fn config_desktop(s: &State, p: &Palette) -> El {
     let behavior = s
         .desktop_config
@@ -5937,7 +9749,11 @@ fn config_desktop(s: &State, p: &Palette) -> El {
                 .center_y()
                 .child(title("桌面", p))
                 .child(badge(
-                    if behavior == "tray" { "后台运行" } else { "退出进程" },
+                    if behavior == "tray" {
+                        "后台运行"
+                    } else {
+                        "退出进程"
+                    },
                     p.accent_alt,
                     p,
                 )),
@@ -5979,7 +9795,7 @@ fn config_desktop(s: &State, p: &Palette) -> El {
                 .shadow(1.0, 6.0, if active { p.shadow_alt } else { p.shadow })
                 .hover_fill(p.hover)
                 .on_press(move |s: &mut State| {
-                    s.request_action(Action::SaveCloseBehavior { tray });
+                    s.save_close_behavior(tray);
                 })
                 .child(text(name).font(theme::TITLE).color(p.text))
                 .child(muted(desc, p).wrap()),
@@ -6058,20 +9874,31 @@ fn config_cost(s: &State, p: &Palette) -> El {
     }
     out = out.child(usage_panel);
     if let Some(budget) = &s.budget {
-        out = out.child(
-            panel(p)
-                .child(section_title("预算", None, p))
-                .child(muted(
-                    format!(
-                        "月度上限 {} · 已花费 {} · 剩余 {} · 币种 {}",
-                        budget.get("monthly_cap").and_then(|v| v.as_f64()).map(|v| format!("{v:.2}")).unwrap_or_else(|| "—".into()),
-                        budget.get("spent").and_then(|v| v.as_f64()).map(|v| format!("{v:.2}")).unwrap_or_else(|| "—".into()),
-                        budget.get("remaining").and_then(|v| v.as_f64()).map(|v| format!("{v:.2}")).unwrap_or_else(|| "—".into()),
-                        budget.get("currency").and_then(|v| v.as_str()).unwrap_or("—"),
-                    ),
-                    p,
-                )),
-        );
+        out = out.child(panel(p).child(section_title("预算", None, p)).child(muted(
+            format!(
+                    "月度上限 {} · 已花费 {} · 剩余 {} · 币种 {}",
+                    budget
+                        .get("monthly_cap")
+                        .and_then(|v| v.as_f64())
+                        .map(|v| format!("{v:.2}"))
+                        .unwrap_or_else(|| "—".into()),
+                    budget
+                        .get("spent")
+                        .and_then(|v| v.as_f64())
+                        .map(|v| format!("{v:.2}"))
+                        .unwrap_or_else(|| "—".into()),
+                    budget
+                        .get("remaining")
+                        .and_then(|v| v.as_f64())
+                        .map(|v| format!("{v:.2}"))
+                        .unwrap_or_else(|| "—".into()),
+                    budget
+                        .get("currency")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("—"),
+                ),
+            p,
+        )));
     }
     out
 }
@@ -6091,6 +9918,77 @@ fn stat_box(label_text: &str, value: String, p: &Palette) -> El {
 
 fn config_devices(s: &State, p: &Palette) -> El {
     let mut out = col().w_full().gap(8.0);
+    let mut pair_panel = panel(p).child(section_title("手机配对", None, p));
+    pair_panel = pair_panel.child(muted(
+        "生成一次性配对码，手机扫码或输入配对码即可配对。配对码 10 分钟内有效，使用后立即作废。",
+        p,
+    ));
+    pair_panel = pair_panel.child(
+        row()
+            .w_full()
+            .gap(6.0)
+            .center_y()
+            .flex_wrap()
+            .child(
+                purple_button("pairing-create", "生成配对码", p)
+                    .disabled(s.action_pending)
+                    .on_press(|s: &mut State| {
+                        s.pairing_message = Some("生成中…".into());
+                        s.request_action(Action::CreatePairingCode);
+                    }),
+            )
+            .child(
+                button("pairing-refresh", "刷新设备", p, false)
+                    .disabled(s.loading)
+                    .on_press(|s: &mut State| s.start_refresh()),
+            ),
+    );
+    if let Some(message) = &s.pairing_message {
+        pair_panel = pair_panel.child(copy_text(message.clone()).font(theme::LABEL).color(
+            if message.contains("失败") || message.contains("错误") {
+                p.danger
+            } else {
+                p.muted
+            },
+        ));
+    }
+    if let Some(err) = &s.action_error {
+        pair_panel = pair_panel.child(
+            copy_text(err.clone())
+                .font(theme::LABEL)
+                .color(p.danger)
+                .wrap(),
+        );
+    }
+    if let Some(code) = &s.pairing_code {
+        let mut details = col().grow(1.0).min_w(220.0).gap(5.0);
+        details = details
+            .child(text(code.code.clone()).font(theme::heading()).color(p.text))
+            .child(muted(format!("有效期至 {}", fmt_time(code.expires_at)), p))
+            .child(muted("配对码 10 分钟内有效，使用后立刻作废。", p));
+        if !code.qr_payload.is_empty() {
+            details = details.child(
+                text(code.qr_payload.clone())
+                    .font(theme::MONO)
+                    .color(p.muted)
+                    .wrap(),
+            );
+        }
+        if let Some(public_url) = &code.public_url {
+            details = details.child(muted(format!("外网：{public_url}"), p).wrap());
+        }
+        pair_panel = pair_panel.child(
+            row()
+                .w_full()
+                .gap(12.0)
+                .items_start()
+                .flex_wrap()
+                .child(details)
+                .child(qr_code_el(&code.qr_payload, p)),
+        );
+    }
+    out = out.child(pair_panel);
+
     let mut dev_panel = panel(p).child(section_title(
         "设备配对",
         Some(format!("{} 台", s.devices.len())),
@@ -6100,26 +9998,50 @@ fn config_devices(s: &State, p: &Palette) -> El {
         dev_panel = dev_panel.child(muted("还没有配对设备。", p));
     }
     for device in &s.devices {
-        let name = device.get("name").and_then(|v| v.as_str()).unwrap_or("未命名设备");
-        let platform = device.get("platform").and_then(|v| v.as_str()).unwrap_or("—");
-        let prefix = device.get("token_prefix").and_then(|v| v.as_str()).unwrap_or("—");
+        let id = device
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let name = device
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("未命名设备");
+        let platform = device
+            .get("platform")
+            .and_then(|v| v.as_str())
+            .unwrap_or("—");
+        let prefix = device
+            .get("token_prefix")
+            .and_then(|v| v.as_str())
+            .unwrap_or("—");
         let revoked = device.get("revoked_at").and_then(|v| v.as_i64()).is_some();
-        dev_panel = dev_panel.child(
-            inset_card(p).child(
-                row()
-                    .w_full()
-                    .center_y()
-                    .justify_between()
-                    .gap(8.0)
-                    .child(text(name).font(theme::LABEL).color(p.text))
-                    .child(muted(format!("{platform} · {prefix}"), p))
-                    .child(badge(
-                        if revoked { "已撤销" } else { "有效" },
-                        if revoked { p.danger } else { p.ok },
-                        p,
-                    )),
-            ),
-        );
+        let mut row_device = row()
+            .w_full()
+            .center_y()
+            .justify_between()
+            .gap(8.0)
+            .child(text(name).font(theme::LABEL).color(p.text))
+            .child(muted(format!("{platform} · {prefix}"), p))
+            .child(badge(
+                if revoked { "已撤销" } else { "有效" },
+                if revoked { p.danger } else { p.ok },
+                p,
+            ));
+        if !revoked && !id.is_empty() {
+            let id_click = id.clone();
+            row_device = row_device.child(
+                danger_button(format!("device-revoke-{id}"), "撤销", p)
+                    .disabled(s.action_pending)
+                    .on_press(move |s: &mut State| {
+                        s.pairing_message = Some("撤销中…".into());
+                        s.request_action(Action::RevokeDevice {
+                            id: id_click.clone(),
+                        });
+                    }),
+            );
+        }
+        dev_panel = dev_panel.child(inset_card(p).child(row_device));
     }
     out = out.child(dev_panel);
     let mut p2p_panel = panel(p).child(section_title("公网 P2P", None, p));
@@ -6140,6 +10062,53 @@ fn config_devices(s: &State, p: &Palette) -> El {
     out.child(p2p_panel)
 }
 
+fn qr_code_el(value: &str, p: &Palette) -> El {
+    let side = 220.0_f32;
+    let Ok(code) = qrcode::QrCode::new(value.as_bytes()) else {
+        return el()
+            .w(side)
+            .h(side)
+            .center()
+            .child(muted("二维码生成失败", p));
+    };
+    let width = code.width();
+    let colors = code.to_colors();
+    let quiet = 2usize;
+    let total = (width + quiet * 2) as f32;
+    let module = side / total;
+    let canvas = canvas_with(move |_size, _| {
+        let mut shape = Shape::new();
+        shape = shape.fill_crisp(
+            [[0.0, 0.0], [side, 0.0], [side, side], [0.0, side]],
+            Color::srgb_u8(255, 255, 255),
+        );
+        for (index, color) in colors.iter().enumerate() {
+            if *color != qrcode::Color::Dark {
+                continue;
+            }
+            let x = (index % width) as f32;
+            let y = (index / width) as f32;
+            let x0 = (x + quiet as f32) * module;
+            let y0 = (y + quiet as f32) * module;
+            let x1 = x0 + module + 0.15;
+            let y1 = y0 + module + 0.15;
+            shape = shape.fill_crisp(
+                [[x0, y0], [x1, y0], [x1, y1], [x0, y1]],
+                c(0x0f, 0x11, 0x17),
+            );
+        }
+        shape
+    })
+    .key("pairing-qr")
+    .w(side)
+    .h(side);
+    el().padding(8.0)
+        .radius(8.0)
+        .fill(Color::srgb_u8(255, 255, 255))
+        .border(1.0, p.border)
+        .child(canvas)
+}
+
 fn config_update(s: &State, p: &Palette) -> El {
     let available = s
         .update
@@ -6154,19 +10123,25 @@ fn config_update(s: &State, p: &Palette) -> El {
         .and_then(|value| value.as_str())
         .unwrap_or("—")
         .to_string();
-    let mut actions = row()
-        .gap(6.0)
-        .center_y()
-        .child(
-            button("update-check", "检查更新", p, true)
-                .disabled(s.action_pending)
-                .on_press(|s: &mut State| s.request_action(Action::CheckUpdate)),
-        );
+    let mut actions = row().gap(6.0).center_y().child(
+        button(
+            "update-check",
+            if s.update_checking {
+                "检查中…"
+            } else {
+                "检查更新"
+            },
+            p,
+            true,
+        )
+        .disabled(s.action_pending)
+        .on_press(|s: &mut State| s.request_action(Action::CheckUpdate)),
+    );
     if available {
         actions = actions.child(
             purple_button(
                 "update-apply",
-                if s.action_pending {
+                if s.update_applying {
                     "下载中…".to_string()
                 } else {
                     format!("下载并安装 v{latest}")
@@ -6187,8 +10162,14 @@ fn config_update(s: &State, p: &Palette) -> El {
             .child(actions),
     );
     if let Some(update) = &s.update {
-        let current = update.get("current_version").and_then(|v| v.as_str()).unwrap_or("—");
-        let configured = update.get("configured").and_then(|v| v.as_bool()).unwrap_or(false);
+        let current = update
+            .get("current_version")
+            .and_then(|v| v.as_str())
+            .unwrap_or("—");
+        let configured = update
+            .get("configured")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let error = update.get("error").and_then(|v| v.as_str());
         panel_box = panel_box
             .child(
@@ -6198,19 +10179,32 @@ fn config_update(s: &State, p: &Palette) -> El {
                     .flex_wrap()
                     .child(badge(format!("当前 v{current}"), p.accent, p))
                     .child(badge(
-                        if configured { "更新源已配置" } else { "未配置更新源" },
+                        if configured {
+                            "更新源已配置"
+                        } else {
+                            "未配置更新源"
+                        },
                         if configured { p.ok } else { p.warn },
                         p,
                     ))
                     .child(badge(
-                        if available { format!("有新版本 v{latest}") } else { "已是最新".into() },
+                        if available {
+                            format!("有新版本 v{latest}")
+                        } else {
+                            "已是最新".into()
+                        },
                         if available { p.accent_alt } else { p.ok },
                         p,
                     )),
             )
             .child(muted(format!("最新版本 {latest}"), p));
         if let Some(err) = error {
-            panel_box = panel_box.child(text(err.to_string()).font(theme::LABEL).color(p.danger).wrap());
+            panel_box = panel_box.child(
+                copy_text(err.to_string())
+                    .font(theme::LABEL)
+                    .color(p.danger)
+                    .wrap(),
+            );
         }
     } else {
         panel_box = panel_box.child(muted("更新状态尚未加载。", p));
@@ -6218,14 +10212,476 @@ fn config_update(s: &State, p: &Palette) -> El {
     col().w_full().gap(8.0).child(panel_box)
 }
 
+fn config_creative(s: &State, p: &Palette) -> El {
+    let Some(project) = s.project() else {
+        return panel(p).child(muted("先选择一个工程。", p));
+    };
+    let creative = &project.creative;
+    let field = |key: &str| {
+        creative
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    };
+    let style_name = creative
+        .get("visual_style_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .and_then(|id| {
+            s.styles
+                .iter()
+                .find(|style| style.get("id").and_then(Value::as_str) == Some(id))
+                .and_then(|style| style.get("name").and_then(Value::as_str))
+                .map(str::to_owned)
+        });
+    let character_names: Vec<String> = creative
+        .get("character_ids")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .filter_map(|id| {
+                    s.characters
+                        .iter()
+                        .find(|card| card.id == id)
+                        .map(|card| card.name.clone())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let scene_count = creative
+        .get("scenes")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+    let keyword_count = creative
+        .get("keywords")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+
+    let mut summary = panel(p)
+        .key("project-creative-summary")
+        .child(section_title("项目设定", Some(project.name.clone()), p))
+        .child(muted(
+            "项目设定仅作用于当前工程，用于统一画风、人物、场景、约束和生成上下文。",
+            p,
+        ));
+    let mut facts = row().w_full().gap(6.0).flex_wrap();
+    for (name, value) in [
+        ("题材", field("genre")),
+        ("一句话故事", field("logline")),
+        ("画风", field("visual_style")),
+        ("画幅", field("aspect_ratio")),
+    ] {
+        let mut card = col()
+            .grow(1.0)
+            .min_w(150.0)
+            .padding(9.0)
+            .gap(2.0)
+            .radius(8.0)
+            .fill(p.card2)
+            .border(1.0, p.border)
+            .child(label(name, p));
+        card = if let Some(value) = value {
+            card.child(body(value, p).wrap())
+        } else {
+            card.child(muted("未设置", p))
+        };
+        facts = facts.child(card);
+    }
+    summary = summary
+        .child(facts)
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .flex_wrap()
+                .child(badge(
+                    format!("风格卡：{}", style_name.as_deref().unwrap_or("未选择")),
+                    if style_name.is_some() {
+                        p.accent_alt
+                    } else {
+                        p.muted
+                    },
+                    p,
+                ))
+                .child(badge(
+                    format!("角色卡：{}", character_names.len()),
+                    if character_names.is_empty() {
+                        p.muted
+                    } else {
+                        p.accent
+                    },
+                    p,
+                ))
+                .child(badge(format!("场景：{scene_count}"), p.warn, p))
+                .child(badge(format!("关键词：{keyword_count}"), p.ok, p)),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    purple_button("creative-edit", "编辑项目设定", p)
+                        .disabled(s.action_pending)
+                        .on_press(|s: &mut State| s.open_project_creative_editor()),
+                )
+                .child(muted("点击后在悬浮窗中统一编辑，不在列表下方插入表单。", p)),
+        );
+    if let Some(message) = &s.creative_message {
+        summary = summary.child(copy_text(message.clone()).font(theme::LABEL).color(
+            if message.contains("失败") || message.contains("错误") {
+                p.danger
+            } else {
+                p.muted
+            },
+        ));
+    }
+    col().w_full().gap(8.0).child(summary)
+}
+
+fn creative_dialog(s: &State, p: &Palette) -> El {
+    let project_name = s
+        .project()
+        .map(|project| project.name.clone())
+        .unwrap_or_else(|| "当前工程".into());
+    let empty_field = TextEdit::default();
+    let style_name = s
+        .creative_style_id
+        .as_deref()
+        .and_then(|id| {
+            s.styles
+                .iter()
+                .find(|style| style.get("id").and_then(Value::as_str) == Some(id))
+                .and_then(|style| style.get("name").and_then(Value::as_str))
+        })
+        .unwrap_or("不使用风格卡")
+        .to_string();
+    let mut body = scroll_col()
+        .key("creative-dialog-scroll")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(10.0)
+        .child(muted(
+            "这些字段会作为当前工程的统一创作上下文；Agent 只能操作当前工程，不能跨工程读取或修改。",
+            p,
+        ));
+
+    let mut fields = row().w_full().gap(6.0).items_start().flex_wrap();
+    for &(key, field_label, multiline) in CREATIVE_FIELDS {
+        let edit = s.creative_fields.get(key).unwrap_or(&empty_field);
+        let input_key = format!("creative-field-{key}");
+        let field = if multiline {
+            area_field(edit, input_key, field_label, 64.0, p)
+        } else {
+            text_field(edit, input_key, field_label, p)
+        };
+        let field_key = key.to_string();
+        let field = field
+            .on_edit(move |s: &mut State| s.creative_fields.entry(field_key.clone()).or_default());
+        fields = fields.child(
+            col()
+                .w(446.0)
+                .gap(3.0)
+                .child(label(field_label, p))
+                .child(field),
+        );
+    }
+    body = body.child(fields);
+
+    let mut style_row = row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .flex_wrap()
+        .child(label("绑定风格卡", p))
+        .child(
+            button(
+                "creative-style-select",
+                style_name,
+                p,
+                s.creative_style_id.is_some(),
+            )
+            .disabled(s.styles.is_empty())
+            .on_press(|s: &mut State| {
+                s.open_resource_picker(ResourcePickerTarget::CreativeStyle);
+            }),
+        );
+    if s.creative_style_id.is_some() {
+        style_row = style_row.child(
+            button("creative-style-clear", "取消风格卡", p, false)
+                .on_press(|s: &mut State| s.creative_style_id = None),
+        );
+    }
+    body = body.child(style_row);
+
+    let mut character_row = row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .flex_wrap()
+        .child(label("绑定角色卡", p))
+        .child(
+            button(
+                "creative-characters-select",
+                if s.creative_character_ids.is_empty() {
+                    "选择角色卡".into()
+                } else {
+                    format!("选择角色卡（已选 {}）", s.creative_character_ids.len())
+                },
+                p,
+                !s.creative_character_ids.is_empty(),
+            )
+            .disabled(s.characters.is_empty())
+            .on_press(|s: &mut State| {
+                s.open_resource_picker(ResourcePickerTarget::CreativeCharacters);
+            }),
+        );
+    for id in &s.creative_character_ids {
+        if let Some(card) = s.characters.iter().find(|card| &card.id == id) {
+            character_row = character_row.child(badge(card.name.clone(), p.accent_alt, p));
+        }
+    }
+    if !s.creative_character_ids.is_empty() {
+        character_row = character_row.child(
+            button("creative-characters-clear", "清空角色卡", p, false)
+                .on_press(|s: &mut State| s.creative_character_ids.clear()),
+        );
+    }
+    body = body.child(character_row);
+
+    body = body.child(
+        row()
+            .w_full()
+            .gap(6.0)
+            .items_start()
+            .flex_wrap()
+            .child(
+                col()
+                    .w(446.0)
+                    .gap(3.0)
+                    .child(label("场景（每行一个）", p))
+                    .child(
+                        area_field(
+                            &s.creative_scenes,
+                            "creative-scenes",
+                            "雨夜天台\n旧仓库",
+                            86.0,
+                            p,
+                        )
+                        .on_edit(|s: &mut State| &mut s.creative_scenes),
+                    ),
+            )
+            .child(
+                col()
+                    .w(446.0)
+                    .gap(3.0)
+                    .child(label("关键词（逗号或换行分隔）", p))
+                    .child(
+                        area_field(
+                            &s.creative_keywords,
+                            "creative-keywords",
+                            "霓虹, 悬疑, 电影感",
+                            86.0,
+                            p,
+                        )
+                        .on_edit(|s: &mut State| &mut s.creative_keywords),
+                    ),
+            ),
+    );
+    if let Some(message) = &s.creative_message {
+        body = body.child(
+            copy_text(message.clone())
+                .font(theme::LABEL)
+                .color(if message.contains("失败") || message.contains("错误") {
+                    p.danger
+                } else {
+                    p.muted
+                })
+                .wrap(),
+        );
+    }
+    body = body.child(
+        row()
+            .w_full()
+            .gap(6.0)
+            .center_y()
+            .child(
+                purple_button("creative-save", "保存项目设定", p)
+                    .disabled(s.action_pending)
+                    .on_press(|s: &mut State| s.save_project_creative()),
+            )
+            .child(
+                button("creative-cancel", "取消", p, false)
+                    .on_press(|s: &mut State| s.creative_editor_open = false),
+            )
+            .child(el().grow(1.0)),
+    );
+    let box_col = col()
+        .key("creative-dialog-box")
+        .w(980.0)
+        .h(760.0)
+        .padding(14.0)
+        .gap(9.0)
+        .radius(12.0)
+        .fill(p.card)
+        .border(1.0, p.accent.alpha(0.65))
+        .shadow(4.0, 18.0, p.shadow_alt)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(title(format!("项目设定 · {project_name}"), p))
+                .child(muted("悬浮编辑", p))
+                .child(el().grow(1.0))
+                .child(
+                    button("creative-close", "关闭", p, false)
+                        .on_press(|s: &mut State| s.creative_editor_open = false),
+                ),
+        )
+        .child(body);
+    dialog_shell(box_col)
+}
+
 fn config_prompts(s: &State, p: &Palette) -> El {
     let provider = PROMPT_PROVIDERS[s.prompt_provider.min(PROMPT_PROVIDERS.len() - 1)];
     let language = PROMPT_LANGUAGES[s.prompt_language.min(PROMPT_LANGUAGES.len() - 1)];
-    let mut form = panel(p).key("prompt-form").child(section_title(
-        "提示词编译",
-        Some("POST /api/v1/prompts/compile".into()),
-        p,
-    ));
+    let style_name = s
+        .prompt_style_id
+        .as_deref()
+        .and_then(|id| {
+            s.styles
+                .iter()
+                .find(|style| style.get("id").and_then(Value::as_str) == Some(id))
+                .and_then(|style| style.get("name").and_then(Value::as_str))
+        })
+        .unwrap_or("未选择");
+    let subject = if s.prompt_subject.text.trim().is_empty() {
+        "未填写"
+    } else {
+        s.prompt_subject.text.trim()
+    };
+    let summary = panel(p)
+        .key("prompt-summary")
+        .child(section_title(
+            "提示词编译",
+            Some("POST /api/v1/prompts/compile".into()),
+            p,
+        ))
+        .child(muted(
+            "编译参数统一在悬浮窗中编辑；结果保存在当前工程配置中供后续调用。",
+            p,
+        ))
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .flex_wrap()
+                .child(badge(format!("Provider：{}", provider.1), p.accent, p))
+                .child(badge(format!("语言：{}", language.1), p.accent_alt, p))
+                .child(badge(
+                    format!("画幅：{}", s.prompt_aspect.text.trim()),
+                    p.warn,
+                    p,
+                ))
+                .child(badge(format!("风格卡：{style_name}"), p.ok, p)),
+        )
+        .child(muted(format!("主体：{subject}"), p).truncate())
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    purple_button("prompt-edit", "编辑提示词编译", p)
+                        .on_press(|s: &mut State| s.prompt_editor_open = true),
+                )
+                .child(muted("点击后在窗口上方弹出编辑窗。", p)),
+        );
+    let mut out = col().w_full().gap(8.0).child(summary);
+    if let Some(plan) = &s.prompt_plan {
+        out = out.child(prompt_result_panel(plan, p));
+    }
+    out
+}
+
+fn prompt_result_panel(plan: &PromptPlan, p: &Palette) -> El {
+    let mut result = panel(p)
+        .key("prompt-result")
+        .child(section_title(
+            "编译结果",
+            Some(format!(
+                "{} · {} 段{}",
+                plan.provider,
+                plan.sections.len(),
+                if plan.truncated { " · 已截断" } else { "" }
+            )),
+            p,
+        ))
+        .child(
+            inset_card(p).child(label("正向提示词", p)).child(
+                copy_text(plan.positive.clone())
+                    .font(theme::BODY)
+                    .color(p.text)
+                    .wrap(),
+            ),
+        )
+        .child(
+            inset_card(p).child(label("负面提示词", p)).child(
+                copy_text(plan.negative.clone())
+                    .font(theme::BODY)
+                    .color(p.muted)
+                    .wrap(),
+            ),
+        );
+    for section in &plan.sections {
+        result = result.child(
+            inset_card(p)
+                .key(format!("prompt-section-{}", section.key))
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(6.0)
+                        .child(badge(section.key.clone(), p.accent_alt, p))
+                        .child(
+                            copy_text(section.text.clone())
+                                .font(theme::LABEL)
+                                .color(p.text)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .wrap(),
+                        ),
+                ),
+        );
+    }
+    result
+}
+
+fn prompt_dialog(s: &State, p: &Palette) -> El {
+    let provider = PROMPT_PROVIDERS[s.prompt_provider.min(PROMPT_PROVIDERS.len() - 1)];
+    let language = PROMPT_LANGUAGES[s.prompt_language.min(PROMPT_LANGUAGES.len() - 1)];
+    let field_box = |label_text: &'static str, field: El| -> El {
+        col()
+            .grow(1.0)
+            .min_w(180.0)
+            .gap(3.0)
+            .child(label(label_text, p))
+            .child(field)
+    };
+    let mut form = scroll_col()
+        .key("prompt-dialog-scroll")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(8.0);
     form = form.child(
         row()
             .w_full()
@@ -6244,15 +10700,11 @@ fn config_prompts(s: &State, p: &Palette) -> El {
                 }),
             )
             .child(
-                button(
-                    "prompt-language",
-                    format!("语言：{}", language.1),
-                    p,
-                    false,
-                )
-                .on_press(|s: &mut State| {
-                    s.prompt_language = (s.prompt_language + 1) % PROMPT_LANGUAGES.len();
-                }),
+                button("prompt-language", format!("语言：{}", language.1), p, false).on_press(
+                    |s: &mut State| {
+                        s.prompt_language = (s.prompt_language + 1) % PROMPT_LANGUAGES.len();
+                    },
+                ),
             )
             .child(
                 col()
@@ -6266,225 +10718,351 @@ fn config_prompts(s: &State, p: &Palette) -> El {
                     ),
             ),
     );
-    let field_box = |key: &'static str, label_text: &'static str, placeholder: &'static str, edit: &rune::TextEdit| -> El {
-        col()
-            .grow(1.0)
-            .min_w(170.0)
-            .gap(3.0)
-            .child(label(label_text, p))
-            .child(text_field(edit, key, placeholder, p))
-    };
     form = form.child(
         row()
             .w_full()
             .gap(6.0)
             .flex_wrap()
-            .child(field_box("prompt-subject", "主体 *", "雨夜里的女剑客", &s.prompt_subject).on_edit(|s: &mut State| &mut s.prompt_subject))
-            .child(field_box("prompt-action", "动作", "拔剑回身", &s.prompt_action).on_edit(|s: &mut State| &mut s.prompt_action)),
+            .child(field_box(
+                "主体 *",
+                text_field(&s.prompt_subject, "prompt-subject", "雨夜里的女剑客", p)
+                    .on_edit(|s: &mut State| &mut s.prompt_subject),
+            ))
+            .child(field_box(
+                "动作",
+                text_field(&s.prompt_action, "prompt-action", "拔剑回身", p)
+                    .on_edit(|s: &mut State| &mut s.prompt_action),
+            )),
     );
     form = form.child(
         row()
             .w_full()
             .gap(6.0)
             .flex_wrap()
-            .child(field_box("prompt-camera", "镜头", "低机位近景", &s.prompt_camera).on_edit(|s: &mut State| &mut s.prompt_camera))
-            .child(field_box("prompt-lighting", "光线", "霓虹侧逆光", &s.prompt_lighting).on_edit(|s: &mut State| &mut s.prompt_lighting))
-            .child(field_box("prompt-style", "风格", "电影感", &s.prompt_style).on_edit(|s: &mut State| &mut s.prompt_style)),
+            .child(field_box(
+                "镜头",
+                text_field(&s.prompt_camera, "prompt-camera", "低机位近景", p)
+                    .on_edit(|s: &mut State| &mut s.prompt_camera),
+            ))
+            .child(field_box(
+                "光线",
+                text_field(&s.prompt_lighting, "prompt-lighting", "霓虹侧逆光", p)
+                    .on_edit(|s: &mut State| &mut s.prompt_lighting),
+            ))
+            .child(field_box(
+                "风格",
+                text_field(&s.prompt_style, "prompt-style", "电影感", p)
+                    .on_edit(|s: &mut State| &mut s.prompt_style),
+            )),
     );
     form = form.child(
-        row().w_full().gap(6.0).center_y().child(label("额外负面词（逗号分隔）", p)).child(
-            text_field(&s.prompt_negative, "prompt-negative", "模糊, 变形", p)
-                .on_edit(|s: &mut State| &mut s.prompt_negative)
-                .grow(1.0),
-        ),
+        row()
+            .w_full()
+            .gap(6.0)
+            .center_y()
+            .child(label("额外负面词（逗号分隔）", p))
+            .child(
+                text_field(&s.prompt_negative, "prompt-negative", "模糊, 变形", p)
+                    .on_edit(|s: &mut State| &mut s.prompt_negative)
+                    .grow(1.0),
+            ),
     );
 
     // 角色卡选择
-    let mut character_row = row().w_full().gap(6.0).center_y().flex_wrap()
-        .child(label("角色卡", p));
-    if s.characters.is_empty() {
-        character_row = character_row.child(muted("工程里还没有角色卡", p));
-    }
-    for card in &s.characters {
-        let id = card.id.clone();
-        let active = s.prompt_character_ids.iter().any(|x| x == &card.id);
-        character_row = character_row.child(
-            button(format!("prompt-char-{}", card.id), card.name.clone(), p, active).on_press(move |s: &mut State| {
-                if let Some(pos) = s.prompt_character_ids.iter().position(|x| x == &id) {
-                    s.prompt_character_ids.remove(pos);
+    let mut character_row = row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .flex_wrap()
+        .child(label("角色卡", p))
+        .child(
+            button(
+                "prompt-characters-select",
+                if s.prompt_character_ids.is_empty() {
+                    "选择角色卡".into()
                 } else {
-                    s.prompt_character_ids.push(id.clone());
-                }
+                    format!("选择角色卡（已选 {}）", s.prompt_character_ids.len())
+                },
+                p,
+                !s.prompt_character_ids.is_empty(),
+            )
+            .disabled(s.characters.is_empty())
+            .on_press(|s: &mut State| {
+                s.open_resource_picker(ResourcePickerTarget::PromptCharacters);
             }),
+        );
+    for id in &s.prompt_character_ids {
+        if let Some(card) = s.characters.iter().find(|card| &card.id == id) {
+            character_row = character_row.child(badge(card.name.clone(), p.accent_alt, p));
+        }
+    }
+    if !s.prompt_character_ids.is_empty() {
+        character_row = character_row.child(
+            button("prompt-characters-clear", "清空角色卡", p, false)
+                .on_press(|s: &mut State| s.prompt_character_ids.clear()),
         );
     }
     form = form.child(character_row);
+
+    // 风格卡在独立弹窗中选择；卡片编辑统一放在「配置 → 风格卡」。
+    let style_current = s.prompt_style_id.as_deref().and_then(|id| {
+        s.styles
+            .iter()
+            .find(|value| value.get("id").and_then(Value::as_str) == Some(id))
+            .map(|value| {
+                value
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("风格卡")
+                    .to_string()
+            })
+    });
+    let mut style_row = row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .flex_wrap()
+        .child(label("风格卡", p))
+        .child(
+            button(
+                "prompt-style-select",
+                format!("{}（选择）", style_current.as_deref().unwrap_or("不使用")),
+                p,
+                style_current.is_some(),
+            )
+            .disabled(s.styles.is_empty())
+            .on_press(|s: &mut State| {
+                s.open_resource_picker(ResourcePickerTarget::PromptStyle);
+            }),
+        );
+    if style_current.is_some() {
+        style_row = style_row.child(
+            button("prompt-style-clear", "不使用风格卡", p, false)
+                .on_press(|s: &mut State| s.prompt_style_id = None),
+        );
+    }
+    if let Some(style) = s.prompt_style_id.as_deref().and_then(|id| {
+        s.styles
+            .iter()
+            .find(|value| value.get("id").and_then(Value::as_str) == Some(id))
+    }) {
+        let summary = style.get("summary").and_then(Value::as_str).unwrap_or("");
+        if !summary.is_empty() {
+            style_row = style_row.child(muted(summary.to_string(), p));
+        }
+    }
+    form = form.child(style_row);
     form = form.child(
         row()
             .w_full()
             .gap(8.0)
             .center_y()
             .child(
-                purple_button("prompt-compile", if s.action_pending { "编译中…" } else { "编译提示词" }, p)
-                    .disabled(s.action_pending || s.prompt_subject.text.trim().is_empty())
-                    .on_press(|s: &mut State| s.compile_prompt()),
-            )
-            .child(text(s.prompt_message.clone().unwrap_or_default()).font(theme::LABEL).color(p.text)),
-    );
-
-    let mut out = col().w_full().gap(8.0).child(form);
-
-    if let Some(plan) = &s.prompt_plan {
-        let mut result = panel(p).key("prompt-result")
-            .child(section_title(
-                "编译结果",
-                Some(format!("{} · {} 段{}", plan.provider, plan.sections.len(), if plan.truncated { " · 已截断" } else { "" })),
-                p,
-            ))
-            .child(
-                inset_card(p)
-                    .child(label("正向提示词", p))
-                    .child(text(plan.positive.clone()).font(theme::BODY).color(p.text).wrap()),
-            )
-            .child(
-                inset_card(p)
-                    .child(label("负面提示词", p))
-                    .child(text(plan.negative.clone()).font(theme::BODY).color(p.muted).wrap()),
-            );
-        for section in &plan.sections {
-            result = result.child(
-                inset_card(p)
-                    .key(format!("prompt-section-{}", section.key))
-                    .child(
-                        row()
-                            .w_full()
-                            .center_y()
-                            .gap(6.0)
-                            .child(badge(section.key.clone(), p.accent_alt, p))
-                            .child(
-                                text(section.text.clone())
-                                    .font(theme::LABEL)
-                                    .color(p.text)
-                                    .grow(1.0)
-                                    .min_w(0.0)
-                                    .wrap(),
-                            ),
-                    ),
-            );
-        }
-        out = out.child(result);
-    }
-
-    // 风格卡
-    let mut styles_panel = panel(p).key("prompt-styles").child(section_title(
-        "风格卡",
-        Some(format!("{} 张", s.styles.len())),
-        p,
-    ));
-    styles_panel = styles_panel.child(muted("点风格卡选择注入到 style / negative；再点一次取消。", p));
-    let mut style_cards = row().w_full().gap(6.0).flex_wrap();
-    for style in &s.styles {
-        let sid = style.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let name = style.get("name").and_then(|v| v.as_str()).unwrap_or("风格卡").to_string();
-        let summary = style.get("summary").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let family = style.get("family").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let active = s.prompt_style_id.as_deref() == Some(sid.as_str());
-        let sid_click = sid.clone();
-        style_cards = style_cards.child(
-            inset_card(p)
-                .key(format!("prompt-style-{}", sid))
-                .role("button")
-                .label(name.clone())
-                .focusable(true)
-                .press_on_return()
-                .cursor(Cursor::Pointer)
-                .w(210.0)
-                .border(1.0, if active { p.accent_alt } else { p.border })
-                .fill(if active { c(0x17, 0x16, 0x2a) } else { p.card2 })
-                .hover_fill(p.hover)
-                .on_press(move |s: &mut State| {
-                    if s.prompt_style_id.as_deref() == Some(sid_click.as_str()) {
-                        s.prompt_style_id = None;
+                purple_button(
+                    "prompt-compile",
+                    if s.action_pending {
+                        "编译中…"
                     } else {
-                        s.prompt_style_id = Some(sid_click.clone());
-                    }
-                })
-                .child(
-                    row()
-                        .w_full()
-                        .center_y()
-                        .gap(6.0)
-                        .child(text(name).font(theme::TITLE).color(p.text).grow(1.0).min_w(0.0))
-                        .child(badge(family, p.accent_alt, p)),
+                        "编译提示词"
+                    },
+                    p,
                 )
-                .child(muted(summary, p).wrap()),
-        );
+                .disabled(s.action_pending || s.prompt_subject.text.trim().is_empty())
+                .on_press(|s: &mut State| s.compile_prompt()),
+            )
+            .child(
+                text(s.prompt_message.clone().unwrap_or_default())
+                    .font(theme::LABEL)
+                    .color(p.text),
+            ),
+    );
+    if let Some(plan) = &s.prompt_plan {
+        form = form.child(prompt_result_panel(plan, p));
     }
-    if s.styles.is_empty() {
-        style_cards = style_cards.child(muted("还没有风格卡。", p));
-    }
-    styles_panel = styles_panel.child(style_cards);
-    out.child(styles_panel)
+    form = form.child(
+        row()
+            .w_full()
+            .gap(6.0)
+            .center_y()
+            .child(
+                button("prompt-dialog-cancel", "关闭", p, false)
+                    .on_press(|s: &mut State| s.prompt_editor_open = false),
+            )
+            .child(el().grow(1.0)),
+    );
+    let box_col = col()
+        .key("prompt-dialog-box")
+        .w(860.0)
+        .h(720.0)
+        .padding(14.0)
+        .gap(9.0)
+        .radius(12.0)
+        .fill(p.card)
+        .border(1.0, p.accent.alpha(0.65))
+        .shadow(4.0, 18.0, p.shadow_alt)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(title("提示词编译", p))
+                .child(muted("悬浮编辑", p))
+                .child(el().grow(1.0))
+                .child(
+                    button("prompt-close", "关闭", p, false)
+                        .on_press(|s: &mut State| s.prompt_editor_open = false),
+                ),
+        )
+        .child(form);
+    dialog_shell(box_col)
 }
 
 fn config_workflows(s: &State, p: &Palette) -> El {
-    let pal = *p;
-    let mut out = col().w_full().gap(8.0);
+    let show_global = s.library_global || s.project_id.is_none();
+    let rows: &[Workflow] = if show_global {
+        &s.global_workflows
+    } else {
+        &s.workflows
+    };
     let mut list_row = row().w_full().gap(6.0).center_y().flex_wrap();
-    for wf in &s.workflows {
+    for wf in rows {
         let id = wf.id.clone();
         let active = s.workflow_id.as_deref() == Some(wf.id.as_str());
+        let (scope_label, scope_color) = if wf.builtin {
+            ("内置", p.ok)
+        } else if wf.scope == "global" {
+            ("全局", p.accent_alt)
+        } else {
+            ("工程", p.accent)
+        };
         list_row = list_row.child(
-            button(format!("wf-select-{}", wf.id), wf.name.clone(), p, active)
-                .on_press(move |s: &mut State| s.select_workflow(id.clone())),
+            row()
+                .gap(2.0)
+                .center_y()
+                .child(
+                    button(format!("wf-select-{}", wf.id), wf.name.clone(), p, active)
+                        .on_press(move |s: &mut State| s.select_workflow(id.clone())),
+                )
+                .child(badge(scope_label, scope_color, p)),
         );
     }
-    if s.workflows.is_empty() {
-        list_row = list_row.child(muted("当前工程还没有工作流；填写名称后点「新建工作流」。", p));
+    if rows.is_empty() {
+        list_row = list_row.child(muted(
+            if show_global {
+                "没有全局工作流。"
+            } else {
+                "还没有工作流；填写名称后点「新建工作流」。"
+            },
+            p,
+        ));
     }
-    let mut top = panel(p).key("workflow-list-panel")
-        .child(section_title("工作流", Some(format!("{} 个", s.workflows.len())), p))
+    let mut top = panel(p)
+        .key("workflow-list-panel")
+        .child(section_title(
+            "工作流",
+            Some(format!("{} 个", rows.len())),
+            p,
+        ))
+        .child(library_scope_bar(
+            s,
+            p,
+            s.global_workflows.len(),
+            s.workflows.len(),
+            true,
+        ))
         .child(list_row)
         .child(
             row()
                 .w_full()
                 .gap(6.0)
                 .center_y()
-                .flex_wrap()
                 .child(
-                    text_field(&s.workflow_name, "workflow-name", "工作流名称", p)
-                        .on_edit(|s: &mut State| &mut s.workflow_name)
-                        .grow(1.0)
-                        .min_w(180.0),
+                    purple_button("workflow-new", "新建工作流", p)
+                        .disabled(s.action_pending)
+                        .on_press(|s: &mut State| s.open_new_workflow_editor()),
                 )
-                .child(
-                    button("workflow-create", "新建工作流", p, false)
-                        .disabled(s.project_id.is_none() || s.action_pending)
-                        .on_press(|s: &mut State| s.create_workflow()),
-                )
-                .child(
-                    purple_button("workflow-save", "保存", p)
-                        .disabled(s.current_workflow().is_none() || s.action_pending)
-                        .on_press(|s: &mut State| s.save_workflow()),
-                )
-                .child(
-                    danger_button("workflow-delete", "删除", p)
-                        .disabled(s.current_workflow().is_none() || s.action_pending)
-                        .on_press(|s: &mut State| s.delete_workflow()),
-                ),
+                .child(muted(
+                    "点击工作流或「新建工作流」在悬浮窗中编辑画布和参数。",
+                    p,
+                )),
         );
     if let Some(msg) = &s.workflow_message {
         top = top.child(
-            text(msg.clone()).font(theme::LABEL).color(if s.workflow_dirty { p.warn } else { p.ok }),
+            text(msg.clone())
+                .font(theme::LABEL)
+                .color(if s.workflow_dirty { p.warn } else { p.ok }),
         );
     }
-    out = out.child(top);
+    col().w_full().gap(8.0).child(top)
+}
+
+fn workflow_dialog(s: &State, p: &Palette) -> El {
+    let pal = *p;
+    let selected = if s.workflow_new {
+        None
+    } else {
+        s.current_workflow()
+    };
+    let can_delete_wf = selected.is_some_and(|wf| !wf.builtin && !wf.readonly);
+    let editor_header = row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .flex_wrap()
+        .child(
+            text_field(&s.workflow_name, "workflow-name", "工作流名称", p)
+                .on_edit(|s: &mut State| &mut s.workflow_name)
+                .grow(1.0)
+                .min_w(180.0),
+        )
+        .child(
+            button("workflow-create", "新建工作流", p, s.workflow_new)
+                .disabled(s.action_pending)
+                .on_press(|s: &mut State| s.create_workflow()),
+        )
+        .child(
+            purple_button("workflow-save-global", "保存到全局", p)
+                .disabled(s.workflow_new || !s.can_edit_workflow() || s.action_pending)
+                .on_press(|s: &mut State| s.save_workflow_to("global")),
+        )
+        .child(
+            button("workflow-save-project", "保存到项目", p, false)
+                .disabled(
+                    s.workflow_new
+                        || !s.can_edit_workflow()
+                        || s.project_id.is_none()
+                        || s.action_pending,
+                )
+                .on_press(|s: &mut State| s.save_workflow_to("project")),
+        )
+        .child(
+            danger_button("workflow-delete", "删除", p)
+                .disabled(s.workflow_new || !can_delete_wf || s.action_pending)
+                .on_press(|s: &mut State| s.delete_workflow()),
+        );
+    let mut out = scroll_col()
+        .key("workflow-dialog-scroll")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(8.0)
+        .child(editor_header);
+    if let Some(message) = &s.workflow_message {
+        out = out.child(
+            text(message.clone())
+                .font(theme::LABEL)
+                .color(if s.workflow_dirty { p.warn } else { p.ok }),
+        );
+    }
 
     if let Some(doc) = &s.workflow_doc {
         let nodes = workflow::nodes(doc).to_vec();
         let edges = workflow::edges(doc);
         let layout = workflow::layout(doc, &s.workflow_layout);
-        let max_y = layout.values().map(|(_, y)| y + 96.0).fold(360.0_f32, f32::max);
+        let max_y = layout
+            .values()
+            .map(|(_, y)| y + 96.0)
+            .fold(360.0_f32, f32::max);
         let canvas_w = 1040.0_f32;
         let canvas_h = max_y.max(360.0);
         let mut dag = el()
@@ -6499,7 +11077,14 @@ fn config_workflows(s: &State, p: &Palette) -> El {
         let edge_edges = edges.clone();
         dag = dag.child(
             canvas_with(move |_size, _| {
-                draw_dag_shape(canvas_w, canvas_h, &edge_nodes, &edge_edges, &edge_layout, &pal)
+                draw_dag_shape(
+                    canvas_w,
+                    canvas_h,
+                    &edge_nodes,
+                    &edge_edges,
+                    &edge_layout,
+                    &pal,
+                )
             })
             .key("workflow-dag-edges")
             .absolute(0.0, 0.0)
@@ -6515,7 +11100,6 @@ fn config_workflows(s: &State, p: &Palette) -> El {
             let selected = s.workflow_selected_node.as_deref() == Some(id.as_str());
             let id_click = id.clone();
             let id_down = id.clone();
-            let id_move = id.clone();
             let node_el = el()
                 .key(format!("wf-node-{}", id))
                 .role("button")
@@ -6529,69 +11113,109 @@ fn config_workflows(s: &State, p: &Palette) -> El {
                 .padding(7.0)
                 .gap(3.0)
                 .radius(8.0)
-                .fill(if selected { c(0x1c, 0x1a, 0x30) } else { p.card })
-                .border(1.5, if selected { p.accent_alt } else { p.accent.alpha(0.55) })
+                .fill(if selected {
+                    c(0x1c, 0x1a, 0x30)
+                } else {
+                    p.card
+                })
+                .border(
+                    1.5,
+                    if selected {
+                        p.accent_alt
+                    } else {
+                        p.accent.alpha(0.55)
+                    },
+                )
                 .shadow(1.0, 5.0, p.shadow_alt)
                 .on_press(move |s: &mut State| s.select_workflow_node(id_click.clone()))
-                .on_drag(move |s: &mut State, d: &mut rune::Drag, _tx: &mut rune::Tx| match d.phase {
-                    Phase::Down => {
-                        s.select_workflow_node(id_down.clone());
-                        let pos = s.workflow_node_pos(&id_down);
-                        s.workflow_drag = Some((id_down.clone(), pos));
-                    }
-                    Phase::Move => {
-                        if let Some((id, pos)) = s.workflow_drag.clone() {
-                            let nx = (pos.0 + d.dx).clamp(4.0, canvas_w - 180.0);
-                            let ny = (pos.1 + d.dy).clamp(4.0, canvas_h - 74.0);
-                            s.workflow_layout.insert(id, (nx, ny));
-                            if let Some(cur) = &mut s.workflow_drag {
-                                cur.1 = (nx, ny);
+                .on_drag(
+                    move |s: &mut State, d: &mut rune::Drag, _tx: &mut rune::Tx| match d.phase {
+                        Phase::Down => {
+                            s.select_workflow_node(id_down.clone());
+                            if !s.can_edit_workflow() {
+                                s.workflow_drag = None;
+                                return;
+                            }
+                            let pos = s.workflow_node_pos(&id_down);
+                            s.workflow_drag = Some((id_down.clone(), pos));
+                        }
+                        Phase::Move => {
+                            if let Some((id, start)) = s.workflow_drag.clone() {
+                                let (nx, ny) = workflow::drag_position(
+                                    start, d.dx, d.dy, canvas_w, canvas_h, false,
+                                );
+                                s.workflow_layout.insert(id, (nx, ny));
                             }
                         }
-                    }
-                    Phase::Up => {
-                        if let Some((_, pos)) = &s.workflow_drag {
-                            let pos = *pos;
-                            s.workflow_layout.insert(id_move.clone(), pos);
+                        Phase::Up => {
+                            if let Some((id, start)) = s.workflow_drag.clone() {
+                                let (nx, ny) = workflow::drag_position(
+                                    start,
+                                    d.dx,
+                                    d.dy,
+                                    canvas_w,
+                                    canvas_h,
+                                    d.cancelled(),
+                                );
+                                s.workflow_layout.insert(id.clone(), (nx, ny));
+                                if !d.cancelled()
+                                    && ((nx - start.0).abs() > 0.5 || (ny - start.1).abs() > 0.5)
+                                {
+                                    if let Some(doc) = &mut s.workflow_doc {
+                                        if workflow::set_position(doc, &id, nx, ny) {
+                                            s.workflow_dirty = true;
+                                            s.workflow_message =
+                                                Some("节点位置已更新（记得保存）".into());
+                                        }
+                                    }
+                                }
+                            }
+                            s.workflow_drag = None;
                         }
-                        s.workflow_drag = None;
-                    }
-                })
+                    },
+                )
                 .child(
                     row()
                         .w_full()
                         .center_y()
                         .gap(5.0)
-                        .child(text(id.clone()).font(theme::MONO).color(p.accent_alt_strong))
+                        .child(
+                            text(id.clone())
+                                .font(theme::MONO)
+                                .color(p.accent_alt_strong),
+                        )
                         .child(badge(kind, p.accent, p))
                         .child(el().grow(1.0)),
                 )
                 .child(
-                    text(if prompt.trim().is_empty() { label } else { prompt })
-                        .font(theme::small())
-                        .color(p.text)
-                        .truncate(),
+                    text(if prompt.trim().is_empty() {
+                        label
+                    } else {
+                        prompt
+                    })
+                    .font(theme::small())
+                    .color(p.text)
+                    .truncate(),
                 );
             dag = dag.child(node_el);
         }
         if nodes.is_empty() {
             dag = dag.child(
-                el()
-                    .absolute(20.0, 20.0)
+                el().absolute(20.0, 20.0)
                     .child(muted("还没有节点；点下方「＋ 节点」。", p)),
             );
         }
-        let dag_scroll = row()
-            .w_full()
-            .gap(0.0)
-            .scroll_x()
-            .child(dag);
+        let dag_scroll = row().w_full().gap(0.0).scroll_x().child(dag);
         out = out.child(
             panel(p)
                 .key("workflow-dag-panel")
                 .child(section_title(
                     "DAG 画布",
-                    Some(format!("{} 个节点 · {} 条依赖 · 拖动节点布局", nodes.len(), edges.len())),
+                    Some(format!(
+                        "{} 个节点 · {} 条依赖 · 拖动节点布局",
+                        nodes.len(),
+                        edges.len()
+                    )),
                     p,
                 ))
                 .child(dag_scroll),
@@ -6608,7 +11232,12 @@ fn config_workflows(s: &State, p: &Palette) -> El {
                 .child(el().grow(1.0))
                 .child(
                     button("workflow-add-node", "＋ 节点", p, true)
+                        .disabled(!s.can_edit_workflow() || s.action_pending)
                         .on_press(|s: &mut State| {
+                            if !s.can_edit_workflow() {
+                                s.workflow_message = Some("先选择或新建工作流".into());
+                                return;
+                            }
                             s.ensure_workflow_doc();
                             let id = if let Some(doc) = &mut s.workflow_doc {
                                 let id = workflow::add_node(doc);
@@ -6618,8 +11247,7 @@ fn config_workflows(s: &State, p: &Palette) -> El {
                             } else {
                                 return;
                             };
-                            s.workflow_selected_node = Some(id);
-                            s.workflow_node_prompt = TextEdit::default();
+                            s.select_workflow_node(id);
                         }),
                 ),
         );
@@ -6637,6 +11265,7 @@ fn config_workflows(s: &State, p: &Palette) -> El {
                         .child(text(format!("编辑 {sel}")).font(theme::LABEL).color(p.text))
                         .child(
                             button("workflow-node-kind", format!("类型：{kind}"), p, false)
+                                .disabled(!s.can_edit_workflow() || s.action_pending)
                                 .on_press(|s: &mut State| {
                                     if let Some(id) = s.workflow_selected_node.clone() {
                                         s.workflow_mutate(|doc| {
@@ -6646,16 +11275,62 @@ fn config_workflows(s: &State, p: &Palette) -> El {
                                 }),
                         )
                         .child(
-                            danger_button("workflow-node-delete", "删除节点", p).on_press(|s: &mut State| {
-                                if let Some(id) = s.workflow_selected_node.clone() {
-                                    s.workflow_mutate(|doc| {
-                                        workflow::remove_node(doc, &id);
-                                    });
-                                    s.workflow_selected_node = None;
-                                }
-                            }),
+                            danger_button("workflow-node-delete", "删除节点", p)
+                                .disabled(!s.can_edit_workflow() || s.action_pending)
+                                .on_press(|s: &mut State| {
+                                    if let Some(id) = s.workflow_selected_node.clone() {
+                                        s.workflow_mutate(|doc| {
+                                            workflow::remove_node(doc, &id);
+                                        });
+                                        s.workflow_selected_node = None;
+                                    }
+                                }),
+                        )
+                        .child(
+                            purple_button("workflow-node-apply", "应用全部参数", p)
+                                .disabled(!s.can_edit_workflow() || s.action_pending)
+                                .on_press(|s: &mut State| s.apply_workflow_node_params()),
                         ),
                 );
+
+                let mut details = inset_card(p)
+                    .key("workflow-node-details")
+                    .selection_group(true)
+                    .freeze_while_selected(true);
+                let mut detail_grid = col().w_full().gap(3.0);
+                for (key, value) in std::iter::once(("id".to_string(), sel.clone()))
+                    .chain(std::iter::once(("kind".to_string(), kind.clone())))
+                    .chain(workflow::param_details(node))
+                {
+                    detail_grid = detail_grid.child(
+                        row()
+                            .w_full()
+                            .gap(6.0)
+                            .items_start()
+                            .child(text(key).font(theme::MONO).color(p.accent_alt).w(140.0))
+                            .child(
+                                copy_text(value)
+                                    .font(theme::small())
+                                    .color(p.text)
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .wrap(),
+                            ),
+                    );
+                }
+                details = details
+                    .child(label("参数明细（全部参数）", p))
+                    .child(detail_grid);
+                node_panel = node_panel.child(details);
+
+                let field_box = |label_text: &'static str, field: El| -> El {
+                    col()
+                        .grow(1.0)
+                        .min_w(150.0)
+                        .gap(3.0)
+                        .child(label(label_text, p))
+                        .child(field)
+                };
                 node_panel = node_panel.child(
                     row()
                         .key("workflow-node-prompt-row")
@@ -6663,16 +11338,171 @@ fn config_workflows(s: &State, p: &Palette) -> El {
                         .gap(6.0)
                         .items_start()
                         .child(
-                            area_field(&s.workflow_node_prompt, "workflow-node-prompt", "节点提示词，可用 {{input.key}} / {{节点id.text}}", 66.0, p)
-                                .on_edit(|s: &mut State| &mut s.workflow_node_prompt)
-                                .grow(1.0),
+                            area_field(
+                                &s.workflow_node_prompt,
+                                "workflow-node-prompt",
+                                "节点提示词，可用 {{input.key}} / {{节点id.text}}",
+                                66.0,
+                                p,
+                            )
+                            .on_edit(|s: &mut State| &mut s.workflow_node_prompt)
+                            .grow(1.0),
+                        )
+                        .child(field_box(
+                            "标签 / 别名",
+                            text_field(
+                                &s.workflow_node_label,
+                                "workflow-node-label",
+                                "例如：关键帧",
+                                p,
+                            )
+                            .on_edit(|s: &mut State| &mut s.workflow_node_label),
+                        )),
+                );
+                node_panel = node_panel.child(
+                    row()
+                        .key("workflow-node-params-row")
+                        .w_full()
+                        .gap(6.0)
+                        .flex_wrap()
+                        .items_start()
+                        .child(field_box(
+                            "执行条件 when",
+                            text_field(
+                                &s.workflow_node_when,
+                                "workflow-node-when",
+                                "{{n1.text}} contains 猫",
+                                p,
+                            )
+                            .on_edit(|s: &mut State| &mut s.workflow_node_when),
+                        ))
+                        .child(field_box(
+                            "循环变量 loop.var",
+                            text_field(
+                                &s.workflow_node_loop_var,
+                                "workflow-node-loop-var",
+                                "如 style",
+                                p,
+                            )
+                            .on_edit(|s: &mut State| &mut s.workflow_node_loop_var),
+                        ))
+                        .child(field_box(
+                            "循环取值 loop.items（逗号分隔）",
+                            text_field(
+                                &s.workflow_node_loop_items,
+                                "workflow-node-loop-items",
+                                "水彩, 油画",
+                                p,
+                            )
+                            .on_edit(|s: &mut State| &mut s.workflow_node_loop_items),
+                        )),
+                );
+                node_panel = node_panel.child(
+                    row()
+                        .key("workflow-node-json-row")
+                        .w_full()
+                        .gap(6.0)
+                        .items_start()
+                        .flex_wrap()
+                        .child(
+                            field_box(
+                                "选项 options（JSON，如 width / height / seconds / voice / first_frame_asset_id）",
+                                area_field(
+                                    &s.workflow_node_options,
+                                    "workflow-node-options",
+                                    "{\"width\":1024,\"height\":1024,\"seconds\":5}",
+                                    72.0,
+                                    p,
+                                )
+                                .on_edit(|s: &mut State| &mut s.workflow_node_options),
+                            ),
                         )
                         .child(
-                            button("workflow-node-apply", "更新提示词", p, true)
-                                .on_press(|s: &mut State| s.apply_workflow_node_prompt()),
+                            field_box(
+                                "矩阵 matrix（JSON，变量 → 字符串数组；与 loop 二选一）",
+                                area_field(
+                                    &s.workflow_node_matrix,
+                                    "workflow-node-matrix",
+                                    "{\"style\":[\"水彩\",\"油画\"]}",
+                                    72.0,
+                                    p,
+                                )
+                                .on_edit(|s: &mut State| &mut s.workflow_node_matrix),
+                            ),
                         ),
                 );
-                let mut dep_row = row().key("workflow-node-deps").w_full().gap(5.0).center_y().flex_wrap()
+                node_panel = node_panel.child(
+                    row()
+                        .key("workflow-node-discussion-row")
+                        .w_full()
+                        .gap(6.0)
+                        .items_start()
+                        .flex_wrap()
+                        .child(field_box(
+                            "讨论参与者（逗号分隔，仅 text，2-6 人）",
+                            text_field(
+                                &s.workflow_node_discuss_participants,
+                                "workflow-node-discuss-participants",
+                                "编剧, 导演, 摄影",
+                                p,
+                            )
+                            .on_edit(|s: &mut State| &mut s.workflow_node_discuss_participants),
+                        ))
+                        .child(field_box(
+                            "讨论轮数（1-5）",
+                            text_field(
+                                &s.workflow_node_discuss_rounds,
+                                "workflow-node-discuss-rounds",
+                                "2",
+                                p,
+                            )
+                            .on_edit(|s: &mut State| &mut s.workflow_node_discuss_rounds),
+                        ))
+                        .child(
+                            col().gap(3.0).child(label("主持人总结", p)).child(
+                                button(
+                                    "workflow-node-discuss-synthesis",
+                                    if s.workflow_node_discuss_synthesis {
+                                        "总结：开"
+                                    } else {
+                                        "总结：关"
+                                    },
+                                    p,
+                                    s.workflow_node_discuss_synthesis,
+                                )
+                                .on_press(|s: &mut State| {
+                                    s.workflow_node_discuss_synthesis =
+                                        !s.workflow_node_discuss_synthesis;
+                                }),
+                            ),
+                        ),
+                );
+                node_panel = node_panel.child(
+                    row()
+                        .key("workflow-node-position-row")
+                        .w_full()
+                        .gap(6.0)
+                        .center_y()
+                        .flex_wrap()
+                        .child(label("画布位置", p))
+                        .child(
+                            text_field(&s.workflow_node_pos_x, "workflow-node-pos-x", "x", p)
+                                .on_edit(|s: &mut State| &mut s.workflow_node_pos_x)
+                                .w(80.0),
+                        )
+                        .child(
+                            text_field(&s.workflow_node_pos_y, "workflow-node-pos-y", "y", p)
+                                .on_edit(|s: &mut State| &mut s.workflow_node_pos_y)
+                                .w(80.0),
+                        )
+                        .child(muted("留空 = 自动布局；拖动节点也会写回坐标。", p)),
+                );
+                let mut dep_row = row()
+                    .key("workflow-node-deps")
+                    .w_full()
+                    .gap(5.0)
+                    .center_y()
+                    .flex_wrap()
                     .child(label("依赖：", p));
                 for other in &nodes {
                     let oid = workflow::node_id(other);
@@ -6683,22 +11513,35 @@ fn config_workflows(s: &State, p: &Palette) -> El {
                     let oid_click = oid.clone();
                     let sel_id = sel.clone();
                     dep_row = dep_row.child(
-                        button(format!("workflow-dep-{}-{}", sel, oid), format!("⟵ {oid}"), p, active)
-                            .on_press(move |s: &mut State| {
-                                let id = sel_id.clone();
-                                let dep = oid_click.clone();
-                                s.workflow_mutate(|doc| {
-                                    workflow::toggle_depends(doc, &id, &dep);
-                                });
-                            }),
+                        button(
+                            format!("workflow-dep-{}-{}", sel, oid),
+                            format!("⟵ {oid}"),
+                            p,
+                            active,
+                        )
+                        .disabled(!s.can_edit_workflow() || s.action_pending)
+                        .on_press(move |s: &mut State| {
+                            let id = sel_id.clone();
+                            let dep = oid_click.clone();
+                            s.workflow_mutate(|doc| {
+                                workflow::toggle_depends(doc, &id, &dep);
+                            });
+                        }),
                     );
                 }
                 node_panel = node_panel.child(dep_row);
             } else {
-                node_panel = node_panel.child(muted("选中的节点已不存在。", p).key("workflow-node-gone"));
+                node_panel =
+                    node_panel.child(muted("选中的节点已不存在。", p).key("workflow-node-gone"));
             }
         } else {
-            node_panel = node_panel.child(muted("点击画布上的节点编辑类型、提示词和依赖；拖动可移动节点。", p).key("workflow-node-empty"));
+            node_panel = node_panel.child(
+                muted(
+                    "点击画布上的节点编辑类型、提示词和依赖；拖动可移动节点。",
+                    p,
+                )
+                .key("workflow-node-empty"),
+            );
         }
         out = out.child(node_panel);
 
@@ -6714,9 +11557,15 @@ fn config_workflows(s: &State, p: &Palette) -> El {
                 .gap(6.0)
                 .items_start()
                 .child(
-                    area_field(&s.workflow_input, "workflow-input", "输入 JSON，例如 {\"topic\":\"雨夜\"}", 58.0, p)
-                        .on_edit(|s: &mut State| &mut s.workflow_input)
-                        .grow(1.0),
+                    area_field(
+                        &s.workflow_input,
+                        "workflow-input",
+                        "输入 JSON，例如 {\"topic\":\"雨夜\"}",
+                        58.0,
+                        p,
+                    )
+                    .on_edit(|s: &mut State| &mut s.workflow_input)
+                    .grow(1.0),
                 )
                 .child(
                     purple_button("workflow-run", "运行工作流", p)
@@ -6739,12 +11588,13 @@ fn config_workflows(s: &State, p: &Palette) -> El {
                 .child(el().grow(1.0))
                 .child(if active {
                     let cancel_id = id.clone();
-                    danger_button("workflow-run-cancel", "取消", p)
-                        .on_press(move |s: &mut State| {
+                    danger_button("workflow-run-cancel", "取消", p).on_press(
+                        move |s: &mut State| {
                             s.request_action(Action::CancelWorkflowRun {
                                 id: cancel_id.clone(),
                             });
-                        })
+                        },
+                    )
                 } else {
                     el()
                 })
@@ -6756,13 +11606,20 @@ fn config_workflows(s: &State, p: &Palette) -> El {
                         }),
                 );
             if let Some(er) = &run.error {
-                row_run = row_run.child(text(er.clone()).font(theme::small()).color(p.danger).truncate());
+                row_run = row_run.child(
+                    copy_text(er.clone())
+                        .font(theme::small())
+                        .color(p.danger)
+                        .truncate(),
+                );
             }
-            let mut run_card = inset_card(p).key(format!("workflow-run-card-{}", run.id)).child(row_run);
+            let mut run_card = inset_card(p)
+                .key(format!("workflow-run-card-{}", run.id))
+                .child(row_run);
             if !run.output.is_null() && run.output != serde_json::json!({}) {
                 let pretty = serde_json::to_string(&run.output).unwrap_or_default();
                 let snippet: String = pretty.chars().take(200).collect();
-                run_card = run_card.child(muted(format!("输出：{snippet}"), p).truncate());
+                run_card = run_card.child(copy_muted(format!("输出：{snippet}"), p).truncate());
             }
             run_panel = run_panel.child(run_card);
         }
@@ -6770,10 +11627,41 @@ fn config_workflows(s: &State, p: &Palette) -> El {
             run_panel = run_panel.child(muted("还没有运行记录。", p));
         }
         out = out.child(run_panel);
-    } else if s.project_id.is_some() {
+    } else if s.project_id.is_some() || !s.global_workflows.is_empty() {
         out = out.child(panel(p).child(muted("还没有选中工作流；先新建一个。", p)));
     }
-    out
+    let title_text = selected
+        .map(|wf| format!("工作流 · {}", wf.name))
+        .unwrap_or_else(|| "工作流 · 新建".into());
+    let box_col = col()
+        .key("workflow-dialog-box")
+        .w(1180.0)
+        .h(780.0)
+        .padding(14.0)
+        .gap(9.0)
+        .radius(12.0)
+        .fill(p.card)
+        .border(1.0, p.accent.alpha(0.65))
+        .shadow(4.0, 18.0, p.shadow_alt)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(title(title_text, p))
+                .child(muted("悬浮编辑 · DAG / 节点参数 / 运行", p))
+                .child(el().grow(1.0))
+                .child(
+                    button("workflow-close", "关闭", p, false).on_press(|s: &mut State| {
+                        s.workflow_editor_open = false;
+                        s.workflow_new = false;
+                        s.workflow_drag = None;
+                        s.start_refresh();
+                    }),
+                ),
+        )
+        .child(out);
+    dialog_shell(box_col)
 }
 
 fn draw_dag_shape(
@@ -6814,38 +11702,1578 @@ fn draw_dag_shape(
         let back = [end[0] - ux * 9.0, end[1] - uy * 9.0];
         let left = [back[0] - uy * 4.0, back[1] + ux * 4.0];
         let right = [back[0] + uy * 4.0, back[1] - ux * 4.0];
-        shape = shape
-            .line(end, left, 1.6, LineCap::Round, p.accent)
-            .line(end, right, 1.6, LineCap::Round, p.accent);
+        shape = shape.line(end, left, 1.6, LineCap::Round, p.accent).line(
+            end,
+            right,
+            1.6,
+            LineCap::Round,
+            p.accent,
+        );
     }
     let _ = nodes;
     shape
 }
 
 fn config_characters(s: &State, p: &Palette) -> El {
+    let show_global = s.library_global || s.project_id.is_none();
+    let rows: &[CharacterCard] = if show_global {
+        &s.global_characters
+    } else {
+        &s.characters
+    };
     let mut characters_panel = panel(p).child(section_title(
         "角色卡",
-        Some(format!("{} 张", s.characters.len())),
+        Some(format!("{} 张", rows.len())),
         p,
+    ));
+    characters_panel = characters_panel.child(library_scope_bar(
+        s,
+        p,
+        s.global_characters.len(),
+        s.characters.len(),
+        false,
     ));
     characters_panel = characters_panel.child(muted(
-        "角色卡按工程保存，供提示词注入保持人物一致性。",
+        "角色卡分全局与工程；项目自动继承全局角色。内置项编辑后保存为自定义副本。",
         p,
     ));
-    if s.characters.is_empty() {
-        characters_panel = characters_panel.child(muted("当前工程还没有角色卡。", p));
+    characters_panel = characters_panel.child(
+        row()
+            .w_full()
+            .gap(6.0)
+            .center_y()
+            .child(
+                button("character-new", "新建角色卡", p, false)
+                    .on_press(|s: &mut State| s.new_character()),
+            )
+            .child(muted("保存时可选择全局或当前工程。", p)),
+    );
+    if rows.is_empty() {
+        characters_panel = characters_panel.child(muted(
+            if show_global {
+                "还没有全局角色卡。"
+            } else {
+                "当前工程还没有角色卡。"
+            },
+            p,
+        ));
     }
-    for character in &s.characters {
-        let desc = character
-            .description
-            .clone()
-            .filter(|d| !d.is_empty())
-            .unwrap_or_else(|| "—".into());
-        characters_panel = characters_panel.child(
-            inset_card(p)
-                .child(text(character.name.clone()).font(theme::TITLE).color(p.text))
-                .child(muted(desc, p).wrap()),
+    let mut card_grid = row().w_full().gap(8.0).items_start().flex_wrap();
+    for character in rows {
+        let desc = if character.appearance.trim().is_empty() {
+            "—".to_string()
+        } else {
+            character.appearance.clone()
+        };
+        let global_card = character.builtin || character.readonly || character.scope == "global";
+        let preview_key = character_preview_key(character);
+        let pixels = preview_key.as_deref().and_then(|key| s.thumbnail(key));
+        let mut head_info = col().grow(1.0).min_w(0.0).gap(4.0).child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(6.0)
+                .child(
+                    text(character.name.clone())
+                        .font(theme::TITLE)
+                        .color(p.text)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .child(badge(
+                    if global_card { "全局" } else { "工程" },
+                    if global_card { p.accent_alt } else { p.accent },
+                    p,
+                ))
+                .child(
+                    character
+                        .builtin
+                        .then(|| badge("内置", p.ok, p))
+                        .unwrap_or(el()),
+                ),
         );
+        head_info = head_info.child(muted(desc, p).wrap());
+        let mut card = inset_card(p)
+            .key(format!("character-card-{}", character.id))
+            .w(350.0)
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .items_start()
+                    .child(preview_thumb(
+                        pixels,
+                        format!("character-card-thumb-{}", character.id),
+                        "暂无真实缩略图",
+                        96.0,
+                        120.0,
+                        p,
+                    ))
+                    .child(head_info),
+            );
+        let mut actions = row().w_full().gap(5.0).center_y();
+        let edit_id = character.id.clone();
+        actions = actions.child(
+            button(
+                format!("character-edit-{}", character.id),
+                "编辑",
+                p,
+                s.character_selected.as_deref() == Some(character.id.as_str()),
+            )
+            .on_press(move |s: &mut State| s.edit_character(&edit_id)),
+        );
+        if !character.builtin && !character.readonly {
+            let delete_id = character.id.clone();
+            actions = actions.child(
+                danger_button(format!("character-delete-{}", character.id), "删除", p)
+                    .disabled(s.action_pending)
+                    .on_press(move |s: &mut State| {
+                        s.character_selected = Some(delete_id.clone());
+                        s.delete_character();
+                    }),
+            );
+        }
+        actions = actions.child(el().grow(1.0)).child(muted(
+            format!(
+                "三视图 {} · 参考 {}",
+                character
+                    .turnaround_asset_ids
+                    .iter()
+                    .filter(|id| !id.is_empty())
+                    .count(),
+                character.ref_asset_ids.len()
+            ),
+            p,
+        ));
+        card = card.child(actions);
+        card_grid = card_grid.child(card);
+    }
+    if !rows.is_empty() {
+        characters_panel = characters_panel.child(card_grid);
     }
     col().w_full().gap(8.0).child(characters_panel)
+}
+
+fn character_dialog(s: &State, p: &Palette) -> El {
+    let selected_character = s
+        .character_selected
+        .as_deref()
+        .and_then(|id| s.find_character(id));
+    let builtin_selected = selected_character
+        .as_ref()
+        .is_some_and(|card| card.builtin || card.readonly);
+    let preview_key = s
+        .character_thumbnail
+        .clone()
+        .filter(|id| !id.is_empty())
+        .or_else(|| {
+            s.character_turnaround
+                .iter()
+                .find(|id| !id.is_empty())
+                .cloned()
+        })
+        .or_else(|| selected_character.as_ref().and_then(character_preview_key));
+    let pixels = preview_key.as_deref().and_then(|key| s.thumbnail(key));
+    let mut editor = scroll_col()
+        .key("character-dialog-scroll")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(8.0)
+        .child(muted(
+            if builtin_selected {
+                "内置角色卡不可原地修改；填写后点保存会创建自定义全局/工程角色卡。"
+            } else {
+                "工程角色可绑定正面、侧面、背面三视图，并指定卡片缩略图。"
+            },
+            p,
+        ))
+        .child(
+            row()
+                .w_full()
+                .gap(10.0)
+                .items_start()
+                .flex_wrap()
+                .child(preview_thumb(
+                    pixels,
+                    "character-dialog-thumb",
+                    "选择三视图或缩略图后预览",
+                    220.0,
+                    140.0,
+                    p,
+                ))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(260.0)
+                        .gap(5.0)
+                        .child(
+                            text(
+                                selected_character
+                                    .as_ref()
+                                    .map(|card| card.name.clone())
+                                    .unwrap_or_else(|| "新建角色卡".into()),
+                            )
+                            .font(theme::heading())
+                            .color(p.text),
+                        )
+                        .child(muted(
+                            format!(
+                                "三视图 {} / 3 · 参考图 {} 张",
+                                s.character_turnaround
+                                    .iter()
+                                    .filter(|id| !id.is_empty())
+                                    .count(),
+                                s.character_refs.len()
+                            ),
+                            p,
+                        ))
+                        .child(
+                            row()
+                                .w_full()
+                                .gap(6.0)
+                                .center_y()
+                                .flex_wrap()
+                                .child(
+                                    button(
+                                        "character-thumbnail-select",
+                                        s.character_thumbnail
+                                            .as_deref()
+                                            .map(|id| format!("缩略图：{}", asset_label(s, id)))
+                                            .unwrap_or_else(|| "缩略图：跟随三视图".into()),
+                                        p,
+                                        s.character_thumbnail.is_some(),
+                                    )
+                                    .disabled(s.assets.iter().all(|asset| asset.kind != "image"))
+                                    .on_press(
+                                        |s: &mut State| {
+                                            s.open_resource_picker(
+                                                ResourcePickerTarget::CharacterThumbnail,
+                                            );
+                                        },
+                                    ),
+                                )
+                                .child(if s.character_thumbnail.is_some() {
+                                    button("character-thumbnail-clear", "清除缩略图", p, false)
+                                        .on_press(|s: &mut State| s.character_thumbnail = None)
+                                } else {
+                                    el()
+                                }),
+                        ),
+                ),
+        );
+    let field_box = |label_text: &'static str, field: El| -> El {
+        col()
+            .grow(1.0)
+            .min_w(180.0)
+            .gap(3.0)
+            .child(label(label_text, p))
+            .child(field)
+    };
+    editor = editor
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .flex_wrap()
+                .child(field_box(
+                    "角色名",
+                    text_field(&s.character_name, "character-name", "角色名", p)
+                        .on_edit(|s: &mut State| &mut s.character_name),
+                ))
+                .child(field_box(
+                    "服装",
+                    text_field(&s.character_wardrobe, "character-wardrobe", "服装", p)
+                        .on_edit(|s: &mut State| &mut s.character_wardrobe),
+                )),
+        )
+        .child(field_box(
+            "外貌",
+            text_field(&s.character_appearance, "character-appearance", "外貌", p)
+                .on_edit(|s: &mut State| &mut s.character_appearance),
+        ))
+        .child(field_box(
+            "一致性约束",
+            text_field(
+                &s.character_consistency,
+                "character-consistency",
+                "一致性约束",
+                p,
+            )
+            .on_edit(|s: &mut State| &mut s.character_consistency),
+        ))
+        .child(field_box(
+            "负面提示",
+            text_field(&s.character_negative, "character-negative", "负面提示", p)
+                .on_edit(|s: &mut State| &mut s.character_negative),
+        ))
+        .child(
+            inset_card(p)
+                .key("character-turnaround-editor")
+                .child(label("三视图绑定（正面 / 侧面 / 背面）", p))
+                .child(muted(
+                    "打开素材选择弹窗绑定当前工程的图片；三个槽位不会重复。",
+                    p,
+                ))
+                .child({
+                    let mut views = row().w_full().gap(6.0).items_start().flex_wrap();
+                    for (slot, name) in ["正面", "侧面", "背面"].into_iter().enumerate() {
+                        let current = s
+                            .character_turnaround
+                            .get(slot)
+                            .cloned()
+                            .unwrap_or_default();
+                        let mut slot_box = col().w(250.0).gap(4.0).child(label(name, p));
+                        slot_box = slot_box.child(
+                            button(
+                                format!("character-turnaround-{slot}"),
+                                if current.is_empty() {
+                                    format!("{name}：未选择")
+                                } else {
+                                    format!("{name}：{}", asset_label(s, &current))
+                                },
+                                p,
+                                !current.is_empty(),
+                            )
+                            .disabled(s.assets.iter().all(|asset| asset.kind != "image"))
+                            .on_press(move |s: &mut State| {
+                                s.open_resource_picker(ResourcePickerTarget::CharacterTurnaround(
+                                    slot,
+                                ));
+                            }),
+                        );
+                        if !current.is_empty() {
+                            slot_box = slot_box.child(
+                                button(
+                                    format!("character-turnaround-clear-{slot}"),
+                                    "清除该视图",
+                                    p,
+                                    false,
+                                )
+                                .on_press(move |s: &mut State| {
+                                    if let Some(value) = s.character_turnaround.get_mut(slot) {
+                                        value.clear();
+                                    }
+                                }),
+                            );
+                        }
+                        views = views.child(slot_box);
+                    }
+                    views
+                }),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .flex_wrap()
+                .child(
+                    purple_button("character-save-global", "保存到全局", p)
+                        .disabled(s.action_pending)
+                        .on_press(|s: &mut State| s.save_character("global")),
+                )
+                .child(
+                    button("character-save-project", "保存到项目", p, false)
+                        .disabled(s.project_id.is_none() || s.action_pending)
+                        .on_press(|s: &mut State| s.save_character("project")),
+                )
+                .child(
+                    button("character-cancel", "取消", p, false)
+                        .on_press(|s: &mut State| s.character_editor_open = false),
+                ),
+        );
+    if let Some(message) = &s.character_message {
+        editor = editor.child(copy_text(message.clone()).font(theme::LABEL).color(
+            if message.contains("不能") || message.contains("只读") {
+                p.danger
+            } else {
+                p.muted
+            },
+        ));
+    }
+    let box_col = col()
+        .key("character-dialog-box")
+        .w(920.0)
+        .h(760.0)
+        .padding(14.0)
+        .gap(9.0)
+        .radius(12.0)
+        .fill(p.card)
+        .border(1.0, p.accent.alpha(0.65))
+        .shadow(4.0, 18.0, p.shadow_alt)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(title(
+                    selected_character
+                        .as_ref()
+                        .map(|card| format!("角色卡 · {}", card.name))
+                        .unwrap_or_else(|| "角色卡 · 新建".into()),
+                    p,
+                ))
+                .child(muted(
+                    if builtin_selected {
+                        "内置只读 · 保存为自定义副本"
+                    } else {
+                        "悬浮编辑"
+                    },
+                    p,
+                ))
+                .child(el().grow(1.0))
+                .child(
+                    button("character-close", "关闭", p, false)
+                        .on_press(|s: &mut State| s.character_editor_open = false),
+                ),
+        )
+        .child(editor);
+    dialog_shell(box_col)
+}
+
+fn config_styles(s: &State, p: &Palette) -> El {
+    let show_global = s.library_global || s.project_id.is_none();
+    let rows: &[serde_json::Value] = if show_global {
+        &s.global_styles
+    } else {
+        &s.styles
+    };
+    let mut styles_panel = panel(p).child(section_title(
+        "风格卡",
+        Some(format!("{} 张", rows.len())),
+        p,
+    ));
+    styles_panel = styles_panel.child(library_scope_bar(
+        s,
+        p,
+        s.global_styles.len(),
+        s.styles.len(),
+        false,
+    ));
+    styles_panel = styles_panel.child(muted(
+        "风格卡分全局与工程；项目自动继承全局风格。内置项编辑后保存为自定义副本。",
+        p,
+    ));
+    styles_panel = styles_panel.child(
+        row()
+            .w_full()
+            .gap(6.0)
+            .center_y()
+            .child(
+                button("style-new", "新建风格卡", p, false).on_press(|s: &mut State| s.new_style()),
+            )
+            .child(muted("保存时可选择全局或当前工程。", p)),
+    );
+    if rows.is_empty() {
+        styles_panel = styles_panel.child(muted(
+            if show_global {
+                "没有全局风格卡。"
+            } else {
+                "当前工程还没有自定义风格卡。"
+            },
+            p,
+        ));
+    }
+    let mut style_grid = row().w_full().gap(8.0).items_start().flex_wrap();
+    for style in rows {
+        let id = style
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let name = style
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("风格卡")
+            .to_string();
+        let family = style
+            .get("family")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let summary = style
+            .get("summary")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let builtin = style
+            .get("builtin")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let readonly = style
+            .get("readonly")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let scope = style
+            .get("scope")
+            .and_then(Value::as_str)
+            .unwrap_or(if show_global { "global" } else { "project" });
+        let global_card = builtin || readonly || scope == "global";
+        let preview_key = style_preview_key(style);
+        let pixels = preview_key.as_deref().and_then(|key| s.thumbnail(key));
+        let mut head_info = col().grow(1.0).min_w(0.0).gap(4.0).child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(6.0)
+                .child(
+                    text(name)
+                        .font(theme::TITLE)
+                        .color(p.text)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .child(builtin.then(|| badge("内置", p.ok, p)).unwrap_or(el())),
+        );
+        let mut tag_line = row().w_full().gap(4.0).flex_wrap();
+        if !family.is_empty() {
+            tag_line = tag_line.child(badge(style_family_label(&family), p.accent_alt, p));
+        }
+        tag_line = tag_line.child(badge(
+            if global_card { "全局" } else { "工程" },
+            if global_card { p.accent_alt } else { p.accent },
+            p,
+        ));
+        head_info = head_info.child(tag_line);
+        if !summary.is_empty() {
+            head_info = head_info.child(muted(summary, p).wrap());
+        }
+        let mut card = inset_card(p)
+            .key(format!("style-card-{}", id))
+            .w(350.0)
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .items_start()
+                    .child(preview_thumb(
+                        pixels,
+                        format!("style-card-thumb-{id}"),
+                        "暂无真实缩略图",
+                        96.0,
+                        120.0,
+                        p,
+                    ))
+                    .child(head_info),
+            );
+        let mut actions = row().w_full().gap(5.0).center_y();
+        let edit_id = id.clone();
+        actions = actions.child(
+            button(
+                format!("style-edit-{}", id),
+                "编辑",
+                p,
+                s.style_selected.as_deref() == Some(id.as_str()),
+            )
+            .on_press(move |s: &mut State| s.edit_style(&edit_id)),
+        );
+        if !builtin && !readonly {
+            let delete_id = id.clone();
+            actions = actions.child(
+                danger_button(format!("style-delete-{}", id), "删除", p)
+                    .disabled(s.action_pending)
+                    .on_press(move |s: &mut State| {
+                        s.style_selected = Some(delete_id.clone());
+                        s.delete_style();
+                    }),
+            );
+        }
+        actions = actions.child(el().grow(1.0));
+        card = card.child(actions);
+        style_grid = style_grid.child(card);
+    }
+    if !rows.is_empty() {
+        styles_panel = styles_panel.child(style_grid);
+    }
+    if let Some(message) = &s.style_message {
+        styles_panel = styles_panel.child(text(message.clone()).font(theme::LABEL).color(p.muted));
+    }
+    col().w_full().gap(8.0).child(styles_panel)
+}
+
+fn style_model_options(s: &State, kind: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if let Some(catalog) = &s.provider_catalog {
+        for provider in &catalog.providers {
+            for model in &provider.models {
+                if model.model_type != kind || model.needs_review {
+                    continue;
+                }
+                let value = format!("{}:{}", provider.id, model.id);
+                if out.iter().any(|(item, _)| item == &value) {
+                    continue;
+                }
+                out.push((value, format!("{} · {}", provider.name, model.id)));
+            }
+        }
+    }
+    out
+}
+
+fn style_model_order_editor(
+    p: &Palette,
+    prefix: &str,
+    title: &str,
+    is_image: bool,
+    values: &[String],
+    options: &[(String, String)],
+    defaults: Vec<String>,
+) -> El {
+    let defaults_for_button = defaults.clone();
+    let mut editor = col().w_full().gap(5.0).child(
+        row()
+            .w_full()
+            .center_y()
+            .gap(6.0)
+            .child(text(title).font(theme::TITLE).color(p.text).grow(1.0))
+            .child(
+                button(format!("{prefix}-default"), "家族默认", p, false).on_press(
+                    move |s: &mut State| {
+                        if is_image {
+                            s.style_image_models = defaults_for_button.clone();
+                        } else {
+                            s.style_video_models = defaults_for_button.clone();
+                        }
+                    },
+                ),
+            ),
+    );
+    let mut add_row = row().w_full().gap(5.0).flex_wrap();
+    let mut has_add = false;
+    for (option_index, (value, label)) in options.iter().enumerate() {
+        if values.iter().any(|selected| selected == value) {
+            continue;
+        }
+        has_add = true;
+        let add_value = value.clone();
+        add_row = add_row.child(
+            button(
+                format!("{prefix}-add-{option_index}"),
+                label.clone(),
+                p,
+                false,
+            )
+            .on_press(move |s: &mut State| {
+                let target = if is_image {
+                    &mut s.style_image_models
+                } else {
+                    &mut s.style_video_models
+                };
+                if !target.iter().any(|item| item == &add_value) {
+                    target.push(add_value.clone());
+                }
+            }),
+        );
+    }
+    if has_add {
+        editor = editor.child(add_row);
+    }
+
+    let mut order = col().w_full().gap(4.0);
+    for (index, value) in values.iter().enumerate() {
+        let label = options
+            .iter()
+            .find(|(item, _)| item == value)
+            .map(|(_, label)| label.clone())
+            .unwrap_or_else(|| value.clone());
+        let up_index = index;
+        let down_index = index;
+        let remove_index = index;
+        order = order.child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(4.0)
+                .child(
+                    text(format!("{}", index + 1))
+                        .font(theme::LABEL)
+                        .color(p.muted),
+                )
+                .child(
+                    text(label)
+                        .font(theme::LABEL)
+                        .color(p.text)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .child(
+                    button(format!("{prefix}-up-{index}"), "↑", p, false)
+                        .disabled(index == 0)
+                        .on_press(move |s: &mut State| {
+                            let target = if is_image {
+                                &mut s.style_image_models
+                            } else {
+                                &mut s.style_video_models
+                            };
+                            if up_index > 0 && up_index < target.len() {
+                                target.swap(up_index, up_index - 1);
+                            }
+                        }),
+                )
+                .child(
+                    button(format!("{prefix}-down-{index}"), "↓", p, false)
+                        .disabled(index + 1 >= values.len())
+                        .on_press(move |s: &mut State| {
+                            let target = if is_image {
+                                &mut s.style_image_models
+                            } else {
+                                &mut s.style_video_models
+                            };
+                            if down_index + 1 < target.len() {
+                                target.swap(down_index, down_index + 1);
+                            }
+                        }),
+                )
+                .child(
+                    danger_button(format!("{prefix}-remove-{index}"), "×", p).on_press(
+                        move |s: &mut State| {
+                            let target = if is_image {
+                                &mut s.style_image_models
+                            } else {
+                                &mut s.style_video_models
+                            };
+                            if remove_index < target.len() {
+                                target.remove(remove_index);
+                            }
+                        },
+                    ),
+                ),
+        );
+    }
+    editor.child(order)
+}
+
+fn style_dialog(s: &State, p: &Palette) -> El {
+    let selected_style = s.style_selected.as_deref().and_then(|id| s.find_style(id));
+    let builtin_selected = selected_style.as_ref().is_some_and(|card| {
+        card.get("builtin")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || card
+                .get("readonly")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+    });
+    let editable = selected_style.is_some() && !builtin_selected;
+    let preview_key = s
+        .style_thumbnail
+        .clone()
+        .filter(|id| !id.is_empty())
+        .or_else(|| selected_style.as_ref().and_then(style_preview_key));
+    let pixels = preview_key.as_deref().and_then(|key| s.thumbnail(key));
+    let field_box = |label_text: &'static str, field: El| -> El {
+        col()
+            .grow(1.0)
+            .min_w(180.0)
+            .gap(3.0)
+            .child(label(label_text, p))
+            .child(field)
+    };
+    let image_model_options = style_model_options(s, "image");
+    let video_model_options = style_model_options(s, "video");
+    let image_defaults = default_style_image_models(&s.style_family);
+    let video_defaults = default_style_video_models(&s.style_family);
+    let mut body = scroll_col()
+        .key("style-dialog-scroll")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(8.0)
+        .child(muted(
+            if builtin_selected {
+                "内置风格卡不可原地修改；填写后点保存会创建自定义全局/工程风格卡。"
+            } else {
+                "画风、画幅、材质、文字策略、色板、字体、运动参数统一在这里编辑。"
+            },
+            p,
+        ))
+        .child(
+            row()
+                .w_full()
+                .gap(10.0)
+                .items_start()
+                .flex_wrap()
+                .child(preview_thumb(
+                    pixels,
+                    "style-dialog-thumb",
+                    "暂无真实缩略图",
+                    220.0,
+                    140.0,
+                    p,
+                ))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(260.0)
+                        .gap(6.0)
+                        .child(muted(
+                            "卡片缩略图优先使用工程内真实图片；未指定时使用后端生成过的风格帧。",
+                            p,
+                        ))
+                        .child(
+                            row()
+                                .w_full()
+                                .gap(6.0)
+                                .center_y()
+                                .flex_wrap()
+                                .child(
+                                    button(
+                                        "style-thumbnail-select",
+                                        s.style_thumbnail
+                                            .as_deref()
+                                            .map(|id| format!("缩略图：{}", asset_label(s, id)))
+                                            .unwrap_or_else(|| "缩略图：使用真实风格帧".into()),
+                                        p,
+                                        s.style_thumbnail.is_some(),
+                                    )
+                                    .disabled(s.assets.iter().all(|asset| asset.kind != "image"))
+                                    .on_press(
+                                        |s: &mut State| {
+                                            s.open_resource_picker(
+                                                ResourcePickerTarget::StyleThumbnail,
+                                            );
+                                        },
+                                    ),
+                                )
+                                .child(if s.style_thumbnail.is_some() {
+                                    button("style-thumbnail-clear", "清除缩略图", p, false)
+                                        .on_press(|s: &mut State| s.style_thumbnail = None)
+                                } else {
+                                    el()
+                                }),
+                        ),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .flex_wrap()
+                .child(field_box(
+                    "名称",
+                    text_field(&s.style_name, "style-name", "风格卡名称", p)
+                        .on_edit(|s: &mut State| &mut s.style_name),
+                ))
+                .child(field_box(
+                    "英文名",
+                    text_field(&s.style_en, "style-en", "英文名", p)
+                        .on_edit(|s: &mut State| &mut s.style_en),
+                ))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(260.0)
+                        .gap(3.0)
+                        .child(label("风格家族", p))
+                        .child({
+                            let mut picker = row().w_full().gap(4.0).flex_wrap();
+                            for (code, family_label) in STYLE_FAMILIES {
+                                let selected = s.style_family == code;
+                                picker = picker.child(
+                                    button(
+                                        format!("style-family-{code}"),
+                                        family_label,
+                                        p,
+                                        selected,
+                                    )
+                                    .on_press(
+                                        move |s: &mut State| {
+                                            let old_family = s.style_family.clone();
+                                            let image_was_default = s.style_image_models
+                                                == default_style_image_models(&old_family);
+                                            let video_was_default = s.style_video_models
+                                                == default_style_video_models(&old_family);
+                                            s.style_family = code.to_string();
+                                            if image_was_default {
+                                                s.style_image_models =
+                                                    default_style_image_models(code);
+                                            }
+                                            if video_was_default {
+                                                s.style_video_models =
+                                                    default_style_video_models(code);
+                                            }
+                                        },
+                                    ),
+                                );
+                            }
+                            picker
+                        }),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(10.0)
+                .items_start()
+                .flex_wrap()
+                .child(col().grow(1.0).min_w(300.0).child(style_model_order_editor(
+                    p,
+                    "style-image-model",
+                    "生图模型次序",
+                    true,
+                    &s.style_image_models,
+                    &image_model_options,
+                    image_defaults,
+                )))
+                .child(col().grow(1.0).min_w(300.0).child(style_model_order_editor(
+                    p,
+                    "style-video-model",
+                    "生视频模型次序",
+                    false,
+                    &s.style_video_models,
+                    &video_model_options,
+                    video_defaults,
+                ))),
+        )
+        .child(field_box(
+            "摘要",
+            text_field(&s.style_summary, "style-summary", "一句话摘要", p)
+                .on_edit(|s: &mut State| &mut s.style_summary),
+        ))
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .items_start()
+                .flex_wrap()
+                .child(field_box(
+                    "图片提示词",
+                    area_field(
+                        &s.style_image_prompt,
+                        "style-image-prompt",
+                        "图片提示词",
+                        62.0,
+                        p,
+                    )
+                    .on_edit(|s: &mut State| &mut s.style_image_prompt),
+                ))
+                .child(field_box(
+                    "视频提示词",
+                    area_field(
+                        &s.style_video_prompt,
+                        "style-video-prompt",
+                        "视频提示词",
+                        62.0,
+                        p,
+                    )
+                    .on_edit(|s: &mut State| &mut s.style_video_prompt),
+                )),
+        )
+        .child(field_box(
+            "负面提示",
+            text_field(&s.style_negative, "style-negative", "负面提示", p)
+                .on_edit(|s: &mut State| &mut s.style_negative),
+        ))
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .flex_wrap()
+                .items_start()
+                .child(field_box(
+                    "适用场景（逗号分隔）",
+                    text_field(&s.style_use_for, "style-use-for", "短剧, 广告", p)
+                        .on_edit(|s: &mut State| &mut s.style_use_for),
+                ))
+                .child(field_box(
+                    "画幅（逗号分隔）",
+                    text_field(&s.style_aspect, "style-aspect", "16:9, 9:16", p)
+                        .on_edit(|s: &mut State| &mut s.style_aspect),
+                )),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .flex_wrap()
+                .items_start()
+                .child(field_box(
+                    "材质质感",
+                    text_field(&s.style_texture, "style-texture", "胶片颗粒", p)
+                        .on_edit(|s: &mut State| &mut s.style_texture),
+                ))
+                .child(field_box(
+                    "文字策略",
+                    text_field(&s.style_text_policy, "style-text-policy", "大字幕", p)
+                        .on_edit(|s: &mut State| &mut s.style_text_policy),
+                ))
+                .child(field_box(
+                    "检查项（逗号分隔）",
+                    text_field(&s.style_checks, "style-checks", "人物一致, 安全区", p)
+                        .on_edit(|s: &mut State| &mut s.style_checks),
+                )),
+        )
+        .child(
+            inset_card(p)
+                .key("style-palette-fields")
+                .child(label("色板", p))
+                .child(
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .flex_wrap()
+                        .items_start()
+                        .child(field_box(
+                            "背景色",
+                            text_field(&s.style_palette_bg, "style-palette-bg", "#0B1320", p)
+                                .on_edit(|s: &mut State| &mut s.style_palette_bg),
+                        ))
+                        .child(field_box(
+                            "文字色",
+                            text_field(&s.style_palette_ink, "style-palette-ink", "#F5F5F5", p)
+                                .on_edit(|s: &mut State| &mut s.style_palette_ink),
+                        ))
+                        .child(field_box(
+                            "强调色",
+                            text_field(
+                                &s.style_palette_accent,
+                                "style-palette-accent",
+                                "#6EA8FE",
+                                p,
+                            )
+                            .on_edit(|s: &mut State| &mut s.style_palette_accent),
+                        )),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .flex_wrap()
+                        .items_start()
+                        .child(field_box(
+                            "补充色板（逗号分隔）",
+                            text_field(
+                                &s.style_palette_extra,
+                                "style-palette-extra",
+                                "#FF7A59, #111827",
+                                p,
+                            )
+                            .on_edit(|s: &mut State| &mut s.style_palette_extra),
+                        ))
+                        .child(field_box(
+                            "调色说明（逗号分隔）",
+                            text_field(
+                                &s.style_palette_grade,
+                                "style-palette-grade",
+                                "高对比, 青橙",
+                                p,
+                            )
+                            .on_edit(|s: &mut State| &mut s.style_palette_grade),
+                        )),
+                ),
+        )
+        .child(
+            inset_card(p)
+                .key("style-font-fields")
+                .child(label("字体", p))
+                .child(
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .flex_wrap()
+                        .child(field_box(
+                            "标题字体",
+                            text_field(&s.style_font_title, "style-font-title", "标题字体", p)
+                                .on_edit(|s: &mut State| &mut s.style_font_title),
+                        ))
+                        .child(field_box(
+                            "正文字体",
+                            text_field(&s.style_font_body, "style-font-body", "正文字体", p)
+                                .on_edit(|s: &mut State| &mut s.style_font_body),
+                        ))
+                        .child(field_box(
+                            "等宽字体",
+                            text_field(&s.style_font_mono, "style-font-mono", "等宽字体", p)
+                                .on_edit(|s: &mut State| &mut s.style_font_mono),
+                        )),
+                ),
+        )
+        .child(
+            inset_card(p)
+                .key("style-motion-fields")
+                .child(label("运动参数", p))
+                .child(
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .flex_wrap()
+                        .items_start()
+                        .child(field_box(
+                            "BPM",
+                            text_field(&s.style_motion_bpm, "style-motion-bpm", "120", p)
+                                .on_edit(|s: &mut State| &mut s.style_motion_bpm),
+                        ))
+                        .child(field_box(
+                            "切镜帧数",
+                            text_field(
+                                &s.style_motion_cut_frames,
+                                "style-motion-cut-frames",
+                                "24",
+                                p,
+                            )
+                            .on_edit(|s: &mut State| &mut s.style_motion_cut_frames),
+                        ))
+                        .child(field_box(
+                            "缓动",
+                            text_field(
+                                &s.style_motion_easing,
+                                "style-motion-easing",
+                                "ease-in-out",
+                                p,
+                            )
+                            .on_edit(|s: &mut State| &mut s.style_motion_easing),
+                        )),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .flex_wrap()
+                        .items_start()
+                        .child(field_box(
+                            "运镜",
+                            text_field(
+                                &s.style_motion_camera,
+                                "style-motion-camera",
+                                "推拉摇移",
+                                p,
+                            )
+                            .on_edit(|s: &mut State| &mut s.style_motion_camera),
+                        ))
+                        .child(field_box(
+                            "转场",
+                            text_field(
+                                &s.style_motion_transition,
+                                "style-motion-transition",
+                                "硬切 / 叠化",
+                                p,
+                            )
+                            .on_edit(|s: &mut State| &mut s.style_motion_transition),
+                        )),
+                ),
+        );
+    if let Some(message) = &s.style_message {
+        body = body.child(copy_text(message.clone()).font(theme::LABEL).color(
+            if message.contains("不能") || message.contains("只读") {
+                p.danger
+            } else {
+                p.muted
+            },
+        ));
+    }
+    body = body.child(
+        row()
+            .w_full()
+            .gap(6.0)
+            .center_y()
+            .flex_wrap()
+            .child(
+                purple_button("style-save-global", "保存到全局", p)
+                    .disabled(s.action_pending)
+                    .on_press(|s: &mut State| s.save_style("global")),
+            )
+            .child(
+                button("style-save-project", "保存到项目", p, false)
+                    .disabled(s.project_id.is_none() || s.action_pending)
+                    .on_press(|s: &mut State| s.save_style("project")),
+            )
+            .child(
+                button("style-cancel", "取消", p, false)
+                    .on_press(|s: &mut State| s.style_editor_open = false),
+            )
+            .child(el().grow(1.0)),
+    );
+    if editable {
+        body = body.child(
+            danger_button("style-delete-dialog", "删除这张风格卡", p)
+                .disabled(s.action_pending)
+                .on_press(|s: &mut State| s.delete_style()),
+        );
+    }
+    let box_col = col()
+        .key("style-dialog-box")
+        .w(940.0)
+        .h(780.0)
+        .padding(14.0)
+        .gap(9.0)
+        .radius(12.0)
+        .fill(p.card)
+        .border(1.0, p.accent_alt.alpha(0.65))
+        .shadow(4.0, 18.0, p.shadow_alt)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(title(
+                    selected_style
+                        .as_ref()
+                        .and_then(|card| card.get("name"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("新建风格卡"),
+                    p,
+                ))
+                .child(muted(
+                    if builtin_selected {
+                        "内置只读 · 保存为自定义"
+                    } else {
+                        "悬浮编辑"
+                    },
+                    p,
+                ))
+                .child(el().grow(1.0))
+                .child(
+                    button("style-close", "关闭", p, false)
+                        .on_press(|s: &mut State| s.style_editor_open = false),
+                ),
+        )
+        .child(body);
+    dialog_shell(box_col)
+}
+
+fn config_effects(s: &State, p: &Palette) -> El {
+    let show_global = s.library_global || s.project_id.is_none();
+    let rows: &[serde_json::Value] = if show_global {
+        &s.global_effects
+    } else {
+        &s.effects
+    };
+    let mut effects_panel = panel(p).child(section_title(
+        "特效模板",
+        Some(format!("{} 个", rows.len())),
+        p,
+    ));
+    effects_panel = effects_panel.child(library_scope_bar(
+        s,
+        p,
+        s.global_effects.len(),
+        s.effects.len(),
+        false,
+    ));
+    effects_panel = effects_panel.child(muted(
+        "特效模板分全局与工程；项目自动继承全局模板。内置项编辑后保存为自定义副本。",
+        p,
+    ));
+    effects_panel = effects_panel.child(
+        row()
+            .w_full()
+            .gap(6.0)
+            .center_y()
+            .child(
+                button("effect-new", "新建特效模板", p, false)
+                    .on_press(|s: &mut State| s.new_effect()),
+            )
+            .child(muted("保存时可选择全局或当前工程。", p)),
+    );
+    if rows.is_empty() {
+        effects_panel = effects_panel.child(muted(
+            if show_global {
+                "没有全局特效模板。"
+            } else {
+                "当前工程还没有自定义特效模板。"
+            },
+            p,
+        ));
+    }
+    for effect in rows {
+        let id = effect
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let name = effect
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("特效模板")
+            .to_string();
+        let category = effect
+            .get("category")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let summary = effect
+            .get("summary")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let prompt = effect
+            .get("prompt")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let builtin = effect
+            .get("builtin")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let readonly = effect
+            .get("readonly")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let scope = effect
+            .get("scope")
+            .and_then(Value::as_str)
+            .unwrap_or(if show_global { "global" } else { "project" });
+        let global_card = builtin || readonly || scope == "global";
+        let mut head = row().w_full().center_y().gap(6.0).child(
+            text(name)
+                .font(theme::TITLE)
+                .color(p.text)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        );
+        if !category.is_empty() {
+            head = head.child(badge(category, p.accent_alt, p));
+        }
+        head = head.child(badge(
+            if global_card { "全局" } else { "工程" },
+            if global_card { p.accent_alt } else { p.accent },
+            p,
+        ));
+        if builtin {
+            head = head.child(badge("内置", p.ok, p));
+        }
+        let edit_id = id.clone();
+        head = head.child(
+            button(
+                format!("effect-edit-{}", id),
+                "编辑",
+                p,
+                s.effect_selected.as_deref() == Some(id.as_str()),
+            )
+            .on_press(move |s: &mut State| s.edit_effect(&edit_id)),
+        );
+        if !builtin && !readonly {
+            let delete_id = id.clone();
+            head = head.child(
+                danger_button(format!("effect-delete-{}", id), "删除", p)
+                    .disabled(s.action_pending)
+                    .on_press(move |s: &mut State| {
+                        s.effect_selected = Some(delete_id.clone());
+                        s.delete_effect();
+                    }),
+            );
+        }
+        let mut card = inset_card(p).key(format!("effect-card-{}", id)).child(head);
+        if !summary.is_empty() {
+            card = card.child(muted(summary, p).wrap());
+        }
+        if !prompt.is_empty() {
+            card = card.child(text(prompt).font(theme::small()).color(p.muted).wrap());
+        }
+        let tags: Vec<String> = effect
+            .get("tags")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !tags.is_empty() {
+            let mut tag_row = row().w_full().gap(4.0).flex_wrap();
+            for tag in tags {
+                tag_row = tag_row.child(badge(tag, p.muted, p));
+            }
+            card = card.child(tag_row);
+        }
+        effects_panel = effects_panel.child(card);
+    }
+    if let Some(message) = &s.effect_message {
+        effects_panel = effects_panel.child(copy_text(message.clone()).font(theme::LABEL).color(
+            if message.contains("不能") || message.contains("只读") {
+                p.danger
+            } else {
+                p.muted
+            },
+        ));
+    }
+    return col().w_full().gap(8.0).child(effects_panel);
+}
+
+fn effect_dialog(s: &State, p: &Palette) -> El {
+    let selected_effect = s
+        .effect_selected
+        .as_deref()
+        .and_then(|id| s.find_effect(id));
+    let builtin_selected = selected_effect.as_ref().is_some_and(|effect| {
+        effect
+            .get("builtin")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || effect
+                .get("readonly")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+    });
+    let field_box = |label_text: &'static str, field: El| -> El {
+        col()
+            .grow(1.0)
+            .min_w(180.0)
+            .gap(3.0)
+            .child(label(label_text, p))
+            .child(field)
+    };
+    let mut editor = scroll_col()
+        .key("effect-dialog-scroll")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(8.0)
+        .child(section_title(
+            "特效模板编辑",
+            selected_effect.as_ref().map(|effect| {
+                format!(
+                    "{}{}",
+                    effect
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("特效模板"),
+                    if builtin_selected {
+                        " · 内置只读，保存为自定义"
+                    } else {
+                        ""
+                    }
+                )
+            }),
+            p,
+        ));
+    editor = editor.child(muted(
+        if builtin_selected {
+            "内置特效模板不可原地修改；填写后点保存会创建自定义全局/工程模板。"
+        } else {
+            "可编辑字段并选择保存到全局或当前工程。"
+        },
+        p,
+    ));
+    editor = editor
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .flex_wrap()
+                .child(field_box(
+                    "名称",
+                    text_field(&s.effect_name, "effect-name", "模板名称", p)
+                        .on_edit(|s: &mut State| &mut s.effect_name),
+                ))
+                .child(field_box(
+                    "分类",
+                    text_field(&s.effect_category, "effect-category", "transition", p)
+                        .on_edit(|s: &mut State| &mut s.effect_category),
+                ))
+                .child(field_box(
+                    "标签（逗号分隔）",
+                    text_field(&s.effect_tags, "effect-tags", "转场, 强调", p)
+                        .on_edit(|s: &mut State| &mut s.effect_tags),
+                )),
+        )
+        .child(field_box(
+            "摘要",
+            text_field(&s.effect_summary, "effect-summary", "一句话摘要", p)
+                .on_edit(|s: &mut State| &mut s.effect_summary),
+        ))
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .items_start()
+                .flex_wrap()
+                .child(field_box(
+                    "提示词",
+                    area_field(&s.effect_prompt, "effect-prompt", "特效提示词", 62.0, p)
+                        .on_edit(|s: &mut State| &mut s.effect_prompt),
+                ))
+                .child(field_box(
+                    "参数 JSON",
+                    area_field(
+                        &s.effect_params,
+                        "effect-params",
+                        "{\"duration_ms\":400}",
+                        62.0,
+                        p,
+                    )
+                    .on_edit(|s: &mut State| &mut s.effect_params),
+                )),
+        )
+        .child(field_box(
+            "负面提示",
+            text_field(&s.effect_negative, "effect-negative", "负面提示", p)
+                .on_edit(|s: &mut State| &mut s.effect_negative),
+        ))
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .flex_wrap()
+                .child(
+                    purple_button("effect-save-global", "保存到全局", p)
+                        .disabled(s.action_pending)
+                        .on_press(|s: &mut State| s.save_effect("global")),
+                )
+                .child(
+                    button("effect-save-project", "保存到项目", p, false)
+                        .disabled(s.project_id.is_none() || s.action_pending)
+                        .on_press(|s: &mut State| s.save_effect("project")),
+                )
+                .child(
+                    button("effect-cancel", "取消", p, false)
+                        .on_press(|s: &mut State| s.effect_editor_open = false),
+                ),
+        );
+    if let Some(message) = &s.effect_message {
+        editor = editor.child(copy_text(message.clone()).font(theme::LABEL).color(
+            if message.contains("不能") || message.contains("非法") {
+                p.danger
+            } else {
+                p.muted
+            },
+        ));
+    }
+    let box_col = col()
+        .key("effect-dialog-box")
+        .w(860.0)
+        .h(680.0)
+        .padding(14.0)
+        .gap(9.0)
+        .radius(12.0)
+        .fill(p.card)
+        .border(1.0, p.accent_alt.alpha(0.65))
+        .shadow(4.0, 18.0, p.shadow_alt)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(title(
+                    selected_effect
+                        .as_ref()
+                        .and_then(|effect| effect.get("name"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("新建特效模板"),
+                    p,
+                ))
+                .child(muted(
+                    if builtin_selected {
+                        "内置只读 · 保存为自定义副本"
+                    } else {
+                        "悬浮编辑"
+                    },
+                    p,
+                ))
+                .child(el().grow(1.0))
+                .child(
+                    button("effect-close", "关闭", p, false)
+                        .on_press(|s: &mut State| s.effect_editor_open = false),
+                ),
+        )
+        .child(editor);
+    dialog_shell(box_col)
 }

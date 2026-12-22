@@ -1,12 +1,44 @@
 use serde::{Deserialize, Serialize};
 
 use sdw_domain::ids::{ProjectId, WorkflowId, WorkflowRunId};
+use sdw_domain::library::ResourceScope;
 use sdw_domain::workflow::{Workflow, WorkflowDoc, WorkflowRun, WorkflowRunState};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct CreateWorkflowRequest {
     pub name: String,
     pub doc: WorkflowDoc,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct CreateLibraryWorkflowRequest {
+    #[serde(default)]
+    pub scope: ResourceScope,
+    #[serde(default)]
+    pub project_id: Option<ProjectId>,
+    pub name: String,
+    pub doc: WorkflowDoc,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct ListWorkflowsQuery {
+    #[serde(default)]
+    pub scope: Option<ResourceScope>,
+    #[serde(default)]
+    pub project_id: Option<ProjectId>,
+    #[serde(default)]
+    pub limit: Option<u32>,
+    #[serde(default)]
+    pub cursor: Option<String>,
+}
+
+impl ListWorkflowsQuery {
+    pub fn page(&self) -> crate::pagination::PageQuery {
+        crate::pagination::PageQuery {
+            limit: self.limit,
+            cursor: self.cursor.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -21,30 +53,44 @@ pub struct UpdateWorkflowRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct WorkflowResponse {
     pub id: WorkflowId,
-    pub project_id: ProjectId,
+    pub scope: ResourceScope,
+    pub project_id: Option<ProjectId>,
     pub name: String,
     pub doc: WorkflowDoc,
     pub revision: i64,
     pub created_at: i64,
     pub updated_at: i64,
+    pub builtin: bool,
+    pub readonly: bool,
 }
 
 impl From<Workflow> for WorkflowResponse {
     fn from(workflow: Workflow) -> Self {
+        Self::from_with_builtin(workflow, false)
+    }
+}
+
+impl WorkflowResponse {
+    pub fn from_with_builtin(workflow: Workflow, builtin: bool) -> Self {
         Self {
             id: workflow.id,
+            scope: workflow.scope,
             project_id: workflow.project_id,
             name: workflow.name,
             doc: workflow.doc,
             revision: workflow.revision,
             created_at: workflow.created_at,
             updated_at: workflow.updated_at,
+            builtin,
+            readonly: builtin,
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct StartWorkflowRunRequest {
+    #[serde(default)]
+    pub project_id: Option<ProjectId>,
     #[serde(default)]
     #[schema(value_type = Object)]
     pub input: serde_json::Value,
@@ -131,7 +177,7 @@ pub struct WorkflowExportBundle {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct WorkflowExportSource {
     pub workflow_id: WorkflowId,
-    pub project_id: ProjectId,
+    pub project_id: Option<ProjectId>,
     pub revision: i64,
     pub exported_at: i64,
 }

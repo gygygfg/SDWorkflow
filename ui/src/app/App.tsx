@@ -1,9 +1,11 @@
 import { useQuery } from "@tanstack/react-query";
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 
 import { AgentPanel } from "../features/agent/AgentPanel";
 import { ToolApprovalPrompt } from "../features/agent/ToolApprovalPrompt";
+import { UiGuideOverlay } from "../features/agent/UiGuideOverlay";
 import { CostPrompt } from "../features/cost/CostPrompt";
+import type { FilesMode } from "../features/files/FilesModeTabs";
 import { jobsApi } from "../shared/api/jobs";
 import { projectsApi } from "../shared/api/projects";
 import { useRealtime } from "../shared/api/realtime";
@@ -15,12 +17,22 @@ import {
 	DeskRouter,
 } from "./AppChrome";
 import {
+	LAYOUT_DENSITY_EVENT,
+	type LayoutDensity,
+	readLayoutDensity,
+	writeLayoutDensity,
+} from "./componentPrefs";
+import type { ConfigCategory } from "./configCategories";
+import { LayoutManager } from "./LayoutManager";
+import {
 	AGENT_DEFAULT,
 	AGENT_MAX,
 	AGENT_MIN,
+	AGENT_WIDTH_KEY,
 	SIDEBAR_DEFAULT,
 	SIDEBAR_MAX,
 	SIDEBAR_MIN,
+	SIDEBAR_WIDTH_KEY,
 	Splitter,
 } from "./Splitter";
 import type { View } from "./tabs";
@@ -64,8 +76,22 @@ export function App() {
 	const [mobileAgent, setMobileAgent] = useState(false);
 	// 文件页点最近素材 → 剪辑页直接选中它。
 	const [pendingAssetId, setPendingAssetId] = useState<string | null>(null);
+	const [layoutOpen, setLayoutOpen] = useState(false);
+	const [configCategory, setConfigCategory] = useState<ConfigCategory | null>(
+		null,
+	);
+	const [filesMode, setFilesMode] = useState<FilesMode>("project");
+	const [density, setDensity] = useState<LayoutDensity>(readLayoutDensity);
 
-	const { layoutRef, sidebarWidth, agentWidth } = useLayoutWidths();
+	const {
+		layoutRef,
+		sidebarWidth,
+		agentWidth,
+		sidebarValue,
+		agentValue,
+		applyWidth,
+		resetWidths,
+	} = useLayoutWidths(agentCollapsed);
 
 	const health = useQuery({
 		queryKey: ["health"],
@@ -109,9 +135,38 @@ export function App() {
 	useAdobeFileEvents(adobeQueue.addFile);
 
 	const selectView = useCallback((next: View) => {
+		if (next === "files") setFilesMode("project");
 		setView(next);
 		setMobileSidebar(false);
 		setMobileAgent(false);
+	}, []);
+	const openExports = useCallback(() => {
+		setFilesMode("exports");
+		setView("files");
+		setMobileSidebar(false);
+		setMobileAgent(false);
+	}, []);
+	useEffect(() => {
+		const onOpenConfig = (event: Event) => {
+			const detail = (event as CustomEvent<{ category?: ConfigCategory }>)
+				.detail;
+			if (detail?.category) setConfigCategory(detail.category);
+			selectView("config");
+		};
+		window.addEventListener("sdw:open-config", onOpenConfig);
+		return () => window.removeEventListener("sdw:open-config", onOpenConfig);
+	}, [selectView]);
+	useEffect(() => {
+		document.documentElement.dataset.density = density;
+	}, [density]);
+	useEffect(() => {
+		const syncDensity = () => setDensity(readLayoutDensity());
+		window.addEventListener(LAYOUT_DENSITY_EVENT, syncDensity);
+		window.addEventListener("storage", syncDensity);
+		return () => {
+			window.removeEventListener(LAYOUT_DENSITY_EVENT, syncDensity);
+			window.removeEventListener("storage", syncDensity);
+		};
 	}, []);
 	useViewShortcuts(selectView);
 	useToastNavigation(selectView);
@@ -137,9 +192,20 @@ export function App() {
 		setMobileSidebar(false);
 		if (next) setAgentCollapsed(false);
 	};
+	const handleRequestOpenAgent = () => {
+		setAgentCollapsed(false);
+		if (window.matchMedia("(max-width: 1180px)").matches) {
+			setMobileAgent(true);
+			setMobileSidebar(false);
+		}
+	};
 	const handleCloseDrawers = () => {
 		setMobileSidebar(false);
 		setMobileAgent(false);
+	};
+	const handleDensityChange = (next: LayoutDensity) => {
+		setDensity(next);
+		writeLayoutDensity(next);
 	};
 
 	const layoutClasses = ["layout with-agent agent-drawer"];
@@ -149,7 +215,7 @@ export function App() {
 	const layoutClass = layoutClasses.join(" ");
 
 	return (
-		<div className="app">
+		<div className={`app density-${density}`}>
 			<AppHeader
 				healthy={healthy}
 				healthLoading={health.isLoading}
@@ -158,6 +224,8 @@ export function App() {
 				onSelectProject={setSelectedId}
 				view={view}
 				onSelectView={selectView}
+				exportActive={view === "files" && filesMode === "exports"}
+				onOpenExports={openExports}
 				queued={queued}
 				running={running}
 				realtime={realtime}
@@ -165,6 +233,7 @@ export function App() {
 				mobileAgent={mobileAgent}
 				onToggleSidebar={handleToggleSidebar}
 				onToggleAgent={handleToggleAgent}
+				onOpenLayout={() => setLayoutOpen(true)}
 			/>
 
 			<div className={layoutClass} ref={layoutRef}>
@@ -177,11 +246,17 @@ export function App() {
 					pendingAssetId={pendingAssetId}
 					onFocusConsumed={() => setPendingAssetId(null)}
 					onAdobeFile={adobeQueue.addFile}
+					configCategory={configCategory}
+					onConfigCategoryChange={setConfigCategory}
+					filesMode={filesMode}
+					onFilesModeChange={setFilesMode}
 				/>
 				<AgentPanel
+					projectId={selectedId}
 					compact
 					collapsed={agentCollapsed}
 					onToggle={() => setAgentCollapsed((value) => !value)}
+					onRequestOpen={handleRequestOpenAgent}
 				/>
 				<Splitter
 					side="left"
@@ -189,10 +264,11 @@ export function App() {
 					layoutRef={layoutRef}
 					widthRef={sidebarWidth}
 					cssVar="--sidebar-w"
-					storageKey="sdw.sidebar.w"
+					storageKey={SIDEBAR_WIDTH_KEY}
 					fallback={SIDEBAR_DEFAULT}
 					min={SIDEBAR_MIN}
 					max={SIDEBAR_MAX}
+					onCommit={(value) => applyWidth("left", value, false)}
 				/>
 				{!agentCollapsed ? (
 					<Splitter
@@ -201,10 +277,11 @@ export function App() {
 						layoutRef={layoutRef}
 						widthRef={agentWidth}
 						cssVar="--agent-w"
-						storageKey="sdw.agent.w"
+						storageKey={AGENT_WIDTH_KEY}
 						fallback={AGENT_DEFAULT}
 						min={AGENT_MIN}
 						max={AGENT_MAX}
+						onCommit={(value) => applyWidth("right", value, false)}
 					/>
 				) : null}
 				{mobileSidebar || mobileAgent ? (
@@ -238,6 +315,21 @@ export function App() {
 			) : null}
 			<CostPrompt />
 			<ToolApprovalPrompt />
+			<UiGuideOverlay />
+			<LayoutManager
+				open={layoutOpen}
+				onClose={() => setLayoutOpen(false)}
+				sidebarValue={sidebarValue}
+				agentValue={agentValue}
+				onSidebarChange={(value) => applyWidth("left", value, true)}
+				onAgentChange={(value) => applyWidth("right", value, true)}
+				onResetWidths={() => {
+					resetWidths();
+					setAgentCollapsed(false);
+				}}
+				density={density}
+				onDensityChange={handleDensityChange}
+			/>
 
 			{adobeQueue.queue.length > 0 && selectedId ? (
 				<AdobeQueueDialog

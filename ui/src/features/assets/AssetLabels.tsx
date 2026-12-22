@@ -3,7 +3,14 @@ import { useState } from "react";
 
 import { assetsApi } from "../../shared/api/projects";
 
-export function AssetLabels({ assetId }: { assetId: string }) {
+export function AssetLabels({
+	assetId,
+	compact = false,
+}: {
+	assetId: string;
+	/** 卡片内只读展示；完整增删在详情抽屉里操作。 */
+	compact?: boolean;
+}) {
 	const queryClient = useQueryClient();
 	const [key, setKey] = useState("review");
 	const [value, setValue] = useState("");
@@ -35,55 +42,59 @@ export function AssetLabels({ assetId }: { assetId: string }) {
 	const error = add.error ?? remove.error;
 
 	return (
-		<div className="asset-labels">
+		<div className={compact ? "asset-labels compact" : "asset-labels"}>
 			<div className="label-chips">
 				{labels.data?.data.map((label) => (
 					<span className="label-chip" key={`${label.key}=${label.value}`}>
 						{label.key}={label.value}
-						<button
-							type="button"
-							className="chip-x"
-							onClick={() =>
-								remove.mutate({ key: label.key, value: label.value })
-							}
-							aria-label={`移除标签 ${label.key}=${label.value}`}
-						>
-							×
-						</button>
+						{compact ? null : (
+							<button
+								type="button"
+								className="chip-x"
+								onClick={() =>
+									remove.mutate({ key: label.key, value: label.value })
+								}
+								aria-label={`移除标签 ${label.key}=${label.value}`}
+							>
+								×
+							</button>
+						)}
 					</span>
 				))}
-				{labels.data && labels.data.data.length === 0 ? (
+				{!compact && labels.data && labels.data.data.length === 0 ? (
 					<span className="muted">无标签</span>
 				) : null}
 			</div>
-			<form
-				className="label-form"
-				onSubmit={(event) => {
-					event.preventDefault();
-					add.mutate();
-				}}
-			>
-				<input
-					value={key}
-					onChange={(event) => setKey(event.target.value)}
-					placeholder="key"
-					aria-label="标签 key"
-				/>
-				<input
-					value={value}
-					onChange={(event) => setValue(event.target.value)}
-					placeholder="value"
-					aria-label="标签 value"
-				/>
-				<button
-					type="submit"
-					className="ghost small"
-					disabled={!key.trim() || !value.trim()}
+			{compact ? null : (
+				<form
+					className="label-form"
+					onSubmit={(event) => {
+						event.preventDefault();
+						add.mutate();
+					}}
 				>
-					加标签
-				</button>
-			</form>
-			{error instanceof Error ? (
+					<input
+						value={key}
+						onChange={(event) => setKey(event.target.value)}
+						placeholder="key"
+						aria-label="标签 key"
+					/>
+					<input
+						value={value}
+						onChange={(event) => setValue(event.target.value)}
+						placeholder="value"
+						aria-label="标签 value"
+					/>
+					<button
+						type="submit"
+						className="ghost small"
+						disabled={!key.trim() || !value.trim()}
+					>
+						加标签
+					</button>
+				</form>
+			)}
+			{!compact && error instanceof Error ? (
 				<span className="form-error">{error.message}</span>
 			) : null}
 		</div>

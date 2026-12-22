@@ -4,6 +4,7 @@ import type {
 	AssetLabel,
 	BatchReview,
 	Project,
+	ProjectCreative,
 	ProjectStatus,
 	ReviewAction,
 	ReviewNote,
@@ -16,9 +17,19 @@ export const projectsApi = {
 		api.get<List<Project>>(`/api/v1/projects${queryString({ limit, cursor })}`),
 	get: (id: string) =>
 		api.get<Data<Project>>(`/api/v1/projects/${encodeURIComponent(id)}`),
-	create: (input: { name: string; root_path: string }) =>
-		api.post<Data<Project>>("/api/v1/projects", input),
-	update: (id: string, input: { name?: string; status?: ProjectStatus }) =>
+	create: (input: {
+		name: string;
+		root_path?: string;
+		creative?: ProjectCreative;
+	}) => api.post<Data<Project>>("/api/v1/projects", input),
+	update: (
+		id: string,
+		input: {
+			name?: string;
+			status?: ProjectStatus;
+			creative?: ProjectCreative;
+		},
+	) =>
 		api.patch<Data<Project>>(
 			`/api/v1/projects/${encodeURIComponent(id)}`,
 			input,

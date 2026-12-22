@@ -16,11 +16,12 @@ pub const DEFAULT_CAPACITY: usize = 1024;
 /// 保留多少条最近事件用于断线重连回放。
 pub const DEFAULT_HISTORY: usize = 512;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BusEvent {
     pub seq: u64,
     pub topic: EventTopic,
     pub project_id: Option<String>,
+    pub data: serde_json::Value,
 }
 
 pub struct EventBus {
@@ -66,11 +67,21 @@ impl EventBus {
     }
 
     pub fn publish(&self, topic: EventTopic, project_id: Option<String>) -> BusEvent {
+        self.publish_data(topic, project_id, serde_json::Value::Null)
+    }
+
+    pub fn publish_data(
+        &self,
+        topic: EventTopic,
+        project_id: Option<String>,
+        data: serde_json::Value,
+    ) -> BusEvent {
         let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
         let event = BusEvent {
             seq,
             topic,
             project_id,
+            data,
         };
         {
             let mut history = self.history.lock().unwrap_or_else(|e| e.into_inner());
@@ -108,6 +119,10 @@ impl EventBus {
 impl EventSink for EventBus {
     fn publish(&self, topic: EventTopic, project_id: Option<String>) {
         EventBus::publish(self, topic, project_id);
+    }
+
+    fn publish_data(&self, topic: EventTopic, project_id: Option<String>, data: serde_json::Value) {
+        EventBus::publish_data(self, topic, project_id, data);
     }
 }
 

@@ -18,7 +18,6 @@
   background: var(--pe-bg);
   color: var(--pe-text);
   font-size: 11px;
-  user-select: none;
 }
 .pe button, .pe select, .pe input { font-family: inherit; }
 
@@ -165,6 +164,9 @@
   place-items: center;
   padding: 20px;
 }
+.pe-stage,
+.pe-canvas-wrap,
+.pe-canvas-wrap canvas { user-select: none; -webkit-user-select: none; }
 .pe-canvas-wrap { position: relative; box-shadow: 0 0 0 1px #000, 0 10px 30px rgba(0,0,0,.55); background: #fff; }
 .pe-canvas-wrap canvas { display: block; width: 100%; height: 100%; image-rendering: auto; touch-action: none; }
 .pe-crop-hint {

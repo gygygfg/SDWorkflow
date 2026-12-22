@@ -5,11 +5,14 @@ pub mod agent;
 pub mod assets;
 pub mod blockout;
 pub mod branches;
+pub mod card_redraw;
 pub mod characters;
 pub mod comfy;
 pub mod config;
 pub mod cost;
 pub mod devices;
+pub mod effects;
+pub mod episodes;
 pub mod events;
 pub mod exports;
 pub mod jobs;
@@ -40,6 +43,13 @@ pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/health", get(system::health))
         .route("/diagnostics", get(system::diagnostics))
+        .route("/diagnostics/logs", get(system::diagnostics_logs))
+        .route(
+            "/diagnostics/log-upload",
+            get(system::get_log_upload_settings)
+                .put(system::put_log_upload_settings)
+                .delete(system::delete_log_upload_settings),
+        )
         .route("/logs/upload", post(system::upload_logs))
         .route("/update/status", get(update::status))
         .route("/update/check", post(update::check))
@@ -66,8 +76,13 @@ pub fn router() -> Router<Arc<AppState>> {
             "/projects/:id/workflows",
             get(workflows::list).post(workflows::create),
         )
+        .route(
+            "/workflows",
+            get(workflows::list_library).post(workflows::create_library),
+        )
         .route("/projects/:id/workflows/import", post(workflows::import))
         .route("/workflows/:id/export", get(workflows::export))
+        .route("/workflows/:id/copy", post(workflows::copy))
         .route(
             "/workflows/:id",
             get(workflows::get)
@@ -98,20 +113,50 @@ pub fn router() -> Router<Arc<AppState>> {
             "/projects/:id/exports",
             get(exports::list).post(exports::create),
         )
+        .route(
+            "/projects/:id/exports/jianying",
+            post(exports::create_jianying),
+        )
         .route("/projects/:id/export-check", get(exports::check))
         .route(
             "/projects/:id/characters",
             get(characters::list).post(characters::create),
         )
         .route(
+            "/projects/:id/episodes",
+            get(episodes::list).post(episodes::create),
+        )
+        .route(
+            "/episodes/:id",
+            axum::routing::patch(episodes::update).delete(episodes::delete),
+        )
+        .route(
+            "/characters",
+            get(characters::list_library).post(characters::create_library),
+        )
+        .route("/characters/:id/copy", post(characters::copy))
+        .route("/characters/:id/thumbnail", get(characters::thumbnail))
+        .route(
             "/characters/:id",
             put(characters::update).delete(characters::delete),
         )
-        .route("/styles", get(styles::list))
+        .route("/styles", get(styles::list).post(styles::create))
         .route("/style-assets", get(styles::assets))
         .route("/style-assets/:id/install", post(styles::install_asset))
         .route("/styles/:id/frame", get(styles::frame))
-        .route("/styles/:id", get(styles::get))
+        .route("/styles/:id/copy", post(styles::copy))
+        .route(
+            "/styles/:id",
+            get(styles::get).put(styles::update).delete(styles::delete),
+        )
+        .route("/effects", get(effects::list).post(effects::create))
+        .route("/effects/:id/copy", post(effects::copy))
+        .route(
+            "/effects/:id",
+            get(effects::get)
+                .put(effects::update)
+                .delete(effects::delete),
+        )
         .route("/exports/batch", post(exports::batch))
         .route("/exports/:id", get(exports::get))
         .route("/exports/:id/file", get(exports::file))
@@ -153,11 +198,13 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/config/:kind/:name/versions", get(config::versions))
         .route("/config/:kind/:name/resolve", get(config::resolve))
         .route("/prompts/compile", post(prompts::compile))
+        .route("/prompts/refine", post(prompts::refine))
         .route("/jobs", get(jobs::list).post(jobs::create))
         .route("/jobs/:id", get(jobs::get_job))
         .route("/jobs/:id/claim", post(jobs::claim))
         .route("/jobs/:id/complete", post(jobs::complete))
         .route("/jobs/:id/fail", post(jobs::fail))
+        .route("/jobs/:id/retry", post(jobs::retry))
         .route("/jobs/batch/cancel", post(jobs::batch_cancel))
         .route("/jobs/:id/cancel", post(jobs::cancel))
         .route("/jobs/:id/asr/apply", post(jobs::apply_asr))
@@ -168,6 +215,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/providers/catalog", get(providers::catalog))
         .route("/providers/discover", post(providers::discover))
         .route("/models", get(models::list))
+        .route("/models/install", post(models::install))
         .route("/events", get(events::stream))
         .route(
             "/agent/sessions",
@@ -175,13 +223,14 @@ pub fn router() -> Router<Arc<AppState>> {
         )
         .route(
             "/agent/sessions/:id",
-            get(agent::get_session).patch(agent::update_session),
+            get(agent::get_session)
+                .patch(agent::update_session)
+                .delete(agent::delete_session),
         )
         .route(
             "/agent/sessions/:id/messages",
             get(agent::messages).post(agent::chat),
         )
-        .route("/agent/identities", get(agent::identities))
         .route("/agent/tools", get(agent::tools))
         .route(
             "/agent/tool-approvals/pending",
@@ -191,6 +240,8 @@ pub fn router() -> Router<Arc<AppState>> {
             "/agent/tool-approvals/:id/decision",
             post(agent::decide_tool_approval),
         )
+        .route("/agent/user-asks/pending", get(agent::user_asks_pending))
+        .route("/agent/user-asks/:id/answer", post(agent::answer_user_ask))
         .route("/cost/pending", get(cost::pending))
         .route("/cost/budget", get(cost::budget))
         .route("/cost/usage", get(cost::usage))

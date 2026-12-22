@@ -20,3 +20,4 @@ base64 = { workspace = true }
 image = { workspace = true }
 skrifa = "0.44"
 tiny-skia = "0.12"
+qrcode = { version = "0.14", default-features = false }

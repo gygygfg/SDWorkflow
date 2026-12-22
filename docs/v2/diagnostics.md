@@ -81,8 +81,20 @@ GET /api/v1/diagnostics
   sdwd logs upload --note "更新检查失败"
   ```
 
-- 目标：`.env` 里的 `SDW_LOG_UPLOAD_URL` + `SDW_LOG_UPLOAD_TOKEN`
-  （打包脚本写入安装包 `.env`；旧版 `config/log_upload.json` 仍兼容）。
+- 设置入口：「配置 → 诊断 → 日志上传设置」。环境变量 / 安装包 `.env`
+  （`SDW_LOG_UPLOAD_URL` + `SDW_LOG_UPLOAD_TOKEN`）和安装包
+  `config/log_upload.json` 为只读来源；未由打包配置时写入 `$SDW_HOME/log_upload.json`，
+  可在界面填写地址/Token、清除或填写备注上传。
+- 读取优先级：环境变量 / 安装包 `.env` → 安装包只读 `config/log_upload.json`
+  → `$SDW_HOME/log_upload.json`；环境变量为空会显式关闭日志上传。
+- 只有地址与 Token 同时存在的环境变量配置才是只读；只有地址或只有 Token 时回退为可编辑
+  本机设置，并保留已填字段供补全，避免界面被锁死。打包脚本检测到 `.env` 半配置时会跳过注入。
+- Token 永不返回明文；诊断接口只返回 `token_set` 与打码后的 `token_hint`。
+- `./scripts/build-installers.sh` 会安全解析仓库 `.env`，打包时把
+  `SDW_UPDATE_*`、`SDW_P2P_*`、`SDW_LOG_UPLOAD_*` 等运行时配置写入安装包 `.env`
+  （`SDW_LOG_UPLOAD_*` 不成对时跳过并警告）；如果 `.env` 只有上传地址、没有 Token，
+  打包脚本会尝试从 `SDW_LOG_UPLOAD_TOKEN_FILE`（默认 `/etc/sdw-log/token`）补齐，
+  安装后直接可用，不需要在诊断页再填写。
 - 内容：本机日志尾部（最多约 1.5 MB）+ 诊断快照 + 备注；只用于排障。
 - 本机存储：`/srv/sdw-logs/uploads/<UTC>-<host>-<id>.json`，索引
   `/srv/sdw-logs/uploads.log`，只保留最近 500 份。

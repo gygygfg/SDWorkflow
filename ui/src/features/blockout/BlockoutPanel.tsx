@@ -11,8 +11,11 @@ import type {
 } from "../../shared/api/types";
 import {
 	animationDuration,
+	animationFps,
+	type BlockoutCameraKey,
 	type CameraPose,
 	cameraAt,
+	cameraKeys,
 	hasAnimation,
 	keyframePoses,
 	sampleTimes,
@@ -24,6 +27,7 @@ import {
 } from "./BlockoutViewer";
 
 type ExportMode = "current" | "keys" | "sequence";
+type PlaybackCameraMode = "follow" | "fixed";
 
 type FrameSpec = { pose?: CameraPose; time?: number; index: number };
 
@@ -53,6 +57,54 @@ type ExportContext = {
 	revision: number;
 	setProgress: (value: { done: number; total: number } | null) => void;
 };
+
+function cloneCameraKey(key: BlockoutCameraKey): BlockoutCameraKey {
+	return {
+		time_s: key.time_s,
+		position: [...key.position],
+		target: [...key.target],
+		fov: key.fov ?? null,
+	};
+}
+
+function numberInput(raw: string): number | null {
+	if (raw.trim() === "") return null;
+	const value = Number(raw);
+	return Number.isFinite(value) ? value : null;
+}
+
+function validateCameraKeys(keys: BlockoutCameraKey[]): string | null {
+	let previous = -1;
+	for (const key of keys) {
+		if (!Number.isFinite(key.time_s) || key.time_s < 0 || key.time_s > 3600) {
+			return "关键帧时间必须在 0 到 3600 秒之间";
+		}
+		if (key.time_s <= previous) {
+			return "关键帧时间必须严格递增";
+		}
+		previous = key.time_s;
+		for (const value of [...key.position, ...key.target]) {
+			if (!Number.isFinite(value) || Math.abs(value) > 10_000) {
+				return "相机坐标必须是 ±10000 以内的有限数值";
+			}
+		}
+		const distance = Math.hypot(
+			key.position[0] - key.target[0],
+			key.position[1] - key.target[1],
+			key.position[2] - key.target[2],
+		);
+		if (!Number.isFinite(distance) || distance < 1e-6) {
+			return "相机位置不能和看向点重合";
+		}
+		if (
+			key.fov != null &&
+			(!Number.isFinite(key.fov) || key.fov < 10 || key.fov > 120)
+		) {
+			return "关键帧 FOV 必须在 10 到 120 度之间";
+		}
+	}
+	return null;
+}
 
 function buildExportFrames(
 	scene: BlockoutScene,
@@ -210,6 +262,9 @@ export function BlockoutPanel({ projectId }: { projectId: string | null }) {
 	} | null>(null);
 	const [previewTime, setPreviewTime] = useState<number | null>(null);
 	const [playing, setPlaying] = useState(false);
+	const [cameraMode, setCameraMode] = useState<PlaybackCameraMode>("fixed");
+	const [selectedKeyIndex, setSelectedKeyIndex] = useState<number | null>(null);
+	const [frameError, setFrameError] = useState<string | null>(null);
 	const viewerRef = useRef<BlockoutViewerHandle>(null);
 
 	useEffect(() => {
@@ -235,18 +290,148 @@ export function BlockoutPanel({ projectId }: { projectId: string | null }) {
 	}, [text]);
 
 	const duration = parsed.scene ? animationDuration(parsed.scene) : 0;
+	const fps = parsed.scene ? animationFps(parsed.scene) : 24;
 	const anim = parsed.scene ? hasAnimation(parsed.scene) : false;
+	const frameKeys = parsed.scene ? cameraKeys(parsed.scene) : [];
+	const selectedKey =
+		selectedKeyIndex == null ? null : (frameKeys[selectedKeyIndex] ?? null);
 
 	useEffect(() => {
 		if (!playing || !parsed.scene || !anim) return;
+		const frameStep = 1 / Math.max(1, fps);
+		const delay = Math.max(16, Math.round(1000 / Math.max(1, fps)));
 		const id = window.setInterval(() => {
 			setPreviewTime((current) => {
-				const next = (current ?? 0) + 0.1;
+				const next = (current ?? 0) + frameStep;
 				return next > duration ? 0 : next;
 			});
-		}, 100);
+		}, delay);
 		return () => window.clearInterval(id);
-	}, [playing, parsed.scene, anim, duration]);
+	}, [playing, parsed.scene, anim, duration, fps]);
+
+	const writeScene = (
+		scene: BlockoutScene,
+		options?: { time?: number | null; selected?: number | null },
+	) => {
+		setText(JSON.stringify(scene, null, 2));
+		setPlaying(false);
+		setFrameError(null);
+		if (options && "time" in options) setPreviewTime(options.time ?? null);
+		if (options && "selected" in options) {
+			setSelectedKeyIndex(options.selected ?? null);
+		}
+	};
+
+	const updateAnimation = (
+		scene: BlockoutScene,
+		keys: BlockoutCameraKey[],
+	): BlockoutScene => {
+		if (keys.length === 0) {
+			const next = { ...scene };
+			delete next.anim;
+			return next;
+		}
+		return {
+			...scene,
+			anim: {
+				fps: scene.anim?.fps ?? 24,
+				keys,
+			},
+		};
+	};
+
+	const captureCurrentFrame = () => {
+		if (!parsed.scene || !viewerRef.current) return;
+		const pose = viewerRef.current.getPose();
+		if (!pose) return;
+		const time = previewTime ?? 0;
+		const keys = frameKeys.map(cloneCameraKey);
+		const existing = keys.findIndex(
+			(key) => Math.abs(key.time_s - time) < 0.005,
+		);
+		const nextKey: BlockoutCameraKey = {
+			time_s: Math.max(0, Math.round(time * 1000) / 1000),
+			position: [...pose.position],
+			target: [...pose.target],
+			fov: pose.fov,
+		};
+		if (existing >= 0) keys[existing] = nextKey;
+		else keys.push(nextKey);
+		keys.sort((left, right) => left.time_s - right.time_s);
+		const error = validateCameraKeys(keys);
+		if (error) {
+			setFrameError(error);
+			return;
+		}
+		const selected = keys.findIndex(
+			(key) => Math.abs(key.time_s - nextKey.time_s) < 1e-6,
+		);
+		writeScene(updateAnimation(parsed.scene, keys), {
+			time: nextKey.time_s,
+			selected,
+		});
+	};
+
+	const updateSelectedFrame = (
+		updater: (key: BlockoutCameraKey) => BlockoutCameraKey,
+	) => {
+		if (!parsed.scene || selectedKeyIndex == null) return;
+		const keys = frameKeys.map(cloneCameraKey);
+		const current = keys[selectedKeyIndex];
+		if (!current) return;
+		const updated = cloneCameraKey(updater(current));
+		keys[selectedKeyIndex] = updated;
+		keys.sort((left, right) => left.time_s - right.time_s);
+		const error = validateCameraKeys(keys);
+		if (error) {
+			setFrameError(error);
+			return;
+		}
+		const selected = keys.findIndex(
+			(key) => Math.abs(key.time_s - updated.time_s) < 1e-6,
+		);
+		writeScene(updateAnimation(parsed.scene, keys), {
+			time: updated.time_s,
+			selected,
+		});
+	};
+
+	const updateSelectedFrameVector = (
+		field: "position" | "target",
+		axis: 0 | 1 | 2,
+		value: number,
+	) => {
+		updateSelectedFrame((key) => {
+			const vector = [...key[field]] as [number, number, number];
+			vector[axis] = value;
+			return { ...key, [field]: vector };
+		});
+	};
+
+	const deleteSelectedFrame = () => {
+		if (!parsed.scene || selectedKeyIndex == null) return;
+		const keys = frameKeys
+			.map(cloneCameraKey)
+			.filter((_, index) => index !== selectedKeyIndex);
+		const nextSelected = keys.length
+			? Math.min(selectedKeyIndex, keys.length - 1)
+			: null;
+		writeScene(updateAnimation(parsed.scene, keys), {
+			time: nextSelected == null ? null : (keys[nextSelected]?.time_s ?? 0),
+			selected: nextSelected,
+		});
+	};
+
+	const changeAnimationFps = (fps: number) => {
+		if (!parsed.scene) return;
+		writeScene({
+			...parsed.scene,
+			anim: {
+				fps: Math.max(1, Math.min(60, Math.round(fps))),
+				keys: frameKeys.map(cloneCameraKey),
+			},
+		});
+	};
 
 	const save = useMutation({
 		mutationFn: () => {
@@ -346,12 +531,17 @@ export function BlockoutPanel({ projectId }: { projectId: string | null }) {
 		},
 	});
 
-	const template = () =>
+	const template = () => {
 		setText(
 			JSON.stringify(query.data?.data.template ?? { version: 1 }, null, 2),
 		);
+		setPreviewTime(null);
+		setSelectedKeyIndex(null);
+		setFrameError(null);
+		setPlaying(false);
+	};
 
-	const reset = () =>
+	const reset = () => {
 		setText(
 			JSON.stringify(
 				{
@@ -364,10 +554,16 @@ export function BlockoutPanel({ projectId }: { projectId: string | null }) {
 				2,
 			),
 		);
+		setPreviewTime(null);
+		setSelectedKeyIndex(null);
+		setFrameError(null);
+		setPlaying(false);
+	};
 
 	const stopPlayback = () => {
 		setPlaying(false);
 		setPreviewTime(null);
+		setCameraMode("fixed");
 	};
 
 	if (!projectId) {
@@ -419,7 +615,9 @@ export function BlockoutPanel({ projectId }: { projectId: string | null }) {
 						<button
 							className="ghost"
 							type="button"
-							onClick={() => setText(JSON.stringify(aiScene, null, 2))}
+							onClick={() => {
+								writeScene(aiScene, { time: null, selected: null });
+							}}
 						>
 							应用 AI 场景（{aiScene.objects?.length ?? 0} 个对象）
 						</button>
@@ -463,34 +661,213 @@ export function BlockoutPanel({ projectId }: { projectId: string | null }) {
 					</span>
 				</div>
 
-				{anim ? (
-					<div className="blockout-timeline">
-						<button
-							className="ghost"
-							type="button"
-							onClick={() => setPlaying((value) => !value)}
-						>
-							{playing ? "暂停" : "播放"}
-						</button>
-						<input
-							type="range"
-							aria-label="运镜时间"
-							min={0}
-							max={Math.max(duration, 0.1)}
-							step={0.05}
-							value={previewTime ?? 0}
-							onChange={(event) => {
-								setPlaying(false);
-								setPreviewTime(Number(event.target.value));
-							}}
-						/>
-						<span className="muted">
-							{(previewTime ?? 0).toFixed(2)}s / {duration.toFixed(2)}s
-						</span>
-						<button className="ghost" type="button" onClick={stopPlayback}>
-							回到自由视角
-						</button>
-					</div>
+				{parsed.scene ? (
+					<section className="blockout-animation-panel">
+						<div className="blockout-timeline">
+							<button
+								className="ghost"
+								type="button"
+								disabled={!anim}
+								onClick={() => {
+									if (!anim) return;
+									setPreviewTime((time) => time ?? 0);
+									setPlaying((value) => !value);
+								}}
+							>
+								{playing ? "暂停" : "播放"}
+							</button>
+							<input
+								type="range"
+								aria-label="运镜时间"
+								min={0}
+								max={Math.max(duration, 0.1)}
+								step={0.05}
+								value={previewTime ?? 0}
+								onChange={(event) => {
+									setPlaying(false);
+									setPreviewTime(Number(event.target.value));
+								}}
+							/>
+							<span className="muted blockout-time-readout">
+								{(previewTime ?? 0).toFixed(2)}s / {duration.toFixed(2)}s
+							</span>
+							<div
+								className="blockout-view-mode"
+								role="toolbar"
+								aria-label="播放视角"
+							>
+								<button
+									type="button"
+									className={cameraMode === "follow" ? "on" : ""}
+									aria-pressed={cameraMode === "follow"}
+									onClick={() => {
+										setCameraMode("follow");
+										setPreviewTime((time) => time ?? 0);
+									}}
+								>
+									跟随视角
+								</button>
+								<button
+									type="button"
+									className={cameraMode === "fixed" ? "on" : ""}
+									aria-pressed={cameraMode === "fixed"}
+									onClick={() => setCameraMode("fixed")}
+								>
+									固定视角
+								</button>
+							</div>
+							<button className="ghost" type="button" onClick={stopPlayback}>
+								回到自由视角
+							</button>
+						</div>
+
+						<div className="blockout-frame-toolbar">
+							<button
+								type="button"
+								disabled={!parsed.scene}
+								onClick={captureCurrentFrame}
+							>
+								捕获当前视角
+							</button>
+							<label className="blockout-inline-field">
+								运镜帧率
+								<select
+									aria-label="运镜帧率"
+									value={parsed.scene.anim?.fps ?? 24}
+									onChange={(event) =>
+										changeAnimationFps(Number(event.target.value))
+									}
+								>
+									<option value={12}>12 fps</option>
+									<option value={24}>24 fps</option>
+									<option value={30}>30 fps</option>
+									<option value={60}>60 fps</option>
+								</select>
+							</label>
+							<span className="muted">{frameKeys.length} 个关键帧</span>
+							{frameError ? (
+								<span className="form-error" role="alert">
+									{frameError}
+								</span>
+							) : null}
+						</div>
+
+						<div className="blockout-frame-workspace">
+							<ul className="blockout-key-list" data-testid="blockout-key-list">
+								{frameKeys.map((key, index) => (
+									<li key={`${key.time_s}-${JSON.stringify(key)}`}>
+										<button
+											type="button"
+											className={selectedKeyIndex === index ? "active" : ""}
+											data-testid={`blockout-key-${index}`}
+											onClick={() => {
+												setPlaying(false);
+												setCameraMode("follow");
+												setPreviewTime(key.time_s);
+												setSelectedKeyIndex(index);
+											}}
+										>
+											<span>帧 {index + 1}</span>
+											<b>{key.time_s.toFixed(2)}s</b>
+											<span className="muted">
+												FOV {Math.round(key.fov ?? 45)}°
+											</span>
+										</button>
+									</li>
+								))}
+								{frameKeys.length === 0 ? (
+									<li className="muted">还没有关键帧，调整视角后点捕获。</li>
+								) : null}
+							</ul>
+
+							{selectedKey ? (
+								<div
+									className="blockout-key-editor"
+									data-testid="blockout-key-editor"
+								>
+									<div className="blockout-key-editor-head">
+										<b>编辑帧 {(selectedKeyIndex ?? 0) + 1}</b>
+										<button
+											type="button"
+											className="ghost small"
+											onClick={deleteSelectedFrame}
+										>
+											删除关键帧
+										</button>
+									</div>
+									<div className="blockout-key-grid">
+										<label>
+											时间 (s)
+											<input
+												type="number"
+												min={0}
+												max={3600}
+												step={0.05}
+												aria-label="关键帧时间"
+												value={selectedKey.time_s}
+												onChange={(event) => {
+													const value = numberInput(event.target.value);
+													if (value != null) {
+														updateSelectedFrame((key) => ({
+															...key,
+															time_s: value,
+														}));
+													}
+												}}
+											/>
+										</label>
+										<label>
+											FOV
+											<input
+												type="number"
+												min={10}
+												max={120}
+												step={1}
+												aria-label="关键帧 FOV"
+												value={selectedKey.fov ?? 45}
+												onChange={(event) => {
+													const value = numberInput(event.target.value);
+													if (value != null) {
+														updateSelectedFrame((key) => ({
+															...key,
+															fov: value,
+														}));
+													}
+												}}
+											/>
+										</label>
+										{(["position", "target"] as const).map((field) =>
+											(["X", "Y", "Z"] as const).map((axis, index) => (
+												<label key={`${field}-${axis}`}>
+													{field === "position" ? "机位" : "看向"} {axis}
+													<input
+														type="number"
+														step={0.1}
+														aria-label={`关键帧${field === "position" ? "位置" : "看向"} ${axis}`}
+														value={selectedKey[field][index] ?? 0}
+														onChange={(event) => {
+															const value = numberInput(event.target.value);
+															if (value != null) {
+																updateSelectedFrameVector(
+																	field,
+																	index as 0 | 1 | 2,
+																	value,
+																);
+															}
+														}}
+													/>
+												</label>
+											)),
+										)}
+									</div>
+								</div>
+							) : (
+								<p className="muted blockout-key-empty">
+									点选一个关键帧后，可编辑时间、机位、看向点与 FOV。
+								</p>
+							)}
+						</div>
+					</section>
 				) : null}
 
 				<div className="blockout-export-controls">
@@ -620,7 +997,8 @@ export function BlockoutPanel({ projectId }: { projectId: string | null }) {
 						<BlockoutViewer
 							ref={viewerRef}
 							scene={parsed.scene}
-							previewTime={previewTime}
+							previewTime={cameraMode === "follow" ? previewTime : null}
+							followCamera={cameraMode === "follow"}
 						/>
 					) : (
 						<div className="blockout-viewer placeholder">
@@ -638,6 +1016,8 @@ export function BlockoutPanel({ projectId }: { projectId: string | null }) {
 								setText(event.target.value);
 								setPlaying(false);
 								setPreviewTime(null);
+								setSelectedKeyIndex(null);
+								setFrameError(null);
 							}}
 							spellCheck={false}
 							aria-label="白模场景 JSON"

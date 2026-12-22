@@ -42,10 +42,16 @@ P2P 和中转最终都进同一个**公网边界路由**（`127.0.0.1:18466`，�
 example :443 sdw-relay（按 SNI 分流）→ 127.0.0.1:4453 nginx
   │ nginx 按 Host 从 $sdw_link_upstream 选上游
   ▼
-127.0.0.1:556x（frps 给这条链路开的端口）◀── frp 加密隧道 ── frpc（Windows 随包）
+127.0.0.1:556x（frps 给这条链路开的端口）◀── frp 加密隧道 ── frpc（Windows 随包，构建时 Authenticode 签名）
                                                               └─► 127.0.0.1:18466
 ```
 
+- Windows 安装包随包分发 `frpc.exe`。构建流水线在进入 NSIS 前用与主程序相同的
+  Code Signing 证书给它做 Authenticode 签名，打包自检和 Windows 真机验收都会校验。
+  自签测试证书只用于验证流水线；面向陌生机器的生产包必须使用公共 CA 签发的代码签名
+  证书并带 RFC3161 时间戳，否则仍可能触发 Defender 的未知发布者拦截。
+  运行时会依次在 `SDW_FRPC`、`$SDW_HOME/bin`、exe 同目录、`PATH` 中查找 frpc，
+  并将随包版本同步到 `$SDW_HOME/bin` 后托管。
 - 链路域名是**一级子域**：`sdw-<10 位 id>.example.com`
   （现成证书是 `*.example.com`，不能覆盖 `*.sdw.example.com`）。
   每新开一条链路，`sdw-link` 会用 Cloudflare API 加一条 A 记录。
@@ -80,7 +86,7 @@ example :443 sdw-relay（按 SNI 分流）→ 127.0.0.1:4453 nginx
 | `SDW_P2P_COORD` | 空（`.env` 配置） | 协调服务地址 |
 | `SDW_P2P_KEY` | `~/.config/SDWorkflow/machine.p2p.key` | 显式指定身份文件（测试） |
 | `SDW_RELAY_ENROLL` | `1` | `0` 不自动申请中转链路 |
-| `SDW_FRPC` | 自动查找 | 显式指定 frpc 路径 |
+| `SDW_FRPC` | 自动查找 | 显式指定 frpc 路径；默认依次查 `$SDW_HOME/bin`、exe 同目录、`PATH` |
 
 Android 端：设置页填**配对码**（首选）或地址。配对成功后的 ticket/token 存在
 App 私有 SharedPreferences。

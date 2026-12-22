@@ -4,35 +4,39 @@
 //! 花费确认网关。工具面由 `ToolExecutor` 注入，本层不关心具体工具实现。
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use async_trait::async_trait;
 use serde_json::json;
 
 use sdw_domain::agent::{
-    agent_identity, default_agent_identity, derived_title, AgentMessage, AgentSession, ToolSpec,
+    default_agent_identity, derived_title, AgentMessage, AgentSession, ToolSpec,
     DEFAULT_SESSION_TITLE,
 };
 use sdw_domain::events::EventTopic;
 use sdw_domain::ids::{AgentSessionId, ProjectId};
+use sdw_domain::project::ProjectCreative;
 
 use crate::cost::{text_estimate_chars, CostService};
 use crate::error::AppError;
 use crate::page::{clamp_limit, finish, Page};
 use crate::ports::{
     AgentModel, AgentRepo, AgentRouteResolver, GatewayError, ProjectRepo, SharedEventSink,
-    ToolApprovalGate, ToolApprovalPolicy, ToolAsk, ToolExecutor,
+    StyleChoiceProvider, ToolApprovalGate, ToolApprovalPolicy, ToolAsk, ToolExecutor, UserAsk,
+    UserAskAnswer, UserAskGate, UserAskOption,
 };
 
 /// 回灌给模型的历史消息上限。超过后只保留最近的消息，避免上下文无限增长。
 const HISTORY_LIMIT: usize = 200;
-/// 单轮对话里允许的最大工具调用轮次，防止模型陷入死循环。
-pub const MAX_TOOL_ROUNDS: usize = 8;
 /// 估价时按输出上限保守估算；实际请求会带同一个 `max_tokens`。
 pub const MAX_OUTPUT_TOKENS: u64 = 1000;
 pub const MAX_SUBAGENT_DEPTH: usize = 2;
 pub const SUBAGENT_TOOL: &str = "agent_subtask";
+pub const ASK_USER_TOOL: &str = "ask_user";
 /// 送给模型的历史字符预算。超过后从最早的完整“用户轮次”开始丢弃。
 pub const CONTEXT_CHAR_BUDGET: usize = 24_000;
+const MAX_ASK_USER_OPTIONS: usize = 60;
+const MAX_ASK_USER_TEXT_CHARS: usize = 800;
 
 /// 历史压缩：只压缩超过预算、即将被丢弃的旧轮次，最多读 12k 字符。
 const SUMMARY_MAX_CHARS: usize = 12_000;
@@ -41,17 +45,20 @@ const SUMMARY_MIN_CHARS: usize = 500;
 
 const SHARED_RULES: &str = "\
 规则：\n\
-1. 需要工程、素材、作业、时间轴的真实数据时，先调用工具，不要编造 ID 或结果。\n\
-2. 工具返回错误时，如实说明并给出下一步建议，不要把失败说成成功。\n\
-3. 你不能删除/归档工程、不能替用户确认审阅或花费；这些只能由用户在界面操作。\n\
-4. 创建作业代表排队，不代表已经生成完成；完成情况需要再查询 job_list。\n\
-5. 回答使用中文，简洁、直接，必要时列步骤或表格。";
+1. 你只处理当前工程内的分支、素材、作业、时间轴、工作流和角色/风格资源；工具会自动绑定当前工程，不要传 project_id，也不要编造 ID 或结果。\n\
+2. 查询数据优先用 db_query 执行只读 SQL；只能访问当前工程资源，不要再查工程表或 sqlite_master。计算、解析 JSON、整理文本用 python_run。\n\
+3. 创建作业用 job_create；job_create 只代表排队，完成情况再用 db_query 查询 job 表。\n\
+4. 工具返回错误时，如实说明并给出下一步建议，不要把失败说成成功。\n\
+5. 工程由用户管理。你不能创建、改名、归档或删除工程，也不能切换或查看其他工程；用户要求管理工程时，调用 ui_guide 引导用户到「管理」或「新工程」入口。\n\
+6. 你不能替用户确认审阅或花费；这些只能由用户在界面操作。\n\
+7. 图片/视频作业会自动引用当前工程设定并做多轮提示词细化。当前工程尚未绑定风格卡且未填写画风时，系统会弹出 ask_user 让用户点选，用户选择后自动继续创建作业。\n\
+8. 需要手把手引导用户操作界面时调用 ui_guide 编写引导脚本：selector 可直接写 data-guide-id/data-testid 的值或 CSS 选择器，instruction 是高亮旁边的文字，wait_for 可用 click/input/change/dblclick/hover/manual；不会代用户点击，用户可随时退出。\n\
+9. 回答使用中文，简洁、直接，必要时列步骤或表格。";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NewAgentSession {
     pub project_id: Option<ProjectId>,
     pub title: Option<String>,
-    pub identity: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,7 +99,10 @@ pub struct AgentService {
     costs: Arc<CostService>,
     approvals: Arc<dyn ToolApprovalGate>,
     approval_policy: Arc<dyn ToolApprovalPolicy>,
+    user_asks: Option<Arc<dyn UserAskGate>>,
+    style_choices: Option<Arc<dyn StyleChoiceProvider>>,
     events: SharedEventSink,
+    error_logger: Option<Arc<dyn Fn(&str, serde_json::Value) + Send + Sync>>,
 }
 
 impl AgentService {
@@ -114,8 +124,20 @@ impl AgentService {
             costs,
             approvals: Arc::new(AllowAllApprovals),
             approval_policy: Arc::new(NoApprovalPolicy),
+            user_asks: None,
+            style_choices: None,
             events,
+            error_logger: None,
         }
+    }
+
+    /// 注入错误日志出口，避免应用层直接依赖守护进程的日志实现。
+    pub fn with_error_logger(
+        mut self,
+        logger: impl Fn(&str, serde_json::Value) + Send + Sync + 'static,
+    ) -> Self {
+        self.error_logger = Some(Arc::new(logger));
+        self
     }
 
     /// 装配工具审批网关/策略；默认是全部放行。
@@ -126,6 +148,17 @@ impl AgentService {
     ) -> Self {
         self.approvals = approvals;
         self.approval_policy = policy;
+        self
+    }
+
+    /// 装配 `ask_user` 挂起网关，以及生成前选择风格卡的数据源。
+    pub fn with_user_asks(
+        mut self,
+        gate: Arc<dyn UserAskGate>,
+        style_choices: Arc<dyn StyleChoiceProvider>,
+    ) -> Self {
+        self.user_asks = Some(gate);
+        self.style_choices = Some(style_choices);
         self
     }
 
@@ -141,36 +174,82 @@ impl AgentService {
         self.approvals.answer(id, decision).await
     }
 
+    pub async fn pending_user_asks(&self) -> Vec<UserAsk> {
+        let Some(gate) = &self.user_asks else {
+            return Vec::new();
+        };
+        gate.pending().await
+    }
+
+    pub async fn answer_user_ask(&self, id: &str, answer: UserAskAnswer) -> Result<bool, AppError> {
+        let Some(gate) = &self.user_asks else {
+            return Ok(false);
+        };
+        let Some(ask) = gate.pending().await.into_iter().find(|ask| ask.id == id) else {
+            return Ok(false);
+        };
+        let answer = if answer.cancelled {
+            UserAskAnswer {
+                selected: Vec::new(),
+                cancelled: true,
+            }
+        } else {
+            if answer.selected.is_empty() {
+                return Err(AppError::Domain(sdw_domain::DomainError::validation(
+                    "至少选择一个选项，或取消本次提问",
+                )));
+            }
+            if !ask.multiple && answer.selected.len() != 1 {
+                return Err(AppError::Domain(sdw_domain::DomainError::validation(
+                    "这个提问只能选择一个选项",
+                )));
+            }
+            let mut seen = std::collections::HashSet::new();
+            for value in &answer.selected {
+                if !ask.options.iter().any(|option| option.value == *value) {
+                    return Err(AppError::Domain(sdw_domain::DomainError::validation(
+                        format!("选项不存在: {value}"),
+                    )));
+                }
+                if !seen.insert(value.as_str()) {
+                    return Err(AppError::Domain(sdw_domain::DomainError::validation(
+                        "不能重复选择同一个选项",
+                    )));
+                }
+            }
+            answer
+        };
+        Ok(gate.answer(id, answer).await)
+    }
+
     pub fn create_session(&self, input: NewAgentSession) -> Result<AgentSession, AppError> {
-        if let Some(project_id) = input.project_id {
-            self.projects
-                .get(&project_id)?
-                .ok_or_else(|| AppError::not_found(format!("工程 {project_id} 不存在")))?;
-        }
-        let session = AgentSession::with_identity(
+        let project_id = input.project_id.ok_or_else(|| {
+            AppError::Domain(sdw_domain::DomainError::validation(
+                "Agent 会话必须绑定当前工程，请先选择工程",
+            ))
+        })?;
+        self.projects
+            .get(&project_id)?
+            .ok_or_else(|| AppError::not_found(format!("工程 {project_id} 不存在")))?;
+        let session = AgentSession::new(
             AgentSessionId::new(),
-            input.project_id,
+            Some(project_id),
             input.title.as_deref(),
-            input.identity.as_deref(),
         )?;
         self.sessions.insert_session(&session)?;
         self.publish(&session);
         Ok(session)
     }
 
-    /// 切换已有会话的标题或身份；只允许内置身份，`None` 表示保持原值。
+    /// 修改已有会话标题；`None` 表示保持原值。
     pub fn update_session(
         &self,
         id: AgentSessionId,
         title: Option<&str>,
-        identity: Option<&str>,
     ) -> Result<AgentSession, AppError> {
         let mut session = self.get_session(id)?;
         if let Some(title) = title {
             session.rename(title)?;
-        }
-        if let Some(identity) = identity {
-            session.set_identity(identity)?;
         }
         self.sessions.update_session(&session)?;
         self.publish(&session);
@@ -183,15 +262,18 @@ impl AgentService {
         limit: usize,
         cursor: Option<&str>,
     ) -> Result<Page<AgentSession>, AppError> {
-        if let Some(project_id) = project_id {
-            self.projects
-                .get(&project_id)?
-                .ok_or_else(|| AppError::not_found(format!("工程 {project_id} 不存在")))?;
-        }
+        let project_id = project_id.ok_or_else(|| {
+            AppError::Domain(sdw_domain::DomainError::validation(
+                "Agent 会话列表必须指定当前工程",
+            ))
+        })?;
+        self.projects
+            .get(&project_id)?
+            .ok_or_else(|| AppError::not_found(format!("工程 {project_id} 不存在")))?;
         let limit = clamp_limit(limit);
         let items = self
             .sessions
-            .list_sessions(project_id.as_ref(), limit + 1, cursor)?;
+            .list_sessions(Some(&project_id), limit + 1, cursor)?;
         Ok(finish(items, limit, |s| s.id.to_string()))
     }
 
@@ -199,6 +281,15 @@ impl AgentService {
         self.sessions
             .get_session(&id)?
             .ok_or_else(|| AppError::not_found(format!("会话 {id} 不存在")))
+    }
+
+    pub fn delete_session(&self, id: AgentSessionId) -> Result<(), AppError> {
+        let session = self.get_session(id)?;
+        if !self.sessions.delete_session(&id)? {
+            return Err(AppError::not_found(format!("会话 {id} 不存在")));
+        }
+        self.publish(&session);
+        Ok(())
     }
 
     pub fn messages(
@@ -212,6 +303,9 @@ impl AgentService {
 
     pub fn tool_specs(&self) -> Vec<ToolSpec> {
         let mut specs = self.tools.specs();
+        if let Ok(spec) = ask_user_spec() {
+            specs.push(spec);
+        }
         if let Ok(spec) = subagent_spec() {
             specs.push(spec);
         }
@@ -236,134 +330,221 @@ impl AgentService {
         Box<dyn std::future::Future<Output = Result<ChatOutcome, AppError>> + Send + 'a>,
     > {
         Box::pin(async move {
-            let mut session = self.get_session(session_id)?;
-            let user_message = AgentMessage::user(session_id, content)?;
-            self.sessions.append_message(&user_message)?;
-
-            // 第一条用户消息作为会话标题，避免列表里全是“新对话”。
-            if session.title == DEFAULT_SESSION_TITLE
-                && self.sessions.messages(&session_id, 2)?.len() <= 1
-            {
-                session.rename(derived_title(content))?;
-            } else {
-                session.touch();
+            let session = self.get_session(session_id)?;
+            if session.project_id.is_none() {
+                return Err(AppError::Domain(sdw_domain::DomainError::validation(
+                    "该会话未绑定工程，请先选择工程并新建会话",
+                )));
             }
-            self.sessions.update_session(&session)?;
-
-            let route = self
-                .routes
-                .resolve_text(session.project_id)
-                .map_err(AppError::internal)?
-                .ok_or_else(|| {
-                    AppError::unavailable("未配置 models/text，请先在配置页启用本地对话模型")
-                })?;
-
-            let mut tools = self.tools.specs();
-            if depth == 0 {
-                tools.push(subagent_spec()?);
+            let started = Instant::now();
+            self.publish_progress(&session, "started", json!({ "step": 0 }));
+            let outcome = self.chat_inner(session.clone(), content, depth).await;
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            match &outcome {
+                Ok(_) => self.publish_progress(
+                    &session,
+                    "completed",
+                    json!({ "ok": true, "elapsed_ms": elapsed_ms }),
+                ),
+                Err(error) => self.publish_progress(
+                    &session,
+                    "failed",
+                    json!({
+                        "ok": false,
+                        "elapsed_ms": elapsed_ms,
+                        "error": error.to_string().chars().take(1_000).collect::<String>(),
+                    }),
+                ),
             }
-            let mut history = self.sessions.messages(&session_id, HISTORY_LIMIT)?;
-            let mut turn = vec![user_message];
-            let mut omitted = 0usize;
-            let mut compacted: Option<String> = None;
-            let mut compact_attempted = false;
+            outcome
+        })
+    }
 
-            for round in 0..MAX_TOOL_ROUNDS {
-                if let Some(keep_from) = trim_plan(&history) {
-                    let dropped: Vec<AgentMessage> = history.drain(0..keep_from).collect();
-                    omitted += dropped.len();
-                    // 首次溢出时让模型把被丢弃的旧轮次压成摘要；失败就退回“已省略”提示。
-                    if !compact_attempted {
-                        compact_attempted = true;
-                        if let Ok(Some(text)) =
-                            self.summarize_history(&session, &route, &dropped).await
-                        {
-                            compacted = Some(text);
-                            omitted = 0;
-                        }
+    async fn chat_inner(
+        &self,
+        mut session: AgentSession,
+        content: &str,
+        depth: usize,
+    ) -> Result<ChatOutcome, AppError> {
+        let session_id = session.id;
+        let user_message = AgentMessage::user(session_id, content)?;
+        self.sessions.append_message(&user_message)?;
+
+        // 第一条用户消息作为会话标题，避免列表里全是“新对话”。
+        if session.title == DEFAULT_SESSION_TITLE
+            && self.sessions.messages(&session_id, 2)?.len() <= 1
+        {
+            session.rename(derived_title(content))?;
+        } else {
+            session.touch();
+        }
+        self.sessions.update_session(&session)?;
+
+        let route = self
+            .routes
+            .resolve_text(session.project_id)
+            .map_err(AppError::internal)?
+            .ok_or_else(|| {
+                AppError::unavailable("未配置 models/text，请先在配置页启用本地对话模型")
+            })?;
+
+        let mut tools = self.tools.specs();
+        tools.push(ask_user_spec()?);
+        if depth == 0 {
+            tools.push(subagent_spec()?);
+        }
+        let mut history = self.sessions.messages(&session_id, HISTORY_LIMIT)?;
+        let mut turn = vec![user_message];
+        let mut omitted = 0usize;
+        let mut compacted: Option<String> = None;
+        let mut compact_attempted = false;
+        let mut step = 0u64;
+        let mut round = 0u64;
+
+        loop {
+            round += 1;
+            if let Some(keep_from) = trim_plan(&history) {
+                let dropped: Vec<AgentMessage> = history.drain(0..keep_from).collect();
+                omitted += dropped.len();
+                // 首次溢出时让模型把被丢弃的旧轮次压成摘要；失败就退回“已省略”提示。
+                if !compact_attempted {
+                    compact_attempted = true;
+                    if let Ok(Some(text)) = self.summarize_history(&session, &route, &dropped).await
+                    {
+                        compacted = Some(text);
+                        omitted = 0;
                     }
                 }
-                let mut prompt = Vec::with_capacity(history.len() + 3);
+            }
+            let mut prompt = Vec::with_capacity(history.len() + 3);
+            prompt.push(AgentMessage::system(session_id, system_prompt()));
+            if let Some(text) = &compacted {
                 prompt.push(AgentMessage::system(
                     session_id,
-                    system_prompt(&session.identity, session.project_id),
+                    format!("更早对话的压缩摘要（供你理解上下文）：{text}"),
                 ));
-                if let Some(text) = &compacted {
-                    prompt.push(AgentMessage::system(
-                        session_id,
-                        format!("更早对话的压缩摘要（供你理解上下文）：{text}"),
-                    ));
-                }
-                if omitted > 0 {
-                    prompt.push(AgentMessage::system(
-                        session_id,
-                        format!("更早的 {omitted} 条对话因上下文长度限制已省略。"),
-                    ));
-                }
-                prompt.extend(history.iter().cloned());
+            }
+            if omitted > 0 {
+                prompt.push(AgentMessage::system(
+                    session_id,
+                    format!("更早的 {omitted} 条对话因上下文长度限制已省略。"),
+                ));
+            }
+            prompt.extend(history.iter().cloned());
 
-                let summary = format!("Agent 对话「{}」第 {} 轮模型调用", session.title, round + 1);
-                let ticket = self
-                    .costs
-                    .authorize_text(
-                        &route,
-                        summary,
-                        text_estimate_chars(&prompt),
-                        MAX_OUTPUT_TOKENS,
-                        format!("agent:{session_id}"),
-                        session.project_id,
-                    )
-                    .await?;
+            let summary = format!("Agent 对话「{}」第 {} 轮模型调用", session.title, round);
+            let ticket = self
+                .costs
+                .authorize_text(
+                    &route,
+                    summary,
+                    text_estimate_chars(&prompt),
+                    MAX_OUTPUT_TOKENS,
+                    format!("agent:{session_id}"),
+                    session.project_id,
+                )
+                .await?;
 
-                let reply = self
-                    .model
-                    .chat(&route, &prompt, &tools, MAX_OUTPUT_TOKENS)
-                    .await
-                    .map_err(gateway_error)?;
-                self.costs.settle(&ticket, reply.usage)?;
+            step += 1;
+            self.publish_progress(
+                &session,
+                "thinking",
+                json!({ "step": step, "round": round }),
+            );
+            let reply = self
+                .model
+                .chat(&route, &prompt, &tools, MAX_OUTPUT_TOKENS)
+                .await
+                .map_err(gateway_error)?;
+            self.costs.settle(&ticket, reply.usage)?;
 
-                let content = reply.content.unwrap_or_default().trim().to_string();
-                if reply.tool_calls.is_empty() {
-                    let content = if content.is_empty() {
-                        "（模型没有返回文本）".to_string()
-                    } else {
-                        content
-                    };
-                    let message = AgentMessage::assistant(session_id, content, Vec::new())?;
-                    self.append(&message, &mut history, &mut turn)?;
-                    self.publish(&session);
-                    return Ok(ChatOutcome {
-                        session,
-                        messages: turn,
-                    });
-                }
-
-                let message =
-                    AgentMessage::assistant(session_id, content, reply.tool_calls.clone())?;
+            let content = reply.content.unwrap_or_default().trim().to_string();
+            if reply.tool_calls.is_empty() {
+                let content = if content.is_empty() {
+                    "（模型没有返回文本）".to_string()
+                } else {
+                    content
+                };
+                let message = AgentMessage::assistant(session_id, content, Vec::new())?;
                 self.append(&message, &mut history, &mut turn)?;
-
-                for call in reply.tool_calls {
-                    let result = self.run_tool(&session, depth, &call).await;
-                    let text = serde_json::to_string(&result).unwrap_or_else(|_| "null".into());
-                    let message = AgentMessage::tool(session_id, call.id, text)?;
-                    self.append(&message, &mut history, &mut turn)?;
-                }
+                self.publish(&session);
+                return Ok(ChatOutcome {
+                    session,
+                    messages: turn,
+                });
             }
 
-            let message = AgentMessage::assistant(
-                session_id,
-                format!(
-                    "工具调用超过 {MAX_TOOL_ROUNDS} 轮，已停止本轮对话。请缩小任务范围后重试。"
-                ),
-                Vec::new(),
-            )?;
+            let message = AgentMessage::assistant(session_id, content, reply.tool_calls.clone())?;
             self.append(&message, &mut history, &mut turn)?;
-            self.publish(&session);
-            Ok(ChatOutcome {
-                session,
-                messages: turn,
-            })
-        })
+
+            let mut stop_turn: Option<String> = None;
+            for call in reply.tool_calls {
+                step += 1;
+                let tool: String = call.name.chars().take(80).collect();
+                self.publish_progress(
+                    &session,
+                    "tool_started",
+                    json!({
+                        "step": step,
+                        "tool": tool,
+                        "arguments": call.arguments.clone(),
+                    }),
+                );
+                let tool_started = Instant::now();
+                let result = self.run_tool(&session, depth, &call).await;
+                if let Some(guide) = result.get("guide") {
+                    self.publish_ui_guide(&session, guide);
+                }
+                let rejected = result
+                    .get("rejected")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let error = result.get("error").map(|value| {
+                    let text = value
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| value.to_string());
+                    text.chars().take(1_000).collect::<String>()
+                });
+                self.publish_progress(
+                    &session,
+                    "tool_finished",
+                    json!({
+                        "step": step,
+                        "tool": tool,
+                        "ok": result.get("error").is_none(),
+                        "rejected": rejected,
+                        "elapsed_ms": tool_started.elapsed().as_millis() as u64,
+                        "error": error,
+                    }),
+                );
+                let text = serde_json::to_string(&result).unwrap_or_else(|_| "null".into());
+                let message = AgentMessage::tool(session_id, call.id, text)?;
+                self.append(&message, &mut history, &mut turn)?;
+                if result
+                    .get("stop")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    stop_turn = Some(
+                        result
+                            .get("message")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("已取消本次生成。")
+                            .to_string(),
+                    );
+                }
+            }
+            if let Some(content) = stop_turn {
+                let message = AgentMessage::assistant(session_id, content, Vec::new())?;
+                self.append(&message, &mut history, &mut turn)?;
+                self.publish(&session);
+                return Ok(ChatOutcome {
+                    session,
+                    messages: turn,
+                });
+            }
+        }
     }
 
     fn append(
@@ -384,6 +565,14 @@ impl AgentService {
         depth: usize,
         call: &sdw_domain::agent::ToolCall,
     ) -> serde_json::Value {
+        if call.name == ASK_USER_TOOL {
+            return self.run_ask_user_tool(session, &call.arguments).await;
+        }
+        if call.name == "job_create" {
+            if let Err(result) = self.ensure_generation_style(session, &call.arguments).await {
+                return result;
+            }
+        }
         if self
             .approval_policy
             .requires_approval(&call.name, session.project_id)
@@ -410,10 +599,207 @@ impl AgentService {
                 Err(error) => json!({ "error": error.to_string() }),
             }
         } else {
+            let Some(project_id) = session.project_id else {
+                return json!({ "error": "该会话未绑定工程，无法执行工具" });
+            };
             self.tools
-                .execute(&call.name, &call.arguments)
+                .execute(&project_id, &call.name, &call.arguments)
                 .unwrap_or_else(|error| json!({ "error": error }))
         }
+    }
+
+    async fn run_ask_user_tool(
+        &self,
+        session: &AgentSession,
+        arguments: &serde_json::Value,
+    ) -> serde_json::Value {
+        let Some(gate) = &self.user_asks else {
+            return json!({
+                "error": "当前环境没有启用 ask_user，请让用户直接在界面设置中填写",
+                "tool": ASK_USER_TOOL,
+            });
+        };
+        let parsed = match parse_ask_user(arguments) {
+            Ok(parsed) => parsed,
+            Err(error) => return json!({ "error": error, "tool": ASK_USER_TOOL }),
+        };
+        let ask = UserAsk {
+            id: String::new(),
+            session_id: session.id,
+            project_id: session.project_id,
+            kind: "choice".into(),
+            question: parsed.question.clone(),
+            detail: parsed.detail.clone(),
+            options: parsed.options.clone(),
+            multiple: parsed.multiple,
+            allow_cancel: parsed.allow_cancel,
+            created_at: sdw_domain::time::now_ms(),
+        };
+        let answer = gate.ask(ask).await;
+        if answer.cancelled || answer.selected.is_empty() {
+            return json!({
+                "question": parsed.question,
+                "cancelled": true,
+                "selected": [],
+                "selected_values": [],
+            });
+        }
+        let selected: Vec<serde_json::Value> = parsed
+            .options
+            .into_iter()
+            .filter(|option| answer.selected.iter().any(|value| value == &option.value))
+            .map(|option| {
+                json!({
+                    "value": option.value,
+                    "label": option.label,
+                })
+            })
+            .collect();
+        json!({
+            "question": parsed.question,
+            "cancelled": false,
+            "selected": selected,
+            "selected_values": answer.selected,
+        })
+    }
+
+    /// 图片/视频生成前如果工程从未选过画风，系统直接挂起 ask_user，
+    /// 用户点选后写入项目设定，再继续执行原来的 job_create。
+    async fn ensure_generation_style(
+        &self,
+        session: &AgentSession,
+        arguments: &serde_json::Value,
+    ) -> Result<(), serde_json::Value> {
+        let kind = arguments.get("kind").and_then(serde_json::Value::as_str);
+        if !matches!(kind, Some("image" | "video")) {
+            return Ok(());
+        }
+        let Some(project_id) = session.project_id else {
+            return Ok(());
+        };
+        let project = self
+            .projects
+            .get(&project_id)
+            .map_err(|error| {
+                json!({
+                    "error": format!("读取当前工程失败: {error}"),
+                    "tool": "job_create",
+                })
+            })?
+            .ok_or_else(|| {
+                json!({
+                    "error": "当前工程不存在，无法创建生成作业",
+                    "tool": "job_create",
+                })
+            })?;
+        if !project.creative.visual_style_id.trim().is_empty()
+            || !project.creative.visual_style.trim().is_empty()
+        {
+            return Ok(());
+        }
+        let (Some(gate), Some(styles)) = (&self.user_asks, &self.style_choices) else {
+            return Ok(());
+        };
+        let options = styles.style_options(&project_id).map_err(|error| {
+            json!({
+                "error": format!("读取风格卡失败: {error}"),
+                "tool": "job_create",
+                "requires_style": true,
+            })
+        })?;
+        if options.is_empty() {
+            return Err(json!({
+                "error": "当前工程没有可选风格卡，请先在「配置 → 风格卡」创建后再生成",
+                "tool": "job_create",
+                "requires_style": true,
+            }));
+        }
+        let answer = gate
+            .ask(UserAsk {
+                id: String::new(),
+                session_id: session.id,
+                project_id: Some(project_id),
+                kind: "visual_style".into(),
+                question: "开始生成前，请选择绘画风格".into(),
+                detail:
+                    "当前工程还没有选择画风。选择后会自动写入项目设定，并继续创建这次生成作业。"
+                        .into(),
+                options: options.clone(),
+                multiple: false,
+                allow_cancel: true,
+                created_at: sdw_domain::time::now_ms(),
+            })
+            .await;
+        let Some(style_id) = answer
+            .selected
+            .first()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .filter(|_| !answer.cancelled)
+        else {
+            return Err(json!({
+                "error": "用户未选择绘画风格，生成作业未创建",
+                "tool": "job_create",
+                "cancelled": true,
+                "requires_style": true,
+                "stop": true,
+                "message": "已取消本次生成。选择绘画风格后再继续。",
+            }));
+        };
+        if !options.iter().any(|option| option.value == style_id) {
+            return Err(json!({
+                "error": format!("所选风格卡不可用: {style_id}"),
+                "tool": "job_create",
+                "requires_style": true,
+            }));
+        }
+        let exists = styles.style_exists(&style_id).map_err(|error| {
+            json!({
+                "error": format!("校验风格卡失败: {error}"),
+                "tool": "job_create",
+                "requires_style": true,
+            })
+        })?;
+        if !exists {
+            return Err(json!({
+                "error": format!("风格卡 {style_id} 已不存在，请重新选择"),
+                "tool": "job_create",
+                "requires_style": true,
+            }));
+        }
+
+        let mut project = self
+            .projects
+            .get(&project_id)
+            .map_err(|error| {
+                json!({
+                    "error": format!("读取当前工程失败: {error}"),
+                    "tool": "job_create",
+                })
+            })?
+            .ok_or_else(|| {
+                json!({
+                    "error": "当前工程不存在，无法保存绘画风格",
+                    "tool": "job_create",
+                })
+            })?;
+        let mut creative: ProjectCreative = project.creative.clone();
+        creative.visual_style_id = style_id;
+        project.update_creative(creative).map_err(|error| {
+            json!({
+                "error": format!("保存绘画风格失败: {error}"),
+                "tool": "job_create",
+            })
+        })?;
+        self.projects.update(&project).map_err(|error| {
+            json!({
+                "error": format!("保存绘画风格失败: {error}"),
+                "tool": "job_create",
+            })
+        })?;
+        self.events
+            .publish(EventTopic::Projects, Some(project_id.to_string()));
+        Ok(())
     }
 
     /// 子 Agent：新建一个子会话，用同一套模型/工具/花费网关跑一轮，返回最终回答。
@@ -450,7 +836,6 @@ impl AgentService {
         let child = self.create_session(NewAgentSession {
             project_id: parent.project_id,
             title: Some(title),
-            identity: Some(parent.identity.clone()),
         })?;
         let outcome = self.chat_with_depth(child.id, prompt, depth + 1).await?;
         let text = outcome
@@ -512,6 +897,61 @@ impl AgentService {
     fn publish(&self, session: &AgentSession) {
         self.events
             .publish(EventTopic::Agent, session.project_id.map(|p| p.to_string()));
+    }
+
+    fn publish_progress(&self, session: &AgentSession, phase: &str, mut data: serde_json::Value) {
+        if let Some(object) = data.as_object_mut() {
+            object.insert("kind".into(), json!("agent_progress"));
+            object.insert("session_id".into(), json!(session.id.to_string()));
+            object.insert("phase".into(), json!(phase));
+        }
+        if let Some(logger) = &self.error_logger {
+            let error = data
+                .get("error")
+                .and_then(serde_json::Value::as_str)
+                .filter(|text| !text.trim().is_empty());
+            if let Some(error) = error {
+                if phase == "tool_finished" {
+                    logger(
+                        "agent_tool_error",
+                        json!({
+                            "session_id": session.id.to_string(),
+                            "tool": data.get("tool").and_then(serde_json::Value::as_str),
+                            "step": data.get("step").and_then(serde_json::Value::as_u64),
+                            "elapsed_ms": data.get("elapsed_ms").and_then(serde_json::Value::as_u64),
+                            "rejected": data.get("rejected").and_then(serde_json::Value::as_bool),
+                            "error": error,
+                        }),
+                    );
+                } else if phase == "failed" {
+                    logger(
+                        "agent_chat_error",
+                        json!({
+                            "session_id": session.id.to_string(),
+                            "elapsed_ms": data.get("elapsed_ms").and_then(serde_json::Value::as_u64),
+                            "error": error,
+                        }),
+                    );
+                }
+            }
+        }
+        self.events.publish_data(
+            EventTopic::Agent,
+            session.project_id.map(|p| p.to_string()),
+            data,
+        );
+    }
+
+    fn publish_ui_guide(&self, session: &AgentSession, guide: &serde_json::Value) {
+        self.events.publish_data(
+            EventTopic::Agent,
+            session.project_id.map(|p| p.to_string()),
+            json!({
+                "kind": "ui_guide",
+                "session_id": session.id.to_string(),
+                "guide": guide,
+            }),
+        );
     }
 }
 
@@ -586,6 +1026,177 @@ fn transcript_for_summary(messages: &[AgentMessage]) -> String {
     out.chars().take(SUMMARY_MAX_CHARS).collect()
 }
 
+struct ParsedAskUser {
+    question: String,
+    detail: String,
+    options: Vec<UserAskOption>,
+    multiple: bool,
+    allow_cancel: bool,
+}
+
+fn parse_ask_user(arguments: &serde_json::Value) -> Result<ParsedAskUser, String> {
+    let object = arguments
+        .as_object()
+        .ok_or_else(|| "ask_user 参数必须是 JSON 对象".to_string())?;
+    let question = object
+        .get("question")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "ask_user 缺少非空 question".to_string())?;
+    if question.chars().count() > MAX_ASK_USER_TEXT_CHARS {
+        return Err(format!(
+            "ask_user 的 question 最多 {MAX_ASK_USER_TEXT_CHARS} 字"
+        ));
+    }
+    let detail = object
+        .get("detail")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .chars()
+        .take(MAX_ASK_USER_TEXT_CHARS)
+        .collect::<String>();
+    let raw_options = object
+        .get("options")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| "ask_user 的 options 必须是数组".to_string())?;
+    if raw_options.is_empty() {
+        return Err("ask_user 至少需要 1 个可点击选项".into());
+    }
+    if raw_options.len() > MAX_ASK_USER_OPTIONS {
+        return Err(format!("ask_user 最多支持 {MAX_ASK_USER_OPTIONS} 个选项"));
+    }
+    let mut options = Vec::with_capacity(raw_options.len());
+    let mut seen = std::collections::HashSet::new();
+    for raw in raw_options {
+        let option = parse_ask_option(raw)?;
+        if !seen.insert(option.value.clone()) {
+            return Err(format!("ask_user 选项 value 重复: {}", option.value));
+        }
+        options.push(option);
+    }
+    Ok(ParsedAskUser {
+        question: question.to_string(),
+        detail,
+        options,
+        multiple: object
+            .get("multiple")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+        allow_cancel: object
+            .get("allow_cancel")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true),
+    })
+}
+
+fn parse_ask_option(raw: &serde_json::Value) -> Result<UserAskOption, String> {
+    if let Some(text) = raw.as_str() {
+        let value = text.trim();
+        if value.is_empty() {
+            return Err("ask_user 选项不能为空".into());
+        }
+        return Ok(UserAskOption {
+            value: value.to_string(),
+            label: value.to_string(),
+            description: String::new(),
+            group: None,
+            preview_url: None,
+        });
+    }
+    let object = raw
+        .as_object()
+        .ok_or_else(|| "ask_user 选项必须是字符串或对象".to_string())?;
+    let value = object
+        .get("value")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "ask_user 选项缺少非空 value".to_string())?;
+    let label = object
+        .get("label")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(value);
+    let description = object
+        .get("description")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .chars()
+        .take(400)
+        .collect::<String>();
+    let group = object
+        .get("group")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| value.chars().take(80).collect::<String>());
+    let preview_url = object
+        .get("preview_url")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| value.starts_with('/'))
+        .map(|value| value.chars().take(500).collect::<String>());
+    Ok(UserAskOption {
+        value: value.to_string(),
+        label: label.to_string(),
+        description,
+        group,
+        preview_url,
+    })
+}
+
+fn ask_user_spec() -> Result<ToolSpec, AppError> {
+    ToolSpec::new(
+        ASK_USER_TOOL,
+        "暂停当前工具流程，向用户展示可点击选项并等待选择。需要用户拍板风格、方案或创作参数时使用；\
+         不要用它询问工程 ID，也不要代替花费确认。",
+        json!({
+            "type": "object",
+            "properties": {
+                "question": {
+                    "type": "string",
+                    "description": "展示给用户的一句话问题"
+                },
+                "detail": {
+                    "type": "string",
+                    "description": "可选补充说明"
+                },
+                "options": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": MAX_ASK_USER_OPTIONS,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "value": { "type": "string" },
+                            "label": { "type": "string" },
+                            "description": { "type": "string" },
+                            "group": { "type": "string" }
+                        },
+                        "required": ["value", "label"],
+                        "additionalProperties": false
+                    }
+                },
+                "multiple": {
+                    "type": "boolean",
+                    "default": false
+                },
+                "allow_cancel": {
+                    "type": "boolean",
+                    "default": true
+                }
+            },
+            "required": ["question", "options"],
+            "additionalProperties": false
+        }),
+    )
+    .map_err(AppError::Domain)
+}
+
 fn subagent_spec() -> Result<ToolSpec, AppError> {
     ToolSpec::new(
         SUBAGENT_TOOL,
@@ -609,22 +1220,9 @@ fn subagent_spec() -> Result<ToolSpec, AppError> {
     .map_err(AppError::Domain)
 }
 
-fn system_prompt(identity: &str, project_id: Option<ProjectId>) -> String {
-    let profile = agent_identity(identity).unwrap_or_else(default_agent_identity);
-    let mut prompt = format!("{}\n\n{SHARED_RULES}", profile.prompt);
-    match project_id {
-        Some(project_id) => {
-            prompt.push_str(&format!(
-                "\n\n当前工程 ID: {project_id}。操作该工程时直接使用这个 ID。"
-            ));
-        }
-        None => {
-            prompt.push_str(
-                "\n\n当前是全局会话，没有绑定工程。操作工程前先调用 project_list 获取真实 ID。",
-            );
-        }
-    }
-    prompt
+fn system_prompt() -> String {
+    let profile = default_agent_identity();
+    format!("{}\n\n{SHARED_RULES}\n\n工具已自动限定在用户当前打开的工程内；不要索要、猜测或输出工程 ID。", profile.prompt)
 }
 
 fn gateway_error(error: GatewayError) -> AppError {
@@ -683,6 +1281,17 @@ mod tests {
                 .unwrap()
                 .insert(session.id.to_string(), session.clone());
             Ok(())
+        }
+
+        fn delete_session(&self, id: &AgentSessionId) -> RepoResult<bool> {
+            let removed = self.rows.lock().unwrap().remove(&id.to_string()).is_some();
+            if removed {
+                self.messages
+                    .lock()
+                    .unwrap()
+                    .retain(|message| message.session_id != *id);
+            }
+            Ok(removed)
         }
 
         fn get_session(&self, id: &AgentSessionId) -> RepoResult<Option<AgentSession>> {
@@ -838,7 +1447,12 @@ mod tests {
             vec![ToolSpec::new("project_list", "列出工程", json!({"type": "object"})).unwrap()]
         }
 
-        fn execute(&self, name: &str, arguments: &Value) -> Result<Value, String> {
+        fn execute(
+            &self,
+            _project_id: &ProjectId,
+            name: &str,
+            arguments: &Value,
+        ) -> Result<Value, String> {
             self.calls
                 .lock()
                 .unwrap()
@@ -850,11 +1464,20 @@ mod tests {
     #[derive(Default)]
     struct Events {
         count: Mutex<usize>,
+        progress: Mutex<Vec<Value>>,
     }
 
     impl crate::ports::EventSink for Events {
         fn publish(&self, _topic: EventTopic, _project_id: Option<String>) {
             *self.count.lock().unwrap() += 1;
+        }
+
+        fn publish_data(&self, topic: EventTopic, project_id: Option<String>, data: Value) {
+            if data.get("kind").and_then(Value::as_str) == Some("agent_progress") {
+                self.progress.lock().unwrap().push(data);
+            } else {
+                self.publish(topic, project_id);
+            }
         }
     }
 
@@ -968,6 +1591,7 @@ mod tests {
         tools: Arc<Tools>,
         gate: Arc<Gate>,
         events: Arc<Events>,
+        project_id: ProjectId,
     }
 
     fn route() -> ModelRoute {
@@ -1007,6 +1631,15 @@ mod tests {
     ) -> Fixture {
         let sessions = Arc::new(Sessions::default());
         let projects = Arc::new(Projects::default());
+        let project_id = match project_id {
+            Some(id) => id,
+            None => {
+                let project =
+                    Project::new(ProjectId::new(), "当前工程", "/tmp/current-project").unwrap();
+                ProjectRepo::insert(projects.as_ref(), &project).unwrap();
+                project.id
+            }
+        };
         let model = Arc::new(ScriptedModel::new(replies));
         let tools = Arc::new(tools);
         let gate = Arc::new(Gate {
@@ -1034,9 +1667,8 @@ mod tests {
         );
         let session = svc
             .create_session(NewAgentSession {
-                project_id,
+                project_id: Some(project_id),
                 title: None,
-                identity: None,
             })
             .unwrap();
         assert!(sessions.get_session(&session.id).unwrap().is_some());
@@ -1047,6 +1679,7 @@ mod tests {
             tools,
             gate,
             events,
+            project_id,
         }
     }
 
@@ -1062,7 +1695,12 @@ mod tests {
             Tools::ok(json!({"projects": [{"name": "demo"}]})),
             Ok(Some(route())),
         );
-        let session = f.svc.list_sessions(None, 10, None).unwrap().items[0].id;
+        let session = f
+            .svc
+            .list_sessions(Some(f.project_id), 10, None)
+            .unwrap()
+            .items[0]
+            .id;
         let outcome = f.svc.chat(session, "看看我的工程").await.unwrap();
 
         assert_eq!(outcome.messages.len(), 4);
@@ -1082,12 +1720,26 @@ mod tests {
         let seen = f.model.seen.lock().unwrap();
         assert_eq!(seen.len(), 2);
         assert_eq!(seen[0][0].role.as_str(), "system");
-        assert!(seen[0][0].content.contains("全局会话"));
+        assert!(seen[0][0].content.contains("当前工程"));
+        assert!(!seen[0][0].content.contains("工程 ID:"));
         assert_eq!(
             f.tools.calls.lock().unwrap()[0],
             ("project_list".into(), json!({"limit": 10}))
         );
         assert_eq!(*f.events.count.lock().unwrap(), 2);
+        let progress = f.events.progress.lock().unwrap();
+        let phases: Vec<_> = progress
+            .iter()
+            .filter_map(|item| item.get("phase").and_then(Value::as_str))
+            .collect();
+        assert!(phases.contains(&"started"));
+        assert!(phases.contains(&"thinking"));
+        assert!(phases.contains(&"tool_started"));
+        assert!(phases.contains(&"tool_finished"));
+        assert!(phases.contains(&"completed"));
+        assert!(progress
+            .iter()
+            .all(|item| !item.to_string().contains("demo")));
 
         // 历史消息只追加，不改写。
         let stored = f.sessions.messages.lock().unwrap();
@@ -1097,7 +1749,15 @@ mod tests {
     #[tokio::test]
     async fn tool_error_is_fed_back_instead_of_aborting() {
         let call = ToolCall::new("call-1", "project_list", json!({})).unwrap();
-        let f = fixture(
+        let Fixture {
+            svc,
+            sessions,
+            model,
+            tools,
+            events,
+            gate: _,
+            project_id,
+        } = fixture(
             None,
             vec![reply(None, vec![call]), reply(Some("工具失败了。"), vec![])],
             Tools {
@@ -1106,23 +1766,81 @@ mod tests {
             },
             Ok(Some(route())),
         );
-        let session = f.svc.list_sessions(None, 10, None).unwrap().items[0].id;
-        let outcome = f.svc.chat(session, "x").await.unwrap();
+        let logs = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let captured = logs.clone();
+        let svc = svc.with_error_logger(move |event, fields| {
+            captured.lock().unwrap().push((event.to_owned(), fields));
+        });
+        let session = svc.list_sessions(Some(project_id), 10, None).unwrap().items[0].id;
+        let outcome = svc.chat(session, "x").await.unwrap();
         assert!(outcome.messages[2].content.contains("数据库忙"));
         assert_eq!(outcome.messages[3].content, "工具失败了。");
+        let progress = events.progress.lock().unwrap();
+        let finished = progress
+            .iter()
+            .find(|event| event.get("phase").and_then(Value::as_str) == Some("tool_finished"))
+            .expect("tool_finished event");
+        assert_eq!(finished["ok"], false);
+        assert_eq!(finished["error"], "数据库忙");
+        drop(progress);
+        let logs = logs.lock().unwrap();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].0, "agent_tool_error");
+        assert_eq!(logs[0].1["tool"], "project_list");
+        assert_eq!(logs[0].1["step"], 2);
+        assert_eq!(logs[0].1["error"], "数据库忙");
+        assert_eq!(sessions.messages.lock().unwrap().len(), 4);
+        assert_eq!(model.seen.lock().unwrap().len(), 2);
+        assert_eq!(tools.calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn chat_failure_is_written_to_error_logger() {
+        let Fixture {
+            svc,
+            sessions: _,
+            project_id,
+            ..
+        } = fixture(None, vec![], Tools::ok(json!({})), Ok(None));
+        let logs = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let captured = logs.clone();
+        let svc = svc.with_error_logger(move |event, fields| {
+            captured.lock().unwrap().push((event.to_owned(), fields));
+        });
+        let session = svc.list_sessions(Some(project_id), 10, None).unwrap().items[0].id;
+        assert!(svc.chat(session, "你好").await.is_err());
+        let logs = logs.lock().unwrap();
+        let (event, fields) = logs
+            .iter()
+            .find(|(event, _)| event == "agent_chat_error")
+            .expect("agent_chat_error log");
+        assert_eq!(event, "agent_chat_error");
+        assert!(fields["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("models/text")));
     }
 
     #[tokio::test]
     async fn blank_message_and_missing_model_are_rejected() {
         let f = fixture(None, vec![], Tools::ok(json!({})), Ok(Some(route())));
-        let session = f.svc.list_sessions(None, 10, None).unwrap().items[0].id;
+        let session = f
+            .svc
+            .list_sessions(Some(f.project_id), 10, None)
+            .unwrap()
+            .items[0]
+            .id;
         assert!(matches!(
             f.svc.chat(session, "  ").await.unwrap_err(),
             AppError::Domain(_)
         ));
 
         let f = fixture(None, vec![], Tools::ok(json!({})), Ok(None));
-        let session = f.svc.list_sessions(None, 10, None).unwrap().items[0].id;
+        let session = f
+            .svc
+            .list_sessions(Some(f.project_id), 10, None)
+            .unwrap()
+            .items[0]
+            .id;
         assert!(matches!(
             f.svc.chat(session, "hi").await.unwrap_err(),
             AppError::Unavailable(_)
@@ -1189,7 +1907,12 @@ mod tests {
             Tools::ok(json!({})),
             Ok(Some(route())),
         );
-        let session = f.svc.list_sessions(None, 10, None).unwrap().items[0].id;
+        let session = f
+            .svc
+            .list_sessions(Some(f.project_id), 10, None)
+            .unwrap()
+            .items[0]
+            .id;
         {
             let mut store = f.sessions.messages.lock().unwrap();
             for i in 0..8 {
@@ -1219,6 +1942,94 @@ mod tests {
             .any(|message| message.content.contains("历史摘要内容")));
         // 摘要本身也已经落库为普通消息之外的内容，不污染历史。
         assert_eq!(f.sessions.messages.lock().unwrap().len(), 16 + 2);
+    }
+
+    struct ImmediateUserAsk {
+        asks: Mutex<Vec<UserAsk>>,
+    }
+
+    #[async_trait]
+    impl UserAskGate for ImmediateUserAsk {
+        async fn ask(&self, ask: UserAsk) -> UserAskAnswer {
+            self.asks.lock().unwrap().push(ask);
+            UserAskAnswer {
+                selected: vec!["cyber".into()],
+                cancelled: false,
+            }
+        }
+
+        async fn pending(&self) -> Vec<UserAsk> {
+            Vec::new()
+        }
+
+        async fn answer(&self, _id: &str, _answer: UserAskAnswer) -> bool {
+            false
+        }
+    }
+
+    struct NoStyleChoices;
+
+    impl StyleChoiceProvider for NoStyleChoices {
+        fn style_options(&self, _project_id: &ProjectId) -> Result<Vec<UserAskOption>, String> {
+            Ok(Vec::new())
+        }
+
+        fn style_exists(&self, _style_id: &str) -> Result<bool, String> {
+            Ok(false)
+        }
+    }
+
+    #[tokio::test]
+    async fn ask_user_returns_selected_option_to_the_model() {
+        let call = ToolCall::new(
+            "call-ask",
+            ASK_USER_TOOL,
+            json!({
+                "question": "选择画面方向",
+                "options": [
+                    {"value": "cyber", "label": "赛博霓虹"},
+                    {"value": "film", "label": "胶片写实"}
+                ]
+            }),
+        )
+        .unwrap();
+        let mut f = fixture(
+            None,
+            vec![
+                reply(None, vec![call]),
+                reply(Some("已按赛博霓虹继续。"), vec![]),
+            ],
+            Tools::ok(json!({})),
+            Ok(Some(route())),
+        );
+        let gate = Arc::new(ImmediateUserAsk {
+            asks: Mutex::new(Vec::new()),
+        });
+        f.svc = f.svc.with_user_asks(gate.clone(), Arc::new(NoStyleChoices));
+        let session = f
+            .svc
+            .list_sessions(Some(f.project_id), 10, None)
+            .unwrap()
+            .items[0]
+            .id;
+
+        let outcome = f.svc.chat(session, "帮我选画面").await.unwrap();
+        assert_eq!(
+            outcome.messages.last().unwrap().content,
+            "已按赛博霓虹继续。"
+        );
+        let tool_message = outcome
+            .messages
+            .iter()
+            .find(|message| message.role == sdw_domain::agent::AgentRole::Tool)
+            .unwrap();
+        assert!(tool_message.content.contains("\"value\":\"cyber\""));
+        assert!(tool_message.content.contains("\"label\":\"赛博霓虹\""));
+        assert!(f.tools.calls.lock().unwrap().is_empty());
+        let asks = gate.asks.lock().unwrap();
+        assert_eq!(asks.len(), 1);
+        assert_eq!(asks[0].kind, "choice");
+        assert_eq!(asks[0].question, "选择画面方向");
     }
 
     struct ApprovalGate {
@@ -1276,7 +2087,12 @@ mod tests {
                 tools: vec!["project_list".into()],
             });
             f.svc = f.svc.with_tool_approval(gate.clone(), policy);
-            let session = f.svc.list_sessions(None, 10, None).unwrap().items[0].id;
+            let session = f
+                .svc
+                .list_sessions(Some(f.project_id), 10, None)
+                .unwrap()
+                .items[0]
+                .id;
             let outcome = f.svc.chat(session, "列工程").await.unwrap();
 
             assert_eq!(gate.asks.lock().unwrap().len(), 1);
@@ -1312,7 +2128,12 @@ mod tests {
             Tools::ok(json!({})),
             Ok(Some(route())),
         );
-        let session = f.svc.list_sessions(None, 10, None).unwrap().items[0].id;
+        let session = f
+            .svc
+            .list_sessions(Some(f.project_id), 10, None)
+            .unwrap()
+            .items[0]
+            .id;
         let outcome = f.svc.chat(session, "帮我整理").await.unwrap();
         assert_eq!(outcome.messages.last().unwrap().content, "汇总完成");
         let tool_message = outcome
@@ -1327,7 +2148,7 @@ mod tests {
         );
         assert!(tool_message.content.contains("session_id"));
         // 子会话单独存在，标题来自工具参数。
-        let sessions = f.svc.list_sessions(None, 10, None).unwrap();
+        let sessions = f.svc.list_sessions(Some(f.project_id), 10, None).unwrap();
         assert_eq!(sessions.items.len(), 2);
         assert!(sessions.items.iter().any(|item| item.title == "调研"));
         // 子 Agent 不经过 ToolRegistry；它是 AgentService 内部编排的。
@@ -1351,11 +2172,16 @@ mod tests {
             Tools::ok(json!({})),
             Ok(Some(route())),
         );
-        let session = f.svc.list_sessions(None, 10, None).unwrap().items[0].id;
+        let session = f
+            .svc
+            .list_sessions(Some(f.project_id), 10, None)
+            .unwrap()
+            .items[0]
+            .id;
         let outcome = f.svc.chat(session, "开始").await.unwrap();
         assert_eq!(outcome.messages.last().unwrap().content, "上层收尾");
         // 只创建了一个子会话，没有第二层；错误回灌在子会话里。
-        let sessions = f.svc.list_sessions(None, 10, None).unwrap();
+        let sessions = f.svc.list_sessions(Some(f.project_id), 10, None).unwrap();
         assert_eq!(sessions.items.len(), 2);
         let child = sessions
             .items
@@ -1384,7 +2210,12 @@ mod tests {
             Tools::ok(json!({})),
             Ok(Some(route())),
         );
-        let session = f.svc.list_sessions(None, 10, None).unwrap().items[0].id;
+        let session = f
+            .svc
+            .list_sessions(Some(f.project_id), 10, None)
+            .unwrap()
+            .items[0]
+            .id;
         f.model
             .fail_summary
             .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1410,18 +2241,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tool_round_limit_stops_runaway_models() {
+    async fn tool_rounds_are_not_capped() {
         let call = ToolCall::new("call", "project_list", json!({})).unwrap();
-        let replies = (0..MAX_TOOL_ROUNDS + 1)
+        let rounds = 12;
+        let mut replies = (0..rounds)
             .map(|_| reply(None, vec![call.clone()]))
-            .collect();
+            .collect::<Vec<_>>();
+        replies.push(reply(Some("超过旧上限后仍已完成。"), Vec::new()));
         let f = fixture(None, replies, Tools::ok(json!({})), Ok(Some(route())));
-        let session = f.svc.list_sessions(None, 10, None).unwrap().items[0].id;
+        let session = f
+            .svc
+            .list_sessions(Some(f.project_id), 10, None)
+            .unwrap()
+            .items[0]
+            .id;
         let outcome = f.svc.chat(session, "loop").await.unwrap();
         let last = outcome.messages.last().unwrap();
         assert_eq!(last.role.as_str(), "assistant");
-        assert!(last.content.contains("超过"));
-        assert_eq!(f.tools.calls.lock().unwrap().len(), MAX_TOOL_ROUNDS);
+        assert_eq!(last.content, "超过旧上限后仍已完成。");
+        assert_eq!(f.tools.calls.lock().unwrap().len(), rounds);
+        assert!(outcome.messages.len() > 8 * 2);
     }
 
     fn approve_cost() -> Arc<CostService> {
@@ -1452,7 +2291,12 @@ mod tests {
             2.0,
             CostDecision::Approve,
         );
-        let session = f.svc.list_sessions(None, 10, None).unwrap().items[0].id;
+        let session = f
+            .svc
+            .list_sessions(Some(f.project_id), 10, None)
+            .unwrap()
+            .items[0]
+            .id;
         let outcome = f.svc.chat(session, "云端问题").await.unwrap();
         assert_eq!(outcome.messages.last().unwrap().content, "云端完成");
         let asks = f.gate.asks.lock().unwrap();
@@ -1469,7 +2313,12 @@ mod tests {
             2.0,
             CostDecision::Cancel,
         );
-        let session = f.svc.list_sessions(None, 10, None).unwrap().items[0].id;
+        let session = f
+            .svc
+            .list_sessions(Some(f.project_id), 10, None)
+            .unwrap()
+            .items[0]
+            .id;
         let err = f.svc.chat(session, "取消").await.unwrap_err();
         assert!(matches!(err, AppError::Unavailable(_)));
         assert!(f.model.seen.lock().unwrap().is_empty());
@@ -1483,7 +2332,12 @@ mod tests {
             0.5,
             CostDecision::Cancel,
         );
-        let session = f.svc.list_sessions(None, 10, None).unwrap().items[0].id;
+        let session = f
+            .svc
+            .list_sessions(Some(f.project_id), 10, None)
+            .unwrap()
+            .items[0]
+            .id;
         f.svc.chat(session, "小额").await.unwrap();
         assert!(f.gate.asks.lock().unwrap().is_empty());
     }
@@ -1505,9 +2359,20 @@ mod tests {
             .create_session(NewAgentSession {
                 project_id: Some(ProjectId::new()),
                 title: None,
-                identity: None,
             })
             .unwrap_err();
         assert!(matches!(err, AppError::NotFound(_)));
+
+        let err = svc
+            .create_session(NewAgentSession {
+                project_id: None,
+                title: None,
+            })
+            .unwrap_err();
+        assert!(matches!(err, AppError::Domain(_)));
+        assert!(matches!(
+            svc.list_sessions(None, 10, None).unwrap_err(),
+            AppError::Domain(_)
+        ));
     }
 }

@@ -1,11 +1,12 @@
 import { api, type Data, type List, queryString } from "./client";
 import type {
 	AgentChatResponse,
-	AgentIdentity,
 	AgentMessage,
 	AgentSession,
 	AgentSessionDetail,
 	AgentTool,
+	AgentUserAsk,
+	AgentUserAskAnswerResponse,
 	BillReconcile,
 	BudgetStatus,
 	CostAsk,
@@ -19,25 +20,19 @@ import type {
 } from "./types";
 
 export const agentApi = {
-	sessions: (limit = 50) =>
+	sessions: (projectId: string, limit = 50) =>
 		api.get<List<AgentSession>>(
-			`/api/v1/agent/sessions${queryString({ limit })}`,
+			`/api/v1/agent/sessions${queryString({ project_id: projectId, limit })}`,
 		),
-	identities: () =>
-		api.get<List<AgentIdentity>>("/api/v1/agent/identities"),
-	createSession: (body: {
-		project_id?: string | null;
-		title?: string;
-		identity?: string;
-	}) => api.post<Data<AgentSession>>("/api/v1/agent/sessions", body),
-	updateSession: (
-		id: string,
-		body: { title?: string; identity?: string },
-	) =>
+	createSession: (body: { project_id: string; title?: string }) =>
+		api.post<Data<AgentSession>>("/api/v1/agent/sessions", body),
+	updateSession: (id: string, body: { title?: string }) =>
 		api.patch<Data<AgentSession>>(
 			`/api/v1/agent/sessions/${encodeURIComponent(id)}`,
 			body,
 		),
+	deleteSession: (id: string) =>
+		api.delete<void>(`/api/v1/agent/sessions/${encodeURIComponent(id)}`),
 	session: (id: string) =>
 		api.get<Data<AgentSessionDetail>>(
 			`/api/v1/agent/sessions/${encodeURIComponent(id)}`,
@@ -62,6 +57,16 @@ export const agentApi = {
 		api.post<Data<ToolDecisionResponse>>(
 			`/api/v1/agent/tool-approvals/${encodeURIComponent(id)}/decision`,
 			{ decision },
+		),
+	userAsks: () =>
+		api.get<List<AgentUserAsk>>("/api/v1/agent/user-asks/pending"),
+	answerUserAsk: (
+		id: string,
+		body: { selected: string[]; cancelled?: boolean },
+	) =>
+		api.post<Data<AgentUserAskAnswerResponse>>(
+			`/api/v1/agent/user-asks/${encodeURIComponent(id)}/answer`,
+			body,
 		),
 	bills: (limit = 50) =>
 		api.get<List<CostBill>>(`/api/v1/cost/bills?limit=${limit}`),

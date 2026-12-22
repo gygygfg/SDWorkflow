@@ -40,13 +40,21 @@ pub fn normalize(doc: &mut Value) {
 }
 
 pub fn tracks(doc: &Value) -> &[Value] {
-    doc.get("tracks").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[])
+    doc.get("tracks")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
 }
 
 pub fn duration_ms(doc: &Value) -> i64 {
     tracks(doc)
         .iter()
-        .flat_map(|t| t.get("clips").and_then(Value::as_array).into_iter().flatten())
+        .flat_map(|t| {
+            t.get("clips")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+        })
         .map(|c| clip_start(c) + clip_duration(c))
         .max()
         .unwrap_or(0)
@@ -55,16 +63,27 @@ pub fn duration_ms(doc: &Value) -> i64 {
 pub fn clip_count(doc: &Value) -> usize {
     tracks(doc)
         .iter()
-        .map(|t| t.get("clips").and_then(Value::as_array).map(Vec::len).unwrap_or(0))
+        .map(|t| {
+            t.get("clips")
+                .and_then(Value::as_array)
+                .map(Vec::len)
+                .unwrap_or(0)
+        })
         .sum()
 }
 
 pub fn clip_start(clip: &Value) -> i64 {
-    clip.get("start_ms").and_then(Value::as_i64).unwrap_or(0).max(0)
+    clip.get("start_ms")
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        .max(0)
 }
 
 pub fn clip_duration(clip: &Value) -> i64 {
-    clip.get("duration_ms").and_then(Value::as_i64).unwrap_or(0).max(0)
+    clip.get("duration_ms")
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        .max(0)
 }
 
 pub fn clip_enabled(clip: &Value) -> bool {
@@ -237,7 +256,10 @@ pub fn add_track(doc: &mut Value, kind: &str) -> String {
     let mut n = count + 1;
     let id = loop {
         let candidate = format!("{prefix}{n}");
-        if !list.iter().any(|t| t.get("id").and_then(Value::as_str) == Some(candidate.as_str())) {
+        if !list
+            .iter()
+            .any(|t| t.get("id").and_then(Value::as_str) == Some(candidate.as_str()))
+        {
             break candidate;
         }
         n += 1;
@@ -301,7 +323,11 @@ pub fn add_asset_clip(
     if !matches!(asset_kind, "image" | "video" | "audio") {
         return Err("只有图片/视频/音频素材可以加入时间轴".into());
     }
-    let track_kind = if asset_kind == "audio" { "audio" } else { "video" };
+    let track_kind = if asset_kind == "audio" {
+        "audio"
+    } else {
+        "video"
+    };
     let ti = ensure_track(doc, track_kind);
     let track = &doc["tracks"][ti];
     let mut start = at_ms.max(0);
@@ -455,7 +481,10 @@ pub fn trim_left(doc: &mut Value, clip_id: &str, desired_start: i64) -> bool {
     let start = clip_start(clip);
     let end = start + clip_duration(clip);
     let speed = clip_number(clip, "speed", 1.0);
-    let source_in = clip.get("source_in_ms").and_then(Value::as_i64).unwrap_or(0);
+    let source_in = clip
+        .get("source_in_ms")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
     let (prev, _) = neighbor_bounds(track, clip_id);
     let min_start = prev.unwrap_or(0);
     let max_start = end - MIN_CLIP_MS;
@@ -534,7 +563,10 @@ pub fn split_clip(doc: &mut Value, clip_id: &str, at_ms: i64) -> Option<String> 
     let start = clip_start(&clip);
     let end = start + clip_duration(&clip);
     let speed = clip_number(&clip, "speed", 1.0);
-    let source_in = clip.get("source_in_ms").and_then(Value::as_i64).unwrap_or(0);
+    let source_in = clip
+        .get("source_in_ms")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
     if at_ms <= start + MIN_CLIP_MS || at_ms >= end - MIN_CLIP_MS {
         return None;
     }
@@ -553,7 +585,12 @@ pub fn split_clip(doc: &mut Value, clip_id: &str, at_ms: i64) -> Option<String> 
     let right_in = (source_in as f64 + left_duration as f64 * speed).round() as i64;
     right["source_in_ms"] = json!(right_in.max(0));
     right["fade_in_ms"] = json!(0);
-    if right.get("fade_out_ms").and_then(Value::as_i64).unwrap_or(0) > right_duration {
+    if right
+        .get("fade_out_ms")
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        > right_duration
+    {
         right["fade_out_ms"] = json!(right_duration);
     }
     if let Some(obj) = right.as_object_mut() {
@@ -775,7 +812,12 @@ pub fn snap_candidates(doc: &Value, ignore_clip: Option<&str>, extra: &[i64]) ->
     let mut out = vec![0];
     out.extend_from_slice(extra);
     for track in tracks(doc) {
-        for clip in track.get("clips").and_then(Value::as_array).into_iter().flatten() {
+        for clip in track
+            .get("clips")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
             if ignore_clip == clip.get("id").and_then(Value::as_str) {
                 continue;
             }
@@ -803,7 +845,12 @@ pub fn split_all(doc: &mut Value, at_ms: i64) -> usize {
         if track_flag(track, "locked") {
             continue;
         }
-        for clip in track.get("clips").and_then(Value::as_array).into_iter().flatten() {
+        for clip in track
+            .get("clips")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
             let start = clip_start(clip);
             let end = start + clip_duration(clip);
             if at_ms > start + MIN_CLIP_MS && at_ms < end - MIN_CLIP_MS {
@@ -871,9 +918,15 @@ mod tests {
         assert!(!set_clip_speed(&mut doc, "c1", 2.0));
         assert!(set_track_flag(&mut doc, "v1", "locked", false));
         assert!(set_clip_speed(&mut doc, "c1", 2.0));
-        assert_eq!(clip_number(&clip_value(&doc, "c1").unwrap(), "speed", 1.0), 2.0);
+        assert_eq!(
+            clip_number(&clip_value(&doc, "c1").unwrap(), "speed", 1.0),
+            2.0
+        );
         assert!(set_clip_volume(&mut doc, "c1", 5.0));
-        assert_eq!(clip_number(&clip_value(&doc, "c1").unwrap(), "volume", 1.0), 2.0);
+        assert_eq!(
+            clip_number(&clip_value(&doc, "c1").unwrap(), "volume", 1.0),
+            2.0
+        );
         assert!(set_clip_fade_in(&mut doc, "c1", 99_999));
         assert_eq!(clip_value(&doc, "c1").unwrap()["fade_in_ms"], json!(3000));
         assert!(set_clip_fade_out(&mut doc, "c1", 500));

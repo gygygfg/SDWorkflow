@@ -5,7 +5,7 @@
 //! - `server.pem` / `server.key`：叶子证书（含 localhost/主机名/局域网 IPv4）
 //! - `fingerprint.txt`：CA DER 的 SHA-256（64 位小写 hex）
 //!
-//! 安装包里不带任何私钥；首次以 `--lan`（且没有外部证书）启动时生成。
+//! 安装包里不带任何私钥；默认首次启动就生成，供手机配对直接使用。
 //! 外部证书模式优先；给了 `SDW_TLS_CERT`/`SDW_TLS_KEY` 就不会自签。
 
 use std::fs;
@@ -41,9 +41,10 @@ pub struct TlsMaterial {
     pub fingerprint: String,
 }
 
-/// 解析 TLS 模式：外部证书 > 自签（`--lan` 或 `SDW_TLS_SELF_SIGNED=1`）> 无。
+/// 解析 TLS 模式：外部证书 > 默认自动自签。
 ///
-/// `--insecure-lan` 明确选择明文测试模式，优先级最高。
+/// `--insecure-lan` 明确选择明文测试模式，优先级最高；仅本地临时排查时可设
+/// `SDW_TLS_SELF_SIGNED=0` 关闭自动 CA（`--lan` 仍会要求自签）。
 pub fn resolve_tls(home: &Path, lan: bool, insecure_lan: bool) -> anyhow::Result<TlsPlan> {
     if insecure_lan {
         return Ok(TlsPlan::None);
@@ -60,13 +61,18 @@ pub fn resolve_tls(home: &Path, lan: bool, insecure_lan: bool) -> anyhow::Result
             key: PathBuf::from(key),
         }),
         (None, None) => {
-            let self_signed = std::env::var("SDW_TLS_SELF_SIGNED")
-                .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+            let disabled = std::env::var("SDW_TLS_SELF_SIGNED")
+                .map(|value| {
+                    matches!(
+                        value.trim().to_ascii_lowercase().as_str(),
+                        "0" | "false" | "off" | "no"
+                    )
+                })
                 .unwrap_or(false);
-            if lan || self_signed {
-                Ok(TlsPlan::SelfSigned(ensure_self_signed(home)?))
-            } else {
+            if !lan && disabled {
                 Ok(TlsPlan::None)
+            } else {
+                Ok(TlsPlan::SelfSigned(ensure_self_signed(home)?))
             }
         }
         _ => anyhow::bail!("SDW_TLS_CERT 和 SDW_TLS_KEY 必须同时设置"),
@@ -357,7 +363,7 @@ mod tests {
         std::env::remove_var("SDW_TLS_SELF_SIGNED");
         assert!(matches!(
             resolve_tls(&home, false, false).unwrap(),
-            TlsPlan::None
+            TlsPlan::SelfSigned(_)
         ));
         assert!(matches!(
             resolve_tls(&home, true, false).unwrap(),
@@ -367,6 +373,12 @@ mod tests {
             resolve_tls(&home, true, true).unwrap(),
             TlsPlan::None
         ));
+        std::env::set_var("SDW_TLS_SELF_SIGNED", "0");
+        assert!(matches!(
+            resolve_tls(&home, false, false).unwrap(),
+            TlsPlan::None
+        ));
+        std::env::remove_var("SDW_TLS_SELF_SIGNED");
         fs::remove_dir_all(home).ok();
     }
 }

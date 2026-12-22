@@ -5,13 +5,13 @@ use axum::http::StatusCode;
 use axum::Json;
 
 use sdw_contract::dto::{
-    AgentChatRequest, AgentChatResponse, AgentIdentityResponse, AgentMessageResponse,
-    AgentSessionDetailResponse, AgentSessionResponse, AgentToolResponse, CreateAgentSessionRequest,
+    AgentChatRequest, AgentChatResponse, AgentMessageResponse, AgentSessionDetailResponse,
+    AgentSessionResponse, AgentToolResponse, AgentUserAskAnswerRequest, AgentUserAskAnswerResponse,
+    AgentUserAskOptionResponse, AgentUserAskResponse, CreateAgentSessionRequest,
     ListAgentMessagesQuery, ListAgentSessionsQuery, ToolAskResponse, ToolDecisionRequest,
     ToolDecisionResponse, UpdateAgentSessionRequest,
 };
 use sdw_contract::envelope::{Data, List};
-use sdw_domain::agent::AGENT_IDENTITIES;
 use sdw_domain::ids::AgentSessionId;
 
 use crate::http::error::{from_app, HttpError};
@@ -53,7 +53,6 @@ pub async fn create_session(
         .create_session(sdw_app::agent::NewAgentSession {
             project_id: body.project_id,
             title: body.title,
-            identity: body.identity,
         })
         .map_err(|e| from_app(e, &req.0))?;
     Ok((
@@ -73,7 +72,7 @@ pub async fn update_session(
 ) -> Result<Json<Data<AgentSessionResponse>>, HttpError> {
     let session = state
         .agent
-        .update_session(id, body.title.as_deref(), body.identity.as_deref())
+        .update_session(id, body.title.as_deref())
         .map_err(|e| from_app(e, &req.0))?;
     Ok(Json(Data::with_request_id(
         AgentSessionResponse::from(session),
@@ -101,6 +100,18 @@ pub async fn get_session(
         },
         req.0,
     )))
+}
+
+pub async fn delete_session(
+    State(state): State<Arc<AppState>>,
+    IdPath(id): IdPath<AgentSessionId>,
+    req: ReqId,
+) -> Result<StatusCode, HttpError> {
+    state
+        .agent
+        .delete_session(id)
+        .map_err(|e| from_app(e, &req.0))?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn messages(
@@ -176,13 +187,62 @@ pub async fn decide_tool_approval(
     ))
 }
 
-/// 内置 Agent 身份清单：直接来自程序内置配置，开箱即用。
-pub async fn identities(req: ReqId) -> Json<List<AgentIdentityResponse>> {
-    let items = AGENT_IDENTITIES
-        .iter()
-        .map(AgentIdentityResponse::from)
+pub async fn user_asks_pending(
+    State(state): State<Arc<AppState>>,
+    req: ReqId,
+) -> Json<List<AgentUserAskResponse>> {
+    let items = state
+        .agent
+        .pending_user_asks()
+        .await
+        .into_iter()
+        .map(|ask| AgentUserAskResponse {
+            id: ask.id,
+            session_id: ask.session_id,
+            project_id: ask.project_id,
+            kind: ask.kind,
+            question: ask.question,
+            detail: ask.detail,
+            options: ask
+                .options
+                .into_iter()
+                .map(|option| AgentUserAskOptionResponse {
+                    value: option.value,
+                    label: option.label,
+                    description: option.description,
+                    group: option.group,
+                    preview_url: option.preview_url,
+                })
+                .collect(),
+            multiple: ask.multiple,
+            allow_cancel: ask.allow_cancel,
+            created_at: ask.created_at,
+        })
         .collect();
     Json(List::new(items, None).with_request_id(req.0))
+}
+
+pub async fn answer_user_ask(
+    State(state): State<Arc<AppState>>,
+    IdPath(id): IdPath<String>,
+    req: ReqId,
+    ApiJson(body): ApiJson<AgentUserAskAnswerRequest>,
+) -> Result<Json<Data<AgentUserAskAnswerResponse>>, HttpError> {
+    let accepted = state
+        .agent
+        .answer_user_ask(
+            &id,
+            sdw_app::ports::UserAskAnswer {
+                selected: body.selected,
+                cancelled: body.cancelled,
+            },
+        )
+        .await
+        .map_err(|error| from_app(error, &req.0))?;
+    Ok(Json(Data::with_request_id(
+        AgentUserAskAnswerResponse { accepted },
+        req.0,
+    )))
 }
 
 pub async fn tools(

@@ -58,13 +58,29 @@ impl EventEnvelope {
         topic: EventTopic,
         project_id: Option<String>,
     ) -> Self {
+        Self::invalidate_with_data(epoch, seq, topic, project_id, serde_json::Value::Null)
+    }
+
+    /// 失效通知附带安全元数据。空数据自动回退为 `{ "topic": ... }`。
+    pub fn invalidate_with_data(
+        epoch: impl Into<String>,
+        seq: u64,
+        topic: EventTopic,
+        project_id: Option<String>,
+        data: serde_json::Value,
+    ) -> Self {
+        let data = if data.is_null() {
+            serde_json::json!({ "topic": topic.as_str() })
+        } else {
+            data
+        };
         Self {
             seq,
             epoch: epoch.into(),
             kind: EventKind::Invalidate,
             topic: Some(topic),
             project_id,
-            data: serde_json::json!({ "topic": topic.as_str() }),
+            data,
         }
     }
 }

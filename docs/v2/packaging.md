@@ -144,15 +144,27 @@ scripts/windows/build-windows.sh --skip-ui  # 复用 ui/dist
 scripts/build-installers.sh --windows-only --skip-ui
 ```
 
+`scripts/build-installers.sh` 在 Windows 安装包构建完成后默认调用
+`scripts/update/publish.sh` 自动发布。需要 `.env` 配置更新地址
+（`SDW_UPDATE_URL_BASE`，或可推导出站点根地址的 `SDW_UPDATE_URL`）、代码签名证书
+（`SDW_CODESIGN_PFX` 或 `SDW_CODESIGN_CERT` + `SDW_CODESIGN_KEY`）、清单签名密钥
+（`SDW_UPDATE_SIGNING_KEY` / `SDW_UPDATE_PUBKEY_FILE`）；发布目录由
+`SDW_UPDATE_SITE` 指定，默认 `/srv/sdw-update`。`--no-publish` 只打包不发布，
+`--notes "…"` 或 `SDW_UPDATE_NOTES` 指定更新说明；`--android-only` 不触发发布。
+
 ### 内置资源与按需下载
 
-安装包只带文本和内置工作流，不带大权重/参考帧：
+安装包带文本、内置工作流和已由火山方舟 Seedream 真实生成的小尺寸卡片缩略图；
+不携带大模型权重或可选的整包参考帧：
 
 | 资源 | 位置 | 说明 |
 |---|---|---|
 | ComfyUI 工作流 | `config/comfy-workflows/*.json` + 二进制内置一份 | 从重构前 `config/workflows` 迁入；配置 `workflow_ref` 使用 |
 | ComfyUI 自定义节点 | `config/comfy_nodes/` | UnlimitedSVG 等节点源码，供用户装到 ComfyUI |
 | 模型清单 | `config/models.yaml` / `models.lock.yaml` | 下载目标 `$SDW_HOME/models`，见 `sdwd models`；ModelScope 优先 → hf-mirror 回落，支持 `.part` 续传/离线 `--file` |
+| 内置风格首帧 | `config/library/style-frames/` | 20 张火山方舟 Seedream 真实生成图，随安装包提供；用户在 `$SDW_HOME/style-assets/generated` 的覆盖图优先 |
+| 内置角色缩略图 | `config/library/character-thumbnails/` | 3 张火山方舟 Seedream 真实生成肖像，通过 `/api/v1/characters/:id/thumbnail` 提供；工程角色仍绑定工程内真实图片 |
+| 风格参考图生成 | 用户目录 | `sdwd style-assets generate` 调火山方舟 Seedream 真实生图，落地 `$SDW_HOME/style-assets/generated`，优先于随包首帧 |
 | 风格参考包 | 不随包分发 | `sdwd style-assets install <id>` 或提示词页「下载参考包」，落地 `$SDW_HOME/style-assets` |
 
 实测（Linux，2026-12-09）：`drawai-style-frames` 下载 41,540,880 字节、SHA-256 匹配，
@@ -306,8 +318,17 @@ SDW_CODESIGN_CERT=/path/to/codesign.crt SDW_CODESIGN_KEY=/path/to/codesign.key \
   scripts/windows/build-windows.sh --skip-ui
 ```
 
-- `scripts/windows/sign-pe.sh` 先签 `SDWorkflow.exe` 和 `sdwd.exe` 再打 NSIS，
-  最后签安装包；每个文件都用 `osslsigncode verify` 校验。
+- `scripts/windows/sign-pe.sh` 先签 `SDWorkflow.exe`、`sdwd.exe` 和随包 `frpc.exe`
+  再打 NSIS，最后签安装包；每个文件都用 `osslsigncode verify` 校验。
+- 配置了签名证书但 `.env` 未显式设置 `SDW_UPDATE_SIGNER_SHA256` 时，打包脚本会自动
+  把叶子证书 SHA-256 写入安装包 `.env`，供自动更新做固定指纹校验。
+- 打包脚本会把仓库 `.env` 里的运行时配置直接写进安装包：模型供应商 key/base URL、
+  自动更新源与公钥、日志上传地址/Token、P2P/中转 enrollment 配置。安装后由 exe
+  同目录 `.env` 自动加载，不需要用户再次配置；安装包因此包含敏感凭据，只应分发给
+  可信用户。
+- 日志上传只配置了 `SDW_LOG_UPLOAD_URL` 时，打包脚本会读取
+  `SDW_LOG_UPLOAD_TOKEN_FILE`（默认 `/etc/sdw-log/token`）补齐 Token；不会把 Token
+  打印到构建日志。
 - 只接受带 Code Signing EKU 的证书。**TLS/Web 服务器证书（例如 Let's Encrypt
   的 `*.example.com`）会被拒绝，退出码 4**，因为 Windows Authenticode 不认这种用途。
 - 私有/自签名测试证书验证时加 `SDW_CODESIGN_VERIFY_CA=<root.crt>`。
@@ -315,8 +336,9 @@ SDW_CODESIGN_CERT=/path/to/codesign.crt SDW_CODESIGN_KEY=/path/to/codesign.key \
   建议加 `SDW_CODESIGN_TIMESTAMP=1` 做时间戳。
 
 验收脚本会在 `C:\OEM` 或共享目录发现 `test-codesign.cer` 时把它导入当前用户
-Root/TrustedPublisher，并用 `Get-AuthenticodeSignature` 要求安装包和安装后的 exe
-都是 `Valid`；没有测试证书时跳过签名校验。
+Root/TrustedPublisher，并用 `Get-AuthenticodeSignature` 要求安装包和安装后的
+`SDWorkflow.exe`、`sdwd.exe`、`frpc.exe` 都是 `Valid`；同时实际执行
+`frpc.exe --version` 验证它没有被安全软件隔离或阻止启动。没有测试证书时跳过签名校验。
 
 ### 测试代码签名（自签 CA）
 
@@ -333,8 +355,9 @@ SDW_CODESIGN_VERIFY_CA=/tmp/sdw-codesign/root.crt \
   3/2 天：验收 VM 的时区可能比宿主机偏几个小时，证书落在"未来"会让 Windows 直接判
   `UnknownError`。
 - 验收脚本把 `test-codesign.cer` 导入 Root/TrustedPublisher 后要求
-  `Get-AuthenticodeSignature` 为 `Valid`；真机实测 installer 与安装后 exe 都 `Valid`，
-  未签名包仍被拒（Authenticode），错误签名指纹被拒（`signer_mismatch`），签名包更新成功。
+  `Get-AuthenticodeSignature` 为 `Valid`；真机实测 installer 与安装后三个 exe（含
+  `frpc.exe`）都 `Valid`，未签名包仍被拒（Authenticode），错误签名指纹被拒
+  （`signer_mismatch`），签名包更新成功。
 - **生产**仍必须用 CA 签发的代码签名证书（PFX + `SDW_CODESIGN_TIMESTAMP=1`）；
   自签证书只在装入了根证书的机器上有效，陌生机器会提示未知发布者。
 
@@ -615,9 +638,15 @@ scripts/android/acceptance.sh --apk dist/android/xxx.apk --no-server
 
 ## 公网连接（P2P + 中转，2026-12-11）
 
-安装包含 `frpc.exe` 和 `.env`（enrollment token/日志上传/更新源只随包分发，
-不进仓库）；桌面启动后自动向 `SDW_RELAY_ENROLL_URL` 申请链路，
-并起 `127.0.0.1:18466` 的公网边界监听。手机优先 P2P，失败回退中转。
+安装包包含 `frpc.exe` 和 `.env`（enrollment token/日志上传/更新源只随包分发，
+不进仓库）；桌面启动后自动向 `SDW_RELAY_ENROLL_URL` 申请链路，并起
+`127.0.0.1:18466` 的公网边界监听。手机优先 P2P，失败回退中转。
+
+为降低 Windows Defender 对隧道客户端的误报，Windows 构建在进入 NSIS 前用同一
+Code Signing 证书给 `frpc.exe` 做 Authenticode 签名（含 PE checksum），安装包冒烟
+会验证 `frpc.exe` 的签名链，真机验收会验证安装后的 `frpc.exe` 签名有效且能启动。
+自签测试证书只用于验证流水线；生产必须使用公共 CA 签发的代码签名证书与 RFC3161
+时间戳。若正式发布版本仍被 Defender 误报，应向 Microsoft 提交样本复核。
 
 跳板机（example，Ubuntu 24.04）新增：
 

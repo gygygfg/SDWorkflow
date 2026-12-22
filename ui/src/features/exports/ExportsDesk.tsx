@@ -1,15 +1,18 @@
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
+import { ComponentScope } from "../../app/ComponentScope";
 import { projectsApi } from "../../shared/api/projects";
+import { FilesModeTabs } from "../files/FilesModeTabs";
 import { AdobeExportPanel } from "./AdobeExportPanel";
 import { BatchExportPanel } from "./BatchExportPanel";
 
 type Props = {
 	projectId: string | null;
+	onShowProject?: () => void;
 };
 
-/** 导出：左工程勾选，右批次导出与结果。 */
-export function ExportsDesk({ projectId }: Props) {
+/** 文件 → 导出：左工程勾选，右批次导出与结果。 */
+export function ExportsDesk({ projectId, onShowProject }: Props) {
 	const [selected, setSelected] = useState<string[]>([]);
 	const [initialized, setInitialized] = useState(false);
 	const [query, setQuery] = useState("");
@@ -105,14 +108,27 @@ export function ExportsDesk({ projectId }: Props) {
 				) : null}
 			</aside>
 
-			<main className="content exports-desk">
+			<ComponentScope
+				as="main"
+				componentId="exports-desk"
+				label="批次导出"
+				configCategory="creative"
+				allowHide={false}
+				className="content exports-desk"
+			>
+				<FilesModeTabs
+					mode="exports"
+					onChange={(next) => {
+						if (next === "project") onShowProject?.();
+					}}
+				/>
 				<AdobeExportPanel projectId={projectId} />
 				<BatchExportPanel
 					projectId={projectId}
 					selected={selected}
 					onSelectedChange={setSelected}
 				/>
-			</main>
+			</ComponentScope>
 		</>
 	);
 }

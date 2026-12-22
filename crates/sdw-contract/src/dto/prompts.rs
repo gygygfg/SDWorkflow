@@ -64,6 +64,7 @@ impl From<CompilePromptRequest> for PromptRequest {
             duration_ms: value.duration_ms,
             aspect_ratio: value.aspect_ratio,
             max_chars: value.max_chars,
+            project: None,
         }
     }
 }
@@ -106,6 +107,37 @@ impl From<PromptPlan> for PromptPlanResponse {
     fn from(plan: PromptPlan) -> Self {
         PromptPlanResponse::from(&plan)
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct RefinePromptRequest {
+    pub request: CompilePromptRequest,
+    /// 迭代补充细节的轮数；默认 2，最多 3，0 表示只编译。
+    #[serde(default = "default_refine_rounds")]
+    pub rounds: u32,
+}
+
+fn default_refine_rounds() -> u32 {
+    2
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct PromptRefineRoundResponse {
+    pub round: u32,
+    pub focus: String,
+    pub output: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct PromptRefineResponse {
+    /// 确定性编译结果（含项目设定、角色、风格卡、负面词）。
+    pub plan: PromptPlanResponse,
+    /// AI 循环细化后的最终提示词；0 轮时等于 plan.positive。
+    pub prompt: String,
+    pub rounds: Vec<PromptRefineRoundResponse>,
+    pub model: String,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
 }
 
 #[cfg(test)]

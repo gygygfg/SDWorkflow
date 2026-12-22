@@ -82,7 +82,11 @@ DomainError / AppError
 - `ModelExecutor` 读 `models/text` / `models/image` / `models/video` 配置，只允许 loopback base_url；
   云端地址返回 Unavailable，避免绕过花费确认。
 - 网关按 provider 分发：`openai_compatible`（chat/images）与 `comfyui`（workflow 提交/轮询/下载）。
-- 生产执行器接 ComfyUI/云端后替换；默认 `SDW_WORKER_AUTO=0`，不会自动跑作业。
+- 生产执行器接 ComfyUI/云端后替换；默认自动启动 3 个并行 worker 消费队列，
+  `SDW_WORKER_AUTO=0` 可关闭，`SDW_WORKER_CONCURRENCY` 可调整并发数。
+- 批量媒体、矩阵节点与逐镜头分析拆成单次调用；远程路由直接并发，loopback 本地路由在
+  `ScheduledModelGateway` 上共用单槽信号量依次执行。
+- 批量媒体的花费按整单估价/确认、按调用记账；部分失败时只作废失败调用，已生成结果仍入库。
 
 ## 新增一个业务域
 

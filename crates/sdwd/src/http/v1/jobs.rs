@@ -7,7 +7,7 @@ use axum::Json;
 use sdw_contract::dto::{
     ApplyAsrRequest, BatchCancelJobItemResponse, BatchCancelJobsRequest, BatchCancelJobsResponse,
     CompleteJobRequest, CreateJobRequest, FailJobRequest, JobResponse, ListJobsQuery,
-    TimelineResponse,
+    RetryJobRequest, TimelineResponse,
 };
 use sdw_contract::envelope::{Data, List};
 use sdw_domain::ids::JobId;
@@ -96,6 +96,22 @@ pub async fn fail(
         .fail(id, body.error)
         .map_err(|e| from_app(e, &req.0))?;
     Ok(Json(Data::with_request_id(JobResponse::from(job), req.0)))
+}
+
+pub async fn retry(
+    State(state): State<Arc<AppState>>,
+    IdPath(id): IdPath<JobId>,
+    req: ReqId,
+    ApiJson(body): ApiJson<RetryJobRequest>,
+) -> Result<(StatusCode, Json<Data<JobResponse>>), HttpError> {
+    let job = state
+        .jobs
+        .retry(id, body.input)
+        .map_err(|e| from_app(e, &req.0))?;
+    Ok((
+        StatusCode::CREATED,
+        Json(Data::with_request_id(JobResponse::from(job), req.0)),
+    ))
 }
 
 pub async fn apply_asr(

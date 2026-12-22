@@ -241,7 +241,8 @@ impl TimelineDoc {
                 if let Some(transform) = &clip.transform {
                     transform.validate()?;
                 }
-                if !clip.speed.is_finite() || !(MIN_CLIP_SPEED..=MAX_CLIP_SPEED).contains(&clip.speed)
+                if !clip.speed.is_finite()
+                    || !(MIN_CLIP_SPEED..=MAX_CLIP_SPEED).contains(&clip.speed)
                 {
                     return Err(DomainError::validation(format!(
                         "片段速度必须在 {MIN_CLIP_SPEED}..={MAX_CLIP_SPEED}"

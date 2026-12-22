@@ -26,6 +26,13 @@ export function JobsPanel({ projectId }: { projectId: string }) {
 	const [shotsMode, setShotsMode] = useState(false);
 	const [editMode, setEditMode] = useState(false);
 	const [maskId, setMaskId] = useState("");
+	const [aiRefine, setAiRefine] = useState(true);
+	const [aiRefineRounds, setAiRefineRounds] = useState(2);
+
+	const project = useQuery({
+		queryKey: ["project", projectId],
+		queryFn: () => projectsApi.get(projectId),
+	});
 
 	const assets = useQuery({
 		queryKey: ["assets", projectId],
@@ -88,8 +95,18 @@ export function JobsPanel({ projectId }: { projectId: string }) {
 										prompt: prompt.trim(),
 										asset_id: assetId,
 										...(maskId ? { mask_asset_id: maskId } : {}),
+										ai_refine: aiRefine,
+										ai_refine_rounds: aiRefineRounds,
 									}
-								: { prompt: prompt.trim() },
+								: {
+										prompt: prompt.trim(),
+										...(kind === "image" || kind === "video"
+											? {
+													ai_refine: aiRefine,
+													ai_refine_rounds: aiRefineRounds,
+												}
+											: {}),
+									},
 			}),
 		onSuccess: () => {
 			setPrompt("");
@@ -280,6 +297,28 @@ export function JobsPanel({ projectId }: { projectId: string }) {
 									: "提示词 / 说明"
 					}
 				/>
+				{kind === "image" || kind === "video" ? (
+					<label className="muted inline-check job-refine-toggle">
+						<input
+							type="checkbox"
+							checked={aiRefine}
+							onChange={(event) => setAiRefine(event.target.checked)}
+						/>
+						AI 循环细化提示词
+						<select
+							aria-label="AI 细化轮数"
+							value={aiRefineRounds}
+							disabled={!aiRefine}
+							onChange={(event) =>
+								setAiRefineRounds(Number(event.target.value))
+							}
+						>
+							<option value={1}>1 轮</option>
+							<option value={2}>2 轮</option>
+							<option value={3}>3 轮</option>
+						</select>
+					</label>
+				) : null}
 				<button
 					type="submit"
 					disabled={
@@ -296,6 +335,14 @@ export function JobsPanel({ projectId }: { projectId: string }) {
 					创建作业
 				</button>
 			</form>
+			{kind === "image" || kind === "video" ? (
+				<p className="muted job-context-hint">
+					生成时会自动引用项目创作设定（画风、人物、场景、镜头、限制等）
+					{project.data?.data.creative?.visual_style
+						? ` · 画风：${project.data.data.creative.visual_style}`
+						: ""}
+				</p>
+			) : null}
 			{actionError ? <p className="form-error">{actionError}</p> : null}
 
 			{jobs.isLoading ? <p className="muted">加载中…</p> : null}

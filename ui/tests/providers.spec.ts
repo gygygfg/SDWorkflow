@@ -41,6 +41,9 @@ test("provider catalog auto-loads cached model types without search or manual co
 									reason:
 										"模型名/元数据表明支持图像理解，可走 Chat Completions",
 									capabilities: ["text", "vision"],
+									input_modalities: ["text", "image"],
+									output_modalities: ["text"],
+									capability_edges: ["text->text", "image->text"],
 									needs_review: false,
 									source: "remote",
 								},
@@ -51,6 +54,9 @@ test("provider catalog auto-loads cached model types without search or manual co
 									confidence: 95,
 									reason: "模型名/元数据包含 embedding 特征",
 									capabilities: ["embedding"],
+									input_modalities: ["text"],
+									output_modalities: [],
+									capability_edges: [],
 									needs_review: true,
 									source: "remote",
 								},
@@ -61,6 +67,9 @@ test("provider catalog auto-loads cached model types without search or manual co
 									confidence: 20,
 									reason: "无法从模型名或响应元数据判断类型，请确认模型用途",
 									capabilities: [],
+									input_modalities: [],
+									output_modalities: [],
+									capability_edges: [],
 									needs_review: true,
 									source: "remote",
 								},
@@ -89,6 +98,9 @@ test("provider catalog auto-loads cached model types without search or manual co
 									confidence: 88,
 									reason: "仓库价格表中的已知默认模型，非在线获取结果",
 									capabilities: ["text"],
+									input_modalities: ["text"],
+									output_modalities: ["text"],
+									capability_edges: ["text->text"],
 									needs_review: false,
 									source: "preset",
 								},
@@ -135,6 +147,9 @@ test("provider catalog auto-loads cached model types without search or manual co
 									reason:
 										"模型名/元数据表明是文本对话模型，走 Chat Completions",
 									capabilities: ["text"],
+									input_modalities: ["text"],
+									output_modalities: ["text"],
+									capability_edges: ["text->text"],
 									needs_review: false,
 									source: "remote",
 								},
@@ -151,7 +166,7 @@ test("provider catalog auto-loads cached model types without search or manual co
 
 	await page.goto("/ui/");
 	await page.getByTestId("tab-config").click();
-	await page.getByTestId("config-cat-models").click();
+	await page.getByTestId("config-cat-providers").click();
 
 	await expect(page.getByTestId("provider-card-bailian")).toBeVisible();
 	await expect(page.getByTestId("provider-card-ark")).toBeVisible();
@@ -198,6 +213,7 @@ test("provider catalog auto-loads cached model types without search or manual co
 	await expect(visionRow).toContainText("vision");
 	await expect(visionRow).toContainText("chat_completions");
 	await expect(visionRow).toContainText("text / vision");
+	await expect(visionRow).toContainText("text → text / image → text");
 	await expect(visionRow).toContainText("93%");
 	await expect(visionRow).toContainText("在线");
 

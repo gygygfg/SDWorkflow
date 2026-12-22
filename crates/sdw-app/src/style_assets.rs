@@ -7,6 +7,8 @@ use std::path::{Component, Path, PathBuf};
 use crate::styles::{StyleAssetPack, StyleAssetsConfig, StyleCard};
 
 pub const INSTALL_MARKER: &str = ".installed";
+pub const GENERATED_DIR: &str = "generated";
+const GENERATED_FRAME_NAMES: [&str; 3] = ["frame-01.jpg", "frame-01.png", "frame-01.webp"];
 
 /// 参考包根目录：`$SDW_STYLE_ASSETS` 或 `$SDW_HOME/style-assets`。
 pub fn root(home: &Path) -> PathBuf {
@@ -27,30 +29,90 @@ pub fn ready(home: &Path, pack: &StyleAssetPack) -> bool {
     installed(home, pack) || pack_dir(home, pack).is_dir()
 }
 
-/// 某张风格卡的首张参考帧（只读；没装参考包就返回 `None`）。
-pub fn frame_path(config: &StyleAssetsConfig, home: &Path, style: &StyleCard) -> Option<PathBuf> {
-    let rel = safe_rel(Path::new(style.ref_dir.trim()))?;
-    for pack in &config.packs {
-        let style_dir = pack_dir(home, pack).join(&rel);
-        if !style_dir.is_dir() {
-            continue;
-        }
-        let preferred = style_dir.join("frame-01.jpg");
-        if preferred.is_file() {
-            return Some(preferred);
-        }
-        let mut entries: Vec<PathBuf> = std::fs::read_dir(&style_dir)
-            .ok()?
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| path.is_file() && is_image(path))
-            .collect();
-        entries.sort();
-        if let Some(first) = entries.into_iter().next() {
-            return Some(first);
+/// 火山引擎为风格卡生成的真实参考图（优先于下载包里的首帧）。
+pub fn generated_frame_path(home: &Path, style_id: &str) -> Option<PathBuf> {
+    let dir = generated_style_dir(home, style_id).ok()?;
+    GENERATED_FRAME_NAMES
+        .into_iter()
+        .map(|name| dir.join(name))
+        .find(|path| path.is_file())
+}
+
+/// 把真实生成的参考图原子写入 `$SDW_HOME/style-assets/generated/<style_id>/`。
+pub fn save_generated_frame(
+    home: &Path,
+    style_id: &str,
+    mime: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, String> {
+    if bytes.is_empty() {
+        return Err("生成的风格参考图为空".into());
+    }
+    let ext = match mime.trim().to_ascii_lowercase().as_str() {
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/png" => "png",
+        "image/webp" => "webp",
+        other => return Err(format!("不支持的风格参考图类型: {other}")),
+    };
+    let dir = generated_style_dir(home, style_id)?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let target = dir.join(format!("frame-01.{ext}"));
+    let temp = dir.join(format!(".frame-01-{}.part", uuid::Uuid::new_v4()));
+    let backup = dir.join(format!(".frame-01-backup-{}.part", uuid::Uuid::new_v4()));
+    std::fs::write(&temp, bytes).map_err(|e| format!("{}: {e}", temp.display()))?;
+    if target.exists() {
+        let _ = std::fs::remove_file(&backup);
+        if let Err(error) = std::fs::rename(&target, &backup) {
+            let _ = std::fs::remove_file(&temp);
+            return Err(format!("{}: {error}", target.display()));
         }
     }
-    None
+    if let Err(error) = std::fs::rename(&temp, &target) {
+        let _ = std::fs::remove_file(&temp);
+        if backup.exists() {
+            let _ = std::fs::rename(&backup, &target);
+        }
+        return Err(format!("{}: {error}", target.display()));
+    }
+    let _ = std::fs::remove_file(&backup);
+    for name in GENERATED_FRAME_NAMES {
+        let old = dir.join(name);
+        if old != target {
+            let _ = std::fs::remove_file(old);
+        }
+    }
+    Ok(target)
+}
+
+/// 某张风格卡的首张参考帧：用户生成优先，其次参考包，最后回退随包内置图。
+pub fn frame_path(config: &StyleAssetsConfig, home: &Path, style: &StyleCard) -> Option<PathBuf> {
+    if let Some(path) = generated_frame_path(home, &style.id) {
+        return Some(path);
+    }
+    if let Some(rel) = safe_rel(Path::new(style.ref_dir.trim())) {
+        for pack in &config.packs {
+            let style_dir = pack_dir(home, pack).join(&rel);
+            if !style_dir.is_dir() {
+                continue;
+            }
+            let preferred = style_dir.join("frame-01.jpg");
+            if preferred.is_file() {
+                return Some(preferred);
+            }
+            if let Ok(read_dir) = std::fs::read_dir(&style_dir) {
+                let mut entries: Vec<PathBuf> = read_dir
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| path.is_file() && is_image(path))
+                    .collect();
+                entries.sort();
+                if let Some(first) = entries.into_iter().next() {
+                    return Some(first);
+                }
+            }
+        }
+    }
+    crate::builtin_assets::style_frame_path(&style.id)
 }
 
 /// 参考包里的图片数量（状态展示用）。
@@ -99,6 +161,54 @@ pub fn mime_for(path: &Path) -> &'static str {
     }
 }
 
+/// 火山引擎 Seedream 的风格参考图尺寸：只有竖屏用途的卡走 9:16，其余统一 16:9。
+pub fn frame_size(style: &StyleCard) -> &'static str {
+    let has_landscape = style.aspect.iter().any(|value| value.trim() == "16:9");
+    let has_portrait = style.aspect.iter().any(|value| value.trim() == "9:16");
+    if has_portrait && !has_landscape {
+        "1152x2048"
+    } else {
+        "2048x1152"
+    }
+}
+
+/// 在风格卡提示词上补足参考图构图约束，避免模型把文字/水印画进底图。
+pub fn frame_prompt(style: &StyleCard) -> String {
+    let base = if style.image_prompt.trim().is_empty() {
+        style.video_prompt.trim()
+    } else {
+        style.image_prompt.trim()
+    };
+    let orientation = if frame_size(style) == "1152x2048" {
+        "竖向 9:16"
+    } else {
+        "横向 16:9"
+    };
+    let mut prompt = format!(
+        "{base}\n{orientation}完整构图，主体明确，画面细节完整，适合作为风格参考图。\
+         不要生成可读文字、字幕、水印、品牌标志、UI 控件或分镜边框。"
+    );
+    if !style.negative.trim().is_empty() {
+        prompt.push_str("\n避免：");
+        prompt.push_str(style.negative.trim());
+    }
+    prompt
+}
+
+fn generated_style_dir(home: &Path, style_id: &str) -> Result<PathBuf, String> {
+    let id = style_id.trim();
+    if id.is_empty()
+        || id == "."
+        || id == ".."
+        || !id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+    {
+        return Err(format!("风格 id 不能用于参考图目录: {style_id}"));
+    }
+    Ok(root(home).join(GENERATED_DIR).join(id))
+}
+
 fn safe_rel(raw: &Path) -> Option<PathBuf> {
     if raw.as_os_str().is_empty() {
         return None;
@@ -136,12 +246,13 @@ mod tests {
     }
 
     #[test]
-    fn frame_lookup_needs_installed_pack_and_rejects_escape() {
+    fn frame_lookup_prefers_installed_pack_then_bundled_and_rejects_escape() {
         let catalog = catalog();
         let home = std::env::temp_dir().join(format!("sdw-style-{}", uuid::Uuid::new_v4()));
         let pack = catalog.pack("drawai-style-frames").unwrap();
         let style = catalog.get("flat-vector").unwrap();
-        assert!(frame_path(catalog.assets(), &home, style).is_none());
+        assert!(frame_path(catalog.assets(), &home, style)
+            .is_some_and(|path| path.ends_with("style-frames/flat-vector.jpg")));
 
         let dir = pack_dir(&home, pack).join(&style.ref_dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -153,8 +264,25 @@ mod tests {
         assert_eq!(image_count(&home, pack), 1);
 
         let mut evil = style.clone();
+        evil.id = "custom-escape".into();
         evil.ref_dir = "../etc".into();
         assert!(frame_path(catalog.assets(), &home, &evil).is_none());
+        std::fs::remove_dir_all(home).ok();
+    }
+
+    #[test]
+    fn generated_frame_takes_precedence_and_prompt_avoids_text() {
+        let catalog = catalog();
+        let home = std::env::temp_dir().join(format!("sdw-style-{}", uuid::Uuid::new_v4()));
+        let style = catalog.get("rain-night").unwrap();
+        let path = save_generated_frame(&home, &style.id, "image/jpeg", b"ark-jpg").unwrap();
+        assert_eq!(path.file_name().unwrap(), "frame-01.jpg");
+        assert_eq!(frame_path(catalog.assets(), &home, style), Some(path));
+        assert_eq!(frame_size(style), "1152x2048");
+        let prompt = frame_prompt(style);
+        assert!(prompt.contains("竖向 9:16"));
+        assert!(prompt.contains("不要生成可读文字"));
+        assert!(save_generated_frame(&home, "../escape", "image/jpeg", b"x").is_err());
         std::fs::remove_dir_all(home).ok();
     }
 }

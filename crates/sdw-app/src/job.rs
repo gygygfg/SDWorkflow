@@ -169,6 +169,25 @@ impl JobService {
         Ok(job)
     }
 
+    /// 失败作业重做：保留原失败记录，创建一条新的 queued 作业。
+    pub fn retry(
+        &self,
+        id: JobId,
+        modified_input: Option<serde_json::Value>,
+    ) -> Result<Job, AppError> {
+        let original = self.get(id)?;
+        if original.state != JobState::Failed {
+            return Err(AppError::Domain(sdw_domain::DomainError::validation(
+                "只有失败的作业可以修改并重做",
+            )));
+        }
+        self.create(NewJob {
+            project_id: original.project_id,
+            kind: original.kind,
+            input: modified_input.unwrap_or(original.input),
+        })
+    }
+
     fn save(&self, job: &Job) -> Result<(), AppError> {
         if !self.repo.update(job)? {
             return Err(AppError::conflict(format!(
@@ -329,5 +348,25 @@ mod tests {
         let page = svc.list(Some(p1), 10, None).unwrap();
         assert_eq!(page.items.len(), 3);
         assert!(page.items.iter().all(|j| j.project_id == p1));
+    }
+
+    #[test]
+    fn retry_creates_new_queued_job_and_keeps_original_failure() {
+        let (svc, _) = service();
+        let job = svc
+            .create(NewJob {
+                project_id: ProjectId::new(),
+                kind: JobKind::Image,
+                input: json!({"prompt": "old"}),
+            })
+            .unwrap();
+        svc.claim(job.id).unwrap();
+        svc.fail(job.id, "boom").unwrap();
+        let retried = svc.retry(job.id, Some(json!({"prompt": "fixed"}))).unwrap();
+        assert_ne!(retried.id, job.id);
+        assert_eq!(retried.state, JobState::Queued);
+        assert_eq!(retried.input["prompt"], "fixed");
+        assert_eq!(svc.get(job.id).unwrap().state, JobState::Failed);
+        assert!(svc.retry(JobId::new(), None).is_err());
     }
 }

@@ -8,7 +8,7 @@
 //! 跳板机 :443 sdw-relay 按 SNI 分流 → 127.0.0.1:4453（nginx）
 //!   │ nginx 按 Host 选上游 → 127.0.0.1:556x（frps 给这条链路开的远端端口）
 //!   ▼
-//! frps ◀── frp 加密隧道 ── frpc（Windows 随包）──► 127.0.0.1:18466（sdwd 公网监听）
+//! frps ◀── frp 加密隧道 ── frpc（Windows 随包，构建时 Authenticode 签名）──► 127.0.0.1:18466（sdwd 公网监听）
 //! ```
 //!
 //! 规矩：
@@ -48,6 +48,8 @@ const PROBE_INTERVAL: Duration = Duration::from_secs(60);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(12);
 const PAIR_WINDOW: Duration = Duration::from_secs(60);
 const PAIR_MAX: usize = 20;
+const MISSING_FRPC_NOTE: &str =
+    "没找到 frpc（Windows 安装包会放在 exe 同目录；也可用 SDW_FRPC 指定路径）";
 
 /// 请求来自公网入口（frp 隧道）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,12 +66,14 @@ fn denied_on_edge(path: &str) -> bool {
         "/api/v1/devices"
             | "/api/v1/devices/pairing-codes"
             | "/api/v1/relay/status"
-            | "/api/v1/diagnostics"
+            | "/api/v1/logs/upload"
             | "/api/v1/cost/pending"
             | "/api/v1/update/check"
             | "/api/v1/update/apply"
             | "/api/v1/update/status"
-    ) || (path.starts_with("/api/v1/devices/") && path.ends_with("/revoke"))
+    ) || path == "/api/v1/diagnostics"
+        || path.starts_with("/api/v1/diagnostics/")
+        || (path.starts_with("/api/v1/devices/") && path.ends_with("/revoke"))
         || (path.starts_with("/api/v1/cost/") && path.ends_with("/decision"))
         || (path.starts_with("/api/v1/platforms/") && path.contains("/login"))
 }
@@ -476,15 +480,20 @@ async fn request_link(cfg: &EnrollConfig, machine: &str) -> Result<RelayConfig, 
 /// 真正去申请一次：写 relay.json → 起监听/frpc。成功返回最终配置。
 pub async fn enroll_now(state: &Arc<AppState>) -> Result<RelayConfig, String> {
     let Some(enroll) = enroll_config(&state.home) else {
-        return Err("没有 enrollment 配置（缺少 SDW_RELAY_ENROLL_URL / SDW_RELAY_ENROLL_TOKEN）".into());
+        return Err(
+            "没有 enrollment 配置（缺少 SDW_RELAY_ENROLL_URL / SDW_RELAY_ENROLL_TOKEN）".into(),
+        );
     };
+    let previous_error = state.relay.enroll_error_text();
     state.relay.mark_enroll_attempt();
     let machine = machine_id(&state.home);
-    crate::logging::log(
-        crate::logging::Level::Info,
-        "relay_enroll",
-        json!({"url": enroll.url, "machine": machine}),
-    );
+    if previous_error.is_empty() {
+        crate::logging::log(
+            crate::logging::Level::Info,
+            "relay_enroll",
+            json!({"url": enroll.url, "machine": machine}),
+        );
+    }
     match request_link(&enroll, &machine).await {
         Ok(mut cfg) => {
             if cfg.probe_secret.trim().is_empty() {
@@ -510,17 +519,27 @@ pub async fn enroll_now(state: &Arc<AppState>) -> Result<RelayConfig, String> {
                 state.relay.enroll_permanent.store(true, Ordering::Relaxed);
             }
             state.relay.set_enroll_error(e.clone());
-            crate::logging::log(
-                crate::logging::Level::Warn,
-                "relay_enroll_failed",
-                json!({"error": e}),
-            );
+            if previous_error != e {
+                crate::logging::log(
+                    crate::logging::Level::Warn,
+                    "relay_enroll_failed",
+                    json!({"error": e}),
+                );
+            }
             Err(e)
         }
     }
 }
 
-/// 启动时如果还没有链路，自动申请；失败就隔一会儿重试（凭证错则不重试）。
+const ENROLL_RETRY_CAP: Duration = Duration::from_secs(30 * 60);
+
+fn enroll_retry_delay(failures: u32, error: &str) -> Duration {
+    let base = if error.contains("连不上") { 180 } else { 60 };
+    let exponent = failures.saturating_sub(1).min(5);
+    Duration::from_secs((base * (1u64 << exponent)).min(ENROLL_RETRY_CAP.as_secs()))
+}
+
+/// 启动时如果还没有链路，自动申请；失败按指数退避重试（凭证错则不重试）。
 pub fn spawn_enroll(state: Arc<AppState>) {
     // 自动化测试/离线环境：SDW_RELAY_ENROLL=0 不向跳板机申请。
     if std::env::var("SDW_RELAY_ENROLL")
@@ -534,6 +553,7 @@ pub fn spawn_enroll(state: Arc<AppState>) {
             return;
         }
         let mut wait = Duration::from_secs(3);
+        let mut failures = 0u32;
         loop {
             tokio::time::sleep(wait).await;
             let cfg = state
@@ -549,11 +569,8 @@ pub fn spawn_enroll(state: Arc<AppState>) {
                 return;
             }
             if let Err(e) = enroll_now(&state).await {
-                wait = if e.contains("连不上") {
-                    Duration::from_secs(180)
-                } else {
-                    Duration::from_secs(60)
-                };
+                failures = failures.saturating_add(1);
+                wait = enroll_retry_delay(failures, &e);
             } else {
                 return;
             }
@@ -662,10 +679,28 @@ impl RelayRuntime {
 // ---------------------------------------------------------------- frpc
 
 fn frpc_binary(home: &Path) -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("SDW_FRPC") {
-        let path = PathBuf::from(path);
+    let explicit = std::env::var_os("SDW_FRPC").map(PathBuf::from);
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let path_env = std::env::var_os("PATH");
+    find_frpc(
+        explicit.as_deref(),
+        home,
+        exe_dir.as_deref(),
+        path_env.as_deref(),
+    )
+}
+
+fn find_frpc(
+    explicit: Option<&Path>,
+    home: &Path,
+    exe_dir: Option<&Path>,
+    path_env: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    if let Some(path) = explicit {
         if path.is_file() {
-            return Some(path);
+            return Some(path.to_path_buf());
         }
     }
     let names: &[&str] = if cfg!(windows) {
@@ -674,36 +709,33 @@ fn frpc_binary(home: &Path) -> Option<PathBuf> {
         &["frpc"]
     };
     let home_bin = home.join("bin");
-    let mut dirs: Vec<PathBuf> = vec![home_bin.clone()];
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            dirs.push(dir.to_path_buf());
+    for name in names {
+        let p = home_bin.join(name);
+        if p.is_file() {
+            return Some(p);
         }
     }
-    if let Some(path) = std::env::var_os("PATH") {
-        dirs.extend(std::env::split_paths(&path));
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = exe_dir {
+        dirs.push(dir.to_path_buf());
     }
-    let mut bundled: Option<PathBuf> = None;
+    if let Some(path) = path_env {
+        dirs.extend(std::env::split_paths(path));
+    }
     for dir in dirs {
         for name in names {
             let p = dir.join(name);
             if !p.is_file() {
                 continue;
             }
-            if dir == home_bin {
-                return Some(p);
+            // 安装目录里那份只当模板：直接运行会被锁住，覆盖安装就写不进去。
+            if let Some(dst) = sync_frpc(&p, &home_bin) {
+                return Some(dst);
             }
-            if bundled.is_none() {
-                bundled = Some(p);
-            }
+            return Some(p);
         }
     }
-    let src = bundled?;
-    // 安装目录里那份只当模板：直接运行会被锁住，覆盖安装就写不进去。
-    if let Some(dst) = sync_frpc(&src, &home_bin) {
-        return Some(dst);
-    }
-    Some(src)
+    None
 }
 
 fn sync_frpc(src: &Path, home_bin: &Path) -> Option<PathBuf> {
@@ -836,10 +868,7 @@ fn kill_stale_frpc(conf: &Path) {
 async fn start_frpc(state: &AppState, cfg: &RelayConfig) {
     stop_frpc(state).await;
     let Some(bin) = frpc_binary(&state.home) else {
-        state.relay.note(
-            "没找到 frpc（Windows 安装包会把它放在 exe 同目录；\
-             也可用 SDW_FRPC 指定路径）",
-        );
+        state.relay.note(MISSING_FRPC_NOTE);
         return;
     };
     if !cfg.frp.ca_pem.trim().is_empty() {
@@ -1171,10 +1200,11 @@ pub fn edge_addr(state: &AppState) -> String {
         .unwrap_or_else(|_| DEFAULT_LISTEN.to_string())
 }
 
-/// 公网入口地址；没有链路时为空。配对码面板用它显示外网地址。
-pub fn ready_public_url(state: &AppState) -> Option<String> {
+/// 公网入口地址；没有链路或 frpc 未运行时为空。配对码面板用它显示外网地址。
+pub async fn ready_public_url(state: &AppState) -> Option<String> {
     let cfg = state.relay.cfg.read().ok()?.clone();
-    if !cfg.enabled || cfg.host.is_empty() || !state.relay.listening() {
+    if !cfg.enabled || cfg.host.is_empty() || !state.relay.listening() || !frpc_running(state).await
+    {
         return None;
     }
     Some(format!("https://{}/", cfg.host.trim()))
@@ -1199,6 +1229,8 @@ mod tests {
             "/api/v1/cost/cost_1/decision",
             "/api/v1/relay/status",
             "/api/v1/diagnostics",
+            "/api/v1/diagnostics/log-upload",
+            "/api/v1/logs/upload",
             "/api/v1/update/apply",
             "/api/v1/update/check",
             "/api/v1/platforms/x/login",
@@ -1290,5 +1322,63 @@ mod tests {
         assert!(text.contains("remotePort = 5562"), "{text}");
         assert!(text.contains("serverName = \"t-9f3c2a.invalid\""), "{text}");
         assert!(text.contains("serverAddr = \"example.com\""), "{text}");
+    }
+
+    #[test]
+    fn frpc_lookup_prefers_home_then_syncs_bundled_copy() {
+        let root = std::env::temp_dir().join(format!("sdw-frpc-{}", uuid::Uuid::new_v4()));
+        let home = root.join("home");
+        let home_bin = home.join("bin");
+        let explicit_dir = root.join("explicit");
+        let path_dir = root.join("path");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&explicit_dir).unwrap();
+        std::fs::create_dir_all(&path_dir).unwrap();
+        let name = if cfg!(windows) { "frpc.exe" } else { "frpc" };
+        let explicit = explicit_dir.join(name);
+        let bundled = home.join(name);
+        let from_path = path_dir.join(name);
+        std::fs::write(&explicit, b"explicit").unwrap();
+        std::fs::write(&bundled, b"bundled").unwrap();
+        std::fs::write(&from_path, b"path").unwrap();
+
+        assert_eq!(
+            find_frpc(Some(&explicit), &home, Some(&home), None),
+            Some(explicit.clone())
+        );
+        let path_env = std::env::join_paths([&path_dir]).unwrap();
+        assert_eq!(
+            find_frpc(None, &home, Some(&home), Some(path_env.as_os_str())),
+            Some(home_bin.join(name))
+        );
+        assert_eq!(std::fs::read(home_bin.join(name)).unwrap(), b"bundled");
+
+        std::fs::write(home_bin.join(name), b"existing").unwrap();
+        assert_eq!(
+            find_frpc(None, &home, Some(&home), Some(path_env.as_os_str())),
+            Some(home_bin.join(name))
+        );
+        assert_eq!(std::fs::read(home_bin.join(name)).unwrap(), b"existing");
+
+        std::fs::remove_file(home_bin.join(name)).unwrap();
+        std::fs::remove_file(&bundled).unwrap();
+        assert_eq!(
+            find_frpc(None, &home, Some(&home), Some(path_env.as_os_str())),
+            Some(home_bin.join(name))
+        );
+        assert_eq!(
+            std::fs::read(home_bin.join(name)).unwrap(),
+            std::fs::read(&from_path).unwrap()
+        );
+        assert_eq!(
+            find_frpc(
+                Some(&explicit_dir.join("missing")),
+                &root.join("empty-home"),
+                None,
+                None
+            ),
+            None
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 }

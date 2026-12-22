@@ -15,7 +15,7 @@ function formatTime(ms: number | null | undefined): string {
 }
 
 function relayProbeText(relay?: RelayStatus): string | null {
-	if (!relay?.enabled) return null;
+	if (!relay?.enabled || !relay.frpc_running) return null;
 	if (relay.probe_ok) return `链路正常 · ${relay.probe_latency_ms} ms`;
 	if (relay.probe_checked_secs != null) return `自检失败：${relay.probe_error}`;
 	return "等待自检";
@@ -30,12 +30,13 @@ function RelaySection({
 	pending: boolean;
 	onProbe: () => void;
 }) {
+	const ready = Boolean(relay?.enabled && relay.frpc_running);
 	const probeText = relayProbeText(relay);
 	return (
 		<>
 			<div className="pairing-status">
-				<span className={relay?.enabled ? "badge active" : "badge archived"}>
-					公网中转 {relay?.enabled ? "已就绪" : "未启用"}
+				<span className={ready ? "badge active" : "badge archived"}>
+					公网中转 {ready ? "已就绪" : relay?.enabled ? "未就绪" : "未启用"}
 				</span>
 				{relay?.public_url ? (
 					<code className="muted">{relay.public_url}</code>
@@ -49,11 +50,14 @@ function RelaySection({
 					type="button"
 					className="ghost small"
 					onClick={onProbe}
-					disabled={pending || !relay?.enabled}
+					disabled={pending || !ready}
 				>
 					{pending ? "自检中…" : "重新自检"}
 				</button>
 			</div>
+			{relay?.enabled && !ready && relay.frpc_note ? (
+				<p className="form-error">{relay.frpc_note}</p>
+			) : null}
 			{relay?.last_error ? (
 				<p className="form-error">{relay.last_error}</p>
 			) : null}

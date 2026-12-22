@@ -100,9 +100,9 @@
 | GET | `/api/v1/health` | 契约化探针 |
 | GET | `/api/v1/openapi.json` | OpenAPI 文档（免鉴权） |
 | GET | `/api/v1/projects` | 工程列表（`limit/cursor`） |
-| POST | `/api/v1/projects` | 创建工程 `{name, root_path}` |
+| POST | `/api/v1/projects` | 创建工程 `{name, root_path, creative?}` |
 | GET | `/api/v1/projects/:id` | 工程详情 |
-| PATCH | `/api/v1/projects/:id` | 改名/归档 `{name?, status?}` |
+| PATCH | `/api/v1/projects/:id` | 改名/归档/更新创作设定 `{name?, status?, creative?}` |
 | DELETE | `/api/v1/projects/:id` | 删除工程（用户显式操作） |
 | GET | `/api/v1/projects/:id/branches` | 分支列表（含 `is_current`） |
 | POST | `/api/v1/projects/:id/branches` | 新建分支 `{name, parent_branch_id?, color?, copy_timeline?}` |
@@ -157,17 +157,30 @@
 | GET | `/api/v1/packs/:id` | 打包记录 |
 | GET | `/api/v1/packs/:id/file` | 下载 `.sdwpack` |
 | POST | `/api/v1/projects/:id/exports?branch_id=` | 导出时间轴 MP4（默认当前分支） |
+| POST | `/api/v1/projects/:id/exports/jianying?branch_id=` | 一键导出剪映草稿包 ZIP（不依赖 ffmpeg） |
 | POST | `/api/v1/exports/batch` | 批次导出多个工程（1–20 个） |
 | GET | `/api/v1/projects/:id/export-check?branch_id=` | 导出前检查（只读，不给导出记录；默认当前分支） |
-| GET | `/api/v1/styles` | 风格卡目录（只读） |
+| GET | `/api/v1/styles` | 风格卡库（`scope=global\|project&project_id=...`） |
+| POST | `/api/v1/styles` | 新建全局/工程风格卡 `{scope, project_id?, card}` |
 | GET | `/api/v1/styles/:id` | 单张风格卡 |
+| PUT/DELETE | `/api/v1/styles/:id` | 更新/删除自定义风格卡（内置只读） |
+| POST | `/api/v1/styles/:id/copy` | 复制全局/内置风格卡到工程 `{project_id, name?}` |
+| GET | `/api/v1/effects` | 特效模板库（`scope=global\|project&project_id=...`） |
+| POST | `/api/v1/effects` | 新建全局/工程特效模板 |
+| PUT/DELETE | `/api/v1/effects/:id` | 更新/删除自定义特效模板（内置只读） |
+| POST | `/api/v1/effects/:id/copy` | 复制全局/内置特效模板到工程 |
 | GET | `/api/v1/projects/:id/characters` | 角色卡列表 |
 | POST | `/api/v1/projects/:id/characters` | 新建角色卡 `{name, appearance?, wardrobe?, consistency?, negative?, ref_asset_ids?}` |
+| GET | `/api/v1/characters` | 角色卡库（`scope=global\|project&project_id=...`） |
+| POST | `/api/v1/characters` | 新建全局/工程角色卡 `{scope, project_id?, card}` |
+| POST | `/api/v1/characters/:id/copy` | 复制全局/内置角色卡到工程 |
+| GET | `/api/v1/characters/:id/thumbnail` | 内置角色卡真实缩略图（JPEG/PNG/WebP） |
 | PUT | `/api/v1/characters/:id` | 全量更新角色卡 |
 | DELETE | `/api/v1/characters/:id` | 删除角色卡（用户操作） |
 | GET | `/api/v1/projects/:id/exports` | 导出记录 |
-| GET | `/api/v1/exports/:id/file` | 下载 `.mp4` |
+| GET | `/api/v1/exports/:id/file` | 下载 `.mp4` / `.zip`（按记录格式返回 MIME 与文件名） |
 | POST | `/api/v1/prompts/compile` | 编译提示词 `{provider, language, subject, ...}` |
+| POST | `/api/v1/prompts/refine` | AI 循环细化提示词 `{request, rounds?}`（默认 2 轮，最多 3 轮） |
 | GET | `/api/v1/jobs` | 作业列表（`project_id/limit/cursor`） |
 | POST | `/api/v1/jobs` | 创建作业 `{project_id, kind, input}` |
 | GET | `/api/v1/jobs/:id` | 作业详情 |
@@ -176,11 +189,10 @@
 | POST | `/api/v1/jobs/:id/fail` | 失败 `{error}` |
 | POST | `/api/v1/jobs/:id/cancel` | 取消排队中/运行中的作业；终态返回 409 |
 | POST | `/api/v1/jobs/batch/cancel` | 批量取消 1–100 个作业，单项失败不中断 |
-| GET | `/api/v1/agent/identities` | 内置身份列表（开箱即用，无需配置） |
 | GET | `/api/v1/agent/sessions` | 会话列表（`project_id/limit/cursor`） |
-| POST | `/api/v1/agent/sessions` | 新建会话 `{project_id?, title?, identity?}` |
+| POST | `/api/v1/agent/sessions` | 新建会话 `{project_id?, title?}`（身份固定 `assistant`） |
 | GET | `/api/v1/agent/sessions/:id` | 会话 + 最近 200 条消息 |
-| PATCH | `/api/v1/agent/sessions/:id` | 修改会话标题或切换内置身份 `{title?, identity?}` |
+| PATCH | `/api/v1/agent/sessions/:id` | 修改会话标题 `{title?}` |
 | GET | `/api/v1/agent/sessions/:id/messages` | 消息列表（`limit`） |
 | POST | `/api/v1/agent/sessions/:id/messages` | 发送消息 `{content}`，执行工具调用 |
 | GET | `/api/v1/agent/tools` | Agent 可用工具 schema |
@@ -195,6 +207,9 @@
 | DELETE | `/api/v1/cost/bills/:id` | 删除账单（只能用户操作） |
 | POST | `/api/v1/cost/:id/decision` | 用户决定 `{decision: approve\|use_local\|cancel}` |
 | GET | `/api/v1/diagnostics` | 本机诊断快照（计数/路径/检查项） |
+| GET | `/api/v1/diagnostics/log-upload` | 日志上传设置（Token 仅返回打码前缀） |
+| PUT | `/api/v1/diagnostics/log-upload` | 保存本机日志上传设置 `{url, token?}`（env/安装包只读） |
+| DELETE | `/api/v1/diagnostics/log-upload` | 清除本机日志上传设置 |
 | POST | `/api/v1/logs/upload` | 上传本机日志尾部 + 诊断快照（请求体 `{note}`） |
 | GET | `/api/v1/update/status` | 更新状态（缓存，不联网） |
 | POST | `/api/v1/update/check` | 拉更新清单并验签 |
@@ -215,14 +230,25 @@ GET /api/v1/diagnostics
 ## 日志上传
 
 ```http
+GET    /api/v1/diagnostics/log-upload
+PUT    /api/v1/diagnostics/log-upload
+DELETE /api/v1/diagnostics/log-upload
 POST /api/v1/logs/upload
 { "note": "更新检查失败：…" }
 ```
 
 - 读取 `$SDW_HOME/logs/sdwd.log` 尾部（含轮转文件，最多约 1.5 MB）+ 诊断快照，
   上传到 `.env` 配置的日志收集服务；响应 `{ok, id, bytes}`。
-- 上传地址/token 来自 `.env` / 环境变量（`SDW_LOG_UPLOAD_URL` / `SDW_LOG_UPLOAD_TOKEN`，
-  兼容旧版 `config/log_upload.json`）；未配置时返回 422 并明确提示。
+- 配置优先级：环境变量 / 安装包 `.env`（`SDW_LOG_UPLOAD_URL` / `SDW_LOG_UPLOAD_TOKEN`）
+  → 安装包只读 `config/log_upload.json` → `$SDW_HOME/log_upload.json`（「配置 → 诊断」可编辑）。
+  只有地址与 Token 同时存在的环境变量/安装包配置才算只读；只给一半时回退到可编辑表单并
+  保留已填地址，方便补 Token。环境变量地址为空会显式关闭日志上传；未配置时上传返回 422 并明确提示。
+- `GET/PUT/DELETE /api/v1/diagnostics/log-upload` 返回
+  `{configured, url, token_set, token_hint, source, editable}`；Token 永不返回明文，
+  `source=env|package` 时界面只读，`source=file` 才允许修改/清除。
+- `./scripts/build-installers.sh` 会安全解析仓库 `.env`，并由 Windows 打包脚本把
+  `SDW_UPDATE_*`、`SDW_P2P_*`、`SDW_LOG_UPLOAD_*` 等运行时配置写入安装包 `.env`；
+  `SDW_LOG_UPLOAD_URL` / `SDW_LOG_UPLOAD_TOKEN` 只配一半时会跳过注入并打印警告，避免锁死界面。
 - 服务端按次写到本机 `/srv/sdw-logs`；详见 [diagnostics.md](diagnostics.md) 与
   [`scripts/logs/README.md`](../../scripts/logs/README.md)。
 
@@ -238,7 +264,8 @@ POST /api/v1/update/apply
 - `check` 拉清单、验 Ed25519 签名（配置 `SDW_UPDATE_PUBKEY` 时）并比较 semver。
 - `apply` 重新检查、下载安装包、校验 `size` + `sha256`，Windows 上再跑
   Authenticode（`WinVerifyTrust`）后启动 NSIS `/S`；响应里的 `signature` 为
-  `valid` / `unsigned` / `not_checked`。未签名默认拒绝。
+  `valid` / `unsigned` / `not_checked`。未签名默认拒绝；清单可按签名证书叶子 SHA-256
+  （`signer_sha256`）固定指纹，自签证书链不受信任时仍做完整签名、摘要、有效期/EKU 校验。
 - 详见 [updates.md](updates.md)。
 
 ## 素材上传
@@ -407,6 +434,56 @@ PUT /api/v1/config/models/default?scope=project&project_id=<id>
 - 配置 key 只允许字母、数字、`_`、`-`、`.`；`null` 值拒绝。
 - 读取优先级（默认 → 全局 → 工程）由应用层实现，当前先提供存储和 CRUD。
 
+## 工程创作脚手架
+
+工程创建和更新都接受可选的 `creative` 对象，用于在创作前搭好题材、人物、场景、
+画风和生成约束：
+
+```json
+{
+  "creative": {
+    "genre": "赛博悬疑",
+    "logline": "失忆侦探在雨夜追查自己的过去",
+    "premise": "主角失去记忆，只能靠一枚旧怀表寻找线索",
+    "theme": "记忆与身份",
+    "tone": "冷峻、潮湿、压迫",
+    "era": "近未来",
+    "world_rules": "城市永远在下雨，霓虹广告会泄露记忆碎片",
+    "visual_style_id": "ink-cinema",
+    "visual_style": "冷蓝霓虹，湿润反光，电影级浅景深",
+    "color_palette": "青蓝、琥珀、暗红",
+    "lighting": "侧逆光、霓虹反射、雨雾漫射",
+    "camera_language": "低机位跟拍、浅景深",
+    "composition": "三分法、框中框",
+    "texture": "湿润柏油、金属反光、胶片颗粒",
+    "aspect_ratio": "16:9",
+    "pacing": "每 6 秒一个钩子",
+    "target_duration": "60 秒短剧",
+    "language": "中文",
+    "structure": "三幕 / 双线",
+    "mood_curve": "压抑 → 试探 → 爆发 → 余韵",
+    "conflict": "主角与自己的记忆赛跑",
+    "character_ids": ["..."],
+    "cast": "林昭是失忆侦探；沈雾是唯一相信他的人",
+    "scenes": ["雨夜天台｜凌晨｜霓虹积水、警笛", "霓虹地下通道｜夜晚｜旧海报、闪烁灯箱"],
+    "props": "旧怀表、破损录音带",
+    "costume": "黑色长风衣、银发",
+    "sound": "低频 synth、雨声、心跳",
+    "dialogue_style": "短句、克制、潜台词多",
+    "references": "黑色电影、赛博朋克摄影",
+    "constraints": "人物外观全程一致",
+    "negative": "卡通化、文字、水印、过曝",
+    "notes": "在后续生成中保持雨夜连续性",
+    "keywords": ["雨夜", "悬疑", "霓虹", "失忆"]
+  }
+}
+```
+
+- 字段均可省略；服务端会 `trim`、去空、去重，并校验长度、数量、画幅格式和总大小（≤64KB）。
+- 工程响应始终带 `creative`，旧数据/旧客户端缺省为 `{}`。
+- 图片/视频作业会自动引用 `creative`、角色卡和风格卡；`ai_refine` 默认开启（局部重绘默认关闭），
+  可用 `ai_refine_rounds` / `refine_rounds`（1–3）覆盖。
+
 ## 工程分支
 
 ```http
@@ -437,7 +514,7 @@ POST /api/v1/projects/:id/current-branch
 - `color` 可选 `#RRGGBB`；同名分支返回 `409`。
 - `current-branch` 在事务里切换，同一工程最多一个 `is_current=1`（数据库部分唯一索引兜底）。
 - 分支是工程级：素材仍只属于工程，不按分支复制。
-- Agent 只有 `timeline_get` 的只读 `branch_id` 参数；没有创建/切换/删除分支的工具。
+- Agent 通过 `db_query` 只读查询分支与时间轴；没有创建/切换/删除分支的工具。
 
 ## 时间轴
 
@@ -542,15 +619,26 @@ POST /api/v1/jobs/batch/cancel
 ## 风格卡
 
 ```http
-GET /api/v1/styles
-GET /api/v1/styles/:id
+GET    /api/v1/styles?scope=global|project&project_id=...
+POST   /api/v1/styles
+GET    /api/v1/styles/:id
+PUT    /api/v1/styles/:id
+DELETE /api/v1/styles/:id
+POST   /api/v1/styles/:id/copy
 ```
 
-- 只读目录，来自 `config/styles.yaml`（优先 `SDW_STYLES`，失败回退嵌入版本）
-- 20 张卡：15 个整片动效（`family: mg`）+ 5 个影视/短剧（`family: drama`）
+- 风格卡分全局与工程：内置卡来自 `config/styles.yaml`（优先 `SDW_STYLES`，失败回退嵌入版本），
+  自带 `builtin=true, readonly=true, scope=global`；自定义全局/工程卡存放在 `resource_card`
+- `scope=global` 返回内置 + 自定义全局；`scope=project&project_id=...` 自动返回全局
+  （内置 + 自定义）和当前工程自定义卡，工程无需复制即可直接使用全局风格卡
+- 内置卡只读；界面编辑内置/跨作用域另存时调用 `POST /styles` 创建自定义全局/工程卡。
+  `POST /styles/:id/copy` 仅保留为旧客户端兼容接口，界面不再提供“复制到工程”按钮
+- 20 张卡按 9 个视觉家族归类：`film` / `chinese` / `anime` / `sci_fi` / `painting` / `craft_3d` / `retro_print` / `graphic` / `experimental`；旧数据里的 `mg` / `drama` 会兼容映射
 - 每张卡有：`name/en/family/tags/summary/use_for/aspect`、`palette`（bg/ink/accent/extra/grade）、
   `texture`、`text_policy`、`image_prompt`/`video_prompt`、`negative`、`checks`、`source`
-- 只放文本和色值；参考帧走下面的「风格参考包」，按需下载，不随安装包分发
+- 每张卡还保存 `image_model_order` / `video_model_order`（`provider:model` 数组）：
+  生图与生视频分别按数组顺序路由，当前模型失败时继续尝试下一项；空值补对应家族默认次序
+- 随包带 20 张 Seedream 真实首帧（`config/library/style-frames/`）；更大的参考帧/样片包按需下载
 - 不支持的 id 返回 404
 
 ## 风格参考包（参考帧/样片）
@@ -561,14 +649,38 @@ POST /api/v1/style-assets/:id/install
 GET  /api/v1/styles/:id/frame
 ```
 
-- 参考帧/样片不进仓库和安装包；`config/styles.yaml` 的 `assets.packs` 只放
+- 大体积参考帧/样片包不随安装包分发；`config/styles.yaml` 的 `assets.packs` 只放
   `url/mirror/sha256/bytes/format/install_dir`
 - `GET /style-assets`：是否启用、安装根目录、每个包的安装状态和图片数量
 - `POST /style-assets/:id/install`：下载 → 校验大小/SHA-256 → 安全解压（拒绝绝对路径/`..`）
   → `$SDW_HOME/style-assets/<install_dir>`；失败不覆盖已有目录
-- `GET /styles/:id/frame`：已安装时返回该风格卡首帧（`frame-01.jpg` 优先），没装返回 404
+- `sdwd style-assets generate [style-id ...] [--model <id>] [--size WxH] [--force]`：
+  经火山方舟 Seedream 真实生图，原子写入
+  `$SDW_HOME/style-assets/generated/<style-id>/frame-01.{jpg,png,webp}`；密钥只读
+  `ARK_API_KEY` / `DOUBAO_API_KEY`，不回显
+- `GET /styles/:id/frame`：优先返回用户生成的 Seedream 图，其次返回已安装参考包里的首帧，
+  最后回退随包内置真实首帧；都没有返回 404
 - `GET /styles`、`/styles/:id` 的卡片带 `has_frame`
 - 下载地址为空明确报错，不假装已安装；上游许可见包内 `note`
+
+## 特效模板
+
+```http
+GET    /api/v1/effects?scope=global|project&project_id=...
+POST   /api/v1/effects
+GET    /api/v1/effects/:id
+PUT    /api/v1/effects/:id
+DELETE /api/v1/effects/:id
+POST   /api/v1/effects/:id/copy
+```
+
+- 全局/工程两级：内置模板来自 `config/library/effects.json`，返回
+  `builtin=true, readonly=true, scope=global`；自定义全局/工程模板存 `resource_card`（`kind=effect`）。
+- `scope=global` 返回内置 + 自定义全局；`scope=project&project_id=...` 自动返回全局
+  （内置 + 自定义）和当前工程模板；内置可编辑后另存为全局/工程自定义模板。
+- `POST /effects/:id/copy` 仅保留为旧客户端兼容接口，界面不再提供“复制到工程”按钮。
+- 字段：`name/category/summary/prompt/negative/tags/params`；`params` 必须是 JSON 对象，
+  提示词上限 8000 字、负面词上限 2000 字，名称/id 上限 80 字。
 
 ## 内置 ComfyUI 工作流
 
@@ -588,6 +700,10 @@ GET /api/v1/comfy/workflows/:id
 ```http
 GET    /api/v1/projects/:id/characters
 POST   /api/v1/projects/:id/characters
+GET    /api/v1/characters?scope=global|project&project_id=...
+POST   /api/v1/characters
+POST   /api/v1/characters/:id/copy
+GET    /api/v1/characters/:id/thumbnail
 PUT    /api/v1/characters/:id
 DELETE /api/v1/characters/:id
 ```
@@ -603,8 +719,13 @@ DELETE /api/v1/characters/:id
 }
 ```
 
-- 项目级：同一工程内 `name` 唯一（重名 409）；名字 1–40 字，外貌/一致性各 ≤2000 字，
+- 全局/工程两级：内置角色卡来自 `config/library/characters.json`，全局自定义卡不带工程绑定；
+  工程卡绑定 `project_id`。同一作用域内 `name` 唯一（重名 409）；名字 1–40 字，外貌/一致性各 ≤2000 字，
   服装/负面各 ≤1000 字
+- 工程角色列表自动包含全局内置与自定义角色；内置卡只读，界面编辑后选择保存到全局/项目即创建自定义副本。
+  `POST /api/v1/characters/:id/copy` 仅保留为旧客户端兼容接口
+- 3 张内置角色卡带 Seedream 真实缩略图，响应里 `has_thumbnail=true`，图片由
+  `GET /characters/:id/thumbnail` 提供；工程角色继续绑定工程内真实图片素材与正面/侧面/背面三视图
 - `ref_asset_ids` 最多 8 个、不能重复，必须是**本工程的图片素材**
 - 删除是用户操作，Agent 没有删除入口
 - 编译提示词时可传 `project_id` + `character_ids`，服务端把卡片展开成
@@ -646,10 +767,36 @@ POST /api/v1/prompts/compile
 }
 ```
 
-- 纯函数编译，不读数据库、不调模型，输出确定。
+- 领域层是纯函数编译；`POST /prompts/compile` 带 `project_id` 时会从数据库加载工程创作设定、角色卡与风格卡后注入，输出确定且可复现。
 - provider 支持 `h3_local` / `comfy` / `seedance` / `generic`。
-- 主体为空、时长 0、max_chars 0、比例格式错误返回 422。
+- `subject` 为空时会回退到工程创作设定的 `logline`；两者都为空、时长 0、max_chars 0、比例格式错误返回 422。
 - `max_chars` 按字符边界截断，`truncated` 标记。
+
+### AI 循环细化提示词
+
+```http
+POST /api/v1/prompts/refine
+```
+
+```json
+{
+  "request": {
+    "provider": "generic",
+    "language": "zh",
+    "subject": "",
+    "project_id": "..."
+  },
+  "rounds": 2
+}
+```
+
+- 先执行与 `/prompts/compile` 相同的确定性编译（含项目创作设定、角色、风格与负面词），
+  再走 `models/text` 路由做 1–3 轮 AI 细化；默认 2 轮，`rounds=0` 只返回确定性编译结果。
+- 每轮聚焦不同维度：主体动作/环境/服装/光线/材质/情绪/镜头 → 微表情/纵深/连续性 → 导演审校。
+- 调用经过 `CostService.authorize_text` 与预算/花费确认网关，返回真实模型名与 token 用量。
+- 响应：`{plan, prompt, rounds:[{round, focus, output}], model, prompt_tokens, completion_tokens}`。
+- 模型未配置或调用失败返回错误（不伪造细化文本）；图片/视频作业中的细化失败会记录
+  `ai_refine.skipped=true` 并使用确定性编译结果继续生成。
 
 - 读取优先级（默认 → 全局 → 工程）由应用层实现；`GET .../resolve` 返回合并后的值和来源。
 - 对象做深合并，数组/标量覆盖；`sources` 为 `["default","global","project"]` 的子集。
@@ -707,7 +854,12 @@ ComfyUI：
 - `base_url` 为 loopback 时按本地模型直接执行。
 - 作业与 Agent 都允许云端地址，但必须先经过 `/api/v1/cost/*` 的预算/花费确认（见下节）。
 - `api_key_env` 只读环境变量，不在接口/日志里回显。
-- `SDW_WORKER_AUTO=1` 才启动作业轮询。
+- 作业 worker 默认自动启动（`SDW_WORKER_AUTO=1`，3 个并行 worker）；`SDW_WORKER_AUTO=0` 可关闭，
+  `SDW_WORKER_CONCURRENCY=1..8` 可调整并发数。
+- 任务按单次模型调用执行：图片/视频/音频的 `n`/`count` 会拆成 N 次 `count=1` 调用，
+  远程路由直接并发；loopback 本地路由通过统一调度网关依次执行。
+- 批量媒体花费仍按整单估价并只确认一次，再按调用分别记账/结算和失败作废；输出保留首个
+  `asset_id`，并附 `asset_ids`、`assets`、`count`、`invocations`。
 
 ## 素材标签
 
@@ -887,6 +1039,34 @@ GET  /api/v1/exports/:id/file
   `SDW_SUBTITLE_FONT` 指定 `.ttf/.ttc`，否则按 Noto CJK → DejaVu → 微软雅黑候选。
 - ffmpeg 缺失或失败会明确报错；返回 `sha256` 和大小；下载为 `video/mp4`。
 
+## 一键导出剪映
+
+```http
+POST /api/v1/projects/:id/exports/jianying?branch_id=
+GET  /api/v1/exports/:id/file
+```
+
+- 把当前分支时间轴映射为剪映草稿包 ZIP：`draft_content.json`、`draft_meta_info.json`、
+  `README.txt` 与 `media/*`；不依赖 ffmpeg，所以 ffmpeg/字幕字体缺失不会阻止剪映导出。
+- 映射视频/图片主轨、叠加轨、音频、文本字幕、倍速、音频淡入淡出、视频 fade 关键帧、
+  叠加层 transform；隐藏轨道、禁用片段、转场硬切、主轨变换无法可靠映射时返回 `warnings`。
+- 响应：
+  ```json
+  {
+    "export": {
+      "id": "…", "project_id": "…", "branch_id": "…",
+      "format": "zip", "filename": "<id>.zip",
+      "size_bytes": 12345, "sha256": "…", "created_at": 0
+    },
+    "draft_name": "工程名_<short_id>",
+    "duration_ms": 3000,
+    "clip_count": 2,
+    "warnings": []
+  }
+  ```
+- 导出记录落 `project_export`，`GET /exports/:id/file` 按 `.zip` 返回 `application/zip`；
+  ZIP 内草稿目录可直接复制到剪映草稿位置。剪映版本差异仍需按对应版本核对。
+
 ## 工作流导出 / 导入
 
 ```http
@@ -924,6 +1104,9 @@ POST /api/v1/projects/:id/workflows/import
 ```http
 GET    /api/v1/projects/:id/workflows
 POST   /api/v1/projects/:id/workflows
+GET    /api/v1/workflows?scope=global|project&project_id=...
+POST   /api/v1/workflows
+POST   /api/v1/workflows/:id/copy
 GET    /api/v1/workflows/:id
 PUT    /api/v1/workflows/:id
 DELETE /api/v1/workflows/:id
@@ -962,8 +1145,9 @@ POST   /api/v1/workflow-runs/:id/retry
   `{{id.outputs}}`、矩阵变量；未知变量直接报错，不把占位符发给模型。
 - 条件：`{{ref}}`（非空）、`{{ref}} contains / not_contains / equals / not_equals 文本`。
   条件不满足的节点跳过，依赖它的节点也标记为跳过。
-- 矩阵：`matrix: {变量: [值...]}` 按笛卡尔积执行多次；结果放在
-  `nodes.<id>.outputs`，`text` 为各次结果换行拼接，`count` 为次数。
+- 矩阵：`matrix: {变量: [值...]}` 按笛卡尔积拆成独立调用并发提交；远程直接执行，loopback
+  本地模型由网关串行。结果按组合顺序放在 `nodes.<id>.outputs`，`text` 为各次结果换行拼接，
+  `count` 为次数。
 - 循环：`loop: {var: "shot", items: ["近景", "远景"]}` 是单变量矩阵的语法糖，
   模板里可用 `{{shot}}` 或 `{{item}}`；同一节点不能同时用 matrix/loop 定义同一变量。
 - 首帧：视频节点可写 `options.first_frame_asset_id: "{{n1.asset_id}}"`，执行器读取图片素材
@@ -981,30 +1165,47 @@ POST   /api/v1/workflow-runs/:id/retry
   运行（返回 `202`）；只允许终态运行。
 - 服务重启时遗留的 queued/running 会被标记为 failed（“服务重启，运行已中断”）。
 - 删除工作流会级联删除其运行记录。
+- 工作流分全局（内置 + 自定义）与工程两级；内置来自 `config/library/workflows.json`，只读，
+  工程列表自动包含全局项；编辑内置或跨作用域另存时通过 `POST /api/v1/workflows`
+  创建自定义全局/工程工作流。`/workflows/:id/copy` 仅保留旧客户端兼容。
+- 节点支持 `label`、`when`、`options`、`matrix`、`loop`、`discussion`、`depends_on` 与
+  `position: {x, y}`，界面会展示并允许编辑每个参数的明细；保存后原样返回。
 
 ## Agent 对话
 
-- 内置身份开箱即用，不需要用户配置提示词：`assistant`（通用助手）、`screenwriter`（编剧）、
-  `director`（导演）、`prompt_engineer`（提示词工程师）、`asset_reviewer`（素材审片）。
-  `GET /api/v1/agent/identities` 返回名称、说明、开场白、建议问题与系统提示词；
-  新建会话默认 `assistant`，可用 `PATCH /api/v1/agent/sessions/:id` 切换，下一轮生效。
+- Agent 固定为通用助手身份 `assistant`，不提供身份列表或切换接口；旧客户端传入的
+  `identity` 会被忽略，会话响应中的 `identity` 始终为 `assistant`。
 - 历史超过 24k 字符预算时，按完整用户轮次裁剪；被裁掉的旧轮次先让模型压成
   400 字摘要（同样走 `authorize_text` 花费门禁），摘要失败则退化为“已省略”提示。
 - `agent_subtask`：模型可把独立子任务交给新子会话执行。子会话出现在会话列表，
   共用工程/工具/模型/花费网关；最多嵌套 2 层，子层不再获得 `agent_subtask`。
-- 工具审批：默认不拦截。配置 `agent/approval` 为 `{"tools": ["project_create"]}`
+- 工具审批：默认不拦截。配置 `agent/approval` 为 `{"tools": ["model_config_set"]}`
   或 `{"all": true}` 后，Agent 调用对应工具前挂起，前端弹窗允许/拒绝；
   拒绝会作为 tool 结果回灌（`rejected: true`），不会执行工具。
+- 工具面已收敛为：`job_create`、`prompt_compile`、`config_resolve`、`model_config_set`、
+  `db_query`（单条只读 SQLite）、`python_run`（受控临时目录 Python）、`ui_guide`
+  （界面高亮/操作引导脚本）以及服务端注入的 `agent_subtask`；普通数据读取交给
+  `db_query`，计算/文本处理交给 `python_run`。
+- 工程只能由用户创建、改名、归档和删除；Agent 工具不暴露工程表或工程管理动作，也不能
+  传 `project_id` 读取或操作其他工程。
+- Agent 运行进度通过 `/api/v1/events` 的 SSE 推送：`invalidate` + `topic=agent`，
+  `data` 为 `{kind: "agent_progress", session_id, phase, step?, round?, tool?, ok?, rejected?, elapsed_ms?}`。
+  事件只含安全运行元数据，不包含模型原文、工具参数/结果、SQL/Python 源码或密钥。
+- `ui_guide` 工具执行后额外推送 `{kind: "ui_guide", session_id, guide}`；前端高亮
+  `selector`（支持 `data-guide-id` / `data-testid` 的值或 CSS 选择器），在旁边显示
+  `instruction`，等待 `click/input/change/dblclick/hover/manual`，用户可随时退出。
+  Agent 只发引导脚本，不代替用户点击或修改界面状态。
 
 ```http
 POST /api/v1/agent/sessions
-{"project_id": null, "title": "新对话", "identity": "assistant"}
+{"project_id": "01900000-0000-7000-8000-000000000001", "title": "新对话"}
 
 POST /api/v1/agent/sessions/:id/messages
-{"content": "列出我的工程"}
+{"content": "列出当前工程的素材"}
 ```
 
-- 一轮对话最多 8 次工具调用；工具结果以 `tool` 消息回灌模型。
+- 工具调用轮数不设固定上限；工具结果以 `tool` 消息回灌模型，每轮仍经过费用网关与
+  上下文预算裁剪。会话必须绑定工程，列表和工具执行都只作用于该工程。
 - 历史最多回灌 200 条消息；超过 24k 字符时从最早的完整用户轮次开始丢弃，
   并在 prompt 里说明省略了多少条，避免拆散 tool_calls/tool 结果。
 - 模型请求带 `max_tokens=1000`，与花费估价的输出上限一致。
@@ -1016,7 +1217,7 @@ POST /api/v1/agent/sessions/:id/messages
   - 超过阈值（默认 1 元）→ 挂起并出现在 `/api/v1/cost/pending`，等用户确认；
   - 低于阈值 → 直接调用；
   - 价格表查不到 → 按保守默认价，且**一律确认**，不静默放行。
-- 工具面只包含读和安全的创建操作（工程/作业），不包含删除、归档、审阅或花费确认。
+- 工具面不包含删除、归档、审阅、花费确认或密钥写入；这些只能由用户在界面操作。
 - 工具执行失败不会中断整轮对话，错误以 `{"error": "..."}` 回灌给模型。
 
 ## 视频镜头分析

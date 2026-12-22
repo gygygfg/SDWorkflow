@@ -45,12 +45,10 @@ fn read_prproj_without_sequences_is_error_prproj_rs_173() {
 
 #[test]
 fn read_prproj_missing_fps_and_empty_tracks_warns_prproj_rs_149() {
-    let xml = doc(
-        r#"
+    let xml = doc(r#"
   <Sequence ObjectUID="seq-empty">
     <Name>空序列</Name>
-  </Sequence>"#,
-    );
+  </Sequence>"#);
     let project = read_prproj(xml.as_bytes()).unwrap();
     assert_eq!(project.sequences.len(), 1);
     let sequence = &project.sequences[0];
@@ -79,14 +77,12 @@ fn read_prproj_missing_fps_and_empty_tracks_warns_prproj_rs_149() {
 
 #[test]
 fn sequence_size_uses_width_height_when_no_frame_rect_prproj_rs_314() {
-    let xml = doc(
-        r#"
+    let xml = doc(r#"
   <Sequence ObjectUID="seq-size">
     <Name>带尺寸</Name>
     <Width>1280</Width>
     <Height>720</Height>
-  </Sequence>"#,
-    );
+  </Sequence>"#);
     let project = read_prproj(xml.as_bytes()).unwrap();
     let sequence = &project.sequences[0];
     assert_eq!((sequence.width, sequence.height), (1280, 720));
@@ -146,7 +142,10 @@ fn unparsable_clip_and_missing_media_path_warn_prproj_rs_119() {
     assert_eq!(clip.name, "片段");
     assert!(clip.media_path.is_none());
     assert!(
-        project.warnings.iter().any(|w| w.contains("1 个片段无法解析")),
+        project
+            .warnings
+            .iter()
+            .any(|w| w.contains("1 个片段无法解析")),
         "{:?}",
         project.warnings
     );

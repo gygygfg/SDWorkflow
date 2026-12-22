@@ -36,6 +36,12 @@ pub const ROUTES: &[RouteInfo] = &[
         auth: true,
     },
     RouteInfo {
+        method: "POST",
+        path: "/api/v1/models/install",
+        feature: "models",
+        auth: true,
+    },
+    RouteInfo {
         method: "GET",
         path: "/api/v1/projects",
         feature: "projects",
@@ -247,6 +253,12 @@ pub const ROUTES: &[RouteInfo] = &[
     },
     RouteInfo {
         method: "POST",
+        path: "/api/v1/jobs/:id/retry",
+        feature: "jobs",
+        auth: true,
+    },
+    RouteInfo {
+        method: "POST",
         path: "/api/v1/jobs/:id/cancel",
         feature: "jobs",
         auth: true,
@@ -306,6 +318,12 @@ pub const ROUTES: &[RouteInfo] = &[
         auth: true,
     },
     RouteInfo {
+        method: "POST",
+        path: "/api/v1/projects/:id/exports/jianying",
+        feature: "exports",
+        auth: true,
+    },
+    RouteInfo {
         method: "GET",
         path: "/api/v1/projects/:id/exports",
         feature: "exports",
@@ -332,6 +350,12 @@ pub const ROUTES: &[RouteInfo] = &[
     RouteInfo {
         method: "POST",
         path: "/api/v1/prompts/compile",
+        feature: "prompts",
+        auth: true,
+    },
+    RouteInfo {
+        method: "POST",
+        path: "/api/v1/prompts/refine",
         feature: "prompts",
         auth: true,
     },
@@ -426,6 +450,12 @@ pub const ROUTES: &[RouteInfo] = &[
         auth: true,
     },
     RouteInfo {
+        method: "DELETE",
+        path: "/api/v1/agent/sessions/:id",
+        feature: "agent",
+        auth: true,
+    },
+    RouteInfo {
         method: "GET",
         path: "/api/v1/agent/sessions/:id/messages",
         feature: "agent",
@@ -434,12 +464,6 @@ pub const ROUTES: &[RouteInfo] = &[
     RouteInfo {
         method: "POST",
         path: "/api/v1/agent/sessions/:id/messages",
-        feature: "agent",
-        auth: true,
-    },
-    RouteInfo {
-        method: "GET",
-        path: "/api/v1/agent/identities",
         feature: "agent",
         auth: true,
     },
@@ -458,6 +482,18 @@ pub const ROUTES: &[RouteInfo] = &[
     RouteInfo {
         method: "POST",
         path: "/api/v1/agent/tool-approvals/:id/decision",
+        feature: "agent",
+        auth: true,
+    },
+    RouteInfo {
+        method: "GET",
+        path: "/api/v1/agent/user-asks/pending",
+        feature: "agent",
+        auth: true,
+    },
+    RouteInfo {
+        method: "POST",
+        path: "/api/v1/agent/user-asks/:id/answer",
         feature: "agent",
         auth: true,
     },
@@ -512,6 +548,24 @@ pub const ROUTES: &[RouteInfo] = &[
     RouteInfo {
         method: "POST",
         path: "/api/v1/projects/:id/workflows",
+        feature: "workflows",
+        auth: true,
+    },
+    RouteInfo {
+        method: "GET",
+        path: "/api/v1/workflows",
+        feature: "workflows",
+        auth: true,
+    },
+    RouteInfo {
+        method: "POST",
+        path: "/api/v1/workflows",
+        feature: "workflows",
+        auth: true,
+    },
+    RouteInfo {
+        method: "POST",
+        path: "/api/v1/workflows/:id/copy",
         feature: "workflows",
         auth: true,
     },
@@ -590,6 +644,30 @@ pub const ROUTES: &[RouteInfo] = &[
     RouteInfo {
         method: "GET",
         path: "/api/v1/diagnostics",
+        feature: "system",
+        auth: true,
+    },
+    RouteInfo {
+        method: "GET",
+        path: "/api/v1/diagnostics/logs",
+        feature: "system",
+        auth: true,
+    },
+    RouteInfo {
+        method: "GET",
+        path: "/api/v1/diagnostics/log-upload",
+        feature: "system",
+        auth: true,
+    },
+    RouteInfo {
+        method: "PUT",
+        path: "/api/v1/diagnostics/log-upload",
+        feature: "system",
+        auth: true,
+    },
+    RouteInfo {
+        method: "DELETE",
+        path: "/api/v1/diagnostics/log-upload",
         feature: "system",
         auth: true,
     },
@@ -679,6 +757,30 @@ pub const ROUTES: &[RouteInfo] = &[
     },
     RouteInfo {
         method: "GET",
+        path: "/api/v1/projects/:id/episodes",
+        feature: "projects",
+        auth: true,
+    },
+    RouteInfo {
+        method: "POST",
+        path: "/api/v1/projects/:id/episodes",
+        feature: "projects",
+        auth: true,
+    },
+    RouteInfo {
+        method: "PATCH",
+        path: "/api/v1/episodes/:id",
+        feature: "projects",
+        auth: true,
+    },
+    RouteInfo {
+        method: "DELETE",
+        path: "/api/v1/episodes/:id",
+        feature: "projects",
+        auth: true,
+    },
+    RouteInfo {
+        method: "GET",
         path: "/api/v1/projects/:id/characters",
         feature: "characters",
         auth: true,
@@ -686,6 +788,30 @@ pub const ROUTES: &[RouteInfo] = &[
     RouteInfo {
         method: "POST",
         path: "/api/v1/projects/:id/characters",
+        feature: "characters",
+        auth: true,
+    },
+    RouteInfo {
+        method: "GET",
+        path: "/api/v1/characters",
+        feature: "characters",
+        auth: true,
+    },
+    RouteInfo {
+        method: "POST",
+        path: "/api/v1/characters",
+        feature: "characters",
+        auth: true,
+    },
+    RouteInfo {
+        method: "POST",
+        path: "/api/v1/characters/:id/copy",
+        feature: "characters",
+        auth: true,
+    },
+    RouteInfo {
+        method: "GET",
+        path: "/api/v1/characters/:id/thumbnail",
         feature: "characters",
         auth: true,
     },
@@ -750,6 +876,12 @@ pub const ROUTES: &[RouteInfo] = &[
         auth: true,
     },
     RouteInfo {
+        method: "POST",
+        path: "/api/v1/styles",
+        feature: "styles",
+        auth: true,
+    },
+    RouteInfo {
         method: "GET",
         path: "/api/v1/style-assets",
         feature: "styles",
@@ -771,6 +903,60 @@ pub const ROUTES: &[RouteInfo] = &[
         method: "GET",
         path: "/api/v1/styles/:id",
         feature: "styles",
+        auth: true,
+    },
+    RouteInfo {
+        method: "PUT",
+        path: "/api/v1/styles/:id",
+        feature: "styles",
+        auth: true,
+    },
+    RouteInfo {
+        method: "DELETE",
+        path: "/api/v1/styles/:id",
+        feature: "styles",
+        auth: true,
+    },
+    RouteInfo {
+        method: "POST",
+        path: "/api/v1/styles/:id/copy",
+        feature: "styles",
+        auth: true,
+    },
+    RouteInfo {
+        method: "GET",
+        path: "/api/v1/effects",
+        feature: "effects",
+        auth: true,
+    },
+    RouteInfo {
+        method: "POST",
+        path: "/api/v1/effects",
+        feature: "effects",
+        auth: true,
+    },
+    RouteInfo {
+        method: "GET",
+        path: "/api/v1/effects/:id",
+        feature: "effects",
+        auth: true,
+    },
+    RouteInfo {
+        method: "PUT",
+        path: "/api/v1/effects/:id",
+        feature: "effects",
+        auth: true,
+    },
+    RouteInfo {
+        method: "DELETE",
+        path: "/api/v1/effects/:id",
+        feature: "effects",
+        auth: true,
+    },
+    RouteInfo {
+        method: "POST",
+        path: "/api/v1/effects/:id/copy",
+        feature: "effects",
         auth: true,
     },
     RouteInfo {

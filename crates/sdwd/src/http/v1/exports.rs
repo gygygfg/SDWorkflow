@@ -9,7 +9,7 @@ use axum::Json;
 use sdw_contract::dto::{
     BatchExportItemResponse, BatchExportRequest, BatchExportResponse, BranchQuery,
     ExportCheckResponse, ExportIssueResponse, ExportResponse, ExportTimelineSummaryResponse,
-    ExportUnreviewedResponse,
+    ExportUnreviewedResponse, JianYingExportResponse,
 };
 use sdw_contract::envelope::{Data, List};
 use sdw_domain::ids::ProjectId;
@@ -30,14 +30,29 @@ pub async fn create(
         .map_err(|e| from_app(e, &req.0))?;
     Ok((
         StatusCode::CREATED,
+        Json(Data::with_request_id(to_response(record), req.0)),
+    ))
+}
+
+pub async fn create_jianying(
+    State(state): State<Arc<AppState>>,
+    IdPath(project_id): IdPath<ProjectId>,
+    ApiQuery(query): ApiQuery<BranchQuery>,
+    req: ReqId,
+) -> Result<(StatusCode, Json<Data<JianYingExportResponse>>), HttpError> {
+    let outcome = state
+        .exports
+        .create_jianying(project_id, query.branch_id)
+        .map_err(|e| from_app(e, &req.0))?;
+    Ok((
+        StatusCode::CREATED,
         Json(Data::with_request_id(
-            ExportResponse {
-                id: record.id,
-                project_id: record.project_id,
-                branch_id: record.branch_id,
-                size_bytes: record.size_bytes,
-                sha256: record.sha256,
-                created_at: record.created_at,
+            JianYingExportResponse {
+                export: to_response(outcome.record),
+                draft_name: outcome.draft_name,
+                duration_ms: outcome.duration_ms,
+                clip_count: outcome.clip_count,
+                warnings: outcome.warnings,
             },
             req.0,
         )),
@@ -53,17 +68,7 @@ pub async fn list(
         .exports
         .list(project_id)
         .map_err(|e| from_app(e, &req.0))?;
-    let items = records
-        .into_iter()
-        .map(|record| ExportResponse {
-            id: record.id,
-            project_id: record.project_id,
-            branch_id: record.branch_id,
-            size_bytes: record.size_bytes,
-            sha256: record.sha256,
-            created_at: record.created_at,
-        })
-        .collect();
+    let items = records.into_iter().map(to_response).collect();
     Ok(Json(List::new(items, None).with_request_id(req.0)))
 }
 
@@ -73,17 +78,7 @@ pub async fn get(
     req: ReqId,
 ) -> Result<Json<Data<ExportResponse>>, HttpError> {
     let record = state.exports.get(&id).map_err(|e| from_app(e, &req.0))?;
-    Ok(Json(Data::with_request_id(
-        ExportResponse {
-            id: record.id,
-            project_id: record.project_id,
-            branch_id: record.branch_id,
-            size_bytes: record.size_bytes,
-            sha256: record.sha256,
-            created_at: record.created_at,
-        },
-        req.0,
-    )))
+    Ok(Json(Data::with_request_id(to_response(record), req.0)))
 }
 
 pub async fn file(
@@ -92,11 +87,12 @@ pub async fn file(
     req: ReqId,
 ) -> Result<Response, HttpError> {
     let file = state.exports.file(&id).map_err(|e| from_app(e, &req.0))?;
-    let filename = format!("{}.mp4", file.record.id);
+    let (format, mime) = export_format(&file.record);
+    let filename = format!("{}.{format}", file.record.id);
     let mut response = Response::new(Body::from(file.bytes));
     response
         .headers_mut()
-        .insert(header::CONTENT_TYPE, HeaderValue::from_static("video/mp4"));
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
     response.headers_mut().insert(
         header::CONTENT_DISPOSITION,
         HeaderValue::from_str(&format!("attachment; filename=\"{filename}\""))
@@ -171,14 +167,7 @@ pub async fn batch(
         .map(|item| BatchExportItemResponse {
             project_id: item.project_id,
             ok: item.export.is_some(),
-            export: item.export.map(|record| ExportResponse {
-                id: record.id,
-                project_id: record.project_id,
-                branch_id: record.branch_id,
-                size_bytes: record.size_bytes,
-                sha256: record.sha256,
-                created_at: record.created_at,
-            }),
+            export: item.export.map(to_response),
             error: item.error,
         })
         .collect();
@@ -190,4 +179,27 @@ pub async fn batch(
         },
         req.0,
     )))
+}
+
+fn export_format(record: &sdw_app::ports::ExportRecord) -> (&'static str, &'static str) {
+    if record.rel_path.to_ascii_lowercase().ends_with(".zip") {
+        ("zip", "application/zip")
+    } else {
+        ("mp4", "video/mp4")
+    }
+}
+
+fn to_response(record: sdw_app::ports::ExportRecord) -> ExportResponse {
+    let (format, _) = export_format(&record);
+    let filename = format!("{}.{format}", record.id);
+    ExportResponse {
+        id: record.id,
+        project_id: record.project_id,
+        branch_id: record.branch_id,
+        format: format.into(),
+        filename,
+        size_bytes: record.size_bytes,
+        sha256: record.sha256,
+        created_at: record.created_at,
+    }
 }

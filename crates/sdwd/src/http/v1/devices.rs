@@ -45,7 +45,7 @@ pub async fn create_pairing_code(
         code: grant.code,
         expires_at: grant.expires_at,
         qr_payload: grant.qr_payload,
-        public_url: crate::relay::ready_public_url(&state),
+        public_url: crate::relay::ready_public_url(&state).await,
     };
     Ok((
         StatusCode::CREATED,

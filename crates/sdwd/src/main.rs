@@ -16,7 +16,7 @@ use sdw_adapters::{EventBus, FfmpegComposer, LocalPackWriter, ThumbnailCache};
 use sdw_app::worker::WorkerOutcome;
 use sdw_store::Db;
 
-/// `sdwd style-assets [status]` / `sdwd style-assets install <id> [--file 本地包]`。
+/// `sdwd style-assets [status]` / `install <id>` / `generate [id ...]`。
 fn run_style_assets(args: &[String]) -> anyhow::Result<()> {
     let catalog = sdwd::bootstrap::load_style_catalog();
     let home = std::env::var("SDW_HOME")
@@ -43,11 +43,22 @@ fn run_style_assets(args: &[String]) -> anyhow::Result<()> {
                     })
                 })
                 .collect();
+            let generated = catalog
+                .styles()
+                .iter()
+                .filter(|style| {
+                    sdw_app::style_assets::generated_frame_path(&home, &style.id).is_some()
+                })
+                .count();
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
                     "enabled": catalog.assets().enabled,
                     "root": root.to_string_lossy(),
+                    "generated": {
+                        "count": generated,
+                        "dir": root.join(sdw_app::style_assets::GENERATED_DIR).to_string_lossy(),
+                    },
                     "packs": packs,
                 }))?
             );
@@ -79,8 +90,176 @@ fn run_style_assets(args: &[String]) -> anyhow::Result<()> {
             println!("installed: {}", target.display());
             Ok(())
         }
-        Some(other) => anyhow::bail!("未知 style-assets 子命令：{other}（status | install）"),
+        Some("generate") => run_style_assets_generate(args, &catalog, &home),
+        Some(other) => {
+            anyhow::bail!("未知 style-assets 子命令：{other}（status | install | generate）")
+        }
     }
+}
+
+fn run_style_assets_generate(
+    args: &[String],
+    catalog: &sdw_app::styles::StyleCatalog,
+    home: &std::path::Path,
+) -> anyhow::Result<()> {
+    use futures_util::stream::{self, StreamExt};
+    use sdw_adapters::ark::ArkGateway;
+    use sdw_adapters::provider_catalog::find_provider;
+    use sdw_app::ports::ModelRoute;
+
+    let ark = find_provider("ark").ok_or_else(|| anyhow::anyhow!("缺少火山方舟供应商定义"))?;
+    let default_model = ark
+        .default_models
+        .iter()
+        .find(|item| item.model_type == "image")
+        .map(|item| item.id)
+        .ok_or_else(|| anyhow::anyhow!("火山方舟没有默认图片模型"))?;
+    let mut model = std::env::var("SDW_STYLE_IMAGE_MODEL")
+        .or_else(|_| std::env::var("ARK_IMAGE_MODEL"))
+        .unwrap_or_else(|_| default_model.to_string());
+    let mut size: Option<String> = None;
+    let mut parallel = 3usize;
+    let mut force = false;
+    let mut ids = Vec::new();
+    let mut index = 3;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--model" => {
+                model = args
+                    .get(index + 1)
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("--model 缺参数"))?;
+                index += 2;
+            }
+            "--size" => {
+                size = Some(
+                    args.get(index + 1)
+                        .cloned()
+                        .ok_or_else(|| anyhow::anyhow!("--size 缺参数"))?,
+                );
+                index += 2;
+            }
+            "--parallel" => {
+                parallel = args
+                    .get(index + 1)
+                    .ok_or_else(|| anyhow::anyhow!("--parallel 缺参数"))?
+                    .parse::<usize>()
+                    .map_err(|_| anyhow::anyhow!("--parallel 必须是 1-6 的整数"))?
+                    .clamp(1, 6);
+                index += 2;
+            }
+            "--force" => {
+                force = true;
+                index += 1;
+            }
+            flag if flag.starts_with('-') => {
+                anyhow::bail!("未知 style-assets generate 参数：{flag}")
+            }
+            id => {
+                ids.push(id.to_string());
+                index += 1;
+            }
+        }
+    }
+
+    let key_env = std::iter::once(ark.key_env)
+        .chain(ark.fallback_key_envs.iter().copied())
+        .find(|name| {
+            std::env::var(name)
+                .map(|value| !value.trim().is_empty())
+                .unwrap_or(false)
+        })
+        .map(str::to_string)
+        .ok_or_else(|| anyhow::anyhow!("未设置 ARK_API_KEY / DOUBAO_API_KEY，无法调用火山方舟"))?;
+    let base_url = std::env::var("ARK_BASE_URL").unwrap_or_else(|_| ark.base_url.to_string());
+
+    let selected = if ids.is_empty() {
+        catalog.styles().to_vec()
+    } else {
+        let mut cards = Vec::with_capacity(ids.len());
+        for id in ids {
+            cards.push(
+                catalog
+                    .get(&id)
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("风格卡 {id} 不存在"))?,
+            );
+        }
+        cards
+    };
+    let mut seen = std::collections::HashSet::new();
+    let pending: Vec<_> = selected
+        .into_iter()
+        .filter(|card| seen.insert(card.id.clone()))
+        .filter(|card| {
+            force || sdw_app::style_assets::generated_frame_path(home, &card.id).is_none()
+        })
+        .collect();
+    if pending.is_empty() {
+        println!("所有选中的风格卡都已有火山方舟参考图；需要重生成请加 --force。");
+        return Ok(());
+    }
+
+    println!(
+        "调用火山方舟生成 {} 张风格参考图：模型 {model}，并发 {parallel}",
+        pending.len()
+    );
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let gateway = Arc::new(ArkGateway::new());
+    let failed = runtime.block_on(async {
+        let mut stream = stream::iter(pending.into_iter().map(|card| {
+            let gateway = gateway.clone();
+            let base_url = base_url.clone();
+            let key_env = key_env.clone();
+            let model = model.clone();
+            let size = size.clone();
+            async move {
+                let route = ModelRoute {
+                    provider: "ark".into(),
+                    base_url,
+                    model,
+                    api_key_env: Some(key_env),
+                    timeout_secs: 240,
+                    options: serde_json::json!({}),
+                };
+                let requested_size = size
+                    .as_deref()
+                    .unwrap_or_else(|| sdw_app::style_assets::frame_size(&card));
+                let prompt = sdw_app::style_assets::frame_prompt(&card);
+                let result = gateway
+                    .generate_image(&route, &prompt, requested_size)
+                    .await
+                    .map_err(|error| error.to_string())
+                    .and_then(|media| {
+                        sdw_app::style_assets::save_generated_frame(
+                            home,
+                            &card.id,
+                            &media.mime,
+                            &media.bytes,
+                        )
+                    });
+                (card.id, result)
+            }
+        }))
+        .buffer_unordered(parallel);
+        let mut failed = 0usize;
+        while let Some((id, result)) = stream.next().await {
+            match result {
+                Ok(path) => println!("  {id}: {}", path.display()),
+                Err(error) => {
+                    failed += 1;
+                    eprintln!("  {id}: 失败 - {error}");
+                }
+            }
+        }
+        failed
+    });
+    if failed > 0 {
+        anyhow::bail!("{failed} 张风格参考图生成失败");
+    }
+    Ok(())
 }
 
 /// `sdwd sources list` / `sdwd sources bench [--query 词] [--samples N]`。
@@ -327,6 +506,10 @@ fn main() -> anyhow::Result<()> {
         }),
     );
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|arg| arg == "--stop-service") {
+        sdwd::desktop::stop_background_service();
+        return Ok(());
+    }
     if args.get(1).map(String::as_str) == Some("update") {
         return run_update(&args);
     }
@@ -367,7 +550,7 @@ fn main() -> anyhow::Result<()> {
     });
     ensure_http_exposure_allowed(&addr, token_configured, insecure_lan)?;
     let tls_addr = std::env::var("SDW_TLS_ADDR").unwrap_or_else(|_| "0.0.0.0:8443".into());
-    ensure_tls_exposure_allowed(tls_enabled, &tls_addr, token_configured, insecure_lan)?;
+    ensure_tls_exposure_allowed(&tls_plan, &tls_addr, token_configured, insecure_lan)?;
     if !is_loopback_addr(&addr) && !tls_enabled {
         eprintln!("warning: HTTP 明文监听 {addr}（没有 TLS）；只应在可信网络或本地测试使用");
     }
@@ -411,20 +594,26 @@ fn ensure_http_exposure_allowed(
     )
 }
 
-/// TLS 暴露到非回环时必须有 token（v2 还没做设备配对），否则拒绝启动。
+/// 外部证书沿用严格门禁；自动自签 CA 的局域网入口由设备 token 中间件保护。
 fn ensure_tls_exposure_allowed(
-    tls_enabled: bool,
+    tls_plan: &sdwd::tls::TlsPlan,
     tls_addr: &str,
     token_configured: bool,
     insecure_lan: bool,
 ) -> anyhow::Result<()> {
-    if !tls_enabled || is_loopback_addr(tls_addr) || token_configured || insecure_lan {
+    if matches!(tls_plan, sdwd::tls::TlsPlan::None) {
+        return Ok(());
+    }
+    if matches!(tls_plan, sdwd::tls::TlsPlan::SelfSigned(_)) {
+        return Ok(());
+    }
+    if is_loopback_addr(tls_addr) || token_configured || insecure_lan {
         return Ok(());
     }
     anyhow::bail!(
         "拒绝把未鉴权的 HTTPS 服务暴露到非回环地址 {tls_addr}：\n\
-         设置 SDW_TOKEN（设备配对尚未实现）；\n\
-         本地测试可以显式加 --insecure-lan 走明文"
+         外部证书模式请设置 SDW_TOKEN；\n\
+         需要自动生成可配对 CA 时不要配置 SDW_TLS_CERT / SDW_TLS_KEY"
     )
 }
 
@@ -487,6 +676,7 @@ async fn run_server(
         token,
         &home,
         device_env,
+        matches!(tls_plan, sdwd::tls::TlsPlan::SelfSigned(_)),
     )?;
 
     // 任务栏进度 + 系统通知：轮询本地作业表，谁跑的作业都能看到
@@ -494,19 +684,11 @@ async fn run_server(
     #[cfg(windows)]
     spawn_native_monitor(state.jobs.clone());
 
-    if std::env::var("SDW_WORKER_AUTO").unwrap_or_else(|_| "0".into()) == "1" {
-        let worker = state.worker.clone();
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(2));
-            loop {
-                tick.tick().await;
-                match worker.run_once().await {
-                    Ok(WorkerOutcome::Idle) => {}
-                    Ok(outcome) => eprintln!("worker outcome: {outcome:?}"),
-                    Err(error) => eprintln!("worker error: {error}"),
-                }
-            }
-        });
+    if worker_auto_enabled() {
+        let concurrency = worker_concurrency();
+        for _ in 0..concurrency {
+            tokio::spawn(run_worker_loop(state.worker.clone()));
+        }
     }
 
     // 公网中转：应用已有链路（没有就交给 spawn_enroll 自动申请）+ 守护 frpc。
@@ -570,6 +752,57 @@ async fn run_server(
         }
     }
     Ok(())
+}
+
+fn worker_auto_enabled() -> bool {
+    worker_auto_enabled_value(std::env::var("SDW_WORKER_AUTO").ok().as_deref())
+}
+
+fn worker_auto_enabled_value(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
+fn worker_concurrency() -> usize {
+    worker_concurrency_value(std::env::var("SDW_WORKER_CONCURRENCY").ok().as_deref())
+}
+
+fn worker_concurrency_value(raw: Option<&str>) -> usize {
+    raw.and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(3)
+        .clamp(1, 8)
+}
+
+async fn run_worker_loop(worker: Arc<sdw_app::worker::JobWorker>) {
+    loop {
+        match worker.run_once().await {
+            Ok(WorkerOutcome::Idle) => {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            Ok(WorkerOutcome::Failed(job)) => {
+                sdwd::logging::log(
+                    sdwd::logging::Level::Warn,
+                    "job_failed",
+                    serde_json::json!({
+                        "job_id": job.id.to_string(),
+                        "kind": job.kind,
+                        "error": job.error,
+                    }),
+                );
+            }
+            Ok(_) => {}
+            Err(error) => {
+                sdwd::logging::log(
+                    sdwd::logging::Level::Warn,
+                    "job_worker_error",
+                    serde_json::json!({ "error": error.to_string() }),
+                );
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+    }
 }
 
 async fn shutdown_signal() {
@@ -1043,10 +1276,41 @@ mod tests {
 
     #[test]
     fn non_loopback_tls_requires_token() {
-        assert!(ensure_tls_exposure_allowed(false, "0.0.0.0:8443", false, false).is_ok());
-        assert!(ensure_tls_exposure_allowed(true, "127.0.0.1:8443", false, false).is_ok());
-        assert!(ensure_tls_exposure_allowed(true, "0.0.0.0:8443", true, false).is_ok());
-        assert!(ensure_tls_exposure_allowed(true, "0.0.0.0:8443", false, true).is_ok());
-        assert!(ensure_tls_exposure_allowed(true, "0.0.0.0:8443", false, false).is_err());
+        use sdwd::tls::{TlsMaterial, TlsPlan};
+
+        let external = TlsPlan::External {
+            cert: PathBuf::from("cert.pem"),
+            key: PathBuf::from("key.pem"),
+        };
+        let self_signed = TlsPlan::SelfSigned(TlsMaterial {
+            dir: PathBuf::from("."),
+            ca_pem: PathBuf::from("ca.pem"),
+            cert: PathBuf::from("server.pem"),
+            key: PathBuf::from("server.key"),
+            fingerprint: "0".repeat(64),
+        });
+
+        // 未启用 TLS 或自动自签（由设备 token 中间件保护）时不走外部证书门禁。
+        assert!(ensure_tls_exposure_allowed(&TlsPlan::None, "0.0.0.0:8443", false, false).is_ok());
+        assert!(ensure_tls_exposure_allowed(&self_signed, "0.0.0.0:8443", false, false).is_ok());
+
+        // 外部证书仍要求回环、token 或显式 insecure-lan。
+        assert!(ensure_tls_exposure_allowed(&external, "127.0.0.1:8443", false, false).is_ok());
+        assert!(ensure_tls_exposure_allowed(&external, "0.0.0.0:8443", true, false).is_ok());
+        assert!(ensure_tls_exposure_allowed(&external, "0.0.0.0:8443", false, true).is_ok());
+        assert!(ensure_tls_exposure_allowed(&external, "0.0.0.0:8443", false, false).is_err());
+    }
+
+    #[test]
+    fn worker_defaults_to_auto_and_accepts_parallel_override() {
+        assert!(worker_auto_enabled_value(None));
+        assert!(worker_auto_enabled_value(Some("1")));
+        assert!(!worker_auto_enabled_value(Some("0")));
+        assert!(!worker_auto_enabled_value(Some("off")));
+        assert_eq!(worker_concurrency_value(None), 3);
+        assert_eq!(worker_concurrency_value(Some("6")), 6);
+        assert_eq!(worker_concurrency_value(Some("0")), 1);
+        assert_eq!(worker_concurrency_value(Some("99")), 8);
+        assert_eq!(worker_concurrency_value(Some("bad")), 3);
     }
 }

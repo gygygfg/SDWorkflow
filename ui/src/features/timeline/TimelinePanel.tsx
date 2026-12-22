@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { branchesApi } from "../../shared/api/branches";
 import { ApiError } from "../../shared/api/client";
 import { projectsApi } from "../../shared/api/projects";
@@ -19,7 +19,6 @@ import {
 	endOf,
 	invalidateAfterBranchSwitch,
 	invalidateBranchList,
-	invalidateSavedTimeline,
 	newTimelineClip,
 	saveTimelineDoc,
 	switchTimelineBranch,
@@ -33,9 +32,15 @@ import {
 export function TimelinePanel({ projectId }: { projectId: string }) {
 	const queryClient = useQueryClient();
 	const [doc, setDoc] = useState<TimelineDoc | null>(null);
+	const [failedSaveSignature, setFailedSaveSignature] = useState<string | null>(
+		null,
+	);
 	const [subtitle, setSubtitle] = useState("");
 	const [targetTrackId, setTargetTrackId] = useState<string | null>(null);
 	const [branchName, setBranchName] = useState("");
+	const docRef = useRef<TimelineDoc | null>(null);
+	const lastServerDocRef = useRef<TimelineDoc | null>(null);
+	docRef.current = doc;
 
 	const branches = useQuery({
 		queryKey: ["branches", projectId],
@@ -59,10 +64,25 @@ export function TimelinePanel({ projectId }: { projectId: string }) {
 	useEffect(() => {
 		void branchId;
 		setDoc(null);
+		docRef.current = null;
+		lastServerDocRef.current = null;
+		setFailedSaveSignature(null);
 	}, [branchId]);
 
 	useEffect(() => {
-		if (timeline.data) setDoc(timeline.data.data.doc);
+		if (!timeline.data) return;
+		const serverDoc = timeline.data.data.doc;
+		const current = docRef.current;
+		const previousServer = lastServerDocRef.current;
+		const untouched =
+			!current ||
+			(previousServer !== null &&
+				JSON.stringify(current) === JSON.stringify(previousServer));
+		if (untouched) {
+			docRef.current = serverDoc;
+			setDoc(serverDoc);
+		}
+		lastServerDocRef.current = serverDoc;
 	}, [timeline.data]);
 
 	const save = useMutation({
@@ -77,9 +97,28 @@ export function TimelinePanel({ projectId }: { projectId: string }) {
 				timeline.data.data.revision,
 			);
 		},
-		onSuccess: (result) => {
-			setDoc(result.data.doc);
-			if (branchId) invalidateSavedTimeline(queryClient, projectId, branchId);
+		onMutate: () => ({ doc, branchId }),
+		onSuccess: (result, _variables, context) => {
+			if (context?.branchId) {
+				queryClient.setQueryData(
+					["timeline", projectId, context.branchId],
+					result,
+				);
+				void queryClient.invalidateQueries({
+					queryKey: ["export-check", projectId],
+				});
+			}
+			const latest = docRef.current;
+			if (
+				context?.branchId === branchId &&
+				latest &&
+				context.doc &&
+				JSON.stringify(latest) === JSON.stringify(context.doc)
+			) {
+				const saved = result.data.doc;
+				docRef.current = saved;
+				setDoc(saved);
+			}
 		},
 	});
 
@@ -103,6 +142,38 @@ export function TimelinePanel({ projectId }: { projectId: string }) {
 		!!doc &&
 		!!timeline.data &&
 		JSON.stringify(doc) !== JSON.stringify(timeline.data.data.doc);
+
+	const saveSignature = doc && branchId ? JSON.stringify(doc) : "";
+	const saveNow = save.mutate;
+	const savePending = save.isPending;
+	useEffect(() => {
+		if (
+			!doc ||
+			!branchId ||
+			!timeline.data ||
+			!dirty ||
+			savePending ||
+			failedSaveSignature === saveSignature
+		) {
+			return;
+		}
+		const timer = window.setTimeout(() => {
+			saveNow(undefined, {
+				onSuccess: () => setFailedSaveSignature(null),
+				onError: () => setFailedSaveSignature(saveSignature),
+			});
+		}, 700);
+		return () => window.clearTimeout(timer);
+	}, [
+		branchId,
+		doc,
+		dirty,
+		failedSaveSignature,
+		saveSignature,
+		saveNow,
+		savePending,
+		timeline.data,
+	]);
 
 	const requestSwitch = async (target: string) => {
 		if (!branchId || target === branchId) return;
@@ -528,13 +599,6 @@ export function TimelinePanel({ projectId }: { projectId: string }) {
 			)}
 
 			<div className="timeline-actions">
-				<button
-					type="button"
-					onClick={() => save.mutate()}
-					disabled={!doc || !branchId || save.isPending}
-				>
-					{save.isPending ? "保存中…" : "保存时间轴"}
-				</button>
 				{error ? <span className="form-error">{error}</span> : null}
 				{timeline.isError ? (
 					<span className="form-error">时间轴加载失败</span>

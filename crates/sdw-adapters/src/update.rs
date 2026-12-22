@@ -92,6 +92,10 @@ pub struct UpdateManifest {
     pub notes: String,
     #[serde(default)]
     pub published_at: String,
+    /// 发布清单里固定的安装包签名叶子证书 SHA-256。
+    /// 由发布脚本在 Ed25519 签名前写入；客户端只在密码学校验通过后采信。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signer_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -104,6 +108,8 @@ pub struct UpdateInfo {
     pub url: String,
     pub sha256: String,
     pub size: u64,
+    #[serde(default)]
+    pub signer_sha256: Option<String>,
     pub checked_at_ms: i64,
 }
 
@@ -192,6 +198,7 @@ impl UpdateClient {
             url: manifest.url,
             sha256: manifest.sha256,
             size: manifest.size,
+            signer_sha256: manifest.signer_sha256,
             checked_at_ms: sdw_domain::time::now_ms(),
         })
     }
@@ -279,9 +286,18 @@ impl UpdateClient {
                 manifest.size
             )));
         }
+        let signer_sha256 = manifest
+            .signer_sha256
+            .as_deref()
+            .map(normalize_signer_hex)
+            .transpose()?
+            .flatten();
         // 下载地址在 check 阶段就做协议校验，避免“检查通过、下载才发现”。
         parse_source(&manifest.url, self.allow_http)?;
-        Ok(manifest)
+        Ok(UpdateManifest {
+            signer_sha256,
+            ..manifest
+        })
     }
 
     async fn fetch_bytes(&self, source: &Source, limit: u64) -> Result<Vec<u8>, UpdateError> {
@@ -588,6 +604,23 @@ fn to_hex(bytes: &[u8]) -> String {
     out
 }
 
+fn normalize_signer_hex(raw: &str) -> Result<Option<String>, UpdateError> {
+    let normalized: String = raw
+        .chars()
+        .filter(|ch| !ch.is_ascii_whitespace() && *ch != ':' && *ch != '-')
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if normalized.is_empty() {
+        return Ok(None);
+    }
+    if normalized.len() != 64 || !normalized.chars().all(|ch| ch.is_ascii_hexdigit()) {
+        return Err(UpdateError::InvalidManifest(
+            "signer_sha256 必须是 64 位十六进制".into(),
+        ));
+    }
+    Ok(Some(normalized))
+}
+
 fn verify_signature(key: &[u8; 32], manifest: &[u8], raw: &[u8]) -> Result<(), UpdateError> {
     let text = std::str::from_utf8(raw).unwrap_or("").trim();
     let signature = if text.is_empty() {
@@ -663,6 +696,7 @@ mod tests {
                 size,
                 notes: "test".into(),
                 published_at: "2026-12-07T00:00:00Z".into(),
+                signer_sha256: None,
             }
         }
 
@@ -857,6 +891,39 @@ mod tests {
             client.check("2.0.0").await.unwrap_err(),
             UpdateError::InvalidManifest(_)
         ));
+
+        manifest.size = EXE.len() as u64;
+        manifest.signer_sha256 = Some("not-a-sha256".into());
+        std::fs::write(
+            f.dir.join("manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            client.check("2.0.0").await.unwrap_err(),
+            UpdateError::InvalidManifest(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn manifest_signer_fingerprint_is_forwarded() {
+        let f = fixture();
+        let mut manifest = f.manifest("3.0.0", &f.sha(), EXE.len() as u64);
+        let fingerprint = "AB".repeat(32);
+        manifest.signer_sha256 = Some(fingerprint.clone());
+        let path = f.write(&manifest, true);
+        let client = UpdateClient::with_options(
+            path.to_str().unwrap(),
+            Some(&f.public_hex),
+            false,
+            DEFAULT_MAX_INSTALLER_BYTES,
+        )
+        .unwrap();
+        let info = client.check("2.0.0").await.unwrap();
+        assert_eq!(
+            info.signer_sha256.as_deref(),
+            Some(fingerprint.to_ascii_lowercase().as_str())
+        );
     }
 
     #[test]

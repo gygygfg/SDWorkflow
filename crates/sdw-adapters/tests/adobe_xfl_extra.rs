@@ -139,7 +139,9 @@ fn read_xfl_missing_library_node_warns_xfl_rs_94() {
     assert_eq!(doc.width, 100);
     assert_eq!(doc.height, 80);
     assert!(
-        doc.warnings.iter().any(|w| w.contains("没有库（library）节点")),
+        doc.warnings
+            .iter()
+            .any(|w| w.contains("没有库（library）节点")),
         "{:?}",
         doc.warnings
     );
@@ -221,7 +223,9 @@ fn read_xfl_unimported_shapes_symbols_and_empty_timeline_warns_xfl_rs_180() {
         doc.warnings
     );
     assert!(
-        doc.warnings.iter().any(|w| w.contains("2 个元件实例未解析")),
+        doc.warnings
+            .iter()
+            .any(|w| w.contains("2 个元件实例未解析")),
         "{:?}",
         doc.warnings
     );

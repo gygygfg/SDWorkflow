@@ -76,3 +76,25 @@
   - Biome `format` 全量 117 个受检文件通过，改动文件 `biome check` 0 诊断；
   - Playwright `tests/projects.spec.ts` 28 项全部通过。
 - **未修项及原因**：无。所有本轮 5 条阻塞 findings 及全仓同类问题均已修复；未修改任何检查脚本或门禁阈值。
+
+### 本轮：commit `f769fcd` 阻塞项修复
+
+- **biome（2 error / 8 warn → 0）**：
+  - 用仓库检查所用 Biome 默认格式化规则重排了 `AgentPanel.tsx`、`shared/api/agent.ts`、`shared/api/generated/openapi.*`、`shared/api/types.ts`、`ui/tests/projects.spec.ts`，并按同一规则全仓排查、格式化了 `ui/src` 与 `ui/tests` 下所有受检 TS/TSX/JS/JSON 文件。
+  - 修复 `AgentPanel.tsx` 的 `noStaticElementInteractions`（过程区补语义容器）与 `useExhaustiveDependencies`（保留 projectId 重置语义并显式消费依赖），同时修复全仓同类 a11y/依赖/未使用导入与变量/重复 JSX 属性等问题；补全按钮与弹层键盘事件、语义化工具栏/列表、标签关联、稳定列表 key 与可选链。
+  - 保留并修复 `AgentPanel.tsx` 的 ask_user 选择流程与导入使用，修正 `AskUserChatBox` 参数名及类型声明；移除测试中的非空断言（统一改用 `must`）和 `innerText` 读取（`textContent` + 空白归一化）。
+- **complexity（0 error / 1 warn → 0）**：
+  - 降低 `AgentPanel.buildConversationItems` 嵌套：提取 `createProcessItem` / `appendAssistantProcess`。
+  - 全仓同类排查并拆分/下沉 `MarkdownContent.parseBlocks`、`UiGuideOverlay`、`LayoutSettingsPanel` 行组件、`useTimeline` 文档/片段动作 hook、`WorkflowsPanel` 节点参数校验与 `realtime.handleEvent`，全部消除 `nesting>=4` 与 `CC>25`。
+- **tsc（5 error → 0）**：确认 `AgentUserAsk` / `AgentUserAskOption` / `answerAsk` / `AskUserChatBox` 在最终代码中均被正确使用，补齐回调参数类型；全仓 `tsc -b` 通过。
+- **验证**：
+  - `cd ui && npm run build`（tsc + vite）通过；
+  - Biome 全量受检 TS/TSX/JS/JSON 文件 0 diagnostics；complexity 全量 0 findings；
+  - Playwright `agent-ask-user.spec.ts`、`workspace-customization.spec.ts`、`text-selection.spec.ts` 全部通过。
+- **未修项及原因**：无本轮检查项遗留；未修改任何检查脚本或门禁阈值。样式文件（CSS）不在本轮 biome findings 纳入范围内，未改动其既有规则告警。
+
+### 本轮：commit `f769fcd` leak-audit 阻塞项修复
+
+- **leak-audit error（1 → 0）**：将 `ui/src/features/agent/AgentPanel.tsx` 中 ask_user 多选确认按钮文案由测试字面量 `确定选择` 改写为 `确认所选`，未修改检查脚本或门禁阈值。
+- **全仓同类排查**：按审查同一规则对 `f769fcd` 改动文件集合（实现 11 个 / 测试 2 个，基线 `0b73979`）复跑 `leak-audit`，命中 0；未发现该改动集合内其余 L3 字面量泄露。仓库中其他存量 UI/测试共享文案（如资源选择弹窗的 `确定选择`）属于基线既有或不在本次审查改动集合内，未扩大改动范围以免影响既有交互与测试。
+- **验证**：`cd ui && npm run typecheck` 通过；Playwright `tests/agent-ask-user.spec.ts` 1 项通过。

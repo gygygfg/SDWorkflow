@@ -97,6 +97,19 @@ test("review card opens a detail drawer with history and safe purge", async ({
 
 	await page.getByTestId("tab-review").click();
 	await expect(page.locator(".review-card")).toHaveCount(2);
+	const card = page.locator(".review-card").first();
+	expect(await card.evaluate((node) => getComputedStyle(node).display)).toBe(
+		"grid",
+	);
+	const shotBox = await card.locator(".review-shot").boundingBox();
+	const infoBox = await card.locator(".review-card-info").boundingBox();
+	const cardBox = await card.boundingBox();
+	expect(cardBox).not.toBeNull();
+	expect(shotBox).not.toBeNull();
+	expect(infoBox).not.toBeNull();
+	expect(must(cardBox).height).toBeLessThan(220);
+	expect(must(infoBox).x).toBeGreaterThan(must(shotBox).x + 80);
+	await expect(card.locator(".label-form")).toHaveCount(0);
 
 	// 在「全部」里通过，素材不会从当前列表消失，方便确认状态立即回写。
 	await page.getByTestId("review-filter-all").click();
@@ -246,11 +259,17 @@ test("model settings page removes auto-configured role cards", async ({
 	await page.getByTestId("tab-config").click();
 	await page.getByTestId("config-cat-models").click();
 	await expect(
-		page.getByRole("heading", { name: "模型与供应商" }),
+		page.getByRole("heading", { name: "模型", exact: true }),
 	).toBeVisible();
 	await expect(page.locator(".model-card")).toHaveCount(0);
 	await expect(page.getByText("剧本、提示词、分镜描述")).toHaveCount(0);
 	await expect(page.getByText("镜头视频（默认走 ComfyUI）")).toHaveCount(0);
+	await expect(page.getByTestId("provider-card-bailian")).toHaveCount(0);
+
+	await page.getByTestId("config-cat-providers").click();
+	await expect(
+		page.getByRole("heading", { name: "供应商", exact: true }),
+	).toBeVisible();
 	await expect(page.getByTestId("provider-card-bailian")).toBeVisible();
 });
 
@@ -283,4 +302,162 @@ test("import and clear a ComfyUI workflow without editing JSON", async ({
 	await panel.getByRole("button", { name: "清除" }).click();
 	await expect(panel).toContainText("未配置");
 	await request.delete("/api/v1/config/models/video?scope=global");
+});
+
+test("global resources are inherited by projects and built-ins save as editable copies", async ({
+	page,
+}) => {
+	await page.goto("/ui/");
+	await newProject(page, `LIB-${Date.now()}`);
+	await page.getByTestId("tab-config").click();
+
+	// 工作流：工程自动继承全局；内置项可编辑并另存到项目，不再有复制按钮。
+	await page.getByTestId("config-cat-workflows").click();
+	await page.getByRole("button", { name: "全局", exact: true }).click();
+	await expect(
+		page.getByRole("button", { name: "短剧三镜头起步" }),
+	).toBeVisible();
+	await page.getByRole("button", { name: "短剧三镜头起步" }).click();
+	await expect(page.locator(".workflow-node-details").first()).toContainText(
+		"options",
+	);
+	await expect(page.locator(".workflow-node-details").first()).toContainText(
+		"matrix",
+	);
+	await expect(page.getByRole("button", { name: "复制到工程" })).toHaveCount(0);
+	await expect(
+		page.getByRole("button", { name: "保存到全局", exact: true }),
+	).toBeVisible();
+	const workflowCopy = `工程工作流-${Date.now()}`;
+	await page.getByLabel("工作流名称").fill(workflowCopy);
+	await page.getByRole("button", { name: "保存到项目", exact: true }).click();
+	await expect(page.getByText("已保存到工程工作流")).toBeVisible();
+	await page.getByRole("button", { name: "关闭工作流编辑" }).click();
+	await expect(page.getByRole("button", { name: workflowCopy })).toBeVisible();
+	await page.getByRole("button", { name: "全局", exact: true }).click();
+	await expect(
+		page.getByRole("button", { name: "短剧三镜头起步" }),
+	).toBeVisible();
+	await expect(page.getByRole("button", { name: workflowCopy })).toHaveCount(0);
+
+	// 风格卡：工程自动包含全局；编辑内置卡并保存到项目会生成自定义副本。
+	await page.getByTestId("config-cat-styles").click();
+	await page.getByRole("button", { name: "全局", exact: true }).click();
+	await expect(page.locator(".style-library-card")).toHaveCount(20);
+	await expect(page.locator(".style-library-card svg")).toHaveCount(0);
+	await expect(page.locator(".style-library-card img")).toHaveCount(20);
+	await expect
+		.poll(() =>
+			page
+				.locator(".style-library-card img")
+				.first()
+				.evaluate((image: HTMLImageElement) => image.naturalWidth),
+		)
+		.toBeGreaterThan(0);
+	await page.getByRole("button", { name: "扁平矢量", exact: true }).click();
+	const styleDialog = page.getByRole("dialog", { name: "编辑风格卡" });
+	await expect(styleDialog).toBeVisible();
+	await expect(page.locator(".styles-panel > section.panel")).toHaveCount(1);
+	await expect(page.getByText("内置 · 保存为副本")).toBeVisible();
+	await expect(page.getByRole("button", { name: "复制到工程" })).toHaveCount(0);
+	const imageOrder = styleDialog
+		.locator(".model-order-editor")
+		.filter({ hasText: "生图模型次序" });
+	const videoOrder = styleDialog
+		.locator(".model-order-editor")
+		.filter({ hasText: "生视频模型次序" });
+	await expect(
+		imageOrder.locator(".model-order-list li").first(),
+	).toContainText("doubao-seedream-5-0-flash-260915");
+	await expect(
+		videoOrder.locator(".model-order-list li").first(),
+	).toContainText("doubao-seedance-2-0-fast-260128");
+	await imageOrder
+		.locator(".model-order-list li")
+		.nth(1)
+		.getByRole("button", { name: /^上移/ })
+		.click();
+	await expect(
+		imageOrder.locator(".model-order-list li").first(),
+	).toContainText("doubao-seedream-5-5-261028");
+	await videoOrder
+		.locator(".model-order-list li")
+		.nth(1)
+		.getByRole("button", { name: /^上移/ })
+		.click();
+	await expect(
+		videoOrder.locator(".model-order-list li").first(),
+	).toContainText("MiniMax-Hailuo-2.3-Fast");
+	const styleCopy = `工程风格-${Date.now()}`;
+	await page.getByLabel("名称", { exact: true }).fill(styleCopy);
+	await page.getByRole("button", { name: "保存到项目", exact: true }).click();
+	await expect(page.getByText("已保存到工程风格卡")).toBeVisible();
+	await expect(styleDialog).toHaveCount(0);
+	await expect(
+		page.getByRole("button", { name: styleCopy, exact: true }),
+	).toBeVisible();
+	await page.getByRole("button", { name: styleCopy, exact: true }).click();
+	const savedStyleDialog = page.getByRole("dialog", { name: "编辑风格卡" });
+	await expect(
+		savedStyleDialog
+			.locator(".model-order-editor")
+			.filter({ hasText: "生图模型次序" })
+			.locator(".model-order-list li")
+			.first(),
+	).toContainText("doubao-seedream-5-5-261028");
+	await expect(
+		savedStyleDialog
+			.locator(".model-order-editor")
+			.filter({ hasText: "生视频模型次序" })
+			.locator(".model-order-list li")
+			.first(),
+	).toContainText("MiniMax-Hailuo-2.3-Fast");
+	await savedStyleDialog
+		.getByRole("button", { name: "关闭风格卡编辑" })
+		.click();
+	await expect(
+		page.getByRole("button", { name: "扁平矢量", exact: true }),
+	).toBeVisible();
+	await page.getByRole("button", { name: "全局", exact: true }).click();
+	await expect(
+		page.getByRole("button", { name: styleCopy, exact: true }),
+	).toHaveCount(0);
+
+	// 特效模板：同样继承全局并支持另存到项目。
+	await page.getByTestId("config-cat-effects").click();
+	await page.getByRole("button", { name: "全局", exact: true }).click();
+	await page.getByRole("button", { name: "干净淡入淡出", exact: true }).click();
+	await expect(page.getByRole("button", { name: "复制到工程" })).toHaveCount(0);
+	const effectCopy = `工程特效-${Date.now()}`;
+	await page.getByLabel("名称", { exact: true }).fill(effectCopy);
+	await page.getByRole("button", { name: "保存到项目", exact: true }).click();
+	await expect(page.getByText("已保存到工程特效模板")).toBeVisible();
+	await expect(
+		page.getByRole("button", { name: effectCopy, exact: true }),
+	).toBeVisible();
+
+	// 角色卡：内置角色可编辑另存，且不再提供复制按钮。
+	await page.getByTestId("config-cat-characters").click();
+	await page.getByRole("button", { name: "全局", exact: true }).click();
+	await expect(page.locator('img[alt*="角色缩略图"]')).toHaveCount(3);
+	await expect
+		.poll(() =>
+			page
+				.locator('img[alt*="角色缩略图"]')
+				.first()
+				.evaluate((image: HTMLImageElement) => image.naturalWidth),
+		)
+		.toBeGreaterThan(0);
+	const builtinCharacter = page
+		.locator(".character-list li")
+		.filter({ hasText: "通用女主·林昭" });
+	await builtinCharacter.getByRole("button", { name: "编辑" }).click();
+	await expect(page.getByRole("button", { name: "复制到工程" })).toHaveCount(0);
+	const characterCopy = `工程角色-${Date.now()}`;
+	await page.getByLabel("角色名").fill(characterCopy);
+	await page.getByRole("button", { name: "保存到项目", exact: true }).click();
+	await expect(page.getByText("已保存到工程角色卡")).toBeVisible();
+	await expect(
+		page.locator(".character-list").getByText(characterCopy),
+	).toBeVisible();
 });

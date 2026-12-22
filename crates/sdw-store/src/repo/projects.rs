@@ -2,36 +2,45 @@ use rusqlite::{params, OptionalExtension, Row};
 
 use sdw_app::ports::{ProjectRepo, RepoResult};
 use sdw_domain::ids::ProjectId;
-use sdw_domain::project::{Project, ProjectStatus};
+use sdw_domain::project::{Project, ProjectCreative, ProjectStatus};
 
 use crate::db::Db;
 use crate::repo::{parse_enum, parse_id};
 
-const COLUMNS: &str = "id, name, status, root_path, revision, created_at, updated_at";
+const COLUMNS: &str =
+    "id, name, status, root_path, creative_json, revision, created_at, updated_at";
 
 fn row_to_project(row: &Row<'_>) -> rusqlite::Result<Project> {
+    let creative_json: String = row.get(4)?;
+    let creative: ProjectCreative = serde_json::from_str(&creative_json).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(error))
+    })?;
     Ok(Project {
         id: parse_id::<ProjectId>(row.get(0)?)?,
         name: row.get(1)?,
         status: parse_enum(row.get::<_, String>(2)?, ProjectStatus::parse)?,
         root_path: row.get(3)?,
-        revision: row.get::<_, i64>(4)? as u64,
-        created_at: row.get(5)?,
-        updated_at: row.get(6)?,
+        creative,
+        revision: row.get::<_, i64>(5)? as u64,
+        created_at: row.get(6)?,
+        updated_at: row.get(7)?,
     })
 }
 
 impl ProjectRepo for Db {
     fn insert(&self, project: &Project) -> RepoResult<()> {
         self.with_conn(|conn| {
+            let creative_json = serde_json::to_string(&project.creative)
+                .map_err(|error| crate::db::StoreError::Data(error.to_string()))?;
             conn.execute(
-                "INSERT INTO project (id, name, status, root_path, revision, created_at, updated_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO project (id, name, status, root_path, creative_json, revision, created_at, updated_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     project.id.to_string(),
                     project.name,
                     project.status.as_str(),
                     project.root_path,
+                    creative_json,
                     project.revision as i64,
                     project.created_at,
                     project.updated_at,
@@ -85,13 +94,17 @@ impl ProjectRepo for Db {
 
     fn update(&self, project: &Project) -> RepoResult<()> {
         self.with_conn(|conn| {
+            let creative_json = serde_json::to_string(&project.creative)
+                .map_err(|error| crate::db::StoreError::Data(error.to_string()))?;
             let changed = conn.execute(
-                "UPDATE project SET name = ?2, status = ?3, root_path = ?4, revision = ?5, updated_at = ?6 WHERE id = ?1",
+                "UPDATE project SET name = ?2, status = ?3, root_path = ?4, \
+                 creative_json = ?5, revision = ?6, updated_at = ?7 WHERE id = ?1",
                 params![
                     project.id.to_string(),
                     project.name,
                     project.status.as_str(),
                     project.root_path,
+                    creative_json,
                     project.revision as i64,
                     project.updated_at,
                 ],
@@ -134,6 +147,7 @@ mod tests {
 
         let loaded = ProjectRepo::get(&db, &p.id).unwrap().unwrap();
         assert_eq!(loaded.name, "甲");
+        assert!(loaded.creative.is_empty());
 
         p.rename("乙").unwrap();
         ProjectRepo::update(&db, &p).unwrap();

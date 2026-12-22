@@ -3,23 +3,35 @@
 //! 安全边界：loopback 本地调用直接执行；云端调用必须经过 `CostService` 的
 //! 预算/花费确认，不会静默产生云端费用。
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use base64::Engine as _;
+use futures_util::future::join_all;
 use serde_json::{json, Value};
 use url::Url;
 
+use sdw_domain::character::CharacterInput;
+use sdw_domain::ids::CharacterId;
 use sdw_domain::job::{Job, JobKind};
-use sdw_domain::prompt::PromptRequest;
+use sdw_domain::project::ProjectCreative;
+use sdw_domain::prompt::{compile, PromptCharacter, PromptLanguage, PromptProvider, PromptRequest};
 
+use crate::character::CharacterService;
 use crate::cost::CostService;
 use crate::error::AppError;
+use crate::library::ResourceCardService;
 use crate::ports::{
     AssetBytes, AssetFileSource, DetectedShots, ExecutorError, FrameExtractor, GatewayError,
     GeneratedAssetSink, ImageEditRequest, JobExecutor, MediaCostInput, MediaRequest, ModelGateway,
-    ModelRouteResolver, ShotDetector,
+    ModelRoute, ModelRouteRequirement, ModelRouteResolver, ProjectRepo, ShotDetector, UsageStats,
 };
+use crate::prompt::{
+    project_context_for_refine, PromptRefiner, DEFAULT_PROMPT_REFINE_ROUNDS,
+    MAX_PROMPT_REFINE_ROUNDS,
+};
+use crate::styles::{fill_style_model_orders, StyleFamily};
 
 /// 文本作业的输出上限；与花费估价的输出上限一致。
 pub const MAX_JOB_OUTPUT_TOKENS: u64 = 4096;
@@ -55,14 +67,60 @@ impl FrameExtractor for NoFrameExtractor {
     }
 }
 
+struct ImportedMediaCall {
+    index: u64,
+    asset: sdw_domain::asset::Asset,
+    mime: String,
+    usage: UsageStats,
+}
+
+struct MediaBatchResult {
+    calls: Vec<ImportedMediaCall>,
+    usage: UsageStats,
+    edited: bool,
+    invocations: u64,
+}
+
+struct RouteAttemptError {
+    error: ExecutorError,
+    fallback: bool,
+}
+
+impl RouteAttemptError {
+    fn stop(error: ExecutorError) -> Self {
+        Self {
+            error,
+            fallback: false,
+        }
+    }
+
+    fn fallback(error: ExecutorError) -> Self {
+        Self {
+            error,
+            fallback: true,
+        }
+    }
+}
+
+impl From<ExecutorError> for RouteAttemptError {
+    fn from(error: ExecutorError) -> Self {
+        Self::stop(error)
+    }
+}
+
 pub struct ModelExecutor {
     routes: Arc<dyn ModelRouteResolver>,
     gateway: Arc<dyn ModelGateway>,
     assets: Arc<dyn GeneratedAssetSink>,
     costs: Arc<CostService>,
+    refiner: PromptRefiner,
+    projects: Option<Arc<dyn ProjectRepo>>,
+    characters: Option<Arc<CharacterService>>,
+    cards: Option<Arc<ResourceCardService>>,
     first_frames: Arc<dyn AssetFileSource>,
     shots: Arc<dyn ShotDetector>,
     frames: Arc<dyn FrameExtractor>,
+    home: Option<PathBuf>,
 }
 
 impl ModelExecutor {
@@ -72,15 +130,40 @@ impl ModelExecutor {
         assets: Arc<dyn GeneratedAssetSink>,
         costs: Arc<CostService>,
     ) -> Self {
+        let refiner = PromptRefiner::new(routes.clone(), gateway.clone(), costs.clone());
         Self {
             routes,
             gateway,
             assets,
             costs,
+            refiner,
+            projects: None,
+            characters: None,
+            cards: None,
             first_frames: Arc::new(NoAssetSource),
             shots: Arc::new(NoShotDetector),
             frames: Arc::new(NoFrameExtractor),
+            home: None,
         }
+    }
+
+    /// 装配工程创作设定、角色卡与风格卡，供图片/视频提示词自动引用。
+    pub fn with_project_context(
+        mut self,
+        projects: Arc<dyn ProjectRepo>,
+        characters: Arc<CharacterService>,
+        cards: Arc<ResourceCardService>,
+    ) -> Self {
+        self.projects = Some(projects);
+        self.characters = Some(characters);
+        self.cards = Some(cards);
+        self
+    }
+
+    /// 自动重绘卡片缩略图时，需要把真实生成结果同步成风格卡参考帧。
+    pub fn with_home(mut self, home: PathBuf) -> Self {
+        self.home = Some(home);
+        self
     }
 
     /// 装配素材字节读取，用于把首帧图片转成 data URL 传给 provider。
@@ -152,53 +235,70 @@ impl ModelExecutor {
             )));
         }
 
-        let mut shot_outputs = Vec::with_capacity(picked.len());
-        let mut total_usage = crate::ports::UsageStats::default();
-        for (index, ((start_s, end_s), frame)) in picked.iter().copied().zip(extracted).enumerate()
-        {
-            let ticket = self
-                .costs
-                .authorize_media(
-                    route,
-                    image_cost_input(),
-                    format!(
-                        "视频镜头分析：第 {}/{} 个镜头 {:.1}s–{:.1}s",
-                        index + 1,
-                        picked.len(),
-                        start_s,
-                        end_s
-                    ),
-                    subject.to_string(),
-                    Some(job.project_id),
-                )
-                .await
-                .map_err(cost_error)?;
-            let result = self
-                .gateway
-                .vision(
-                    route,
-                    &crate::ports::VisionRequest {
-                        bytes: frame.bytes,
-                        mime: frame.mime,
-                        prompt: prompt.to_string(),
-                        max_tokens: MAX_JOB_OUTPUT_TOKENS,
-                    },
-                )
-                .await
-                .map_err(to_executor_error)?;
-            self.costs
-                .settle(&ticket, result.usage)
-                .map_err(cost_error)?;
-            total_usage.prompt_tokens += result.usage.prompt_tokens;
-            total_usage.completion_tokens += result.usage.completion_tokens;
-            total_usage.media_seconds += result.usage.media_seconds;
-            total_usage.characters += result.usage.characters;
-            shot_outputs.push(json!({
-                "index": index,
-                "start_s": start_s,
-                "end_s": end_s,
-                "text": result.text
-            }));
+        let shot_count = picked.len();
+        let calls = picked.iter().copied().zip(extracted).enumerate().map(
+            |(index, ((start_s, end_s), frame))| {
+                let route = route.clone();
+                let costs = self.costs.clone();
+                let gateway = self.gateway.clone();
+                let prompt = prompt.to_string();
+                let subject = subject.to_string();
+                let project_id = job.project_id;
+                async move {
+                    let ticket = costs
+                        .authorize_media(
+                            &route,
+                            image_cost_input(),
+                            format!(
+                                "视频镜头分析：第 {}/{} 个镜头 {:.1}s–{:.1}s",
+                                index + 1,
+                                shot_count,
+                                start_s,
+                                end_s
+                            ),
+                            subject,
+                            Some(project_id),
+                        )
+                        .await
+                        .map_err(cost_error)?;
+                    let result = match gateway
+                        .vision(
+                            &route,
+                            &crate::ports::VisionRequest {
+                                bytes: frame.bytes,
+                                mime: frame.mime,
+                                prompt,
+                                max_tokens: MAX_JOB_OUTPUT_TOKENS,
+                            },
+                        )
+                        .await
+                    {
+                        Ok(result) => result,
+                        Err(error) => {
+                            costs.release(&ticket);
+                            return Err(to_executor_error(error));
+                        }
+                    };
+                    costs.settle(&ticket, result.usage).map_err(cost_error)?;
+                    Ok((
+                        json!({
+                            "index": index,
+                            "start_s": start_s,
+                            "end_s": end_s,
+                            "text": result.text
+                        }),
+                        result.usage,
+                    ))
+                }
+            },
+        );
+
+        let mut shot_outputs = Vec::with_capacity(shot_count);
+        let mut total_usage = UsageStats::default();
+        for result in join_all(calls).await {
+            let (output, usage) = result?;
+            merge_usage(&mut total_usage, usage);
+            shot_outputs.push(output);
         }
         Ok(json!({
             "shots": shot_outputs,
@@ -228,42 +328,161 @@ impl JobExecutor for ModelExecutor {
             )));
         }
 
-        let route = self
+        let requirement =
+            model_requirement_for_job(job, self.projects.as_deref(), self.cards.as_deref())?;
+        let routes = self
             .routes
-            .resolve(job.project_id, job.kind)
+            .resolve_candidates_for(job.project_id, &requirement)
             .map_err(ExecutorError::Unavailable)?;
-        let Some(route) = route else {
+        if routes.is_empty() {
             return Err(ExecutorError::Unavailable(format!(
                 "未配置 models/{}，请先在配置页启用模型",
                 kind_key(job.kind)
             )));
-        };
-        let prompt = if job.kind == JobKind::Asr {
-            job.input
-                .get("prompt")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .trim()
-                .to_string()
+        }
+        let (mut prompt, compiled_negative) = if job.kind == JobKind::Asr {
+            (
+                job.input
+                    .get("prompt")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string(),
+                String::new(),
+            )
+        } else if matches!(job.kind, JobKind::Image | JobKind::Video) {
+            prompt_from_project_job(
+                job,
+                self.projects.as_deref(),
+                self.characters.as_deref(),
+                self.cards.as_deref(),
+            )
+            .await?
         } else {
-            prompt_from_input(&job.input)?
+            (prompt_from_input(&job.input)?, String::new())
         };
+        let mut refine_info = None;
+        if matches!(job.kind, JobKind::Image | JobKind::Video) && self.projects.is_some() {
+            let explicit = job.input.get("ai_refine").and_then(Value::as_bool);
+            let has_edit_base = job
+                .input
+                .get("asset_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|value| !value.is_empty());
+            let wants_refine = explicit.unwrap_or(!has_edit_base);
+            if wants_refine {
+                let rounds = job
+                    .input
+                    .get("ai_refine_rounds")
+                    .or_else(|| job.input.get("refine_rounds"))
+                    .and_then(Value::as_u64)
+                    .map(|value| value as u32)
+                    .unwrap_or(DEFAULT_PROMPT_REFINE_ROUNDS)
+                    .min(MAX_PROMPT_REFINE_ROUNDS);
+                if rounds > 0 {
+                    let context = project_creative_for_job(job, self.projects.as_deref())?
+                        .map(|creative| project_context_for_refine(&creative));
+                    match self
+                        .refiner
+                        .refine(
+                            job.project_id,
+                            &prompt,
+                            context.as_deref(),
+                            rounds,
+                            &format!("job:{}", job.id),
+                        )
+                        .await
+                    {
+                        Ok(outcome) => {
+                            prompt = outcome.prompt;
+                            refine_info = Some(json!({
+                                "rounds": outcome.rounds.len(),
+                                "model": outcome.model,
+                                "prompt_tokens": outcome.usage.prompt_tokens,
+                                "completion_tokens": outcome.usage.completion_tokens,
+                                "steps": outcome.rounds.iter().map(|round| json!({
+                                    "round": round.round,
+                                    "focus": round.focus,
+                                    "output": round.output,
+                                })).collect::<Vec<_>>(),
+                            }));
+                        }
+                        Err(error) => {
+                            refine_info = Some(json!({
+                                "skipped": true,
+                                "reason": error.to_string(),
+                            }));
+                        }
+                    }
+                }
+            }
+        }
         let subject = format!("job:{}", job.id);
         let summary = if job.kind == JobKind::Asr {
             "语音转写作业".to_string()
         } else {
             format!("{} 作业：{}", kind_key(job.kind), short_prompt(&prompt))
         };
+        let primary_model = routes[0].model.clone();
+        let mut last_error = None;
+        for (index, route) in routes.iter().enumerate() {
+            match self
+                .execute_on_route(
+                    job,
+                    route,
+                    &prompt,
+                    &compiled_negative,
+                    refine_info.clone(),
+                    &subject,
+                    &summary,
+                )
+                .await
+            {
+                Ok(mut value) => {
+                    if index > 0 {
+                        if let Some(object) = value.as_object_mut() {
+                            object.insert("fallback_from".into(), json!(primary_model.clone()));
+                            object.insert("fallback_used".into(), json!(route.model.clone()));
+                            object.insert("fallback_index".into(), json!(index));
+                        }
+                    }
+                    return Ok(value);
+                }
+                Err(attempt) if attempt.fallback && index + 1 < routes.len() => {
+                    last_error = Some(attempt.error);
+                }
+                Err(attempt) => return Err(attempt.error),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| ExecutorError::Unavailable("没有可用的模型路由".into())))
+    }
+}
 
+impl ModelExecutor {
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_on_route(
+        &self,
+        job: &Job,
+        route: &ModelRoute,
+        prompt: &str,
+        compiled_negative: &str,
+        refine_info: Option<Value>,
+        subject: &str,
+        summary: &str,
+    ) -> Result<Value, RouteAttemptError> {
         match job.kind {
             JobKind::Text => {
                 if job.input.get("format").and_then(Value::as_str) == Some("blockout") {
-                    return self.run_blockout_plan(job, &route, &prompt, &subject).await;
+                    return self
+                        .run_blockout_plan(job, route, prompt, subject)
+                        .await
+                        .map_err(RouteAttemptError::stop);
                 }
                 let ticket = self
                     .costs
                     .authorize_text(
-                        &route,
+                        route,
                         summary,
                         prompt.chars().count(),
                         MAX_JOB_OUTPUT_TOKENS,
@@ -274,19 +493,19 @@ impl JobExecutor for ModelExecutor {
                     .map_err(cost_error)?;
                 let (text, usage) = match self
                     .gateway
-                    .chat_with_usage(&route, &prompt, MAX_JOB_OUTPUT_TOKENS)
+                    .chat_with_usage(route, prompt, MAX_JOB_OUTPUT_TOKENS)
                     .await
                 {
                     Ok(value) => value,
                     Err(error) => {
                         self.costs.release(&ticket);
-                        return Err(to_executor_error(error));
+                        return Err(RouteAttemptError::fallback(to_executor_error(error)));
                     }
                 };
                 self.costs.settle(&ticket, usage).map_err(cost_error)?;
                 Ok(json!({
                     "text": text,
-                    "model": route.model,
+                    "model": route.model.clone(),
                     "usage": usage_json(usage)
                 }))
             }
@@ -295,65 +514,76 @@ impl JobExecutor for ModelExecutor {
                 let mut options = self.media_options(&job.input)?;
                 // ComfyUI 工作流里可以用 `{{job_id}}` 命名输出，便于追作业。
                 if let Some(map) = options.as_object_mut() {
+                    if !compiled_negative.trim().is_empty() {
+                        map.entry("negative")
+                            .or_insert_with(|| json!(compiled_negative));
+                    }
                     map.entry("job_id")
                         .or_insert_with(|| json!(job.id.to_string()));
                 }
-                let request = MediaRequest {
-                    kind: job.kind,
-                    prompt: prompt.clone(),
-                    count: media_input.count,
-                    width: media_input.width,
-                    height: media_input.height,
-                    fps: media_input.fps,
-                    duration_s: media_input.duration_s,
-                    options,
-                };
                 let mut edit = if job.kind == JobKind::Image {
-                    self.image_edit_request(&job.input, &prompt, &media_input)?
+                    self.image_edit_request(&job.input, prompt, &media_input)?
                 } else {
                     None
                 };
                 if let Some(edit) = edit.as_mut() {
                     if let Some(map) = edit.options.as_object_mut() {
+                        if !compiled_negative.trim().is_empty() {
+                            map.entry("negative")
+                                .or_insert_with(|| json!(compiled_negative));
+                        }
                         map.entry("job_id")
                             .or_insert_with(|| json!(job.id.to_string()));
                     }
                 }
-                let edited = edit.is_some();
-                let ticket = self
-                    .costs
-                    .authorize_media(&route, media_input, summary, subject, Some(job.project_id))
-                    .await
-                    .map_err(cost_error)?;
-                let media = match if let Some(edit) = edit {
-                    self.gateway.edit_image(&route, &edit).await
-                } else {
-                    self.gateway.media(&route, &request).await
-                } {
-                    Ok(media) => media,
-                    Err(error) => {
-                        // 云端调用失败不该记账（否则预算和用量会被没发生的调用吃掉）。
-                        self.costs.release(&ticket);
-                        return Err(to_executor_error(error));
-                    }
-                };
-                let mut usage = media.usage;
-                if usage.media_seconds <= 0.0 && job.kind == JobKind::Video {
-                    usage.media_seconds = media_input.duration_s * media_input.count as f64;
+                let require_confirmation = job.input.get("redraw_card").is_some();
+                let batch = self
+                    .run_media_calls(
+                        job.project_id,
+                        job.id,
+                        route,
+                        prompt,
+                        summary,
+                        subject,
+                        media_input,
+                        options,
+                        edit,
+                        require_confirmation,
+                    )
+                    .await?;
+                let first = batch.calls.first().ok_or_else(|| {
+                    RouteAttemptError::stop(ExecutorError::Failed("模型没有返回生成结果".into()))
+                })?;
+                let asset_ids: Vec<_> = batch.calls.iter().map(|call| call.asset.id).collect();
+                let assets: Vec<Value> = batch
+                    .calls
+                    .iter()
+                    .map(|call| {
+                        json!({
+                            "index": call.index,
+                            "asset_id": call.asset.id,
+                            "hash": call.asset.hash,
+                            "mime": call.mime,
+                            "usage": usage_json(call.usage)
+                        })
+                    })
+                    .collect();
+                if let Some(target) = job.input.get("redraw_card") {
+                    self.apply_card_redraw(job, target, first)?;
                 }
-                self.costs.settle(&ticket, usage).map_err(cost_error)?;
-                let filename = generated_filename(&media.mime);
-                let asset = self
-                    .assets
-                    .import(job.project_id, filename, &media.bytes)
-                    .map_err(|e| ExecutorError::Failed(format!("生成结果入库失败: {e}")))?;
                 Ok(json!({
-                    "asset_id": asset.id,
-                    "hash": asset.hash,
-                    "mime": media.mime,
-                    "model": route.model,
-                    "edited": edited,
-                    "usage": usage_json(usage)
+                    "asset_id": first.asset.id,
+                    "asset_ids": asset_ids,
+                    "assets": assets,
+                    "count": batch.invocations,
+                    "invocations": batch.invocations,
+                    "hash": first.asset.hash,
+                    "mime": first.mime,
+                    "model": route.model.clone(),
+                    "edited": batch.edited,
+                    "final_prompt": prompt,
+                    "ai_refine": refine_info,
+                    "usage": usage_json(batch.usage)
                 }))
             }
             JobKind::Vision => {
@@ -363,14 +593,17 @@ impl JobExecutor for ModelExecutor {
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|value| !value.is_empty())
-                    .ok_or_else(|| ExecutorError::Failed("vision 作业输入缺少 asset_id".into()))?;
-                let asset_id: sdw_domain::ids::AssetId = raw
-                    .parse()
-                    .map_err(|_| ExecutorError::Failed(format!("素材 id 不合法: {raw}")))?;
-                let file = self
-                    .first_frames
-                    .read(asset_id)
-                    .map_err(|error| ExecutorError::Failed(format!("读取素材失败: {error}")))?;
+                    .ok_or_else(|| {
+                        RouteAttemptError::stop(ExecutorError::Failed(
+                            "vision 作业输入缺少 asset_id".into(),
+                        ))
+                    })?;
+                let asset_id: sdw_domain::ids::AssetId = raw.parse().map_err(|_| {
+                    RouteAttemptError::stop(ExecutorError::Failed(format!("素材 id 不合法: {raw}")))
+                })?;
+                let file = self.first_frames.read(asset_id).map_err(|error| {
+                    RouteAttemptError::stop(ExecutorError::Failed(format!("读取素材失败: {error}")))
+                })?;
                 let shots_mode = job
                     .input
                     .get("shots")
@@ -378,32 +611,35 @@ impl JobExecutor for ModelExecutor {
                     .unwrap_or(false);
                 if shots_mode {
                     return self
-                        .run_shot_analysis(job, &route, &file, &prompt, &subject)
-                        .await;
+                        .run_shot_analysis(job, route, &file, prompt, subject)
+                        .await
+                        .map_err(RouteAttemptError::stop);
                 }
                 if !file.mime.starts_with("image/") {
-                    return Err(ExecutorError::Failed(format!(
+                    return Err(RouteAttemptError::stop(ExecutorError::Failed(format!(
                         "vision 作业需要图片素材（当前 {}）",
                         file.mime
-                    )));
+                    ))));
                 }
                 if file.bytes.len() > 20 * 1024 * 1024 {
-                    return Err(ExecutorError::Failed("图片素材不能超过 20MB".into()));
+                    return Err(RouteAttemptError::stop(ExecutorError::Failed(
+                        "图片素材不能超过 20MB".into(),
+                    )));
                 }
                 let media_input = image_cost_input();
                 let ticket = self
                     .costs
-                    .authorize_media(&route, media_input, summary, subject, Some(job.project_id))
+                    .authorize_media(route, media_input, summary, subject, Some(job.project_id))
                     .await
                     .map_err(cost_error)?;
                 let result = match self
                     .gateway
                     .vision(
-                        &route,
+                        route,
                         &crate::ports::VisionRequest {
                             bytes: file.bytes,
                             mime: file.mime,
-                            prompt: prompt.clone(),
+                            prompt: prompt.to_string(),
                             max_tokens: MAX_JOB_OUTPUT_TOKENS,
                         },
                     )
@@ -412,7 +648,7 @@ impl JobExecutor for ModelExecutor {
                     Ok(result) => result,
                     Err(error) => {
                         self.costs.release(&ticket);
-                        return Err(to_executor_error(error));
+                        return Err(RouteAttemptError::fallback(to_executor_error(error)));
                     }
                 };
                 self.costs
@@ -420,7 +656,7 @@ impl JobExecutor for ModelExecutor {
                     .map_err(cost_error)?;
                 Ok(json!({
                     "text": result.text,
-                    "model": route.model,
+                    "model": route.model.clone(),
                     "usage": usage_json(result.usage)
                 }))
             }
@@ -431,22 +667,31 @@ impl JobExecutor for ModelExecutor {
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|value| !value.is_empty())
-                    .ok_or_else(|| ExecutorError::Failed("asr 作业输入缺少 asset_id".into()))?;
-                let asset_id: sdw_domain::ids::AssetId = raw
-                    .parse()
-                    .map_err(|_| ExecutorError::Failed(format!("音频素材 id 不合法: {raw}")))?;
-                let file = self
-                    .first_frames
-                    .read(asset_id)
-                    .map_err(|error| ExecutorError::Failed(format!("读取音频素材失败: {error}")))?;
+                    .ok_or_else(|| {
+                        RouteAttemptError::stop(ExecutorError::Failed(
+                            "asr 作业输入缺少 asset_id".into(),
+                        ))
+                    })?;
+                let asset_id: sdw_domain::ids::AssetId = raw.parse().map_err(|_| {
+                    RouteAttemptError::stop(ExecutorError::Failed(format!(
+                        "音频素材 id 不合法: {raw}"
+                    )))
+                })?;
+                let file = self.first_frames.read(asset_id).map_err(|error| {
+                    RouteAttemptError::stop(ExecutorError::Failed(format!(
+                        "读取音频素材失败: {error}"
+                    )))
+                })?;
                 if !file.mime.starts_with("audio/") {
-                    return Err(ExecutorError::Failed(format!(
+                    return Err(RouteAttemptError::stop(ExecutorError::Failed(format!(
                         "asr 作业需要音频素材（当前 {}）",
                         file.mime
-                    )));
+                    ))));
                 }
                 if file.bytes.len() > 200 * 1024 * 1024 {
-                    return Err(ExecutorError::Failed("音频素材不能超过 200MB".into()));
+                    return Err(RouteAttemptError::stop(ExecutorError::Failed(
+                        "音频素材不能超过 200MB".into(),
+                    )));
                 }
                 let seconds = job
                     .input
@@ -465,13 +710,13 @@ impl JobExecutor for ModelExecutor {
                 };
                 let ticket = self
                     .costs
-                    .authorize_media(&route, media_input, summary, subject, Some(job.project_id))
+                    .authorize_media(route, media_input, summary, subject, Some(job.project_id))
                     .await
                     .map_err(cost_error)?;
                 let transcript = match self
                     .gateway
                     .transcribe(
-                        &route,
+                        route,
                         &crate::ports::TranscriptionRequest {
                             bytes: file.bytes,
                             filename: format!("audio.{}", extension_for(&file.mime)),
@@ -481,7 +726,7 @@ impl JobExecutor for ModelExecutor {
                                 .get("language")
                                 .and_then(Value::as_str)
                                 .map(str::to_string),
-                            prompt: (!prompt.is_empty()).then_some(prompt),
+                            prompt: (!prompt.is_empty()).then(|| prompt.to_string()),
                             segments: job
                                 .input
                                 .get("segments")
@@ -494,7 +739,7 @@ impl JobExecutor for ModelExecutor {
                     Ok(value) => value,
                     Err(error) => {
                         self.costs.release(&ticket);
-                        return Err(to_executor_error(error));
+                        return Err(RouteAttemptError::fallback(to_executor_error(error)));
                     }
                 };
                 let usage = crate::ports::UsageStats {
@@ -520,7 +765,7 @@ impl JobExecutor for ModelExecutor {
                 Ok(json!({
                     "text": transcript.text,
                     "segments": segments,
-                    "model": route.model,
+                    "model": route.model.clone(),
                     "usage": usage_json(usage)
                 }))
             }
@@ -530,6 +775,225 @@ impl JobExecutor for ModelExecutor {
 }
 
 impl ModelExecutor {
+    fn apply_card_redraw(
+        &self,
+        job: &Job,
+        target: &Value,
+        generated: &ImportedMediaCall,
+    ) -> Result<(), ExecutorError> {
+        let kind = target
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let id = target.get("id").and_then(Value::as_str).unwrap_or_default();
+        match kind {
+            "style" => {
+                let cards = self.cards.as_ref().ok_or_else(|| {
+                    ExecutorError::Unavailable("未装配风格卡服务，无法写回重绘结果".into())
+                })?;
+                let (mut card, builtin) = cards
+                    .get_style(id)
+                    .map_err(|error| ExecutorError::Failed(error.to_string()))?
+                    .ok_or_else(|| ExecutorError::Failed(format!("风格卡 {id} 不存在")))?;
+                if builtin {
+                    return Err(ExecutorError::Failed(
+                        "内置风格卡只读，不能自动写回重绘结果".into(),
+                    ));
+                }
+                let home = self.home.as_deref().ok_or_else(|| {
+                    ExecutorError::Unavailable("未装配数据目录，无法保存风格参考图".into())
+                })?;
+                let bytes = self
+                    .first_frames
+                    .read(generated.asset.id)
+                    .map_err(|error| ExecutorError::Failed(format!("读取重绘素材失败: {error}")))?;
+                crate::style_assets::save_generated_frame(
+                    home,
+                    &card.id,
+                    &bytes.mime,
+                    &bytes.bytes,
+                )
+                .map_err(ExecutorError::Failed)?;
+                if card.project_id == Some(job.project_id) {
+                    card.thumbnail_asset_id = Some(generated.asset.id);
+                    cards
+                        .update_style(id, card)
+                        .map_err(|error| ExecutorError::Failed(error.to_string()))?;
+                }
+                Ok(())
+            }
+            "character" => {
+                let card_id: CharacterId = id
+                    .parse()
+                    .map_err(|_| ExecutorError::Failed(format!("角色卡 id 不合法: {id}")))?;
+                let characters = self.characters.as_ref().ok_or_else(|| {
+                    ExecutorError::Unavailable("未装配角色卡服务，无法写回重绘结果".into())
+                })?;
+                let card = characters
+                    .get(card_id)
+                    .map_err(|error| ExecutorError::Failed(error.to_string()))?;
+                if card.project_id != Some(job.project_id) {
+                    return Err(ExecutorError::Failed("角色卡不属于重绘作业所在工程".into()));
+                }
+                characters
+                    .update(
+                        card_id,
+                        CharacterInput {
+                            name: card.name,
+                            appearance: card.appearance,
+                            wardrobe: card.wardrobe,
+                            consistency: card.consistency,
+                            negative: card.negative,
+                            ref_asset_ids: card.ref_asset_ids,
+                            turnaround_asset_ids: card.turnaround_asset_ids,
+                            thumbnail_asset_id: Some(generated.asset.id),
+                        },
+                    )
+                    .map_err(|error| ExecutorError::Failed(error.to_string()))?;
+                Ok(())
+            }
+            other => Err(ExecutorError::Failed(format!(
+                "未知的卡片重绘目标: {other}"
+            ))),
+        }
+    }
+
+    /// 把批量生成拆成单次调用。远程路由由网关直接并发；loopback 路由由
+    /// `ScheduledModelGateway` 在调用层串行。花费按整单确认、按调用记账和结算。
+    #[allow(clippy::too_many_arguments)]
+    async fn run_media_calls(
+        &self,
+        project_id: sdw_domain::ids::ProjectId,
+        job_id: sdw_domain::ids::JobId,
+        route: &ModelRoute,
+        prompt: &str,
+        summary: &str,
+        subject: &str,
+        media_input: MediaCostInput,
+        base_options: Value,
+        base_edit: Option<ImageEditRequest>,
+        require_confirmation: bool,
+    ) -> Result<MediaBatchResult, RouteAttemptError> {
+        let invocations = media_input.count.max(1);
+        let capacity = usize::try_from(invocations)
+            .map_err(|_| ExecutorError::Failed("生成数量超出当前平台限制".into()))?;
+        let tickets = self
+            .costs
+            .authorize_media_invocations_with_confirmation(
+                route,
+                media_input,
+                summary,
+                subject,
+                Some(project_id),
+                require_confirmation,
+            )
+            .await
+            .map_err(cost_error)?;
+        if tickets.len() != capacity {
+            for ticket in &tickets {
+                self.costs.release(ticket);
+            }
+            return Err(RouteAttemptError::stop(ExecutorError::Failed(
+                "批量模型调用的花费凭证数量不匹配".into(),
+            )));
+        }
+        let mut tickets = tickets.into_iter();
+        let edited = base_edit.is_some();
+        let mut calls = Vec::with_capacity(capacity);
+
+        for index in 0..invocations {
+            let ticket = tickets
+                .next()
+                .ok_or_else(|| ExecutorError::Failed("批量模型调用缺少花费凭证".into()))?;
+            let options =
+                media_invocation_options(&base_options, &route.options, index, invocations, job_id);
+            let request = MediaRequest {
+                kind: media_input.kind,
+                prompt: prompt.to_string(),
+                count: 1,
+                width: media_input.width,
+                height: media_input.height,
+                fps: media_input.fps,
+                duration_s: media_input.duration_s,
+                options: options.clone(),
+            };
+            let edit = base_edit.as_ref().map(|base| ImageEditRequest {
+                bytes: base.bytes.clone(),
+                mime: base.mime.clone(),
+                mask: base.mask.clone(),
+                prompt: base.prompt.clone(),
+                width: base.width,
+                height: base.height,
+                options,
+            });
+            let route = route.clone();
+            let costs = self.costs.clone();
+            let gateway = self.gateway.clone();
+            calls.push(async move {
+                let media = match if let Some(edit) = edit.as_ref() {
+                    gateway.edit_image(&route, edit).await
+                } else {
+                    gateway.media(&route, &request).await
+                } {
+                    Ok(media) => media,
+                    Err(error) => {
+                        // 失败调用不留账，也不占用作业预算。
+                        costs.release(&ticket);
+                        return Err(RouteAttemptError::fallback(to_executor_error(error)));
+                    }
+                };
+                let mut usage = media.usage;
+                if usage.media_seconds <= 0.0 && media_input.kind == JobKind::Video {
+                    usage.media_seconds = media_input.duration_s;
+                }
+                costs.settle(&ticket, usage).map_err(cost_error)?;
+                Ok((index, media, usage))
+            });
+        }
+
+        let results = join_all(calls).await;
+        let mut imported = Vec::with_capacity(capacity);
+        let mut total_usage = UsageStats::default();
+        let mut first_error = None;
+        for result in results {
+            match result {
+                Ok((index, media, usage)) => {
+                    let filename = generated_filename(&media.mime);
+                    let asset = self
+                        .assets
+                        .import(project_id, filename, &media.bytes)
+                        .map_err(|error| {
+                            ExecutorError::Failed(format!("生成结果入库失败: {error}"))
+                        })?;
+                    merge_usage(&mut total_usage, usage);
+                    imported.push(ImportedMediaCall {
+                        index,
+                        asset,
+                        mime: media.mime,
+                        usage,
+                    });
+                }
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
+            }
+        }
+        if let Some(error) = first_error {
+            // 部分调用已成功并入库时不再换模型，避免重复扣费和重复素材。
+            let mut error = error;
+            error.fallback &= imported.is_empty();
+            return Err(error);
+        }
+        Ok(MediaBatchResult {
+            calls: imported,
+            usage: total_usage,
+            edited,
+            invocations,
+        })
+    }
+
     /// 解析图片局部重绘的底图/遮罩。没有 `asset_id` 时返回 `None`（普通生成）。
     fn image_edit_request(
         &self,
@@ -714,6 +1178,81 @@ fn kind_key(kind: JobKind) -> &'static str {
         JobKind::Vision => "vision",
         JobKind::Other => "other",
     }
+}
+
+fn model_requirement_for_job(
+    job: &Job,
+    projects: Option<&dyn ProjectRepo>,
+    cards: Option<&ResourceCardService>,
+) -> Result<ModelRouteRequirement, ExecutorError> {
+    let requirement = ModelRouteRequirement::for_kind(job.kind);
+    let requirement = match job.kind {
+        JobKind::Image if has_non_empty_str(&job.input, "asset_id") => {
+            requirement.with_image_input()
+        }
+        JobKind::Video if has_non_empty_str(&job.input, "first_frame_asset_id") => {
+            requirement.with_image_input()
+        }
+        _ => requirement,
+    };
+    if !matches!(job.kind, JobKind::Image | JobKind::Video) {
+        return Ok(requirement);
+    }
+    let Some(cards) = cards else {
+        return Ok(requirement);
+    };
+    let Some(style_id) = style_id_for_job(job, projects)? else {
+        return Ok(requirement);
+    };
+    let Some((mut card, _)) = cards
+        .get_style(&style_id)
+        .map_err(|error| ExecutorError::Failed(format!("读取风格卡失败: {error}")))?
+    else {
+        return Ok(requirement);
+    };
+    fill_style_model_orders(&mut card);
+    let family = StyleFamily::from_card(&card);
+    let model_order = if job.kind == JobKind::Image {
+        card.image_model_order
+    } else {
+        card.video_model_order
+    };
+    Ok(requirement
+        .with_style_family(Some(family))
+        .with_model_order(model_order))
+}
+
+fn style_id_for_job(
+    job: &Job,
+    projects: Option<&dyn ProjectRepo>,
+) -> Result<Option<String>, ExecutorError> {
+    if let Some(target) = job.input.get("redraw_card") {
+        if target.get("kind").and_then(Value::as_str) == Some("style") {
+            if let Some(id) = target
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+            {
+                return Ok(Some(id.to_string()));
+            }
+        }
+    }
+    let from_input = input_string(&job.input, "style_id");
+    if !from_input.is_empty() {
+        return Ok(Some(from_input));
+    }
+    Ok(project_creative_for_job(job, projects)?
+        .map(|creative| creative.visual_style_id.trim().to_string())
+        .filter(|id| !id.is_empty()))
+}
+
+fn has_non_empty_str(value: &Value, key: &str) -> bool {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|text| !text.is_empty())
 }
 
 fn image_cost_input() -> MediaCostInput {
@@ -1110,6 +1649,221 @@ fn prompt_from_input(input: &Value) -> Result<String, ExecutorError> {
     ))
 }
 
+fn input_string(input: &Value, key: &str) -> String {
+    input
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn input_string_list(input: &Value, key: &str) -> Vec<String> {
+    match input.get(key) {
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(str::to_string)
+            .collect(),
+        Some(Value::String(raw)) => raw
+            .split([',', '，', '\n'])
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn input_character_ids(input: &Value) -> Vec<CharacterId> {
+    input
+        .get("character_ids")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .filter_map(|raw| raw.parse::<CharacterId>().ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn project_creative_for_job(
+    job: &Job,
+    projects: Option<&dyn ProjectRepo>,
+) -> Result<Option<ProjectCreative>, ExecutorError> {
+    let Some(projects) = projects else {
+        return Ok(None);
+    };
+    let project = projects
+        .get(&job.project_id)
+        .map_err(|error| ExecutorError::Failed(format!("读取工程失败: {error}")))?;
+    Ok(project.map(|project| project.creative))
+}
+
+async fn prompt_from_project_job(
+    job: &Job,
+    projects: Option<&dyn ProjectRepo>,
+    characters: Option<&CharacterService>,
+    cards: Option<&ResourceCardService>,
+) -> Result<(String, String), ExecutorError> {
+    if job.input.get("redraw_card").is_some() {
+        let prompt = input_string(&job.input, "prompt");
+        if prompt.trim().is_empty() {
+            return Err(ExecutorError::Failed("卡片重绘作业缺少提示词".into()));
+        }
+        return Ok((prompt, input_string_list(&job.input, "negative").join(", ")));
+    }
+    let raw_edit_prompt = if job.kind == JobKind::Image
+        && job.input.get("prompt_request").is_none()
+        && job
+            .input
+            .get("asset_id")
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.trim().is_empty())
+    {
+        job.input
+            .get("prompt")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    } else {
+        None
+    };
+    let mut request = if let Some(raw) = job.input.get("prompt_request") {
+        serde_json::from_value::<PromptRequest>(raw.clone())
+            .map_err(|error| ExecutorError::Failed(format!("prompt_request 不合法: {error}")))?
+    } else {
+        let subject = job
+            .input
+            .get("prompt")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                ExecutorError::Failed("作业输入缺少非空 prompt 或 prompt_request".into())
+            })?;
+        PromptRequest {
+            provider: PromptProvider::Generic,
+            language: PromptLanguage::Zh,
+            subject: subject.to_string(),
+            action: input_string(&job.input, "action"),
+            camera: input_string(&job.input, "camera"),
+            lighting: input_string(&job.input, "lighting"),
+            mood: input_string(&job.input, "mood"),
+            location: input_string(&job.input, "location"),
+            style: input_string(&job.input, "style"),
+            characters: Vec::new(),
+            dialogue: Vec::new(),
+            negative: input_string_list(&job.input, "negative"),
+            duration_ms: job.input.get("duration_ms").and_then(Value::as_u64),
+            aspect_ratio: input_string(&job.input, "aspect_ratio"),
+            max_chars: job
+                .input
+                .get("max_chars")
+                .and_then(Value::as_u64)
+                .map(|value| value as usize),
+            project: None,
+        }
+    };
+
+    let creative = project_creative_for_job(job, projects)?;
+    if let Some(creative) = creative.as_ref() {
+        request.project = Some(creative.clone());
+        if request.aspect_ratio.trim().is_empty() {
+            request.aspect_ratio = creative.aspect_ratio.clone();
+        }
+        if request.negative.is_empty() && !creative.negative.trim().is_empty() {
+            request.negative.push(creative.negative.clone());
+        }
+    }
+
+    let style_id = {
+        let from_input = input_string(&job.input, "style_id");
+        if !from_input.is_empty() {
+            Some(from_input)
+        } else {
+            creative
+                .as_ref()
+                .map(|creative| creative.visual_style_id.trim().to_string())
+                .filter(|id| !id.is_empty())
+        }
+    };
+    if let (Some(cards), Some(style_id)) = (cards, style_id) {
+        if let Some((card, _)) = cards
+            .get_style(&style_id)
+            .map_err(|error| ExecutorError::Failed(format!("读取风格卡失败: {error}")))?
+        {
+            let card_prompt = if job.kind == JobKind::Video && !card.video_prompt.trim().is_empty()
+            {
+                card.video_prompt.trim()
+            } else if !card.image_prompt.trim().is_empty() {
+                card.image_prompt.trim()
+            } else {
+                card.video_prompt.trim()
+            };
+            if !card_prompt.is_empty() {
+                request.style = append_clause(&request.style, card_prompt);
+            }
+            if !card.negative.trim().is_empty() {
+                request.negative.push(card.negative.clone());
+            }
+        }
+    }
+
+    let mut ids = creative
+        .as_ref()
+        .map(|creative| creative.character_ids.clone())
+        .unwrap_or_default();
+    ids.extend(input_character_ids(&job.input));
+    let mut seen = std::collections::HashSet::new();
+    if let Some(characters) = characters {
+        for id in ids {
+            if !seen.insert(id) {
+                continue;
+            }
+            if let Ok(card) = characters.get(id) {
+                if !request.characters.iter().any(|item| item.name == card.name) {
+                    request.characters.push(PromptCharacter {
+                        name: card.name,
+                        appearance: card.appearance,
+                        wardrobe: card.wardrobe,
+                        consistency: card.consistency,
+                        turnaround_asset_ids: card.turnaround_asset_ids,
+                    });
+                }
+            }
+        }
+    }
+
+    if let Some(mut prompt) = raw_edit_prompt {
+        if !request.style.trim().is_empty() {
+            prompt = append_clause(&prompt, request.style.trim());
+        }
+        return Ok((prompt, request.negative.join(", ")));
+    }
+
+    let plan = compile(&request)
+        .map_err(|error| ExecutorError::Failed(format!("提示词编译失败: {error}")))?;
+    Ok((plan.positive, plan.negative))
+}
+
+fn append_clause(existing: &str, addition: &str) -> String {
+    let existing = existing.trim();
+    let addition = addition.trim();
+    if existing.is_empty() {
+        addition.to_string()
+    } else if addition.is_empty() {
+        existing.to_string()
+    } else {
+        format!("{existing}；{addition}")
+    }
+}
+
 fn usage_json(usage: crate::ports::UsageStats) -> Value {
     json!({
         "prompt_tokens": usage.prompt_tokens,
@@ -1117,6 +1871,46 @@ fn usage_json(usage: crate::ports::UsageStats) -> Value {
         "media_seconds": usage.media_seconds,
         "characters": usage.characters
     })
+}
+
+fn merge_usage(total: &mut UsageStats, usage: UsageStats) {
+    total.prompt_tokens += usage.prompt_tokens;
+    total.completion_tokens += usage.completion_tokens;
+    total.media_seconds += usage.media_seconds;
+    total.characters += usage.characters;
+}
+
+fn media_invocation_options(
+    base: &Value,
+    route_options: &Value,
+    index: u64,
+    invocations: u64,
+    job_id: sdw_domain::ids::JobId,
+) -> Value {
+    let mut options = base.clone();
+    if invocations <= 1 {
+        return options;
+    }
+    let Some(map) = options.as_object_mut() else {
+        return options;
+    };
+    let fallback_job_id = job_id.to_string();
+    let base_job_id = map
+        .get("job_id")
+        .and_then(Value::as_str)
+        .unwrap_or(&fallback_job_id);
+    map.insert(
+        "job_id".into(),
+        json!(format!("{base_job_id}-{}", index + 1)),
+    );
+    let base_seed = map
+        .get("seed")
+        .and_then(Value::as_u64)
+        .or_else(|| route_options.get("seed").and_then(Value::as_u64));
+    if let Some(seed) = base_seed {
+        map.insert("seed".into(), json!(seed.saturating_add(index)));
+    }
+    options
 }
 
 fn generated_filename(mime: &str) -> &'static str {
@@ -1152,7 +1946,9 @@ pub fn is_loopback_url(raw: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
+    use std::time::Duration;
 
     use serde_json::json;
 
@@ -1556,6 +2352,275 @@ mod tests {
             .unwrap();
         assert!(out["asset_id"].as_str().is_some());
         assert_eq!(sink.imports.lock().unwrap()[0].1, "generated.png");
+    }
+
+    #[tokio::test]
+    async fn batch_image_job_splits_into_single_invocations_and_aggregates_usage() {
+        let mut base = Gateway::image(b"png");
+        if let Ok(media) = &mut base.media {
+            media.usage = UsageStats {
+                media_seconds: 1.25,
+                ..UsageStats::default()
+            };
+        }
+        let gateway = Arc::new(base);
+        let sink = Arc::new(Sink::default());
+        let ex = executor(
+            Some(route("https://api.example.com/v1")),
+            gateway.clone(),
+            sink.clone(),
+        );
+        let batch_job = job(JobKind::Image, json!({"prompt": "cat", "n": 3, "seed": 9}));
+        let out = ex.execute(&batch_job).await.unwrap();
+
+        assert_eq!(out["asset_id"], out["asset_ids"][0]);
+        assert_eq!(out["asset_ids"].as_array().unwrap().len(), 3);
+        assert_eq!(out["assets"].as_array().unwrap().len(), 3);
+        assert_eq!(out["count"], 3);
+        assert_eq!(out["invocations"], 3);
+        assert_eq!(out["usage"]["media_seconds"], 3.75);
+        assert_eq!(sink.imports.lock().unwrap().len(), 3);
+
+        let requests = gateway.media_requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(requests.iter().all(|request| request.count == 1));
+        assert_eq!(requests[0].options["job_id"], format!("{}-1", batch_job.id));
+        assert_eq!(requests[0].options["seed"], 9);
+        assert_eq!(requests[1].options["seed"], 10);
+        assert_eq!(requests[2].options["seed"], 11);
+    }
+
+    #[tokio::test]
+    async fn batch_video_job_applies_duration_fallback_per_invocation() {
+        let gateway = Arc::new(Gateway::media(b"mp4", "video/mp4"));
+        let sink = Arc::new(Sink::default());
+        let ex = executor(
+            Some(route("http://localhost:8080/v1")),
+            gateway.clone(),
+            sink.clone(),
+        );
+        let out = ex
+            .execute(&job(
+                JobKind::Video,
+                json!({"prompt": "推镜", "count": 2, "duration_s": 2.5}),
+            ))
+            .await
+            .unwrap();
+
+        assert_eq!(out["count"], 2);
+        assert_eq!(out["usage"]["media_seconds"], 5.0);
+        let requests = gateway.media_requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests
+            .iter()
+            .all(|request| request.count == 1 && request.duration_s == 2.5));
+    }
+
+    #[tokio::test]
+    async fn batch_invocations_are_dispatched_concurrently() {
+        #[derive(Default)]
+        struct ConcurrentGateway {
+            active: AtomicUsize,
+            max_active: AtomicUsize,
+            calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl crate::ports::ModelGateway for ConcurrentGateway {
+            async fn chat(
+                &self,
+                _route: &ModelRoute,
+                _prompt: &str,
+                _max_tokens: u64,
+            ) -> Result<String, GatewayError> {
+                Err(GatewayError::Failed("not used".into()))
+            }
+
+            async fn media(
+                &self,
+                _route: &ModelRoute,
+                request: &MediaRequest,
+            ) -> Result<GeneratedMedia, GatewayError> {
+                let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_active.fetch_max(active, Ordering::SeqCst);
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                self.active.fetch_sub(1, Ordering::SeqCst);
+                Ok(GeneratedMedia {
+                    bytes: request.prompt.as_bytes().to_vec(),
+                    mime: "image/png".into(),
+                    usage: UsageStats::default(),
+                })
+            }
+        }
+
+        let gateway = Arc::new(ConcurrentGateway::default());
+        let (costs, _gate, _ledger) = cost_service(0.0, CostDecision::Approve);
+        let ex = executor_with_cost(
+            Some(route("https://api.example.com/v1")),
+            gateway.clone(),
+            Arc::new(Sink::default()),
+            costs,
+        );
+        let out = ex
+            .execute(&job(JobKind::Image, json!({"prompt": "cat", "n": 4})))
+            .await
+            .unwrap();
+
+        assert_eq!(out["asset_ids"].as_array().unwrap().len(), 4);
+        assert_eq!(gateway.calls.load(Ordering::SeqCst), 4);
+        assert!(gateway.max_active.load(Ordering::SeqCst) >= 2);
+    }
+
+    #[tokio::test]
+    async fn failed_primary_model_uses_next_candidate() {
+        struct Candidates;
+
+        impl ModelRouteResolver for Candidates {
+            fn resolve(
+                &self,
+                _project_id: ProjectId,
+                _kind: JobKind,
+            ) -> Result<Option<ModelRoute>, String> {
+                Ok(None)
+            }
+
+            fn resolve_candidates_for(
+                &self,
+                _project_id: ProjectId,
+                _requirement: &ModelRouteRequirement,
+            ) -> Result<Vec<ModelRoute>, String> {
+                Ok(vec![
+                    ModelRoute {
+                        model: "primary".into(),
+                        ..route("https://api.example.com/v1")
+                    },
+                    ModelRoute {
+                        model: "backup".into(),
+                        ..route("https://api.example.com/v1")
+                    },
+                ])
+            }
+        }
+
+        struct FailoverGateway {
+            called: Mutex<Vec<String>>,
+        }
+
+        #[async_trait]
+        impl ModelGateway for FailoverGateway {
+            async fn chat(
+                &self,
+                _route: &ModelRoute,
+                _prompt: &str,
+                _max_tokens: u64,
+            ) -> Result<String, GatewayError> {
+                Err(GatewayError::Failed("not used".into()))
+            }
+
+            async fn media(
+                &self,
+                route: &ModelRoute,
+                _request: &MediaRequest,
+            ) -> Result<crate::ports::GeneratedMedia, GatewayError> {
+                self.called.lock().unwrap().push(route.model.clone());
+                if route.model == "primary" {
+                    return Err(GatewayError::Failed("模型未开通".into()));
+                }
+                Ok(crate::ports::GeneratedMedia {
+                    bytes: b"backup-image".to_vec(),
+                    mime: "image/png".into(),
+                    usage: UsageStats::default(),
+                })
+            }
+        }
+
+        let gateway = Arc::new(FailoverGateway {
+            called: Mutex::new(Vec::new()),
+        });
+        let sink = Arc::new(Sink::default());
+        let (costs, _gate, _ledger) = cost_service(0.0, CostDecision::Approve);
+        let ex = ModelExecutor::new(Arc::new(Candidates), gateway.clone(), sink.clone(), costs);
+        let out = ex
+            .execute(&job(
+                JobKind::Image,
+                json!({"prompt": "cat", "n": 1, "ai_refine": false}),
+            ))
+            .await
+            .unwrap();
+
+        assert_eq!(out["model"], "backup");
+        assert_eq!(out["fallback_from"], "primary");
+        assert_eq!(out["fallback_used"], "backup");
+        assert_eq!(out["fallback_index"], 1);
+        assert_eq!(
+            gateway.called.lock().unwrap().as_slice(),
+            ["primary".to_string(), "backup".to_string()]
+        );
+        assert_eq!(sink.imports.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_batch_invocation_takes_no_charge_but_keeps_successful_assets() {
+        struct PartialBatchGateway {
+            calls: Mutex<Vec<String>>,
+        }
+
+        #[async_trait]
+        impl crate::ports::ModelGateway for PartialBatchGateway {
+            async fn chat(
+                &self,
+                _route: &ModelRoute,
+                _prompt: &str,
+                _max_tokens: u64,
+            ) -> Result<String, GatewayError> {
+                Err(GatewayError::Failed("not used".into()))
+            }
+
+            async fn media(
+                &self,
+                _route: &ModelRoute,
+                request: &MediaRequest,
+            ) -> Result<GeneratedMedia, GatewayError> {
+                let job_id = request
+                    .options
+                    .get("job_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                self.calls.lock().unwrap().push(job_id.clone());
+                if job_id.ends_with("-2") {
+                    return Err(GatewayError::Failed("第二次调用失败".into()));
+                }
+                Ok(GeneratedMedia {
+                    bytes: format!("image-{job_id}").into_bytes(),
+                    mime: "image/png".into(),
+                    usage: UsageStats::default(),
+                })
+            }
+        }
+
+        let gateway = Arc::new(PartialBatchGateway {
+            calls: Mutex::new(Vec::new()),
+        });
+        let sink = Arc::new(Sink::default());
+        let (costs, _gate, ledger) = cost_service(1.0, CostDecision::Approve);
+        let ex = executor_with_cost(
+            Some(route("https://api.example.com/v1")),
+            gateway.clone(),
+            sink.clone(),
+            costs,
+        );
+        let error = ex
+            .execute(&job(JobKind::Image, json!({"prompt": "cat", "n": 3})))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, ExecutorError::Failed(message) if message.contains("第二次")));
+        assert_eq!(gateway.calls.lock().unwrap().len(), 3);
+        assert_eq!(sink.imports.lock().unwrap().len(), 2);
+        assert_eq!(ledger.usages.lock().unwrap().len(), 2);
+        assert_eq!(ledger.updates.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]

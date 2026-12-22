@@ -166,6 +166,113 @@ impl CostService {
             .await
     }
 
+    /// 媒体批量拆成单次调用时使用：按整单估价和确认，按调用分别预记账。
+    ///
+    /// 这样既不会因逐次估价绕过单作业上限，也能在部分调用失败时逐笔作废、
+    /// 成功调用逐笔回写真实用量。
+    pub async fn authorize_media_invocations(
+        &self,
+        route: &ModelRoute,
+        input: MediaCostInput,
+        summary: impl Into<String>,
+        subject: impl Into<String>,
+        project_id: Option<ProjectId>,
+    ) -> Result<Vec<CostTicket>, AppError> {
+        self.authorize_media_invocations_with_confirmation(
+            route, input, summary, subject, project_id, false,
+        )
+        .await
+    }
+
+    /// 卡片缩略图自动重绘即使单价低于普通阈值，也必须先由用户确认。
+    pub async fn authorize_media_invocations_with_confirmation(
+        &self,
+        route: &ModelRoute,
+        input: MediaCostInput,
+        summary: impl Into<String>,
+        subject: impl Into<String>,
+        project_id: Option<ProjectId>,
+        require_confirmation: bool,
+    ) -> Result<Vec<CostTicket>, AppError> {
+        let invocations = input.count.max(1);
+        let kind = match input.kind {
+            sdw_domain::job::JobKind::Image => "image",
+            sdw_domain::job::JobKind::Video => "video",
+            sdw_domain::job::JobKind::Audio | sdw_domain::job::JobKind::Asr => "audio",
+            _ => "media",
+        };
+        let per_call = self.estimate_media(route, MediaCostInput { count: 1, ..input });
+        let aggregate = if invocations == 1 {
+            per_call.clone()
+        } else {
+            self.estimate_media(
+                route,
+                MediaCostInput {
+                    count: invocations,
+                    ..input
+                },
+            )
+        };
+
+        if is_loopback_url(&route.base_url) || aggregate.confidence == CostConfidence::Free {
+            return Ok((0..invocations)
+                .map(|_| CostTicket {
+                    route: route.clone(),
+                    estimate: per_call.clone(),
+                    usage_id: None,
+                    kind: kind.to_string(),
+                })
+                .collect());
+        }
+
+        self.check_budget(&aggregate)?;
+        if require_confirmation || aggregate.needs_confirmation(self.threshold_cny()) {
+            let decision = self
+                .gate
+                .ask(
+                    summary.into(),
+                    aggregate.clone(),
+                    false,
+                    "需要先在配置页把对应模型指向本机 loopback 运行时".to_string(),
+                )
+                .await;
+            match decision {
+                CostDecision::Approve => {}
+                CostDecision::UseLocal => {
+                    return Err(AppError::unavailable(
+                        "已改用本地模型：请先在配置页把对应模型指向本机 loopback 运行时后重试",
+                    ))
+                }
+                CostDecision::Cancel => {
+                    return Err(AppError::unavailable("已取消云端模型调用，未产生费用"))
+                }
+            }
+        }
+
+        let subject = subject.into();
+        let _guard = self.record_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.check_budget(&aggregate)?;
+        let mut tickets = Vec::new();
+        for _ in 0..invocations {
+            let usage_id = match self.record(route, &per_call, &subject, project_id, kind) {
+                Ok(usage_id) => usage_id,
+                Err(error) => {
+                    for ticket in &tickets {
+                        self.release(ticket);
+                    }
+                    return Err(error);
+                }
+            };
+            tickets.push(CostTicket {
+                route: route.clone(),
+                estimate: per_call.clone(),
+                usage_id,
+                kind: kind.to_string(),
+            });
+        }
+        Ok(tickets)
+    }
+
     pub async fn authorize(
         &self,
         route: &ModelRoute,
@@ -659,6 +766,130 @@ mod tests {
         assert_eq!(usages[0].kind, "image");
         assert_eq!(usages[0].total, 1.0);
         assert_eq!(usages[0].subject, "job:test");
+    }
+
+    #[tokio::test]
+    async fn media_invocations_confirm_aggregate_once_and_record_each_call() {
+        let (svc, gate, ledger) = service(0.0, 1.0, CostDecision::Approve, 0.0, budget());
+        let input = MediaCostInput {
+            kind: JobKind::Image,
+            count: 3,
+            duration_s: 0.0,
+            width: 1024,
+            height: 1024,
+            fps: 24,
+        };
+        let tickets = svc
+            .authorize_media_invocations(
+                &route("https://api.example.com/v1"),
+                input,
+                "图片作业（3 次调用）",
+                "job:test",
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(tickets.len(), 3);
+        assert!(tickets.iter().all(|ticket| ticket.usage_id().is_some()));
+        let asks = gate.asks.lock().unwrap();
+        assert_eq!(asks.len(), 1);
+        assert_eq!(asks[0].estimate.total, 1.5);
+        drop(asks);
+        let usages = ledger.usages.lock().unwrap();
+        assert_eq!(usages.len(), 3);
+        assert!(usages
+            .iter()
+            .all(|usage| usage.total == 0.5 && usage.kind == "image"));
+    }
+
+    #[tokio::test]
+    async fn forced_media_confirmation_does_not_skip_below_threshold() {
+        let (svc, gate, ledger) = service(0.0, 100.0, CostDecision::Approve, 0.0, budget());
+        let input = MediaCostInput {
+            kind: JobKind::Image,
+            count: 1,
+            duration_s: 0.0,
+            width: 1024,
+            height: 1024,
+            fps: 24,
+        };
+        let tickets = svc
+            .authorize_media_invocations_with_confirmation(
+                &route("https://api.example.com/v1"),
+                input,
+                "卡片缩略图重绘",
+                "style-demo",
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(tickets.len(), 1);
+        assert_eq!(gate.asks.lock().unwrap().len(), 1);
+        assert_eq!(ledger.usages.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn media_invocations_enforce_aggregate_per_job_cap() {
+        let (svc, gate, ledger) = service(
+            0.0,
+            1.0,
+            CostDecision::Approve,
+            0.0,
+            BudgetPolicy::new(200.0, 1.0),
+        );
+        let input = MediaCostInput {
+            kind: JobKind::Image,
+            count: 3,
+            duration_s: 0.0,
+            width: 1024,
+            height: 1024,
+            fps: 24,
+        };
+        let error = svc
+            .authorize_media_invocations(
+                &route("https://api.example.com/v1"),
+                input,
+                "图片作业",
+                "job:test",
+                None,
+            )
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, AppError::Conflict(_)));
+        assert!(gate.asks.lock().unwrap().is_empty());
+        assert!(ledger.usages.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn local_media_invocations_return_tickets_without_gate_or_ledger() {
+        let (svc, gate, ledger) = service(0.0, 1.0, CostDecision::Cancel, 0.0, budget());
+        let input = MediaCostInput {
+            kind: JobKind::Image,
+            count: 3,
+            duration_s: 0.0,
+            width: 1024,
+            height: 1024,
+            fps: 24,
+        };
+        let tickets = svc
+            .authorize_media_invocations(
+                &route("http://127.0.0.1:8188"),
+                input,
+                "本地图片作业",
+                "job:test",
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(tickets.len(), 3);
+        assert!(tickets.iter().all(|ticket| ticket.usage_id().is_none()));
+        assert!(gate.asks.lock().unwrap().is_empty());
+        assert!(ledger.usages.lock().unwrap().is_empty());
     }
 
     #[test]

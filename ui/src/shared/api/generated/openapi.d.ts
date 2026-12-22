@@ -89,23 +89,6 @@ export interface paths {
 		patch?: never;
 		trace?: never;
 	};
-	"/api/v1/agent/identities": {
-		parameters: {
-			query?: never;
-			header?: never;
-			path?: never;
-			cookie?: never;
-		};
-		/** GET /api/v1/agent/identities */
-		get: operations["get_api_v1_agent_identities"];
-		put?: never;
-		post?: never;
-		delete?: never;
-		options?: never;
-		head?: never;
-		patch?: never;
-		trace?: never;
-	};
 	"/api/v1/agent/sessions": {
 		parameters: {
 			query?: never;
@@ -135,7 +118,8 @@ export interface paths {
 		get: operations["get_api_v1_agent_sessions__id"];
 		put?: never;
 		post?: never;
-		delete?: never;
+		/** DELETE /api/v1/agent/sessions/:id */
+		delete: operations["delete_api_v1_agent_sessions__id"];
 		options?: never;
 		head?: never;
 		/** PATCH /api/v1/agent/sessions/:id */
@@ -205,6 +189,40 @@ export interface paths {
 		get: operations["get_api_v1_agent_tools"];
 		put?: never;
 		post?: never;
+		delete?: never;
+		options?: never;
+		head?: never;
+		patch?: never;
+		trace?: never;
+	};
+	"/api/v1/agent/user-asks/pending": {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		/** GET /api/v1/agent/user-asks/pending */
+		get: operations["get_api_v1_agent_user_asks_pending"];
+		put?: never;
+		post?: never;
+		delete?: never;
+		options?: never;
+		head?: never;
+		patch?: never;
+		trace?: never;
+	};
+	"/api/v1/agent/user-asks/{id}/answer": {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		get?: never;
+		put?: never;
+		/** POST /api/v1/agent/user-asks/:id/answer */
+		post: operations["post_api_v1_agent_user_asks__id_answer"];
 		delete?: never;
 		options?: never;
 		head?: never;
@@ -416,6 +434,24 @@ export interface paths {
 		patch?: never;
 		trace?: never;
 	};
+	"/api/v1/characters": {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		/** GET /api/v1/characters */
+		get: operations["get_api_v1_characters"];
+		put?: never;
+		/** POST /api/v1/characters */
+		post: operations["post_api_v1_characters"];
+		delete?: never;
+		options?: never;
+		head?: never;
+		patch?: never;
+		trace?: never;
+	};
 	"/api/v1/characters/{id}": {
 		parameters: {
 			query?: never;
@@ -429,6 +465,40 @@ export interface paths {
 		post?: never;
 		/** DELETE /api/v1/characters/:id */
 		delete: operations["delete_api_v1_characters__id"];
+		options?: never;
+		head?: never;
+		patch?: never;
+		trace?: never;
+	};
+	"/api/v1/characters/{id}/copy": {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		get?: never;
+		put?: never;
+		/** POST /api/v1/characters/:id/copy */
+		post: operations["post_api_v1_characters__id_copy"];
+		delete?: never;
+		options?: never;
+		head?: never;
+		patch?: never;
+		trace?: never;
+	};
+	"/api/v1/characters/{id}/thumbnail": {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		/** GET /api/v1/characters/:id/thumbnail */
+		get: operations["get_api_v1_characters__id_thumbnail"];
+		put?: never;
+		post?: never;
+		delete?: never;
 		options?: never;
 		head?: never;
 		patch?: never;
@@ -743,6 +813,114 @@ export interface paths {
 		patch?: never;
 		trace?: never;
 	};
+	"/api/v1/diagnostics/log-upload": {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		/** GET /api/v1/diagnostics/log-upload */
+		get: operations["get_api_v1_diagnostics_log_upload"];
+		/** PUT /api/v1/diagnostics/log-upload */
+		put: operations["put_api_v1_diagnostics_log_upload"];
+		post?: never;
+		/** DELETE /api/v1/diagnostics/log-upload */
+		delete: operations["delete_api_v1_diagnostics_log_upload"];
+		options?: never;
+		head?: never;
+		patch?: never;
+		trace?: never;
+	};
+	"/api/v1/diagnostics/logs": {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		/** GET /api/v1/diagnostics/logs */
+		get: operations["get_api_v1_diagnostics_logs"];
+		put?: never;
+		post?: never;
+		delete?: never;
+		options?: never;
+		head?: never;
+		patch?: never;
+		trace?: never;
+	};
+	"/api/v1/effects": {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		/** GET /api/v1/effects */
+		get: operations["get_api_v1_effects"];
+		put?: never;
+		/** POST /api/v1/effects */
+		post: operations["post_api_v1_effects"];
+		delete?: never;
+		options?: never;
+		head?: never;
+		patch?: never;
+		trace?: never;
+	};
+	"/api/v1/effects/{id}": {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		/** GET /api/v1/effects/:id */
+		get: operations["get_api_v1_effects__id"];
+		/** PUT /api/v1/effects/:id */
+		put: operations["put_api_v1_effects__id"];
+		post?: never;
+		/** DELETE /api/v1/effects/:id */
+		delete: operations["delete_api_v1_effects__id"];
+		options?: never;
+		head?: never;
+		patch?: never;
+		trace?: never;
+	};
+	"/api/v1/effects/{id}/copy": {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		get?: never;
+		put?: never;
+		/** POST /api/v1/effects/:id/copy */
+		post: operations["post_api_v1_effects__id_copy"];
+		delete?: never;
+		options?: never;
+		head?: never;
+		patch?: never;
+		trace?: never;
+	};
+	"/api/v1/episodes/{id}": {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		get?: never;
+		put?: never;
+		post?: never;
+		/** DELETE /api/v1/episodes/:id */
+		delete: operations["delete_api_v1_episodes__id"];
+		options?: never;
+		head?: never;
+		/** PATCH /api/v1/episodes/:id */
+		patch: operations["patch_api_v1_episodes__id"];
+		trace?: never;
+	};
 	"/api/v1/events": {
 		parameters: {
 			query?: never;
@@ -965,6 +1143,23 @@ export interface paths {
 		patch?: never;
 		trace?: never;
 	};
+	"/api/v1/jobs/{id}/retry": {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		get?: never;
+		put?: never;
+		/** POST /api/v1/jobs/:id/retry */
+		post: operations["post_api_v1_jobs__id_retry"];
+		delete?: never;
+		options?: never;
+		head?: never;
+		patch?: never;
+		trace?: never;
+	};
 	"/api/v1/lan/ca.pem": {
 		parameters: {
 			query?: never;
@@ -1027,6 +1222,23 @@ export interface paths {
 		get: operations["get_api_v1_models"];
 		put?: never;
 		post?: never;
+		delete?: never;
+		options?: never;
+		head?: never;
+		patch?: never;
+		trace?: never;
+	};
+	"/api/v1/models/install": {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		get?: never;
+		put?: never;
+		/** POST /api/v1/models/install */
+		post: operations["post_api_v1_models_install"];
 		delete?: never;
 		options?: never;
 		head?: never;
@@ -1550,6 +1762,24 @@ export interface paths {
 		patch?: never;
 		trace?: never;
 	};
+	"/api/v1/projects/{id}/episodes": {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		/** GET /api/v1/projects/:id/episodes */
+		get: operations["get_api_v1_projects__id_episodes"];
+		put?: never;
+		/** POST /api/v1/projects/:id/episodes */
+		post: operations["post_api_v1_projects__id_episodes"];
+		delete?: never;
+		options?: never;
+		head?: never;
+		patch?: never;
+		trace?: never;
+	};
 	"/api/v1/projects/{id}/export-check": {
 		parameters: {
 			query?: never;
@@ -1579,6 +1809,23 @@ export interface paths {
 		put?: never;
 		/** POST /api/v1/projects/:id/exports */
 		post: operations["post_api_v1_projects__id_exports"];
+		delete?: never;
+		options?: never;
+		head?: never;
+		patch?: never;
+		trace?: never;
+	};
+	"/api/v1/projects/{id}/exports/jianying": {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		get?: never;
+		put?: never;
+		/** POST /api/v1/projects/:id/exports/jianying */
+		post: operations["post_api_v1_projects__id_exports_jianying"];
 		delete?: never;
 		options?: never;
 		head?: never;
@@ -1684,6 +1931,23 @@ export interface paths {
 		put?: never;
 		/** POST /api/v1/prompts/compile */
 		post: operations["post_api_v1_prompts_compile"];
+		delete?: never;
+		options?: never;
+		head?: never;
+		patch?: never;
+		trace?: never;
+	};
+	"/api/v1/prompts/refine": {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		get?: never;
+		put?: never;
+		/** POST /api/v1/prompts/refine */
+		post: operations["post_api_v1_prompts_refine"];
 		delete?: never;
 		options?: never;
 		head?: never;
@@ -1887,7 +2151,8 @@ export interface paths {
 		/** GET /api/v1/styles */
 		get: operations["get_api_v1_styles"];
 		put?: never;
-		post?: never;
+		/** POST /api/v1/styles */
+		post: operations["post_api_v1_styles"];
 		delete?: never;
 		options?: never;
 		head?: never;
@@ -1903,8 +2168,27 @@ export interface paths {
 		};
 		/** GET /api/v1/styles/:id */
 		get: operations["get_api_v1_styles__id"];
-		put?: never;
+		/** PUT /api/v1/styles/:id */
+		put: operations["put_api_v1_styles__id"];
 		post?: never;
+		/** DELETE /api/v1/styles/:id */
+		delete: operations["delete_api_v1_styles__id"];
+		options?: never;
+		head?: never;
+		patch?: never;
+		trace?: never;
+	};
+	"/api/v1/styles/{id}/copy": {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		get?: never;
+		put?: never;
+		/** POST /api/v1/styles/:id/copy */
+		post: operations["post_api_v1_styles__id_copy"];
 		delete?: never;
 		options?: never;
 		head?: never;
@@ -2047,6 +2331,24 @@ export interface paths {
 		patch?: never;
 		trace?: never;
 	};
+	"/api/v1/workflows": {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		/** GET /api/v1/workflows */
+		get: operations["get_api_v1_workflows"];
+		put?: never;
+		/** POST /api/v1/workflows */
+		post: operations["post_api_v1_workflows"];
+		delete?: never;
+		options?: never;
+		head?: never;
+		patch?: never;
+		trace?: never;
+	};
 	"/api/v1/workflows/{id}": {
 		parameters: {
 			query?: never;
@@ -2061,6 +2363,23 @@ export interface paths {
 		post?: never;
 		/** DELETE /api/v1/workflows/:id */
 		delete: operations["delete_api_v1_workflows__id"];
+		options?: never;
+		head?: never;
+		patch?: never;
+		trace?: never;
+	};
+	"/api/v1/workflows/{id}/copy": {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		get?: never;
+		put?: never;
+		/** POST /api/v1/workflows/:id/copy */
+		post: operations["post_api_v1_workflows__id_copy"];
+		delete?: never;
 		options?: never;
 		head?: never;
 		patch?: never;
@@ -2261,15 +2580,6 @@ export interface components {
 			messages: components["schemas"]["AgentMessageResponse"][];
 			session: components["schemas"]["AgentSessionResponse"];
 		};
-		/** @description 内置 Agent 身份（开箱即用，无需用户配置）。 */
-		AgentIdentityResponse: {
-			greeting: string;
-			id: string;
-			name: string;
-			suggestions: string[];
-			summary: string;
-			system_prompt: string;
-		};
 		AgentMessageId: string;
 		AgentMessageResponse: {
 			content: string;
@@ -2307,6 +2617,33 @@ export interface components {
 			description: string;
 			name: string;
 			parameters: Record<string, never>;
+		};
+		AgentUserAskAnswerRequest: {
+			cancelled?: boolean;
+			selected?: string[];
+		};
+		AgentUserAskAnswerResponse: {
+			accepted: boolean;
+		};
+		AgentUserAskOptionResponse: {
+			description?: string;
+			group?: string | null;
+			label: string;
+			preview_url?: string | null;
+			value: string;
+		};
+		AgentUserAskResponse: {
+			allow_cancel: boolean;
+			/** Format: int64 */
+			created_at: number;
+			detail?: string;
+			id: string;
+			kind: string;
+			multiple: boolean;
+			options: components["schemas"]["AgentUserAskOptionResponse"][];
+			project_id?: null | components["schemas"]["ProjectId"];
+			question: string;
+			session_id: components["schemas"]["AgentSessionId"];
 		};
 		ApplyAsrRequest: {
 			/** Format: int64 */
@@ -2548,20 +2885,26 @@ export interface components {
 			/** Format: double */
 			spent: number;
 		};
-		CharacterCard: {
-			appearance?: string;
-			/** @description 一致性约束：发色/脸型/年龄/不能变的细节。 */
-			consistency?: string;
+		CharacterCardResponse: {
+			appearance: string;
+			builtin: boolean;
+			consistency: string;
 			/** Format: int64 */
 			created_at: number;
+			/** @description 内置真实缩略图（随包发布；由 `/characters/:id/thumbnail` 提供）。 */
+			has_thumbnail?: boolean;
 			id: components["schemas"]["CharacterId"];
 			name: string;
-			negative?: string;
-			project_id: components["schemas"]["ProjectId"];
-			ref_asset_ids?: components["schemas"]["AssetId"][];
+			negative: string;
+			project_id?: null | components["schemas"]["ProjectId"];
+			readonly: boolean;
+			ref_asset_ids: components["schemas"]["AssetId"][];
+			scope: components["schemas"]["ResourceScope"];
+			thumbnail_asset_id?: null | components["schemas"]["AssetId"];
+			turnaround_asset_ids: components["schemas"]["AssetId"][];
 			/** Format: int64 */
 			updated_at: number;
-			wardrobe?: string;
+			wardrobe: string;
 		};
 		CharacterId: string;
 		/** @description 新建/更新角色卡时的用户输入。 */
@@ -2571,6 +2914,8 @@ export interface components {
 			name: string;
 			negative?: string;
 			ref_asset_ids?: components["schemas"]["AssetId"][];
+			thumbnail_asset_id?: null | components["schemas"]["AssetId"];
+			turnaround_asset_ids?: components["schemas"]["AssetId"][];
 			wardrobe?: string;
 		};
 		/**
@@ -2660,6 +3005,10 @@ export interface components {
 			scope: components["schemas"]["ConfigScope"];
 			value: Record<string, never>;
 		};
+		CopyResourceRequest: {
+			name?: string | null;
+			project_id: components["schemas"]["ProjectId"];
+		};
 		CostAskResponse: {
 			confidence: components["schemas"]["CostConfidence"];
 			/** Format: int64 */
@@ -2712,8 +3061,6 @@ export interface components {
 			unit_price: number;
 		};
 		CreateAgentSessionRequest: {
-			/** @description 内置身份 ID；省略时使用默认身份 assistant。 */
-			identity?: string | null;
 			project_id?: null | components["schemas"]["ProjectId"];
 			title?: string | null;
 		};
@@ -2736,14 +3083,44 @@ export interface components {
 			name: string;
 			parent_branch_id?: null | components["schemas"]["BranchId"];
 		};
+		CreateCharacterRequest: {
+			card: components["schemas"]["CharacterInput"];
+			project_id?: null | components["schemas"]["ProjectId"];
+			scope?: components["schemas"]["ResourceScope"];
+		};
+		CreateEffectTemplateRequest: {
+			card: components["schemas"]["EffectTemplateInput"];
+			project_id?: null | components["schemas"]["ProjectId"];
+			scope?: components["schemas"]["ResourceScope"];
+		};
+		CreateEpisodeRequest: {
+			/** Format: int32 */
+			number?: number | null;
+			status?: components["schemas"]["EpisodeStatus"];
+			summary?: string;
+			title: string;
+		};
 		CreateJobRequest: {
 			input?: Record<string, never>;
 			kind: components["schemas"]["JobKind"];
 			project_id: components["schemas"]["ProjectId"];
 		};
-		CreateProjectRequest: {
+		CreateLibraryWorkflowRequest: {
+			doc: components["schemas"]["WorkflowDoc"];
 			name: string;
-			root_path: string;
+			project_id?: null | components["schemas"]["ProjectId"];
+			scope?: components["schemas"]["ResourceScope"];
+		};
+		CreateProjectRequest: {
+			creative?: components["schemas"]["ProjectCreative"];
+			name: string;
+			/** @description 留空时由桌面端保存到 `$SDW_HOME/projects/<工程 ID>`。 */
+			root_path?: string | null;
+		};
+		CreateStyleCardRequest: {
+			card: components["schemas"]["StyleCardInput"];
+			project_id?: null | components["schemas"]["ProjectId"];
+			scope?: components["schemas"]["ResourceScope"];
 		};
 		CreateWorkflowRequest: {
 			doc: components["schemas"]["WorkflowDoc"];
@@ -2788,6 +3165,37 @@ export interface components {
 			/** Format: int64 */
 			projects: number;
 		};
+		DiagnosticsLogCounts: {
+			debug: number;
+			error: number;
+			info: number;
+			other: number;
+			warn: number;
+		};
+		DiagnosticsLogEntry: {
+			event: string;
+			fields: Record<string, never>;
+			level: string;
+			/** @description 已脱敏的完整 JSON 行，便于直接复制。 */
+			line: string;
+			/** Format: int64 */
+			ts?: number | null;
+		};
+		DiagnosticsLogsQuery: {
+			/** @description all / debug / info / warn / error */
+			level?: string | null;
+			/** Format: int32 */
+			limit?: number | null;
+		};
+		DiagnosticsLogsResponse: {
+			counts: components["schemas"]["DiagnosticsLogCounts"];
+			entries: components["schemas"]["DiagnosticsLogEntry"][];
+			level: string;
+			path: string;
+			returned: number;
+			total: number;
+			truncated: boolean;
+		};
 		DiagnosticsResponse: {
 			checks: components["schemas"]["DiagnosticsCheck"][];
 			counts: components["schemas"]["DiagnosticsCounts"];
@@ -2817,11 +3225,17 @@ export interface components {
 		DiscoveredModelResponse: {
 			call_method: string;
 			capabilities: string[];
+			/** @description 输入 × 输出的完整二部图组合，例如 `text->image`。 */
+			capability_edges?: string[];
 			/** Format: int32 */
 			confidence: number;
 			id: string;
+			/** @description 可接受的输入模态（text / image / audio / video）。 */
+			input_modalities?: string[];
 			model_type: string;
 			needs_review: boolean;
+			/** @description 可产出的输出模态（text / image / audio / video）。 */
+			output_modalities?: string[];
 			reason: string;
 			/** @description `remote` 为在线 `/models` 返回；`preset` 为仓库价格表里的已知默认模型。 */
 			source: string;
@@ -2837,6 +3251,50 @@ export interface components {
 			/** @description 讨论结束后是否让主持人总结。 */
 			synthesis?: boolean;
 		};
+		EffectTemplateInput: {
+			category?: string;
+			id?: string | null;
+			name: string;
+			negative?: string;
+			params?: Record<string, never>;
+			prompt?: string;
+			summary?: string;
+			tags?: string[];
+		};
+		EffectTemplateResponse: {
+			builtin: boolean;
+			category: string;
+			/** Format: int64 */
+			created_at: number;
+			id: string;
+			name: string;
+			negative: string;
+			params: Record<string, never>;
+			project_id?: null | components["schemas"]["ProjectId"];
+			prompt: string;
+			readonly: boolean;
+			scope: components["schemas"]["ResourceScope"];
+			summary: string;
+			tags: string[];
+			/** Format: int64 */
+			updated_at: number;
+		};
+		EpisodeId: string;
+		EpisodeResponse: {
+			/** Format: int64 */
+			created_at: number;
+			id: components["schemas"]["EpisodeId"];
+			/** Format: int32 */
+			number: number;
+			project_id: components["schemas"]["ProjectId"];
+			status: components["schemas"]["EpisodeStatus"];
+			summary: string;
+			title: string;
+			/** Format: int64 */
+			updated_at: number;
+		};
+		/** @enum {string} */
+		EpisodeStatus: "planned" | "active" | "done";
 		ExportCheckResponse: {
 			blockers: components["schemas"]["ExportIssueResponse"][];
 			ffmpeg: boolean;
@@ -2857,6 +3315,10 @@ export interface components {
 			branch_id?: null | components["schemas"]["BranchId"];
 			/** Format: int64 */
 			created_at: number;
+			/** @description 下载时使用的文件名。 */
+			filename: string;
+			/** @description 导出格式：`mp4` / `zip`。 */
+			format: string;
 			id: string;
 			project_id: components["schemas"]["ProjectId"];
 			sha256: string;
@@ -2899,6 +3361,23 @@ export interface components {
 			uptime_ms: number;
 			version: string;
 		};
+		InstallModelRequest: {
+			id: string;
+		};
+		InstallModelResponse: {
+			id: string;
+			message: string;
+			/** @description queued / downloading / already_installed。 */
+			status: string;
+		};
+		JianYingExportResponse: {
+			clip_count: number;
+			draft_name: string;
+			/** Format: int64 */
+			duration_ms: number;
+			export: components["schemas"]["ExportResponse"];
+			warnings: string[];
+		};
 		JobId: string;
 		/** @enum {string} */
 		JobKind: "text" | "image" | "video" | "audio" | "asr" | "vision" | "other";
@@ -2933,11 +3412,26 @@ export interface components {
 			limit?: number | null;
 			project_id?: null | components["schemas"]["ProjectId"];
 		};
+		ListCharactersQuery: {
+			project_id?: null | components["schemas"]["ProjectId"];
+			scope?: null | components["schemas"]["ResourceScope"];
+		};
 		ListJobsQuery: {
 			cursor?: string | null;
 			/** Format: int32 */
 			limit?: number | null;
 			project_id?: null | components["schemas"]["ProjectId"];
+		};
+		ListResourcesQuery: {
+			project_id?: null | components["schemas"]["ProjectId"];
+			scope?: null | components["schemas"]["ResourceScope"];
+		};
+		ListWorkflowsQuery: {
+			cursor?: string | null;
+			/** Format: int32 */
+			limit?: number | null;
+			project_id?: null | components["schemas"]["ProjectId"];
+			scope?: null | components["schemas"]["ResourceScope"];
 		};
 		LogUploadRequest: {
 			/** @description 上传备注（例如「更新检查失败：…」），只用于本机日志索引。 */
@@ -2952,6 +3446,20 @@ export interface components {
 			/** @description 本机日志里的上传 ID（文件名前缀）。 */
 			id: string;
 			ok: boolean;
+		};
+		LogUploadSettingsResponse: {
+			/** @description 是否已有可用的地址与 Token。 */
+			configured: boolean;
+			/** @description 是否允许在「配置 → 诊断」里修改。 */
+			editable: boolean;
+			/** @description 配置来源：none / env / package / file。 */
+			source: string;
+			/** @description Token 的打码前缀，便于确认当前配置的是哪一份。 */
+			token_hint: string;
+			/** @description 是否已设置 Token；永不返回 Token 明文。 */
+			token_set: boolean;
+			/** @description 日志收集服务地址；不包含 Token。 */
+			url: string;
 		};
 		LoginStartResponse: {
 			headed: boolean;
@@ -2988,12 +3496,26 @@ export interface components {
 		/** @enum {string} */
 		MediaState: "ready" | "missing";
 		ModelItemResponse: {
+			/** @description 当前进程是否正在后台下载该模型。 */
+			downloading: boolean;
+			/** @description 最近一次后台安装失败原因；成功后清空。 */
+			error?: string | null;
+			/** @description 按功能归组，便于配置页直接展示。 */
+			group_id: string;
+			group_label: string;
 			id: string;
 			installed: boolean;
+			/**
+			 * Format: int64
+			 * @description 已写入目标文件或 `.part` 的字节数。
+			 */
+			installed_bytes: number;
 			/** @description 清单期望的 sha256；空字符串表示官方未公布。 */
 			sha256: string;
 			/** Format: int64 */
 			size_bytes: number;
+			/** @description 本地状态：missing / partial / broken / installed / verified / downloading / failed。 */
+			state: string;
 			/** @description 相对模型根目录的路径。 */
 			target: string;
 			title: string;
@@ -3004,6 +3526,12 @@ export interface components {
 			items: components["schemas"]["ModelItemResponse"][];
 			/** @description 模型根目录（默认 `$SDW_HOME/models`）。 */
 			root: string;
+		};
+		NodePosition: {
+			/** Format: int32 */
+			x: number;
+			/** Format: int32 */
+			y: number;
 		};
 		/** @description 手机扫码/输入配对码后用来连电脑的 ticket（需要设备 token）。 */
 		P2pInfoResponse: {
@@ -3167,10 +3695,52 @@ export interface components {
 			/** @description 整个平台目录是否对真实账号验收过（当前为 false）。 */
 			verified: boolean;
 		};
+		/**
+		 * @description 项目创作脚手架：创建项目时一次搭好题材、世界、人物、场景、画风、镜头、
+		 *     声音与限制条件，后续图片/视频提示词会自动引用这些信息。
+		 */
+		ProjectCreative: {
+			aspect_ratio?: string;
+			audience?: string;
+			camera_language?: string;
+			cast?: string;
+			character_ids?: components["schemas"]["CharacterId"][];
+			color_palette?: string;
+			composition?: string;
+			conflict?: string;
+			constraints?: string;
+			costume?: string;
+			dialogue_style?: string;
+			era?: string;
+			genre?: string;
+			keywords?: string[];
+			language?: string;
+			lighting?: string;
+			logline?: string;
+			mood_curve?: string;
+			negative?: string;
+			notes?: string;
+			pacing?: string;
+			premise?: string;
+			props?: string;
+			references?: string;
+			region?: string;
+			scenes?: string[];
+			sound?: string;
+			structure?: string;
+			target_duration?: string;
+			texture?: string;
+			theme?: string;
+			tone?: string;
+			visual_style?: string;
+			visual_style_id?: string;
+			world_rules?: string;
+		};
 		ProjectId: string;
 		ProjectResponse: {
 			/** Format: int64 */
 			created_at: number;
+			creative: components["schemas"]["ProjectCreative"];
 			id: components["schemas"]["ProjectId"];
 			name: string;
 			/** Format: int64 */
@@ -3186,6 +3756,7 @@ export interface components {
 			appearance?: string;
 			consistency?: string;
 			name: string;
+			turnaround_asset_ids?: components["schemas"]["AssetId"][];
 			wardrobe?: string;
 		};
 		PromptDialogue: {
@@ -3205,17 +3776,39 @@ export interface components {
 		};
 		/** @enum {string} */
 		PromptProvider: "h3_local" | "comfy" | "seedance" | "generic";
+		PromptRefineResponse: {
+			/** Format: int64 */
+			completion_tokens: number;
+			model: string;
+			/** @description 确定性编译结果（含项目设定、角色、风格卡、负面词）。 */
+			plan: components["schemas"]["PromptPlanResponse"];
+			/** @description AI 循环细化后的最终提示词；0 轮时等于 plan.positive。 */
+			prompt: string;
+			/** Format: int64 */
+			prompt_tokens: number;
+			rounds: components["schemas"]["PromptRefineRoundResponse"][];
+		};
+		PromptRefineRoundResponse: {
+			focus: string;
+			output: string;
+			/** Format: int32 */
+			round: number;
+		};
 		/** @enum {string} */
 		PromptSectionKey:
 			| "subject"
 			| "action"
+			| "creative"
 			| "location"
+			| "scene"
 			| "lighting"
 			| "camera"
 			| "mood"
 			| "style"
 			| "characters"
 			| "dialogue"
+			| "audio"
+			| "constraints"
 			| "quality";
 		PromptSectionResponse: {
 			key: components["schemas"]["PromptSectionKey"];
@@ -3332,6 +3925,14 @@ export interface components {
 		};
 		/** @enum {string} */
 		Quality: "unchecked" | "pass" | "warn" | "fail";
+		RefinePromptRequest: {
+			request: components["schemas"]["CompilePromptRequest"];
+			/**
+			 * Format: int32
+			 * @description 迭代补充细节的轮数；默认 2，最多 3，0 表示只编译。
+			 */
+			rounds?: number;
+		};
 		/** @description 公网中转状态（只给桌面本机看，公网入口一律 403）。 */
 		RelayStatusResponse: {
 			/** @description 是否已经拿到链路并启动公网监听。 */
@@ -3379,6 +3980,14 @@ export interface components {
 		ResolvedConfigResponse: {
 			sources: string[];
 			value: Record<string, never>;
+		};
+		/** @enum {string} */
+		ResourceKind: "style" | "effect";
+		/** @enum {string} */
+		ResourceScope: "global" | "project";
+		RetryJobRequest: {
+			/** @description 修改后的完整输入；留空时沿用原失败作业的输入。 */
+			input?: Record<string, never> | null;
 		};
 		/** @enum {string} */
 		ReviewAction: "approve" | "reject" | "rework";
@@ -3511,6 +4120,7 @@ export interface components {
 		};
 		StartWorkflowRunRequest: {
 			input?: Record<string, never>;
+			project_id?: null | components["schemas"]["ProjectId"];
 		};
 		StyleAssetPackResponse: {
 			/** Format: int64 */
@@ -3533,26 +4143,78 @@ export interface components {
 			packs: components["schemas"]["StyleAssetPackResponse"][];
 			root: string;
 		};
+		StyleCardInput: {
+			aspect?: string[];
+			checks?: string[];
+			en?: string;
+			family?: string;
+			fonts?: components["schemas"]["StyleFontsResponse"];
+			id?: string | null;
+			image_model_order?: string[];
+			image_prompt?: string;
+			motion?: components["schemas"]["StyleMotionResponse"];
+			name: string;
+			negative?: string;
+			palette?: components["schemas"]["StylePaletteResponse"];
+			summary?: string;
+			tags?: string[];
+			text_policy?: string;
+			texture?: string;
+			thumbnail_asset_id?: null | components["schemas"]["AssetId"];
+			use_for?: string[];
+			video_model_order?: string[];
+			video_prompt?: string;
+		};
 		StyleCardResponse: {
 			aspect: string[];
+			builtin: boolean;
 			checks: string[];
+			/** Format: int64 */
+			created_at: number;
 			en: string;
-			/** @description mg = 整片动效；drama = 影视/短剧 */
+			/** @description 9 个视觉家族之一：film / chinese / anime / sci_fi / painting / craft_3d / retro_print / graphic / experimental */
 			family: string;
-			/** @description 参考帧包已安装且这张卡能找到首帧。 */
+			fonts: components["schemas"]["StyleFontsResponse"];
+			/** @description 这张卡能找到真实首帧（随包内置、用户生成或已安装参考包）。 */
 			has_frame?: boolean;
 			id: string;
+			/** @description 生图模型次序（`provider:model`）；严格按顺序选择并备用。 */
+			image_model_order?: string[];
 			image_prompt: string;
+			motion: components["schemas"]["StyleMotionResponse"];
 			name: string;
 			negative: string;
 			palette: components["schemas"]["StylePaletteResponse"];
+			project_id?: null | components["schemas"]["ProjectId"];
+			readonly: boolean;
+			ref_dir: string;
+			scope: components["schemas"]["ResourceScope"];
 			source: components["schemas"]["StyleSourceResponse"];
 			summary: string;
 			tags: string[];
 			text_policy: string;
 			texture: string;
+			thumbnail_asset_id?: null | components["schemas"]["AssetId"];
+			/** Format: int64 */
+			updated_at: number;
 			use_for: string[];
+			/** @description 生视频模型次序（`provider:model`）；严格按顺序选择并备用。 */
+			video_model_order?: string[];
 			video_prompt: string;
+		};
+		StyleFontsResponse: {
+			body: string;
+			mono: string;
+			title: string;
+		};
+		StyleMotionResponse: {
+			/** Format: int32 */
+			bpm: number;
+			camera: string;
+			/** Format: int32 */
+			cut_frames: number;
+			easing: string;
+			transition: string;
 		};
 		StylePaletteResponse: {
 			accent: string;
@@ -3705,7 +4367,6 @@ export interface components {
 		/** @enum {string} */
 		TransitionKind: "cut" | "fade" | "dissolve";
 		UpdateAgentSessionRequest: {
-			identity?: string | null;
 			title?: string | null;
 		};
 		UpdateApplyResponse: {
@@ -3715,7 +4376,21 @@ export interface components {
 			started: boolean;
 			version: string;
 		};
+		UpdateEpisodeRequest: {
+			/** Format: int32 */
+			number?: number | null;
+			status?: null | components["schemas"]["EpisodeStatus"];
+			summary?: string | null;
+			title?: string | null;
+		};
+		UpdateLogUploadSettingsRequest: {
+			/** @description 上传 Token；留空表示保留已保存的 Token。 */
+			token?: string;
+			/** @description 日志收集服务地址，仅支持 http/https。 */
+			url?: string;
+		};
 		UpdateProjectRequest: {
+			creative?: null | components["schemas"]["ProjectCreative"];
 			name?: string | null;
 			status?: null | components["schemas"]["ProjectStatus"];
 		};
@@ -3836,7 +4511,7 @@ export interface components {
 		WorkflowExportSource: {
 			/** Format: int64 */
 			exported_at: number;
-			project_id: components["schemas"]["ProjectId"];
+			project_id?: null | components["schemas"]["ProjectId"];
 			/** Format: int64 */
 			revision: number;
 			workflow_id: components["schemas"]["WorkflowId"];
@@ -3880,6 +4555,7 @@ export interface components {
 			};
 			/** @description 附加到作业输入里的字段（width/height/seconds/voice 等）。 */
 			options?: Record<string, never>;
+			position?: null | components["schemas"]["NodePosition"];
 			prompt: string;
 			/**
 			 * @description 可选执行条件：`{{n1.text}} contains 猫`、`{{n1.text}} not_contains 猫`、
@@ -3888,14 +4564,17 @@ export interface components {
 			when?: string | null;
 		};
 		WorkflowResponse: {
+			builtin: boolean;
 			/** Format: int64 */
 			created_at: number;
 			doc: components["schemas"]["WorkflowDoc"];
 			id: components["schemas"]["WorkflowId"];
 			name: string;
-			project_id: components["schemas"]["ProjectId"];
+			project_id?: null | components["schemas"]["ProjectId"];
+			readonly: boolean;
 			/** Format: int64 */
 			revision: number;
+			scope: components["schemas"]["ResourceScope"];
 			/** Format: int64 */
 			updated_at: number;
 		};
@@ -4231,66 +4910,6 @@ export interface operations {
 			};
 		};
 	};
-	get_api_v1_agent_identities: {
-		parameters: {
-			query?: never;
-			header?: never;
-			path?: never;
-			cookie?: never;
-		};
-		requestBody?: never;
-		responses: {
-			/** @description OK */
-			200: {
-				headers: {
-					[name: string]: unknown;
-				};
-				content?: never;
-			};
-			/** @description Bad Request */
-			400: {
-				headers: {
-					[name: string]: unknown;
-				};
-				content?: never;
-			};
-			/** @description Unauthorized */
-			401: {
-				headers: {
-					[name: string]: unknown;
-				};
-				content?: never;
-			};
-			/** @description Not Found */
-			404: {
-				headers: {
-					[name: string]: unknown;
-				};
-				content?: never;
-			};
-			/** @description Conflict */
-			409: {
-				headers: {
-					[name: string]: unknown;
-				};
-				content?: never;
-			};
-			/** @description Unprocessable Entity */
-			422: {
-				headers: {
-					[name: string]: unknown;
-				};
-				content?: never;
-			};
-			/** @description Internal Server Error */
-			500: {
-				headers: {
-					[name: string]: unknown;
-				};
-				content?: never;
-			};
-		};
-	};
 	get_api_v1_agent_sessions: {
 		parameters: {
 			query?: never;
@@ -4412,6 +5031,66 @@ export interface operations {
 		};
 	};
 	get_api_v1_agent_sessions__id: {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		requestBody?: never;
+		responses: {
+			/** @description OK */
+			200: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Bad Request */
+			400: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unauthorized */
+			401: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Not Found */
+			404: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Conflict */
+			409: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unprocessable Entity */
+			422: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Internal Server Error */
+			500: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+		};
+	};
+	delete_api_v1_agent_sessions__id: {
 		parameters: {
 			query?: never;
 			header?: never;
@@ -4772,6 +5451,126 @@ export interface operations {
 		};
 	};
 	get_api_v1_agent_tools: {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		requestBody?: never;
+		responses: {
+			/** @description OK */
+			200: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Bad Request */
+			400: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unauthorized */
+			401: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Not Found */
+			404: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Conflict */
+			409: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unprocessable Entity */
+			422: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Internal Server Error */
+			500: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+		};
+	};
+	get_api_v1_agent_user_asks_pending: {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		requestBody?: never;
+		responses: {
+			/** @description OK */
+			200: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Bad Request */
+			400: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unauthorized */
+			401: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Not Found */
+			404: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Conflict */
+			409: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unprocessable Entity */
+			422: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Internal Server Error */
+			500: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+		};
+	};
+	post_api_v1_agent_user_asks__id_answer: {
 		parameters: {
 			query?: never;
 			header?: never;
@@ -5611,6 +6410,126 @@ export interface operations {
 			};
 		};
 	};
+	get_api_v1_characters: {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		requestBody?: never;
+		responses: {
+			/** @description OK */
+			200: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Bad Request */
+			400: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unauthorized */
+			401: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Not Found */
+			404: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Conflict */
+			409: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unprocessable Entity */
+			422: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Internal Server Error */
+			500: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+		};
+	};
+	post_api_v1_characters: {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		requestBody?: never;
+		responses: {
+			/** @description OK */
+			200: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Bad Request */
+			400: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unauthorized */
+			401: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Not Found */
+			404: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Conflict */
+			409: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unprocessable Entity */
+			422: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Internal Server Error */
+			500: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+		};
+	};
 	put_api_v1_characters__id: {
 		parameters: {
 			query?: never;
@@ -5672,6 +6591,126 @@ export interface operations {
 		};
 	};
 	delete_api_v1_characters__id: {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		requestBody?: never;
+		responses: {
+			/** @description OK */
+			200: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Bad Request */
+			400: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unauthorized */
+			401: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Not Found */
+			404: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Conflict */
+			409: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unprocessable Entity */
+			422: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Internal Server Error */
+			500: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+		};
+	};
+	post_api_v1_characters__id_copy: {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		requestBody?: never;
+		responses: {
+			/** @description OK */
+			200: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Bad Request */
+			400: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unauthorized */
+			401: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Not Found */
+			404: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Conflict */
+			409: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unprocessable Entity */
+			422: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Internal Server Error */
+			500: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+		};
+	};
+	get_api_v1_characters__id_thumbnail: {
 		parameters: {
 			query?: never;
 			header?: never;
@@ -6991,6 +8030,726 @@ export interface operations {
 			};
 		};
 	};
+	get_api_v1_diagnostics_log_upload: {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		requestBody?: never;
+		responses: {
+			/** @description OK */
+			200: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Bad Request */
+			400: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unauthorized */
+			401: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Not Found */
+			404: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Conflict */
+			409: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unprocessable Entity */
+			422: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Internal Server Error */
+			500: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+		};
+	};
+	put_api_v1_diagnostics_log_upload: {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		requestBody?: never;
+		responses: {
+			/** @description OK */
+			200: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Bad Request */
+			400: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unauthorized */
+			401: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Not Found */
+			404: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Conflict */
+			409: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unprocessable Entity */
+			422: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Internal Server Error */
+			500: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+		};
+	};
+	delete_api_v1_diagnostics_log_upload: {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		requestBody?: never;
+		responses: {
+			/** @description OK */
+			200: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Bad Request */
+			400: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unauthorized */
+			401: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Not Found */
+			404: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Conflict */
+			409: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unprocessable Entity */
+			422: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Internal Server Error */
+			500: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+		};
+	};
+	get_api_v1_diagnostics_logs: {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		requestBody?: never;
+		responses: {
+			/** @description OK */
+			200: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Bad Request */
+			400: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unauthorized */
+			401: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Not Found */
+			404: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Conflict */
+			409: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unprocessable Entity */
+			422: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Internal Server Error */
+			500: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+		};
+	};
+	get_api_v1_effects: {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		requestBody?: never;
+		responses: {
+			/** @description OK */
+			200: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Bad Request */
+			400: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unauthorized */
+			401: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Not Found */
+			404: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Conflict */
+			409: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unprocessable Entity */
+			422: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Internal Server Error */
+			500: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+		};
+	};
+	post_api_v1_effects: {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		requestBody?: never;
+		responses: {
+			/** @description OK */
+			200: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Bad Request */
+			400: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unauthorized */
+			401: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Not Found */
+			404: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Conflict */
+			409: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unprocessable Entity */
+			422: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Internal Server Error */
+			500: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+		};
+	};
+	get_api_v1_effects__id: {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		requestBody?: never;
+		responses: {
+			/** @description OK */
+			200: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Bad Request */
+			400: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unauthorized */
+			401: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Not Found */
+			404: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Conflict */
+			409: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unprocessable Entity */
+			422: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Internal Server Error */
+			500: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+		};
+	};
+	put_api_v1_effects__id: {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		requestBody?: never;
+		responses: {
+			/** @description OK */
+			200: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Bad Request */
+			400: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unauthorized */
+			401: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Not Found */
+			404: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Conflict */
+			409: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unprocessable Entity */
+			422: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Internal Server Error */
+			500: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+		};
+	};
+	delete_api_v1_effects__id: {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		requestBody?: never;
+		responses: {
+			/** @description OK */
+			200: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Bad Request */
+			400: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unauthorized */
+			401: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Not Found */
+			404: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Conflict */
+			409: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unprocessable Entity */
+			422: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Internal Server Error */
+			500: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+		};
+	};
+	post_api_v1_effects__id_copy: {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		requestBody?: never;
+		responses: {
+			/** @description OK */
+			200: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Bad Request */
+			400: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unauthorized */
+			401: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Not Found */
+			404: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Conflict */
+			409: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unprocessable Entity */
+			422: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Internal Server Error */
+			500: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+		};
+	};
+	delete_api_v1_episodes__id: {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		requestBody?: never;
+		responses: {
+			/** @description OK */
+			200: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Bad Request */
+			400: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unauthorized */
+			401: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Not Found */
+			404: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Conflict */
+			409: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unprocessable Entity */
+			422: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Internal Server Error */
+			500: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+		};
+	};
+	patch_api_v1_episodes__id: {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		requestBody?: never;
+		responses: {
+			/** @description OK */
+			200: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Bad Request */
+			400: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unauthorized */
+			401: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Not Found */
+			404: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Conflict */
+			409: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unprocessable Entity */
+			422: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Internal Server Error */
+			500: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+		};
+	};
 	get_api_v1_events: {
 		parameters: {
 			query?: never;
@@ -7831,6 +9590,66 @@ export interface operations {
 			};
 		};
 	};
+	post_api_v1_jobs__id_retry: {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		requestBody?: never;
+		responses: {
+			/** @description OK */
+			200: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Bad Request */
+			400: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unauthorized */
+			401: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Not Found */
+			404: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Conflict */
+			409: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unprocessable Entity */
+			422: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Internal Server Error */
+			500: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+		};
+	};
 	get_api_v1_lan_ca_pem: {
 		parameters: {
 			query?: never;
@@ -8012,6 +9831,66 @@ export interface operations {
 		};
 	};
 	get_api_v1_models: {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		requestBody?: never;
+		responses: {
+			/** @description OK */
+			200: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Bad Request */
+			400: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unauthorized */
+			401: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Not Found */
+			404: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Conflict */
+			409: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unprocessable Entity */
+			422: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Internal Server Error */
+			500: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+		};
+	};
+	post_api_v1_models_install: {
 		parameters: {
 			query?: never;
 			header?: never;
@@ -10291,6 +12170,126 @@ export interface operations {
 			};
 		};
 	};
+	get_api_v1_projects__id_episodes: {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		requestBody?: never;
+		responses: {
+			/** @description OK */
+			200: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Bad Request */
+			400: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unauthorized */
+			401: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Not Found */
+			404: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Conflict */
+			409: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unprocessable Entity */
+			422: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Internal Server Error */
+			500: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+		};
+	};
+	post_api_v1_projects__id_episodes: {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		requestBody?: never;
+		responses: {
+			/** @description OK */
+			200: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Bad Request */
+			400: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unauthorized */
+			401: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Not Found */
+			404: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Conflict */
+			409: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unprocessable Entity */
+			422: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Internal Server Error */
+			500: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+		};
+	};
 	get_api_v1_projects__id_export_check: {
 		parameters: {
 			query?: never;
@@ -10412,6 +12411,66 @@ export interface operations {
 		};
 	};
 	post_api_v1_projects__id_exports: {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		requestBody?: never;
+		responses: {
+			/** @description OK */
+			200: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Bad Request */
+			400: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unauthorized */
+			401: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Not Found */
+			404: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Conflict */
+			409: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unprocessable Entity */
+			422: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Internal Server Error */
+			500: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+		};
+	};
+	post_api_v1_projects__id_exports_jianying: {
 		parameters: {
 			query?: never;
 			header?: never;
@@ -10952,6 +13011,66 @@ export interface operations {
 		};
 	};
 	post_api_v1_prompts_compile: {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		requestBody?: never;
+		responses: {
+			/** @description OK */
+			200: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Bad Request */
+			400: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unauthorized */
+			401: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Not Found */
+			404: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Conflict */
+			409: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unprocessable Entity */
+			422: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Internal Server Error */
+			500: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+		};
+	};
+	post_api_v1_prompts_refine: {
 		parameters: {
 			query?: never;
 			header?: never;
@@ -11731,7 +13850,247 @@ export interface operations {
 			};
 		};
 	};
+	post_api_v1_styles: {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		requestBody?: never;
+		responses: {
+			/** @description OK */
+			200: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Bad Request */
+			400: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unauthorized */
+			401: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Not Found */
+			404: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Conflict */
+			409: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unprocessable Entity */
+			422: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Internal Server Error */
+			500: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+		};
+	};
 	get_api_v1_styles__id: {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		requestBody?: never;
+		responses: {
+			/** @description OK */
+			200: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Bad Request */
+			400: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unauthorized */
+			401: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Not Found */
+			404: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Conflict */
+			409: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unprocessable Entity */
+			422: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Internal Server Error */
+			500: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+		};
+	};
+	put_api_v1_styles__id: {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		requestBody?: never;
+		responses: {
+			/** @description OK */
+			200: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Bad Request */
+			400: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unauthorized */
+			401: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Not Found */
+			404: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Conflict */
+			409: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unprocessable Entity */
+			422: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Internal Server Error */
+			500: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+		};
+	};
+	delete_api_v1_styles__id: {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		requestBody?: never;
+		responses: {
+			/** @description OK */
+			200: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Bad Request */
+			400: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unauthorized */
+			401: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Not Found */
+			404: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Conflict */
+			409: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unprocessable Entity */
+			422: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Internal Server Error */
+			500: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+		};
+	};
+	post_api_v1_styles__id_copy: {
 		parameters: {
 			query?: never;
 			header?: never;
@@ -12271,6 +14630,126 @@ export interface operations {
 			};
 		};
 	};
+	get_api_v1_workflows: {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		requestBody?: never;
+		responses: {
+			/** @description OK */
+			200: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Bad Request */
+			400: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unauthorized */
+			401: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Not Found */
+			404: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Conflict */
+			409: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unprocessable Entity */
+			422: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Internal Server Error */
+			500: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+		};
+	};
+	post_api_v1_workflows: {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		requestBody?: never;
+		responses: {
+			/** @description OK */
+			200: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Bad Request */
+			400: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unauthorized */
+			401: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Not Found */
+			404: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Conflict */
+			409: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unprocessable Entity */
+			422: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Internal Server Error */
+			500: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+		};
+	};
 	get_api_v1_workflows__id: {
 		parameters: {
 			query?: never;
@@ -12392,6 +14871,66 @@ export interface operations {
 		};
 	};
 	delete_api_v1_workflows__id: {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		requestBody?: never;
+		responses: {
+			/** @description OK */
+			200: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Bad Request */
+			400: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unauthorized */
+			401: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Not Found */
+			404: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Conflict */
+			409: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Unprocessable Entity */
+			422: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+			/** @description Internal Server Error */
+			500: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content?: never;
+			};
+		};
+	};
+	post_api_v1_workflows__id_copy: {
 		parameters: {
 			query?: never;
 			header?: never;

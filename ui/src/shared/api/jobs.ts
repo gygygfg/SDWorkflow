@@ -10,6 +10,10 @@ export const jobsApi = {
 		api.get<Data<Job>>(`/api/v1/jobs/${encodeURIComponent(id)}`),
 	create: (input: { project_id: string; kind: JobKind; input: unknown }) =>
 		api.post<Data<Job>>("/api/v1/jobs", input),
+	retry: (id: string, input?: unknown) =>
+		api.post<Data<Job>>(`/api/v1/jobs/${encodeURIComponent(id)}/retry`, {
+			input,
+		}),
 	claim: (id: string) =>
 		api.post<Data<Job>>(`/api/v1/jobs/${encodeURIComponent(id)}/claim`),
 	complete: (id: string, output: unknown) =>

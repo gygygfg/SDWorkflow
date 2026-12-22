@@ -49,6 +49,17 @@ impl AgentRepo for Db {
         .map_err(Into::into)
     }
 
+    fn delete_session(&self, id: &AgentSessionId) -> RepoResult<bool> {
+        self.with_conn(|conn| {
+            let changed = conn.execute(
+                "DELETE FROM agent_session WHERE id = ?1",
+                params![id.to_string()],
+            )?;
+            Ok(changed > 0)
+        })
+        .map_err(Into::into)
+    }
+
     fn get_session(&self, id: &AgentSessionId) -> RepoResult<Option<AgentSession>> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(

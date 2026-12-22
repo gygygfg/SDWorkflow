@@ -27,7 +27,7 @@ Windows 单机 AI 短剧生产工具的 **v2 全量重写分支**。
 - 工程打包：`.sdwpack` v2（manifest + 素材文件 + 每分支时间轴）、兼容 v1 导入、下载、导入（新工程 + 素材重建 + 分支/时间轴重映射）、逐项校验、前端入口
 - 导出 MP4：时间轴图片/视频 clip + 转场（xfade）+ 叠加轨画中画 + 音频混音 + 字幕烧录 + 导出前检查 → ffmpeg H.264/AAC、按当前分支导出、导出记录带 `branch_id`、下载、前端入口
 - Agent 会话/消息持久化 + OpenAI tool calling + 工具调用循环 + 24k 字符历史裁剪 + 模型摘要压缩；前端 Agent 会话/消息/工具调用/输入；内置 5 个身份（通用助手/编剧/导演/提示词工程师/素材审片）开箱即用、可切换，无需配置
-- Agent 工具面：工程/素材/作业/时间轴/配置/提示词（只读 + 安全创建；删除/归档/审阅/花费确认不暴露）+ `agent_subtask` 子 Agent（深度上限 2）+ 可配置工具调用审批（`agent/approval`）
+- Agent 工具面：当前工程内的素材/作业/时间轴/配置/提示词（只读查询 + 受控创建/模型配置；工程管理、删除/归档/审阅/花费确认不暴露）+ `agent_subtask` 子 Agent（深度上限 2）+ 可配置工具调用审批（`agent/approval`）
 - 花费确认网关：`config/pricing.yaml` 程序估价、阈值/保守价、挂起排队、SSE + 前端弹窗、确认/改用本地/取消；`config/budget.yaml` 月度/单次预算与 `cost_usage` 记账；真实 token/秒/字符回写 + `/cost/usage` 对账面板 + 供应商账单导入/差额对账
 - Windows 桌面壳：`sdwd --desktop`（WebView2/wry）+ `sdwd --service` 独立后台服务，
   `--lan`、单实例、系统托盘（默认关窗继续后台运行，可在配置切换为退出进程）；NSIS 安装包中
@@ -113,9 +113,16 @@ scripts/windows/build-windows.sh --skip-ui
 # Android debug APK（需要 Android SDK 34 + JDK 17）
 scripts/android/build-apk.sh
 
-# 两个一起打
+# 一键打 Windows + Android；Windows 包默认自动发布到更新站点
 scripts/build-installers.sh --skip-ui
+scripts/build-installers.sh --windows-only --skip-ui --notes "本次更新内容"
+scripts/build-installers.sh --windows-only --skip-ui --no-publish   # 只打包不发布
 ```
+
+自动发布需要仓库 `.env` 配置 `SDW_UPDATE_URL_BASE`（或 `SDW_UPDATE_URL`）、
+`SDW_CODESIGN_PFX` / `SDW_CODESIGN_CERT` + `SDW_CODESIGN_KEY`、
+`SDW_UPDATE_SIGNING_KEY`、`SDW_UPDATE_PUBKEY_FILE`；发布站点目录由
+`SDW_UPDATE_SITE` 指定（默认 `/srv/sdw-update`）。缺少更新地址时会跳过发布并提示。
 
 
 > **敏感配置统一放在仓库根目录 `.env`**（已被 `.gitignore` 排除，模板见 `.env.example`）：
@@ -146,7 +153,8 @@ scripts/build-installers.sh --skip-ui
 | `SDW_UI_DIR` | `ui/dist` | 静态前端目录；存在时 `/ui/` 可访问 |
 | `SDW_PRICING` | `config/pricing.yaml` | 价格表路径 |
 | `SDW_BUDGET` | `config/budget.yaml` | 预算路径 |
-| `SDW_WORKER_AUTO` | `0` | 设为 `1` 启动作业 worker；真实模型未接入时作业会明确失败，不生成占位产物 |
+| `SDW_WORKER_AUTO` | `1` | 默认自动执行 queued 作业；设 `0` 可关闭；真实模型未接入时作业会明确失败，不生成占位产物 |
+| `SDW_WORKER_CONCURRENCY` | `3` | 并行 worker 数，范围 1-8；每个 worker 独立原子领取一个作业 |
 | `SDW_MODELS_ROOT` | `$SDW_HOME/models` | 本地模型根目录；清单 `target` 相对它解析 |
 | `SDW_MODELS_LOCK` | `config/models.lock.yaml` | 模型文件清单路径；文件缺失时使用编译进二进制的同一份清单 |
 | `SDW_MODEL_MIRROR` | `modelscope` | 下载优先站：`modelscope` 或 `hf`（失败都会回落另一个） |

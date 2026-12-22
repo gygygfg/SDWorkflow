@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::DomainError;
 use crate::ids::{AssetId, CharacterId, ProjectId};
+use crate::library::ResourceScope;
 
 pub const MAX_NAME_CHARS: usize = 40;
 pub const MAX_APPEARANCE_CHARS: usize = 2000;
@@ -13,12 +14,16 @@ pub const MAX_WARDROBE_CHARS: usize = 1000;
 pub const MAX_CONSISTENCY_CHARS: usize = 2000;
 pub const MAX_NEGATIVE_CHARS: usize = 1000;
 pub const MAX_REFS: usize = 8;
+pub const MAX_TURNAROUND_REFS: usize = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct CharacterCard {
     pub id: CharacterId,
-    pub project_id: ProjectId,
+    #[serde(default)]
+    pub scope: ResourceScope,
+    #[serde(default)]
+    pub project_id: Option<ProjectId>,
     pub name: String,
     #[serde(default)]
     pub appearance: String,
@@ -31,6 +36,12 @@ pub struct CharacterCard {
     pub negative: String,
     #[serde(default)]
     pub ref_asset_ids: Vec<AssetId>,
+    /// 正面 / 侧面 / 背面三视图，最多 3 张当前工程图片素材。
+    #[serde(default)]
+    pub turnaround_asset_ids: Vec<AssetId>,
+    /// 卡片展示用的真实缩略图（当前工程图片素材）。
+    #[serde(default)]
+    pub thumbnail_asset_id: Option<AssetId>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -50,17 +61,33 @@ pub struct CharacterInput {
     pub negative: String,
     #[serde(default)]
     pub ref_asset_ids: Vec<AssetId>,
+    #[serde(default)]
+    pub turnaround_asset_ids: Vec<AssetId>,
+    #[serde(default)]
+    pub thumbnail_asset_id: Option<AssetId>,
 }
 
 impl CharacterCard {
+    /// 兼容旧调用：创建工程级角色卡。
     pub fn new(
         id: CharacterId,
         project_id: ProjectId,
         input: CharacterInput,
         now: i64,
     ) -> Result<Self, DomainError> {
+        Self::new_scoped(id, ResourceScope::Project, Some(project_id), input, now)
+    }
+
+    pub fn new_scoped(
+        id: CharacterId,
+        scope: ResourceScope,
+        project_id: Option<ProjectId>,
+        input: CharacterInput,
+        now: i64,
+    ) -> Result<Self, DomainError> {
         let card = Self {
             id,
+            scope,
             project_id,
             name: input.name.trim().to_string(),
             appearance: input.appearance.trim().to_string(),
@@ -68,6 +95,8 @@ impl CharacterCard {
             consistency: input.consistency.trim().to_string(),
             negative: input.negative.trim().to_string(),
             ref_asset_ids: input.ref_asset_ids,
+            turnaround_asset_ids: input.turnaround_asset_ids,
+            thumbnail_asset_id: input.thumbnail_asset_id,
             created_at: now,
             updated_at: now,
         };
@@ -82,11 +111,21 @@ impl CharacterCard {
         self.consistency = input.consistency.trim().to_string();
         self.negative = input.negative.trim().to_string();
         self.ref_asset_ids = input.ref_asset_ids;
+        self.turnaround_asset_ids = input.turnaround_asset_ids;
+        self.thumbnail_asset_id = input.thumbnail_asset_id;
         self.updated_at = now;
         self.validate()
     }
 
     pub fn validate(&self) -> Result<(), DomainError> {
+        self.scope.validate_project(self.project_id)?;
+        if self.scope == ResourceScope::Global
+            && (!self.ref_asset_ids.is_empty()
+                || !self.turnaround_asset_ids.is_empty()
+                || self.thumbnail_asset_id.is_some())
+        {
+            return Err(DomainError::validation("全局角色卡不能绑定工程素材"));
+        }
         let name_chars = self.name.chars().count();
         if name_chars == 0 {
             return Err(DomainError::validation("角色名不能为空"));
@@ -109,6 +148,17 @@ impl CharacterCard {
         for id in &self.ref_asset_ids {
             if !unique.insert(*id) {
                 return Err(DomainError::validation("参考素材不能重复"));
+            }
+        }
+        if self.turnaround_asset_ids.len() > MAX_TURNAROUND_REFS {
+            return Err(DomainError::validation(format!(
+                "三视图最多 {MAX_TURNAROUND_REFS} 张"
+            )));
+        }
+        let mut turnaround_seen = std::collections::HashSet::new();
+        for id in &self.turnaround_asset_ids {
+            if !turnaround_seen.insert(*id) {
+                return Err(DomainError::validation("三视图素材不能重复"));
             }
         }
         Ok(())
@@ -142,6 +192,8 @@ mod tests {
             consistency: "左眉有疤".into(),
             negative: "不要笑".into(),
             ref_asset_ids: vec![AssetId::new()],
+            turnaround_asset_ids: Vec::new(),
+            thumbnail_asset_id: None,
         }
     }
 
@@ -149,6 +201,8 @@ mod tests {
     fn new_trims_and_validates() {
         let (id, project) = ids();
         let card = CharacterCard::new(id, project, input(), 1).unwrap();
+        assert_eq!(card.scope, ResourceScope::Project);
+        assert_eq!(card.project_id, Some(project));
         assert_eq!(card.name, "林昭");
         assert_eq!(card.appearance, "28 岁女性，黑色风衣");
         assert_eq!(card.ref_asset_ids.len(), 1);
@@ -193,5 +247,25 @@ mod tests {
         let json = serde_json::to_string(&card).unwrap();
         let back: CharacterCard = serde_json::from_str(&json).unwrap();
         assert_eq!(back, card);
+    }
+
+    #[test]
+    fn global_card_cannot_reference_project_assets() {
+        let (id, _) = ids();
+        let result = CharacterCard::new_scoped(id, ResourceScope::Global, None, input(), 1);
+        assert!(result.is_err());
+        let ok = CharacterCard::new_scoped(
+            id,
+            ResourceScope::Global,
+            None,
+            CharacterInput {
+                name: "通用旁白".into(),
+                appearance: "沉稳女声".into(),
+                ..Default::default()
+            },
+            1,
+        )
+        .unwrap();
+        assert_eq!(ok.scope, ResourceScope::Global);
     }
 }

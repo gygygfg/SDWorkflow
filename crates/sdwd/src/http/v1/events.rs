@@ -62,11 +62,12 @@ pub async fn stream(
                         continue;
                     }
                     last = event.seq;
-                    initial.push(Ok(sse_event(&EventEnvelope::invalidate(
+                    initial.push(Ok(sse_event(&EventEnvelope::invalidate_with_data(
                         epoch.clone(),
                         event.seq,
                         event.topic,
                         event.project_id,
+                        event.data,
                     ))));
                 }
             }
@@ -91,11 +92,12 @@ pub async fn stream(
                         if !matches_project(event.project_id.as_deref()) {
                             continue;
                         }
-                        let env = EventEnvelope::invalidate(
+                        let env = EventEnvelope::invalidate_with_data(
                             epoch.clone(),
                             event.seq,
                             event.topic,
                             event.project_id,
+                            event.data,
                         );
                         return Some((
                             Ok::<_, Infallible>(sse_event(&env)),

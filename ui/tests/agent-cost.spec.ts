@@ -37,6 +37,16 @@ test("cost confirmation dialog appears and cancel reaches the gateway", async ({
 	let asked = false;
 	let decision: { decision?: string } | null = null;
 	let releaseChat: (() => void) | null = null;
+	const projectResponse = await page.request.post("/api/v1/projects", {
+		data: { name: `COST-${Date.now()}` },
+	});
+	expect(projectResponse.ok()).toBeTruthy();
+	const projectId = (await projectResponse.json()).data.id as string;
+	const session = { ...SESSION, project_id: projectId };
+
+	await page.addInitScript((id) => {
+		window.localStorage.setItem("sdw.project.id", id);
+	}, projectId);
 
 	await page.route("**/api/v1/agent/**", async (route) => {
 		const url = new URL(route.request().url());
@@ -52,8 +62,8 @@ test("cost confirmation dialog appears and cancel reaches the gateway", async ({
 			return reply({
 				data: [
 					{
-						name: "project_list",
-						description: "列出工程",
+						name: "db_query",
+						description: "查询当前工作区数据库",
 						parameters: { type: "object" },
 					},
 				],
@@ -61,13 +71,13 @@ test("cost confirmation dialog appears and cancel reaches the gateway", async ({
 			});
 		}
 		if (url.pathname === "/api/v1/agent/sessions" && method === "GET") {
-			return reply({ data: [SESSION], meta: {} });
+			return reply({ data: [session], meta: {} });
 		}
 		if (url.pathname === "/api/v1/agent/sessions" && method === "POST") {
-			return reply({ data: SESSION, meta: {} });
+			return reply({ data: session, meta: {} });
 		}
-		if (url.pathname === `/api/v1/agent/sessions/${SESSION.id}`) {
-			return reply({ data: { session: SESSION, messages: [] }, meta: {} });
+		if (url.pathname === `/api/v1/agent/sessions/${session.id}`) {
+			return reply({ data: { session, messages: [] }, meta: {} });
 		}
 		if (url.pathname.endsWith("/messages") && method === "GET") {
 			return reply({ data: [], meta: {} });
@@ -142,5 +152,6 @@ test("cost confirmation dialog appears and cancel reaches the gateway", async ({
 	await page.getByRole("button", { name: "取消" }).click();
 	await expect.poll(() => decision?.decision).toBe("cancel");
 	await expect(page.getByRole("dialog")).toBeHidden();
+	await page.getByRole("button", { name: /Agent 过程/ }).click();
 	await expect(page.getByText(/已取消云端模型调用/)).toBeVisible();
 });

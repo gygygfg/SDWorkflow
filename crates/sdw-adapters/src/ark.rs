@@ -1,14 +1,15 @@
-//! 火山引擎方舟（Ark）Seedance 视频任务网关。
+//! 火山引擎方舟（Ark）Seedream 图片 / Seedance 视频网关。
 //!
-//! - 提交：`POST {base}/contents/generations/tasks`
-//! - 轮询：`GET  {base}/contents/generations/tasks/{id}`
-//! - 成功：从 `content.video_url` 下载视频字节
+//! - 图片：`POST {base}/images/generations`，下载 URL 或解码 `b64_json`
+//! - 视频提交：`POST {base}/contents/generations/tasks`
+//! - 视频轮询：`GET  {base}/contents/generations/tasks/{id}`
 //!
 //! 密钥只从 `api_key_env` 指向的环境变量读取，不落库、不回显。
 
 use std::time::Duration;
 
 use async_trait::async_trait;
+use base64::Engine as _;
 use serde_json::{json, Value};
 
 use sdw_app::ports::{
@@ -17,6 +18,7 @@ use sdw_app::ports::{
 use sdw_domain::job::JobKind;
 
 const MAX_MEDIA_BYTES: usize = 256 * 1024 * 1024;
+const MAX_IMAGE_BYTES: usize = 48 * 1024 * 1024;
 
 pub struct ArkGateway {
     http: reqwest::Client,
@@ -96,16 +98,138 @@ impl ArkGateway {
             .options
             .get("generate_audio")
             .and_then(Value::as_bool)
-            .or_else(|| {
-                route
-                    .options
-                    .get("generate_audio")
-                    .and_then(Value::as_bool)
-            })
+            .or_else(|| route.options.get("generate_audio").and_then(Value::as_bool))
         {
             body["generate_audio"] = json!(generate_audio);
         }
         body
+    }
+
+    /// Seedream 文生图：请求 `images/generations`，返回真实图片字节。
+    pub async fn generate_image(
+        &self,
+        route: &ModelRoute,
+        prompt: &str,
+        size: &str,
+    ) -> Result<GeneratedMedia, GatewayError> {
+        let key = Self::key(route)?;
+        let base = route.base_url.trim_end_matches('/');
+        let body = json!({
+            "model": route.model,
+            "prompt": prompt,
+            "size": size,
+            "response_format": "url",
+            "watermark": false
+        });
+        let response = self
+            .http
+            .post(format!("{base}/images/generations"))
+            .timeout(Duration::from_secs(route.timeout_secs.max(1)))
+            .bearer_auth(&key)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| GatewayError::Unavailable(format!("方舟图片请求失败: {e}")))?;
+        let status = response.status().as_u16();
+        let text = response
+            .text()
+            .await
+            .map_err(|e| GatewayError::Unavailable(format!("读取方舟图片响应失败: {e}")))?;
+        if !(200..300).contains(&status) {
+            return Err(GatewayError::Failed(format!(
+                "方舟图片生成 HTTP {status}: {}",
+                brief(&text)
+            )));
+        }
+        let value: Value = serde_json::from_str(&text)
+            .map_err(|e| GatewayError::Failed(format!("方舟图片响应不是 JSON: {e}")))?;
+        let item = value
+            .get("data")
+            .and_then(|items| items.get(0))
+            .ok_or_else(|| GatewayError::Failed("方舟图片响应缺少 data[0]".into()))?;
+        let declared_mime = item
+            .get("mime_type")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|mime| !mime.is_empty())
+            .map(str::to_string);
+        if let Some(encoded) = item.get("b64_json").and_then(Value::as_str) {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .map_err(|e| GatewayError::Failed(format!("方舟图片 base64 解码失败: {e}")))?;
+            if bytes.is_empty() {
+                return Err(GatewayError::Failed("方舟返回了空图片".into()));
+            }
+            return Ok(GeneratedMedia {
+                mime: declared_mime
+                    .unwrap_or_else(|| sniff_image_mime(&bytes).unwrap_or("image/png").into()),
+                bytes,
+                usage: UsageStats::default(),
+            });
+        }
+        let url = item
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .ok_or_else(|| {
+                GatewayError::Failed("方舟图片响应缺少 data[0].url 或 data[0].b64_json".into())
+            })?;
+        let (bytes, response_mime) = self.download_image(url, route.timeout_secs).await?;
+        Ok(GeneratedMedia {
+            mime: declared_mime
+                .or(response_mime)
+                .or_else(|| sniff_image_mime(&bytes).map(str::to_string))
+                .unwrap_or_else(|| "image/jpeg".into()),
+            bytes,
+            usage: UsageStats::default(),
+        })
+    }
+
+    async fn download_image(
+        &self,
+        url: &str,
+        timeout_secs: u64,
+    ) -> Result<(Vec<u8>, Option<String>), GatewayError> {
+        let parsed = reqwest::Url::parse(url)
+            .map_err(|e| GatewayError::Failed(format!("方舟返回的图片地址不合法: {e}")))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(GatewayError::Failed(format!(
+                "方舟返回的图片地址不允许: {}",
+                parsed.scheme()
+            )));
+        }
+        let response = self
+            .http
+            .get(parsed)
+            .timeout(Duration::from_secs(timeout_secs.max(1)))
+            .send()
+            .await
+            .map_err(|e| GatewayError::Unavailable(format!("方舟图片下载失败: {e}")))?;
+        let status = response.status().as_u16();
+        if !(200..300).contains(&status) {
+            return Err(GatewayError::Failed(format!("方舟图片下载 HTTP {status}")));
+        }
+        if response
+            .content_length()
+            .is_some_and(|len| len > MAX_IMAGE_BYTES as u64)
+        {
+            return Err(GatewayError::Failed("方舟图片超过 48MB 上限".into()));
+        }
+        let mime = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(|value| value.split(';').next().unwrap_or(value).trim().to_string())
+            .filter(|value| value.starts_with("image/"));
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|e| GatewayError::Unavailable(format!("读取方舟图片失败: {e}")))?;
+        if bytes.is_empty() {
+            return Err(GatewayError::Failed("方舟返回了空图片".into()));
+        }
+        Ok((bytes.to_vec(), mime))
     }
 
     async fn download(&self, url: &str, timeout_secs: u64) -> Result<Vec<u8>, GatewayError> {
@@ -126,9 +250,7 @@ impl ArkGateway {
             .map_err(|e| GatewayError::Unavailable(format!("方舟视频下载失败: {e}")))?;
         let status = response.status().as_u16();
         if !(200..300).contains(&status) {
-            return Err(GatewayError::Failed(format!(
-                "方舟视频下载 HTTP {status}"
-            )));
+            return Err(GatewayError::Failed(format!("方舟视频下载 HTTP {status}")));
         }
         if response
             .content_length()
@@ -198,6 +320,9 @@ fn ratio_for(width: u32, height: u32) -> &'static str {
 
 fn brief(text: &str) -> String {
     let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return "响应体为空".into();
+    }
     let cut: String = trimmed.chars().take(300).collect();
     if trimmed.chars().count() > 300 {
         format!("{cut}…")
@@ -240,6 +365,18 @@ fn mime_for(url: &str) -> &'static str {
     }
 }
 
+fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
+        Some("image/png")
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
 #[async_trait]
 impl ModelGateway for ArkGateway {
     async fn chat(
@@ -258,9 +395,14 @@ impl ModelGateway for ArkGateway {
         route: &ModelRoute,
         request: &MediaRequest,
     ) -> Result<GeneratedMedia, GatewayError> {
+        if request.kind == JobKind::Image {
+            return self
+                .generate_image(route, &request.prompt, &request.size())
+                .await;
+        }
         if request.kind != JobKind::Video {
             return Err(GatewayError::Unavailable(
-                "火山方舟视频网关只支持视频作业".into(),
+                "火山方舟网关只支持图片/视频作业".into(),
             ));
         }
         let key = Self::key(route)?;
@@ -369,9 +511,7 @@ impl ModelGateway for ArkGateway {
                         .get("error")
                         .map(error_detail)
                         .unwrap_or_else(|| state.clone());
-                    return Err(GatewayError::Failed(format!(
-                        "方舟视频生成失败: {detail}"
-                    )));
+                    return Err(GatewayError::Failed(format!("方舟视频生成失败: {detail}")));
                 }
                 _ => {}
             }
@@ -418,6 +558,38 @@ mod tests {
 
     async fn video() -> Vec<u8> {
         b"ark-mp4".to_vec()
+    }
+
+    #[derive(Clone, Default)]
+    struct ImageMock {
+        submitted: Arc<Mutex<Vec<Value>>>,
+        base: Arc<Mutex<String>>,
+    }
+
+    async fn create_image(State(mock): State<ImageMock>, Json(body): Json<Value>) -> Json<Value> {
+        mock.submitted.lock().unwrap().push(body);
+        let base = mock.base.lock().unwrap().clone();
+        Json(json!({"data": [{"url": format!("{base}/out.jpg")}]}))
+    }
+
+    async fn image_out() -> Vec<u8> {
+        vec![0xff, 0xd8, 0xff, b'a', b'r', b'k']
+    }
+
+    async fn image_server() -> (String, Arc<ImageMock>) {
+        let mock = Arc::new(ImageMock::default());
+        let app = Router::new()
+            .route("/api/v3/images/generations", post(create_image))
+            .route("/out.jpg", get(image_out))
+            .with_state((*mock).clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        *mock.base.lock().unwrap() = base.clone();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("{base}/api/v3"), mock)
     }
 
     async fn server() -> (String, Arc<Mock>) {
@@ -476,5 +648,32 @@ mod tests {
         assert_eq!(body["ratio"], "16:9");
         assert_eq!(body["duration"], 5);
         assert_eq!(body["content"][0]["text"], "海浪拍打礁石");
+    }
+
+    #[tokio::test]
+    async fn generates_seedream_image_and_downloads_url() {
+        std::env::set_var("SDW_TEST_ARK_IMAGE_KEY", "ark-image-test");
+        let (base, mock) = image_server().await;
+        let route = ModelRoute {
+            provider: "ark".into(),
+            base_url: base,
+            model: "doubao-seedream-5-0-pro-260628".into(),
+            api_key_env: Some("SDW_TEST_ARK_IMAGE_KEY".into()),
+            timeout_secs: 30,
+            options: json!({}),
+        };
+        let image = ArkGateway::new()
+            .generate_image(&route, "雨夜城市", "1152x2048")
+            .await
+            .unwrap();
+        assert_eq!(image.mime, "image/jpeg");
+        assert_eq!(image.bytes, vec![0xff, 0xd8, 0xff, b'a', b'r', b'k']);
+        let submitted = mock.submitted.lock().unwrap();
+        let body = &submitted[0];
+        assert_eq!(body["model"], "doubao-seedream-5-0-pro-260628");
+        assert_eq!(body["prompt"], "雨夜城市");
+        assert_eq!(body["size"], "1152x2048");
+        assert_eq!(body["response_format"], "url");
+        assert_eq!(body["watermark"], false);
     }
 }

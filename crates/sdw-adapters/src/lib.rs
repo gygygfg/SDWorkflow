@@ -31,6 +31,7 @@ pub mod media_probe;
 pub mod minimax;
 pub mod model_download;
 pub mod model_routes;
+pub mod model_scheduler;
 pub mod openai;
 pub mod pack;
 pub mod platform_cdp;
@@ -43,6 +44,7 @@ pub mod style_pack;
 pub mod thumbs;
 pub mod tool_approval;
 pub mod update;
+pub mod user_ask;
 
 pub use blobs::LocalBlobStore;
 pub use budget::load_budget;
@@ -57,6 +59,7 @@ pub use media_probe::FfmpegMediaProbe;
 pub use minimax::MiniMaxGateway;
 pub use model_download::HttpModelFetcher;
 pub use model_routes::ConfigRouteResolver;
+pub use model_scheduler::ScheduledModelGateway;
 pub use openai::OpenAiGateway;
 pub use pack::{LocalPackWriter, ZipPackReader};
 pub use platform_cdp::PlatformCdp;
@@ -66,6 +69,5 @@ pub use source_download::HttpSourceDownloader;
 pub use source_search::{OpenverseSearcher, PexelsSearcher, PixabaySearcher, WikimediaSearcher};
 pub use thumbs::ThumbnailCache;
 pub use tool_approval::{ConfigToolApprovalPolicy, ToolApprovalHub};
-pub use update::{
-    resolve_update_settings, UpdateClient, UpdateError, UpdateInfo, UpdateManifest,
-};
+pub use update::{resolve_update_settings, UpdateClient, UpdateError, UpdateInfo, UpdateManifest};
+pub use user_ask::UserAskHub;

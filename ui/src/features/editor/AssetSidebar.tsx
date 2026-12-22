@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
+import { ComponentScope } from "../../app/ComponentScope";
 import { dispatchAdobeFile, isAdobeProjectFile } from "../../shared/api/adobe";
 import { branchesApi } from "../../shared/api/branches";
 import { assetsApi, projectsApi } from "../../shared/api/projects";
@@ -180,7 +181,14 @@ export function AssetSidebar({
 	};
 
 	return (
-		<aside className="sidebar asset-sidebar">
+		<ComponentScope
+			as="aside"
+			componentId="asset-sidebar"
+			label="素材侧栏"
+			configCategory="creative"
+			allowHide={false}
+			className="sidebar asset-sidebar"
+		>
 			<section
 				aria-label="素材库"
 				className={`assets-panel${dragging ? " drop-active" : ""}`}
@@ -353,6 +361,10 @@ export function AssetSidebar({
 								onDragStart={(event) => {
 									event.dataTransfer.setData("text/asset-id", asset.id);
 									event.dataTransfer.setData("text/asset-kind", asset.kind);
+									event.dataTransfer.setData(
+										"text/asset-name",
+										asset.rel_path.split(/[\\/]/).pop() || asset.id,
+									);
 									event.dataTransfer.effectAllowed = "copy";
 								}}
 								onClick={() => onSelect(asset.id)}
@@ -451,6 +463,6 @@ export function AssetSidebar({
 
 				{dragging ? <div className="drop-hint">松开导入素材</div> : null}
 			</section>
-		</aside>
+		</ComponentScope>
 	);
 }

@@ -87,6 +87,14 @@ pub struct FailJobRequest {
     pub error: String,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct RetryJobRequest {
+    /// 修改后的完整输入；留空时沿用原失败作业的输入。
+    #[serde(default)]
+    #[schema(value_type = Option<Object>)]
+    pub input: Option<serde_json::Value>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

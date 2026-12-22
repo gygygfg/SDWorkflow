@@ -19,7 +19,7 @@ export function BatchExportPanel({ selected, onSelectedChange }: Props) {
 	const all = (projects.data?.data ?? []).map((project) => project.id);
 
 	return (
-		<main className="main">
+		<div className="main export-batch-main">
 			<section className="panel">
 				<header className="panel-head">
 					<div>
@@ -79,9 +79,9 @@ export function BatchExportPanel({ selected, onSelectedChange }: Props) {
 									<a
 										className="pack-link"
 										href={exportsApi.fileUrl(item.export.id)}
-										download={`${item.export.id}.mp4`}
+										download={item.export.filename}
 									>
-										下载 .mp4
+										下载 .{item.export.format}
 									</a>
 								) : (
 									<span className="form-error">{item.error ?? "导出失败"}</span>
@@ -91,6 +91,6 @@ export function BatchExportPanel({ selected, onSelectedChange }: Props) {
 					</ul>
 				) : null}
 			</section>
-		</main>
+		</div>
 	);
 }

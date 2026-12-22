@@ -9,16 +9,18 @@
 - 关系型字段用外键和约束表达；JSON 只用于文档型字段（作业输入/输出、时间轴文档等）。
 - 软删除只用于需要恢复的聚合，不搞全表 `deleted_at`。
 
-## 当前 schema（0001_core … 0018_platform）
+## 当前 schema（0001_core … 0024_project_creative）
 
 ### `project`
 
 ```sql
 id, name, status(active|archived), root_path,
-revision, created_at, updated_at
+creative_json, revision, created_at, updated_at
 ```
 
-- `revision` 每次改名/归档/恢复递增，后续用于乐观并发。
+- `creative_json` 存工程创作脚手架（题材、画风、人物、场景、镜头、声音、限制等），
+  默认 `{}`；读写在领域层校验并规范化，限制 64KB，旧数据兼容。
+- `revision` 每次改名/归档/恢复/更新创作设定递增，后续用于乐观并发。
 - 工程名 1–200 字符，不能包含控制字符。
 - 删除工程是用户显式操作，级联删除分支/素材/作业。
 
@@ -60,18 +62,72 @@ created_at, updated_at
   同工程同哈希只保留一条 asset 行。文件名只用于扩展名清洗，真实类型由魔数识别。
 - 缩略图按 `(sha256,width)` 缓存到 `$SDW_HOME/thumbs/`，只缩不放，不改变原素材。
 
-### `character_card`
+### `character_card`（0016，0023 改全局/工程作用域）
 
 ```sql
-id, project_id → project,
+id, scope(global|project), project_id → project NULL,
 name, appearance, wardrobe, consistency, negative,
 ref_asset_ids(JSON array), created_at, updated_at
-UNIQUE(project_id, name)
+CHECK (
+  (scope = 'global' AND project_id IS NULL)
+  OR (scope = 'project' AND project_id IS NOT NULL)
+)
+UNIQUE(scope, IFNULL(project_id, ''), name)  -- character_card_project_name
 ```
 
-- 角色卡是项目级「同一个人」描述；参考素材只存 asset id，不复制文件。
+- 内置角色卡来自 `config/library/characters.json`，只读，不落库；自定义全局/工程角色卡存本表。
+- 全局卡 `project_id IS NULL`，工程卡必须绑定工程；同一作用域内名称唯一。
+- 工程角色列表自动合并全局内置 + 全局自定义 + 本工程自定义；全局卡不复制到工程。
+  编辑内置/全局卡后另存，会新增一条目标作用域的自定义行。
+- 角色卡是「同一个人」描述；参考素材只存 asset id，不复制文件。
 - `ref_asset_ids` 必须是同工程图片素材，最多 8 个、不能重复（应用层校验）。
 - 删除是用户操作；Agent 不提供删除入口。
+
+### `workflow` / `workflow_run`（0010，0011，0023）
+
+```sql
+workflow(
+  id, scope(global|project), project_id → project NULL,
+  name, doc_json, revision, created_at, updated_at,
+  CHECK (
+    (scope = 'global' AND project_id IS NULL)
+    OR (scope = 'project' AND project_id IS NOT NULL)
+  )
+)
+workflow_run(
+  id, workflow_id → workflow, project_id → project,
+  state, doc_json, input_json, output_json, error,
+  cancel_requested, created_at, started_at, finished_at
+)
+```
+
+- 内置工作流来自 `config/library/workflows.json`，只读，不落库；自定义全局/工程工作流存
+  `workflow` 表。0023 重建表以允许 `project_id IS NULL`，历史工程工作流回填为 `scope='project'`。
+- 工程工作流列表自动合并全局内置 + 全局自定义 + 本工程自定义；编辑内置/跨作用域另存会
+  新增目标作用域的自定义工作流行。
+- `doc_json` 保存完整 DAG；节点可带 `label`、`when`、`options`、`matrix`、`loop`、
+  `discussion`、`depends_on` 与 `position: {x, y}`（整数画布坐标），用于执行、
+  前端/原生端参数明细展示和拖拽布局持久化。
+- `workflow_run` 保存提交时的定义快照，后续编辑不影响历史运行；`cancel_requested` 在节点边界
+  检查。删除工作流会级联删除其运行记录。
+
+### `resource_card`（0023）
+
+```sql
+id, kind(style|effect), scope(global|project), project_id → project NULL,
+doc_json, created_at, updated_at,
+CHECK (
+  (scope = 'global' AND project_id IS NULL)
+  OR (scope = 'project' AND project_id IS NOT NULL)
+)
+```
+
+- 风格卡与特效模板共用此表，以 `kind` 区分；`doc_json` 保存完整卡片文档。
+- 内置风格卡来自 `config/styles.yaml`，内置特效模板来自 `config/library/effects.json`，
+  均只读、不落库；自定义全局卡 `project_id IS NULL`，工程卡绑定工程，工程删除时级联删除。
+- 工程列表自动合并全局内置 + 全局自定义 + 本工程自定义，无需把全局项复制到工程；
+  编辑内置项或选择保存到另一作用域时，新增一条该作用域的自定义行。
+- 索引 `idx_resource_card_scope` 按 `(kind, scope, IFNULL(project_id,''), created_at, id)` 查询。
 
 ### `asset_label`
 
@@ -183,9 +239,14 @@ branch_id → branch NULL,
 rel_path, size_bytes, sha256, created_at
 ```
 
-- 记录时间轴合成 MP4 的产物；`branch_id` 记录导出所用分支，旧记录可空。
+- 记录时间轴导出产物；`branch_id` 记录导出所用分支，旧记录可空。
 - 不改变工程状态。
-- 文件落在 `$SDW_HOME/exports/<project_id>/<export_id>.mp4`。
+- MP4 导出的 `rel_path` 为 `exports/<project_id>/<export_id>.mp4`；剪映草稿包为
+  `exports/jianying/<project_id>/<export_id>.zip`，对应
+  `$SDW_HOME/exports/jianying/<project_id>/<export_id>.zip`。
+- 剪映导出的草稿目录同时落在 `$SDW_HOME/exports/jianying/<project_id>/<export_id>/<draft_name>/`
+  （`draft_content.json`、`draft_meta_info.json`、`README.txt`、`media/*`）；表本身不存格式列，
+  下载接口按 `rel_path` 后缀区分 `.mp4` / `.zip` 和 MIME。
 - 工程删除级联删除导出记录。
 
 ### `agent_session` / `agent_message`（0007）
@@ -203,7 +264,8 @@ agent_message(
 ```
 
 - 会话可以绑定工程；`project_id` 为空表示全局会话。
-- `identity` 是内置身份 ID（0020 迁移）；旧会话默认 `assistant`，切换身份不影响已有消息。
+- `identity` 保留给旧库兼容（0020 迁移）；0022 迁移把旧会话统一重置为 `assistant`，
+  当前版本固定只使用通用助手身份。
 - 消息只追加；`tool_calls_json` 保存模型的工具请求，`tool_call_id` 关联工具结果。
 - 工程删除级联删除其会话和消息。
 - 会话标题默认由第一条用户消息生成，之后可由用户重命名。
@@ -235,6 +297,8 @@ total REAL, currency, created_at
 - 新增表/索引时新建 `000N_*.sql`，不要改已发布的 migration。
 - 每个 migration 至少配一个内存库测试。
 - 破坏性变更必须同时提供备份/回滚说明。
+- 0021 清理旧版遗留的本地占位文本模型覆盖；0022 将旧 Agent 会话身份统一为 `assistant`；
+  0023 落地全局/工程资源作用域并新增 `resource_card`。
 
 ## 后续表（按里程碑加入）
 
@@ -242,7 +306,7 @@ total REAL, currency, created_at
 |---|---|
 | 时间轴 | `branch` 已落地；`track`/`clip`/`transition`/`marker` 按需拆表 |
 | 审阅 | `review`, `review_note`, `rework_order` |
-| 工作流 | `workflow`, `workflow_version`, `workflow_run`, `workflow_step` |
+| 工作流 | `workflow` / `workflow_run` 已落地（0010/0011/0023）；`workflow_version`/`workflow_step` 按需 |
 | 素材源 | `source_site`, `source_query`, `source_result`, `source_import` |
 | 平台 | `platform_account`, `publish_record`, `platform_work`, `platform_sync_run`（已落地，0018） |
 | Agent | `agent_run`, `agent_tool_call`, `agent_subtask` |

@@ -1,17 +1,23 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRef } from "react";
+import { ComponentScope } from "../../app/ComponentScope";
 import { assetsApi, projectsApi } from "../../shared/api/projects";
 import type { Project } from "../../shared/api/types";
 import { must } from "../../shared/must";
 import { CharacterPanel } from "../characters/CharacterPanel";
+import { EpisodesPanel } from "../episodes/EpisodesPanel";
 import { ExportPanel } from "../exports/ExportPanel";
+import { ExportsDesk } from "../exports/ExportsDesk";
 import { PackPanel } from "../packs/PackPanel";
 import { ProjectsSidebar } from "../projects/ProjectsSidebar";
+import { type FilesMode, FilesModeTabs } from "./FilesModeTabs";
 
 type Props = {
 	projectId: string | null;
 	onSelectProject: (id: string) => void;
 	onOpenEditor: (assetId?: string) => void;
+	mode: FilesMode;
+	onModeChange: (mode: FilesMode) => void;
 	/** 打开 / 拖入的 Adobe 工程文件（.psd/.fla/.prproj） */
 	onAdobeFile?: (file: File) => void;
 };
@@ -20,11 +26,13 @@ function shortDate(value: number): string {
 	return new Date(value).toLocaleString();
 }
 
-/** 文件：左工程列表，右工程概览 / 工程包 / 导出记录。 */
+/** 文件：左工程列表，右工程概览 / 工程包 / 导出。 */
 export function FilesDesk({
 	projectId,
 	onSelectProject,
 	onOpenEditor,
+	mode,
+	onModeChange,
 	onAdobeFile,
 }: Props) {
 	const queryClient = useQueryClient();
@@ -65,6 +73,15 @@ export function FilesDesk({
 
 	const current: Project | null = project.data?.data ?? null;
 
+	if (mode === "exports") {
+		return (
+			<ExportsDesk
+				projectId={projectId}
+				onShowProject={() => onModeChange("project")}
+			/>
+		);
+	}
+
 	return (
 		<>
 			<ProjectsSidebar
@@ -75,6 +92,7 @@ export function FilesDesk({
 				}}
 			/>
 			<main className="content files-desk">
+				<FilesModeTabs mode="project" onChange={onModeChange} />
 				{!projectId ? (
 					<div className="main empty">
 						<div>
@@ -148,7 +166,12 @@ export function FilesDesk({
 							</div>
 						</header>
 
-						<section className="panel file-summary">
+						<ComponentScope
+							componentId="files-overview"
+							configCategory="creative"
+							as="section"
+							className="panel file-summary"
+						>
 							<div className="section-title">
 								概览
 								<span>revision {current.revision}</span>
@@ -175,9 +198,14 @@ export function FilesDesk({
 									<span>打回</span>
 								</div>
 							</div>
-						</section>
+						</ComponentScope>
 
-						<section className="panel">
+						<ComponentScope
+							componentId="files-recent"
+							configCategory="creative"
+							as="section"
+							className="panel"
+						>
 							<div className="section-title">
 								最近素材
 								<span>点击进剪辑查看</span>
@@ -217,11 +245,32 @@ export function FilesDesk({
 									))}
 								</div>
 							)}
-						</section>
+						</ComponentScope>
 
-						<PackPanel projectId={current.id} />
-						<ExportPanel projectId={current.id} />
-						<CharacterPanel projectId={current.id} />
+						<ComponentScope
+							componentId="files-episodes"
+							configCategory="creative"
+							as="section"
+							className="file-episodes"
+						>
+							<EpisodesPanel projectId={current.id} />
+						</ComponentScope>
+
+						<ComponentScope componentId="files-pack" configCategory="creative">
+							<PackPanel projectId={current.id} />
+						</ComponentScope>
+						<ComponentScope
+							componentId="files-export"
+							configCategory="creative"
+						>
+							<ExportPanel projectId={current.id} />
+						</ComponentScope>
+						<ComponentScope
+							componentId="files-characters"
+							configCategory="characters"
+						>
+							<CharacterPanel projectId={current.id} />
+						</ComponentScope>
 					</>
 				)}
 			</main>

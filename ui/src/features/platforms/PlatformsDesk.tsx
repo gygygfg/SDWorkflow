@@ -1,5 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
+import { ComponentScope } from "../../app/ComponentScope";
 import { platformsApi } from "../../shared/api/platforms";
 import { PlatformPanel } from "./PlatformPanel";
 
@@ -88,13 +89,20 @@ export function PlatformsDesk({ projectId }: Props) {
 				{list.length === 0 ? <p className="muted">还没有平台配置。</p> : null}
 			</aside>
 
-			<main className="content platforms-desk">
+			<ComponentScope
+				as="main"
+				componentId="platforms-desk"
+				label="发布平台"
+				configCategory="desktop"
+				allowHide={false}
+				className="content platforms-desk"
+			>
 				<PlatformPanel
 					projectId={projectId}
 					selectedId={active}
 					onSelect={setSelected}
 				/>
-			</main>
+			</ComponentScope>
 		</>
 	);
 }

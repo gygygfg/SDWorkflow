@@ -65,15 +65,39 @@ pub async fn log_requests(req: Request, next: Next) -> Response {
     response
 }
 
-/// 设备 token 鉴权。未配置 `SDW_TOKEN` 时默认放行，方便本地首次启动。
+/// 设备 token 鉴权。
+///
+/// - 配置 `SDW_TOKEN` 时，本机与局域网业务接口都要求管理 token 或设备 token。
+/// - 未配置 `SDW_TOKEN` 时，回环本机直接放行；自签 HTTPS 暴露到局域网后，
+///   非回环请求必须携带已配对设备 token，避免为了手机配对而裸奔整个 API。
 pub async fn auth(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
-    let path = req.uri().path();
-    if is_public(path) {
+    if is_public(req.uri().path()) {
         return next.run(req).await;
     }
 
     let Some(expected) = state.token.as_deref() else {
-        return next.run(req).await;
+        if !state.require_device_auth_remote || !is_remote_request(&req) {
+            return next.run(req).await;
+        }
+        let provided = bearer(req.headers()).or_else(|| cookie(req.headers(), "sdw_token"));
+        if let Some(token) = provided.as_deref() {
+            match state.devices.authenticate(token) {
+                Ok(Some(_device)) => return next.run(req).await,
+                Ok(None) => {}
+                Err(error) => eprintln!("设备 token 校验失败: {error}"),
+            }
+        }
+        let request_id = req
+            .extensions()
+            .get::<RequestId>()
+            .map(|r| r.0.clone())
+            .unwrap_or_default();
+        let mut resp = HttpError::unauthorized("远程访问需要先完成手机配对")
+            .with_request_id(request_id)
+            .into_response();
+        resp.headers_mut()
+            .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        return resp;
     };
 
     let provided = bearer(req.headers()).or_else(|| cookie(req.headers(), "sdw_token"));
@@ -105,6 +129,16 @@ pub async fn auth(State(state): State<Arc<AppState>>, req: Request, next: Next) 
     resp.headers_mut()
         .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
     resp
+}
+
+fn is_remote_request(req: &Request) -> bool {
+    if crate::relay::is_relay(req) {
+        return true;
+    }
+    req.extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(addr)| !addr.ip().is_loopback())
+        .unwrap_or(false)
 }
 
 fn is_public(path: &str) -> bool {
@@ -320,5 +354,20 @@ mod tests {
         assert!(is_ui_document("/ui/"));
         assert!(!is_ui_document("/ui/assets/app.js"));
         assert!(!is_ui_document("/api/v1/projects"));
+    }
+
+    #[test]
+    fn only_non_loopback_connections_are_remote() {
+        let mut req = Request::builder()
+            .uri("/api/v1/projects")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert!(!is_remote_request(&req));
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 5000))));
+        assert!(!is_remote_request(&req));
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([192, 168, 1, 20], 5000))));
+        assert!(is_remote_request(&req));
     }
 }
