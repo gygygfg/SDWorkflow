@@ -48,10 +48,7 @@ http-body-util.workspace = true
 sdw-store = { path = "../sdw-store", features = ["perf-seed"] }
 
 [target.'cfg(windows)'.dependencies]
-# 桌面壳：Windows 11 自带 WebView2，与 v1 保持同一套 wry/tao 组合。
-tao = "0.34"
-wry = "0.53"
-# WinRT：系统通知（Toast）、任务栏进度、资源管理器打开。
+# WinRT：后台服务的作业完成/失败 Toast。桌面窗口由 sdw-desktop 的 Rune 原生端负责。
 windows = { version = "0.61", features = [
     "Foundation",
     "Data_Xml_Dom",
@@ -60,17 +57,14 @@ windows = { version = "0.61", features = [
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Variant",
-    "Win32_System_Registry",
     "Win32_UI_Shell",
     "Win32_UI_Shell_PropertiesSystem",
-    "Win32_UI_WindowsAndMessaging",
 ] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_System_Console",
     "Win32_System_Threading",
     "Win32_UI_WindowsAndMessaging",
-    "Win32_Graphics_Dwm",
     "Win32_Security_Cryptography",
     "Win32_Security_Cryptography_Catalog",
     "Win32_Security_Cryptography_Sip",

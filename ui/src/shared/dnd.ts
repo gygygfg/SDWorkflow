@@ -1,7 +1,7 @@
 /**
  * 判断一次 drag 是不是“从资源管理器拖文件进来”。
  *
- * WebView2 里外部文件拖放的 dataTransfer 很不可靠：有时没有 `Files`，
+ * 部分 WebView 环境里外部文件拖放的 dataTransfer 很不可靠：有时没有 `Files`，
  * 有时整个 dataTransfer 是 null。应用内拖素材会带 `application/x-sdw-internal`
  * 或 `text/asset-id`，据此排除；其余拿不到格式的一律按文件拖放处理。
  */
@@ -21,7 +21,7 @@ export function isExternalFileDrag(dataTransfer: DataTransfer | null): boolean {
 	return types.length === 0;
 }
 
-/** 从 dataTransfer 里尽量取文件；WebView2 有时只给 items。 */
+/** 从 dataTransfer 里尽量取文件；部分 WebView 有时只给 items。 */
 export function filesFromDataTransfer(
 	dataTransfer: DataTransfer | null,
 ): File[] {

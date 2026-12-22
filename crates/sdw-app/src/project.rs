@@ -8,7 +8,7 @@ use sdw_domain::project::{Project, ProjectCreative, ProjectStatus};
 
 use crate::error::AppError;
 use crate::page::{clamp_limit, finish};
-use crate::ports::{BranchRepo, ProjectRepo, RepoError, SharedEventSink};
+use crate::ports::{BranchRepo, EpisodeRepo, ProjectRepo, RepoError, SharedEventSink};
 
 pub use crate::page::Page;
 
@@ -28,6 +28,7 @@ pub struct UpdateProject {
 pub struct ProjectService {
     repo: Arc<dyn ProjectRepo>,
     branches: Arc<dyn BranchRepo>,
+    episodes: Arc<dyn EpisodeRepo>,
     events: Arc<dyn crate::ports::EventSink>,
     default_root: Option<PathBuf>,
 }
@@ -36,11 +37,13 @@ impl ProjectService {
     pub fn new(
         repo: Arc<dyn ProjectRepo>,
         branches: Arc<dyn BranchRepo>,
+        episodes: Arc<dyn EpisodeRepo>,
         events: SharedEventSink,
     ) -> Self {
         Self {
             repo,
             branches,
+            episodes,
             events,
             default_root: None,
         }
@@ -75,10 +78,15 @@ impl ProjectService {
             input.root_path
         };
         let project = Project::new_with_creative(id, input.name, root_path, creative)?;
+        let first_episode = crate::episode::default_first_episode(project.id)?;
         self.repo.insert(&project)?;
         // 每个工程默认一条 main 分支。分支写失败时回滚工程，避免出现无分支工程。
         let main = Branch::main(project.id)?;
         if let Err(error) = self.branches.insert(&main) {
+            let _ = self.repo.delete(&project.id);
+            return Err(error.into());
+        }
+        if let Err(error) = self.episodes.insert(&first_episode) {
             let _ = self.repo.delete(&project.id);
             return Err(error.into());
         }
@@ -172,11 +180,12 @@ mod tests {
     use std::sync::Mutex;
 
     use sdw_domain::branch::Branch;
-    use sdw_domain::ids::BranchId;
+    use sdw_domain::episode::{Episode, EpisodeStatus};
+    use sdw_domain::ids::{BranchId, EpisodeId};
     use sdw_domain::project::Project;
 
     use super::*;
-    use crate::ports::{RepoResult, SharedBranchRepo, SharedProjectRepo};
+    use crate::ports::{EpisodeRepo, RepoResult, SharedBranchRepo, SharedProjectRepo};
 
     #[derive(Default)]
     struct FakeProjectRepo {
@@ -299,21 +308,104 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct FakeEpisodes {
+        rows: Mutex<BTreeMap<String, Episode>>,
+    }
+
+    impl EpisodeRepo for FakeEpisodes {
+        fn list(&self, project_id: &ProjectId) -> RepoResult<Vec<Episode>> {
+            let mut rows: Vec<_> = self
+                .rows
+                .lock()
+                .unwrap()
+                .values()
+                .filter(|episode| episode.project_id == *project_id)
+                .cloned()
+                .collect();
+            rows.sort_by_key(|episode| episode.number);
+            Ok(rows)
+        }
+
+        fn get(&self, id: &EpisodeId) -> RepoResult<Option<Episode>> {
+            Ok(self.rows.lock().unwrap().get(&id.to_string()).cloned())
+        }
+
+        fn next_number(&self, project_id: &ProjectId) -> RepoResult<u32> {
+            Ok(self
+                .rows
+                .lock()
+                .unwrap()
+                .values()
+                .filter(|episode| episode.project_id == *project_id)
+                .map(|episode| episode.number)
+                .max()
+                .unwrap_or(0)
+                + 1)
+        }
+
+        fn insert(&self, episode: &Episode) -> RepoResult<()> {
+            let mut rows = self.rows.lock().unwrap();
+            if rows
+                .values()
+                .any(|row| row.project_id == episode.project_id && row.number == episode.number)
+            {
+                return Err(RepoError::Conflict(format!(
+                    "第 {} 集已存在",
+                    episode.number
+                )));
+            }
+            rows.insert(episode.id.to_string(), episode.clone());
+            Ok(())
+        }
+
+        fn update(&self, episode: &Episode) -> RepoResult<()> {
+            let mut rows = self.rows.lock().unwrap();
+            if !rows.contains_key(&episode.id.to_string()) {
+                return Err(RepoError::NotFound(format!("集数 {}", episode.id)));
+            }
+            rows.insert(episode.id.to_string(), episode.clone());
+            Ok(())
+        }
+
+        fn delete(&self, id: &EpisodeId) -> RepoResult<bool> {
+            Ok(self.rows.lock().unwrap().remove(&id.to_string()).is_some())
+        }
+    }
+
+    fn service_with_episodes() -> (
+        ProjectService,
+        SharedProjectRepo,
+        SharedBranchRepo,
+        Arc<FakeEvents>,
+        Arc<FakeEpisodes>,
+    ) {
+        let repo: SharedProjectRepo = Arc::new(FakeProjectRepo::default());
+        let branches: SharedBranchRepo = Arc::new(FakeBranches::default());
+        let episodes = Arc::new(FakeEpisodes::default());
+        let events = Arc::new(FakeEvents::default());
+        (
+            ProjectService::new(
+                repo.clone(),
+                branches.clone(),
+                episodes.clone(),
+                events.clone(),
+            ),
+            repo,
+            branches,
+            events,
+            episodes,
+        )
+    }
+
     fn service() -> (
         ProjectService,
         SharedProjectRepo,
         SharedBranchRepo,
         Arc<FakeEvents>,
     ) {
-        let repo: SharedProjectRepo = Arc::new(FakeProjectRepo::default());
-        let branches: SharedBranchRepo = Arc::new(FakeBranches::default());
-        let events = Arc::new(FakeEvents::default());
-        (
-            ProjectService::new(repo.clone(), branches.clone(), events.clone()),
-            repo,
-            branches,
-            events,
-        )
+        let (svc, repo, branches, events, _episodes) = service_with_episodes();
+        (svc, repo, branches, events)
     }
 
     #[test]
@@ -390,6 +482,24 @@ mod tests {
         assert_eq!(list[0].name, "main");
         assert!(list[0].is_current);
         assert_eq!(list[0].project_id, p.id);
+    }
+
+    #[test]
+    fn create_auto_creates_first_episode() {
+        let (svc, _, _, _, episodes) = service_with_episodes();
+        let project = svc
+            .create(NewProject {
+                name: "分集工程".into(),
+                root_path: "/tmp/p".into(),
+            })
+            .unwrap();
+        let list = episodes.list(&project.id).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].project_id, project.id);
+        assert_eq!(list[0].number, 1);
+        assert_eq!(list[0].title, "第 1 集");
+        assert_eq!(list[0].summary, "");
+        assert_eq!(list[0].status, EpisodeStatus::Planned);
     }
 
     #[test]

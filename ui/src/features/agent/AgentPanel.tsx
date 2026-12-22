@@ -1338,6 +1338,7 @@ function ToolCall({
 		<li
 			className="agent-tool-call agent-process-sequence-item"
 			data-testid={`tool-call-${call.id}`}
+			data-tool={call.name}
 		>
 			<details className="agent-tool-call-details">
 				<summary
@@ -1533,7 +1534,7 @@ function RunThinkingStep({ step }: { step: RunStep }) {
 					{step.error ? (
 						<div className="agent-run-step-error">{step.error}</div>
 					) : (
-						<p className="muted">
+						<p className="muted" data-testid="agent-run-thinking-body">
 							{step.status === "running"
 								? "模型正在整理下一步。"
 								: "本轮思考已完成。"}
@@ -1564,6 +1565,7 @@ function RunToolStep({ step }: { step: RunStep }) {
 				<summary
 					className="agent-tool-call-head"
 					data-testid={`agent-run-tool-toggle-${step.step}`}
+					data-tool={step.tool ?? ""}
 				>
 					<span className="agent-tool-call-caret" aria-hidden="true">
 						▸

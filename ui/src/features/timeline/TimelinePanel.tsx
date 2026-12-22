@@ -13,6 +13,7 @@ import type {
 } from "../../shared/api/types";
 import { must } from "../../shared/must";
 import {
+	applyTimelineSaveResult,
 	createTimelineBranch,
 	DEFAULT_CLIP_MS,
 	DEFAULT_TRANSITION_MS,
@@ -22,10 +23,12 @@ import {
 	newTimelineClip,
 	saveTimelineDoc,
 	switchTimelineBranch,
+	syncServerTimelineDoc,
 	TrackSelectOptions,
 	TransitionOptions,
 	trackFor,
 	transformOf,
+	useTimelineAutosave,
 	videoTracksOf,
 } from "./timelineShared";
 
@@ -71,18 +74,12 @@ export function TimelinePanel({ projectId }: { projectId: string }) {
 
 	useEffect(() => {
 		if (!timeline.data) return;
-		const serverDoc = timeline.data.data.doc;
-		const current = docRef.current;
-		const previousServer = lastServerDocRef.current;
-		const untouched =
-			!current ||
-			(previousServer !== null &&
-				JSON.stringify(current) === JSON.stringify(previousServer));
-		if (untouched) {
-			docRef.current = serverDoc;
-			setDoc(serverDoc);
-		}
-		lastServerDocRef.current = serverDoc;
+		syncServerTimelineDoc({
+			serverDoc: timeline.data.data.doc,
+			docRef,
+			lastServerDocRef,
+			setDoc,
+		});
 	}, [timeline.data]);
 
 	const save = useMutation({
@@ -98,28 +95,16 @@ export function TimelinePanel({ projectId }: { projectId: string }) {
 			);
 		},
 		onMutate: () => ({ doc, branchId }),
-		onSuccess: (result, _variables, context) => {
-			if (context?.branchId) {
-				queryClient.setQueryData(
-					["timeline", projectId, context.branchId],
-					result,
-				);
-				void queryClient.invalidateQueries({
-					queryKey: ["export-check", projectId],
-				});
-			}
-			const latest = docRef.current;
-			if (
-				context?.branchId === branchId &&
-				latest &&
-				context.doc &&
-				JSON.stringify(latest) === JSON.stringify(context.doc)
-			) {
-				const saved = result.data.doc;
-				docRef.current = saved;
-				setDoc(saved);
-			}
-		},
+		onSuccess: (result, _variables, context) =>
+			applyTimelineSaveResult({
+				projectId,
+				branchId,
+				queryClient,
+				result,
+				context,
+				docRef,
+				setDoc,
+			}),
 	});
 
 	const switchBranch = useMutation({
@@ -146,34 +131,17 @@ export function TimelinePanel({ projectId }: { projectId: string }) {
 	const saveSignature = doc && branchId ? JSON.stringify(doc) : "";
 	const saveNow = save.mutate;
 	const savePending = save.isPending;
-	useEffect(() => {
-		if (
-			!doc ||
-			!branchId ||
-			!timeline.data ||
-			!dirty ||
-			savePending ||
-			failedSaveSignature === saveSignature
-		) {
-			return;
-		}
-		const timer = window.setTimeout(() => {
-			saveNow(undefined, {
-				onSuccess: () => setFailedSaveSignature(null),
-				onError: () => setFailedSaveSignature(saveSignature),
-			});
-		}, 700);
-		return () => window.clearTimeout(timer);
-	}, [
-		branchId,
+	useTimelineAutosave({
 		doc,
+		branchId,
+		hasServerDoc: Boolean(timeline.data),
 		dirty,
+		savePending,
 		failedSaveSignature,
 		saveSignature,
 		saveNow,
-		savePending,
-		timeline.data,
-	]);
+		setFailedSaveSignature,
+	});
 
 	const requestSwitch = async (target: string) => {
 		if (!branchId || target === branchId) return;

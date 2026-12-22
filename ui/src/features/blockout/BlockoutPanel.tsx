@@ -700,6 +700,7 @@ export function BlockoutPanel({ projectId }: { projectId: string | null }) {
 									type="button"
 									className={cameraMode === "follow" ? "on" : ""}
 									aria-pressed={cameraMode === "follow"}
+									data-testid="blockout-camera-follow"
 									onClick={() => {
 										setCameraMode("follow");
 										setPreviewTime((time) => time ?? 0);
@@ -711,6 +712,7 @@ export function BlockoutPanel({ projectId }: { projectId: string | null }) {
 									type="button"
 									className={cameraMode === "fixed" ? "on" : ""}
 									aria-pressed={cameraMode === "fixed"}
+									data-testid="blockout-camera-fixed"
 									onClick={() => setCameraMode("fixed")}
 								>
 									固定视角
@@ -725,6 +727,7 @@ export function BlockoutPanel({ projectId }: { projectId: string | null }) {
 							<button
 								type="button"
 								disabled={!parsed.scene}
+								data-testid="blockout-capture-view"
 								onClick={captureCurrentFrame}
 							>
 								捕获当前视角
@@ -790,6 +793,7 @@ export function BlockoutPanel({ projectId }: { projectId: string | null }) {
 										<button
 											type="button"
 											className="ghost small"
+											data-testid="blockout-delete-key"
 											onClick={deleteSelectedFrame}
 										>
 											删除关键帧
@@ -824,6 +828,7 @@ export function BlockoutPanel({ projectId }: { projectId: string | null }) {
 												max={120}
 												step={1}
 												aria-label="关键帧 FOV"
+												data-testid="blockout-key-fov"
 												value={selectedKey.fov ?? 45}
 												onChange={(event) => {
 													const value = numberInput(event.target.value);

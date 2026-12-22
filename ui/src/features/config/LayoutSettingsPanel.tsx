@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { ComponentVisibilityCheckbox } from "../../app/ComponentVisibilityCheckbox";
 import type { ComponentMeta } from "../../app/componentPrefs";
 import {
 	COMPONENT_GROUPS,
@@ -10,7 +11,6 @@ import {
 	resetAllComponentPrefs,
 	resetComponentPrefs,
 	sortedComponentCatalog,
-	updateComponentPrefs,
 	useAllComponentPrefs,
 	writeComponentOrder,
 	writeLayoutDensity,
@@ -49,20 +49,16 @@ function LayoutSettingsRow({ item, prefs, onMove }: LayoutSettingsRowProps) {
 			className="layout-settings-row"
 			data-testid={`config-layout-row-${item.id}`}
 		>
-			<label className="layout-settings-visible">
-				<input
-					type="checkbox"
-					aria-label={`配置显示 ${item.label}`}
-					disabled={item.allowHide === false}
-					checked={item.allowHide === false ? true : !itemPrefs.hidden}
-					onChange={(event) =>
-						updateComponentPrefs(item.id, {
-							hidden: !event.target.checked,
-						})
-					}
+			<div className="layout-settings-visible">
+				<ComponentVisibilityCheckbox
+					id={item.id}
+					allowHide={item.allowHide}
+					hidden={itemPrefs.hidden}
+					ariaLabel={`配置显示 ${item.label}`}
+					testId={`config-layout-visible-${item.id}`}
 				/>
 				<span className="layout-component-name">{item.label}</span>
-			</label>
+			</div>
 			<button
 				type="button"
 				className="ghost small"
@@ -225,6 +221,7 @@ export function LayoutSettingsPanel() {
 							界面密度
 							<select
 								aria-label="配置界面密度"
+								data-testid="config-density"
 								value={density}
 								onChange={(event) =>
 									changeDensity(event.target.value as LayoutDensity)

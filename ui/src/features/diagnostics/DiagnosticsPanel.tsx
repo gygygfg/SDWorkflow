@@ -274,6 +274,7 @@ function LogUploadSettingsForm({ settings }: { settings: LogUploadSettings }) {
 				上传地址
 				<input
 					aria-label="日志上传地址"
+					data-testid="log-upload-url"
 					placeholder="https://logs.example.com/upload"
 					value={url}
 					onChange={(event) => setUrl(event.target.value)}
@@ -285,6 +286,7 @@ function LogUploadSettingsForm({ settings }: { settings: LogUploadSettings }) {
 				<input
 					type="password"
 					aria-label="日志上传 Token"
+					data-testid="log-upload-token"
 					autoComplete="off"
 					placeholder={
 						settings.token_set

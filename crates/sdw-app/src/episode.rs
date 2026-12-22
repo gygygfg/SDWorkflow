@@ -18,6 +18,19 @@ pub struct NewEpisode {
     pub status: EpisodeStatus,
 }
 
+pub const DEFAULT_FIRST_EPISODE_TITLE: &str = "第 1 集";
+
+pub fn default_first_episode(project_id: ProjectId) -> Result<Episode, AppError> {
+    Ok(Episode::new(
+        EpisodeId::new(),
+        project_id,
+        1,
+        DEFAULT_FIRST_EPISODE_TITLE,
+        "",
+        EpisodeStatus::Planned,
+    )?)
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EpisodePatch {
     pub number: Option<u32>,

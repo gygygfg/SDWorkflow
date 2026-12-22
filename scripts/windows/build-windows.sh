@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 打 Windows 安装包：
 #   SDWorkflow.exe = Rune 原生桌面端（默认入口）
-#   sdwd.exe       = 后台服务 / CLI / WebView2 回退（--desktop）
+#   sdwd.exe       = 后台服务 / CLI
 #   + ui/dist + config。
 #
 #   scripts/windows/build-windows.sh
@@ -109,9 +109,6 @@ elif [ -n "${SDW_UPDATE_URL:-}" ]; then
 fi
 
 echo "==> 3/4 安装资源"
-DLL="$REPO/third_party/webview2/WebView2Loader.dll"
-[ -f "$DLL" ] || { echo "缺 third_party/webview2/WebView2Loader.dll"; exit 4; }
-cp -f "$DLL" "$STAGE/WebView2Loader.dll"
 cp -f "$REPO/scripts/windows/app.ico" "$STAGE/app.ico"
 cp -f "$REPO/scripts/windows/install-deps.ps1" "$STAGE/install-deps.ps1"
 mkdir -p "$STAGE/ui"

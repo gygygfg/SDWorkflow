@@ -1,6 +1,7 @@
 //! 原生 Rune 桌面应用状态与数据流。
 
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rune::{AppSpec, CloseResponse, Key, KeyEvent, Latest, Pixels, TextEdit, Tx, Waker};
@@ -600,6 +601,10 @@ impl AgentRunTrace {
 pub struct State {
     pub client: Client,
     pub live: bool,
+    pub service_booting: bool,
+    pub service_error: Option<String>,
+    service_boot_rx: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
+    service_waker: Option<Waker>,
     pub tab: Tab,
     pub project_id: Option<String>,
     pub health: Option<Health>,
@@ -916,6 +921,10 @@ impl State {
         Self {
             client: Client::from_env(),
             live: true,
+            service_booting: true,
+            service_error: None,
+            service_boot_rx: None,
+            service_waker: None,
             tab: Tab::Editor,
             project_id: None,
             health: None,
@@ -1234,6 +1243,13 @@ impl State {
 
     pub fn health_ok(&self) -> bool {
         self.health.as_ref().is_some_and(|h| h.status == "ok")
+    }
+
+    pub fn waiting_for_first_snapshot(&self) -> bool {
+        self.live
+            && (self.service_booting
+                || self.service_error.is_some()
+                || (self.health.is_none() && self.action_error.is_none()))
     }
 
     pub fn queued_jobs(&self) -> usize {
@@ -4155,6 +4171,78 @@ impl State {
             .request(req, move |req| client.load_snapshot(&req));
     }
 
+    fn begin_service_boot(&mut self, waker: Waker) {
+        if !self.live {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.service_booting = true;
+        self.service_error = None;
+        self.service_boot_rx = Some(rx);
+        self.loading = true;
+        let client = self.client.clone();
+        let result = std::thread::Builder::new()
+            .name("sdw-service-boot".into())
+            .spawn(move || {
+                let result = ensure_service_connection(&client);
+                let _ = tx.send(result);
+                waker();
+            });
+        if let Err(error) = result {
+            self.service_booting = false;
+            self.service_boot_rx = None;
+            self.loading = false;
+            self.service_error = Some(format!("无法启动服务连接线程：{error}"));
+        }
+    }
+
+    pub fn retry_service_boot(&mut self) {
+        if let Some(waker) = self.service_waker.clone() {
+            self.begin_service_boot(waker);
+        }
+    }
+
+    fn start_agent_progress_stream(&mut self) {
+        if !self.live || self.agent_progress_rx.is_some() {
+            return;
+        }
+        let Some(waker) = self.service_waker.clone() else {
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.agent_progress_rx = Some(rx);
+        let client = self.client.clone();
+        let wake = move || waker();
+        std::thread::spawn(move || {
+            loop {
+                if !client.stream_agent_progress(&tx, &wake) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        });
+    }
+
+    fn finish_service_boot(&mut self, result: Result<(), String>) -> bool {
+        self.service_boot_rx = None;
+        self.service_booting = false;
+        match result {
+            Ok(()) => {
+                self.service_error = None;
+                self.action_error = None;
+                self.loading = true;
+                self.start_agent_progress_stream();
+                self.start_refresh();
+            }
+            Err(error) => {
+                self.loading = false;
+                self.service_error = Some(error.clone());
+                self.action_error = Some(error);
+            }
+        }
+        true
+    }
+
     pub fn adjust_layout(&mut self, f: impl FnOnce(&mut LayoutPrefs)) {
         f(&mut self.layout);
         self.layout.clamp();
@@ -4915,23 +5003,99 @@ pub fn setup(state: &mut State, waker: Waker) {
     state.action_loader.set_waker(waker.clone());
     state.photo_loader.set_waker(waker.clone());
     state.thumb_loader.set_waker(waker.clone());
-    let (tx, rx) = std::sync::mpsc::channel();
-    state.agent_progress_rx = Some(rx);
-    let client = state.client.clone();
-    let handle_wake = waker.clone();
-    let wake = move || handle_wake();
-    std::thread::spawn(move || {
-        loop {
-            if !client.stream_agent_progress(&tx, &wake) {
-                break;
-            }
-            std::thread::sleep(Duration::from_secs(2));
+    state.service_waker = Some(waker.clone());
+    state.begin_service_boot(waker);
+}
+
+fn ensure_service_connection(client: &Client) -> Result<(), String> {
+    if client.health().is_ok() {
+        return Ok(());
+    }
+    if std::env::var("SDW_DESKTOP_NO_SPAWN").is_ok_and(|value| value == "1") {
+        return Err(format!(
+            "无法连接本地服务 {}（SDW_DESKTOP_NO_SPAWN=1，未自动启动）",
+            client.base()
+        ));
+    }
+    let current =
+        std::env::current_exe().map_err(|error| format!("无法取得当前程序路径：{error}"))?;
+    let candidates = service_executable_candidates(&current);
+    let Some(service_exe) = candidates.into_iter().find(|path| path.is_file()) else {
+        return Err(format!(
+            "无法连接本地服务 {}，也找不到同目录的 sdwd 可执行文件",
+            client.base()
+        ));
+    };
+    let mut command = std::process::Command::new(&service_exe);
+    command
+        .arg("--service")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("无法启动后台服务 {}：{error}", service_exe.display()))?;
+    for _ in 0..80 {
+        if client.health().is_ok() {
+            return Ok(());
         }
-    });
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(format!(
+                "后台服务 {} 提前退出（{status}）",
+                service_exe.display()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let _ = child.kill();
+    Err(format!(
+        "后台服务 {} 在 8 秒内没有就绪",
+        service_exe.display()
+    ))
+}
+
+fn service_executable_candidates(current: &Path) -> Vec<PathBuf> {
+    if let Ok(path) = std::env::var("SDW_SERVICE_EXE") {
+        let trimmed = path.trim();
+        if !trimmed.is_empty() {
+            return vec![PathBuf::from(trimmed)];
+        }
+    }
+    let Some(dir) = current.parent() else {
+        return Vec::new();
+    };
+    let names: &[&str] = if cfg!(windows) {
+        &["sdwd.exe", "SDWorkflow.exe"]
+    } else {
+        &["sdwd", "SDWorkflow"]
+    };
+    names
+        .iter()
+        .map(|name| dir.join(name))
+        .filter(|path| path != current)
+        .collect()
 }
 
 pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
+    let boot_result = state
+        .service_boot_rx
+        .as_ref()
+        .and_then(|rx| match rx.try_recv() {
+            Ok(result) => Some(result),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Some(Err("服务启动线程意外中断".into()))
+            }
+        });
+    if let Some(result) = boot_result {
+        changed |= state.finish_service_boot(result);
+    }
     let progress_events: Vec<AgentProgressEvent> = state
         .agent_progress_rx
         .as_ref()
@@ -5300,6 +5464,31 @@ pub fn close_request(s: &mut State, tx: &mut Tx) -> CloseResponse {
     CloseResponse::Close
 }
 
+macro_rules! config_scene {
+    ($name:ident, $category:expr) => {
+        fn $name(state: &mut State) {
+            state.tab = Tab::Config;
+            state.config_cat = $category;
+        }
+    };
+}
+
+config_scene!(scene_config_creative, ConfigCat::Creative);
+config_scene!(scene_config_prompts, ConfigCat::Prompts);
+config_scene!(scene_config_workflows, ConfigCat::Workflows);
+config_scene!(scene_config_characters, ConfigCat::Characters);
+config_scene!(scene_config_styles, ConfigCat::Styles);
+config_scene!(scene_config_effects, ConfigCat::Effects);
+config_scene!(scene_config_layout, ConfigCat::Layout);
+config_scene!(scene_config_models, ConfigCat::Models);
+config_scene!(scene_config_providers, ConfigCat::Providers);
+config_scene!(scene_config_cost, ConfigCat::Cost);
+config_scene!(scene_config_devices, ConfigCat::Devices);
+config_scene!(scene_config_desktop, ConfigCat::Desktop);
+config_scene!(scene_config_agent, ConfigCat::Agent);
+config_scene!(scene_config_update, ConfigCat::Update);
+config_scene!(scene_config_diagnostics, ConfigCat::Diagnostics);
+
 pub fn app_spec() -> AppSpec<State> {
     AppSpec {
         min_size: Some((960.0, 640.0)),
@@ -5316,10 +5505,22 @@ pub fn app_spec() -> AppSpec<State> {
             ("sources", |s| s.tab = Tab::Sources),
             ("platforms", |s| s.tab = Tab::Platforms),
             ("exports", |s| s.tab = Tab::Exports),
-            ("config", |s| {
-                s.tab = Tab::Config;
-                s.config_cat = ConfigCat::Models;
-            }),
+            ("config", scene_config_models),
+            ("config-creative", scene_config_creative),
+            ("config-prompts", scene_config_prompts),
+            ("config-workflows", scene_config_workflows),
+            ("config-characters", scene_config_characters),
+            ("config-styles", scene_config_styles),
+            ("config-effects", scene_config_effects),
+            ("config-layout", scene_config_layout),
+            ("config-models", scene_config_models),
+            ("config-providers", scene_config_providers),
+            ("config-cost", scene_config_cost),
+            ("config-devices", scene_config_devices),
+            ("config-desktop", scene_config_desktop),
+            ("config-agent", scene_config_agent),
+            ("config-update", scene_config_update),
+            ("config-diagnostics", scene_config_diagnostics),
         ],
         setup: Some(setup),
         poll: Some(poll),

@@ -10,11 +10,6 @@ import {
 import { isAdobeProjectFile } from "../shared/api/adobe";
 import { projectsApi } from "../shared/api/projects";
 import type { Project } from "../shared/api/types";
-import {
-	nativeBridge,
-	readCloseBehavior,
-	useDesktopConfig,
-} from "../shared/desktop";
 import { filesFromDataTransfer, isExternalFileDrag } from "../shared/dnd";
 import { invalidateProjectAssets } from "../shared/query";
 import {
@@ -31,8 +26,6 @@ import {
 	SIDEBAR_WIDTH_KEY,
 } from "./Splitter";
 import { TAB_ORDER, type View } from "./tabs";
-
-type AccentWindow = Window & { sdwNative?: { accent?: string } };
 
 export function useLayoutWidths(agentCollapsed = false) {
 	const layoutRef = useRef<HTMLDivElement>(null);
@@ -180,13 +173,6 @@ export function usePersistAgentCollapse(collapsed: boolean) {
 	useEffect(() => {
 		window.localStorage.setItem("sdw.agent.collapsed", collapsed ? "1" : "0");
 	}, [collapsed]);
-}
-
-export function useCloseBehaviorSync() {
-	const desktopConfig = useDesktopConfig();
-	useEffect(() => {
-		nativeBridge()?.setCloseBehavior?.(readCloseBehavior(desktopConfig.data));
-	}, [desktopConfig.data]);
 }
 
 export function useViewShortcuts(onSelectView: (view: View) => void) {
@@ -346,27 +332,4 @@ export function useAdobeFileEvents(onAdobeFile: (file: File) => void) {
 		window.addEventListener("sdw:adobe-file", handler);
 		return () => window.removeEventListener("sdw:adobe-file", handler);
 	}, [onAdobeFile]);
-}
-
-export function useToastNavigation(onSelectView: (view: View) => void) {
-	useEffect(() => {
-		const openJobs = () => onSelectView("jobs");
-		window.addEventListener("sdw:toast-click", openJobs);
-		return () => window.removeEventListener("sdw:toast-click", openJobs);
-	}, [onSelectView]);
-}
-
-export function useThemeAccent() {
-	useEffect(() => {
-		const paint = (accent?: string) => {
-			if (accent)
-				document.documentElement.style.setProperty("--accent", accent);
-		};
-		paint((window as AccentWindow).sdwNative?.accent);
-		const onTheme = (event: Event) => {
-			paint((event as CustomEvent<{ accent?: string }>).detail?.accent);
-		};
-		window.addEventListener("sdw:theme", onTheme);
-		return () => window.removeEventListener("sdw:theme", onTheme);
-	}, []);
 }

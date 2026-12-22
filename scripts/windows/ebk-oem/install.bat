@@ -23,21 +23,6 @@ if not exist "C:\OEM\SDWorkflow-setup.exe" (
   exit /b 1
 )
 
-rem WebView2 Runtime: Windows 11 ships it; some Windows 10 images only have Edge.
-set "WV2=0"
-reg query "HKLM\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" /v pv >nul 2>&1 && set "WV2=1"
-if "%WV2%"=="0" reg query "HKCU\Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" /v pv >nul 2>&1 && set "WV2=1"
-if "%WV2%"=="0" (
-  if exist "C:\OEM\MicrosoftEdgeWebview2Setup.exe" (
-    echo installing WebView2 runtime... >> "%LOG%"
-    "C:\OEM\MicrosoftEdgeWebview2Setup.exe" /silent /install >> "%LOG%" 2>&1
-  ) else (
-    echo WARNING: WebView2 runtime not found and no installer bundled >> "%LOG%"
-  )
-) else (
-  echo WebView2 runtime already present >> "%LOG%"
-)
-
 rem Give the VNC capture a head start so it is connected before the UI test ends.
 timeout /t 45 /nobreak >nul
 

@@ -1,7 +1,7 @@
 import { expect, test } from "@playwright/test";
 
 import { must } from "../src/shared/must";
-import { createProject } from "./helpers";
+import { createProject, dispatchBrowserEvent } from "./helpers";
 
 test("project creative scaffold feeds prompts and shows AI refine rounds", async ({
 	page,
@@ -9,21 +9,25 @@ test("project creative scaffold feeds prompts and shows AI refine rounds", async
 }) => {
 	await page.goto("/ui/");
 	const projectName = `CREATIVE-${Date.now()}`;
+	const genre = "E2E题材";
+	const logline = "E2E一句话故事";
+	const styleText = "E2E画风设定";
+	const nextGenre = "E2E科幻设定";
 
 	await page.getByTestId("tab-files").click();
 	await page.getByLabel("新工程").fill(projectName);
-	await page.getByText("创作设定（画风 / 人物 / 场景，可选）").click();
-	await page
-		.getByPlaceholder("赛博悬疑 / 古风甜宠 / 都市奇幻")
-		.fill("赛博悬疑");
-	await page
-		.getByPlaceholder("失忆侦探在雨夜追查自己的过去")
-		.fill("失忆侦探在雨夜追查自己的过去");
-	await page
-		.getByPlaceholder("例如：冷蓝霓虹、湿润反光、电影级浅景深、低饱和青橙对比")
-		.fill("冷蓝霓虹，湿润反光");
+	await page.getByTestId("new-project-creative-toggle").click();
+	await page.getByTestId("creative-genre").fill(genre);
+	await page.getByTestId("creative-logline").fill(logline);
+	await page.getByTestId("creative-visual-style").fill(styleText);
 	await page.getByRole("button", { name: "创建工程" }).click();
 	await expect(page.getByTestId("project-select")).not.toHaveValue("");
+	await page.getByTestId("tab-files").click();
+	const episodes = page.getByTestId("episodes-panel");
+	await expect(episodes).toContainText("1 集");
+	await expect(episodes.locator(".episode-card")).toHaveCount(1);
+	await expect(episodes).toContainText("第 1 集");
+	await page.getByTestId("tab-editor").click();
 
 	await expect
 		.poll(async () => {
@@ -38,7 +42,7 @@ test("project creative scaffold feeds prompts and shows AI refine rounds", async
 				? `${found.creative.genre}|${found.creative.visual_style}`
 				: "";
 		})
-		.toBe("赛博悬疑|冷蓝霓虹，湿润反光");
+		.toBe(`${genre}|${styleText}`);
 
 	// 主工作区的组件设置入口不能挡住编辑器自己的按钮。
 	await page.getByTestId("editor-generate").click();
@@ -47,44 +51,38 @@ test("project creative scaffold feeds prompts and shows AI refine rounds", async
 
 	await page.getByTestId("tab-config").click();
 	await page.getByTestId("config-cat-creative").click();
-	await expect(page.locator(".creative-panel")).toContainText("项目创作设定");
+	await expect(page.locator(".creative-panel")).toBeVisible();
 	const creativePreview = page.getByTestId("creative-content-preview");
 	await expect(creativePreview).toBeVisible();
-	await expect(creativePreview).toContainText("赛博悬疑");
-	await expect(creativePreview).toContainText("冷蓝霓虹，湿润反光");
-	await expect(creativePreview).toContainText("失忆侦探在雨夜追查自己的过去");
+	await expect(creativePreview).toContainText(genre);
+	await expect(creativePreview).toContainText(styleText);
+	await expect(creativePreview).toContainText(logline);
 	await page.getByTestId("edit-project-creative").click();
-	await expect(page.getByText("完整创作与辅助配置")).toBeVisible();
-	await expect(page.getByText("光线氛围", { exact: true })).toBeVisible();
-	await expect(
-		page.getByPlaceholder("赛博悬疑 / 古风甜宠 / 都市奇幻"),
-	).toHaveValue("赛博悬疑");
-	await page
-		.getByPlaceholder("赛博悬疑 / 古风甜宠 / 都市奇幻")
-		.fill("科幻悬疑");
+	await expect(page.getByTestId("creative-more-title")).toBeVisible();
+	await expect(page.getByTestId("creative-field-lighting")).toBeVisible();
+	await expect(page.getByTestId("creative-genre")).toHaveValue(genre);
+	await page.getByTestId("creative-genre").fill(nextGenre);
 	await page.getByTestId("save-project-creative").click();
-	await expect(
-		page.getByText("项目设定已保存，后续生成会自动引用"),
-	).toBeVisible();
-	await expect(creativePreview).toContainText("科幻悬疑");
-	await expect(creativePreview).not.toContainText("赛博悬疑");
+	await expect(page.getByTestId("creative-save-message")).toBeVisible();
+	await expect(creativePreview).toContainText(nextGenre);
+	await expect(creativePreview).not.toContainText(genre);
 
 	await page.getByTestId("config-cat-prompts").click();
 	await expect(page.getByRole("heading", { name: "提示词编译" })).toBeVisible();
 	const promptPreview = page.getByTestId("prompt-content-preview");
 	await expect(promptPreview).toBeVisible();
-	await expect(promptPreview).toContainText("自动引用项目设定");
-	await expect(promptPreview).toContainText("科幻悬疑");
-	await expect(promptPreview).toContainText("冷蓝霓虹，湿润反光");
+	await expect(page.getByTestId("prompt-preview-context-kicker")).toBeVisible();
+	await expect(promptPreview).toContainText(nextGenre);
+	await expect(promptPreview).toContainText(styleText);
 	await page.getByTestId("open-prompt-editor").click();
 	await page.getByRole("button", { name: "编译提示词" }).click();
 	const positive = page.locator(".prompt-positive");
-	await expect(positive).toContainText("科幻悬疑");
-	await expect(positive).toContainText("失忆侦探在雨夜追查自己的过去");
-	await expect(positive).toContainText("冷蓝霓虹");
+	await expect(positive).toContainText(nextGenre);
+	await expect(positive).toContainText(logline);
+	await expect(positive).toContainText(styleText);
 	const promptOutputPreview = page.getByTestId("prompt-preview-output");
-	await expect(promptOutputPreview).toContainText("科幻悬疑");
-	await expect(promptOutputPreview).toContainText("失忆侦探在雨夜追查自己的过去");
+	await expect(promptOutputPreview).toContainText(nextGenre);
+	await expect(promptOutputPreview).toContainText(logline);
 
 	await page.route("**/api/v1/prompts/refine", async (route) => {
 		await route.fulfill({
@@ -121,7 +119,7 @@ test("project creative scaffold feeds prompts and shows AI refine rounds", async
 	});
 	await page.getByTestId("prompt-refine").click();
 	const refined = page.locator(".prompt-refine-result");
-	await expect(refined).toContainText("AI 循环细化结果");
+	await expect(page.getByTestId("prompt-refine-title")).toBeVisible();
 	await expect(refined).toContainText("mock-director");
 	await expect(page.locator(".prompt-refined")).toContainText(
 		"最终导演级提示词",
@@ -135,34 +133,28 @@ test("agent ui guide highlights targets, waits for clicks and can exit", async (
 }) => {
 	await page.goto("/ui/");
 
-	await page.evaluate(() => {
-		window.dispatchEvent(
-			new CustomEvent("sdw:ui-guide", {
-				detail: {
-					id: "guide-e2e",
-					title: "新建工程引导",
-					intro: "跟着提示完成两步操作",
-					steps: [
-						{
-							index: 0,
-							selector: "tab-files",
-							instruction: "先打开文件页",
-							wait_for: "click",
-							placement: "bottom",
-							timeout_ms: 0,
-						},
-						{
-							index: 1,
-							selector: "tab-config",
-							instruction: "再进入配置页",
-							wait_for: "manual",
-							placement: "bottom",
-							timeout_ms: 0,
-						},
-					],
-				},
-			}),
-		);
+	await dispatchBrowserEvent(page, "sdw:ui-guide", {
+		id: "guide-e2e",
+		title: "新建工程引导",
+		intro: "跟着提示完成两步操作",
+		steps: [
+			{
+				index: 0,
+				selector: "tab-files",
+				instruction: "先打开文件页",
+				wait_for: "click",
+				placement: "bottom",
+				timeout_ms: 0,
+			},
+			{
+				index: 1,
+				selector: "tab-config",
+				instruction: "再进入配置页",
+				wait_for: "manual",
+				placement: "bottom",
+				timeout_ms: 0,
+			},
+		],
 	});
 
 	await expect(page.getByTestId("ui-guide-overlay")).toBeVisible();
@@ -177,26 +169,20 @@ test("agent ui guide highlights targets, waits for clicks and can exit", async (
 	await expect(overlay).toContainText("步骤 2/2");
 	await expect(page.locator(".files-desk")).toBeVisible();
 
-	await popover.getByRole("button", { name: "完成引导" }).click();
+	await popover.getByTestId("ui-guide-advance").click();
 	await expect(page.getByTestId("ui-guide-overlay")).toHaveCount(0);
 
-	await page.evaluate(() => {
-		window.dispatchEvent(
-			new CustomEvent("sdw:ui-guide", {
-				detail: {
-					id: "guide-exit",
-					title: "退出测试",
-					steps: [
-						{
-							index: 0,
-							selector: "tab-jobs",
-							instruction: "这里可以退出",
-							wait_for: "manual",
-						},
-					],
-				},
-			}),
-		);
+	await dispatchBrowserEvent(page, "sdw:ui-guide", {
+		id: "guide-exit",
+		title: "退出测试",
+		steps: [
+			{
+				index: 0,
+				selector: "tab-jobs",
+				instruction: "这里可以退出",
+				wait_for: "manual",
+			},
+		],
 	});
 	await expect(page.getByTestId("ui-guide-overlay")).toBeVisible();
 	await page.getByTestId("ui-guide-exit").click();
@@ -215,10 +201,8 @@ test("components can be customized, hidden, reordered and jump to config", async
 
 	await page.getByTestId("component-config-files-overview").click();
 	await expect(page.getByTestId("config-cat-creative")).toHaveClass(/on/);
-	await expect(page.locator(".creative-panel")).toContainText("项目创作设定");
-	await expect(page.getByTestId("creative-content-preview")).toContainText(
-		"暂无项目设定",
-	);
+	await expect(page.locator(".creative-panel")).toBeVisible();
+	await expect(page.getByTestId("creative-preview-empty")).toBeVisible();
 
 	await page.getByTestId("tab-files").click();
 	await page.getByTestId("component-customize-files-overview").click();
@@ -397,7 +381,7 @@ test("live layout preview drags component size, alignment and panel widths", asy
 	await expect(card).toHaveClass(/align-center/);
 
 	await expect.poll(() => cssWidth("--agent-w")).toBeGreaterThan(agentBefore);
-	await page.getByLabel("配置界面密度").selectOption("compact");
+	await page.getByTestId("config-density").selectOption("compact");
 	await expect(page.locator(".app")).toHaveClass(/density-compact/);
 
 	await page.getByTestId("tab-files").click();

@@ -3,6 +3,8 @@ import { useCallback, useEffect, useState } from "react";
 
 import { episodesApi } from "../../shared/api/episodes";
 import type { Episode, EpisodeStatus } from "../../shared/api/types";
+import { useModalEscape } from "../../shared/useModalEscape";
+import { ResourceMessage } from "../resources/resourceShared";
 
 type EpisodeForm = {
 	number: string;
@@ -59,14 +61,7 @@ export function EpisodesPanel({ projectId }: { projectId: string }) {
 		setForm({ ...EMPTY });
 	}, []);
 
-	useEffect(() => {
-		if (!editorOpen) return;
-		const onKey = (event: KeyboardEvent) => {
-			if (event.key === "Escape") closeEditor();
-		};
-		window.addEventListener("keydown", onKey);
-		return () => window.removeEventListener("keydown", onKey);
-	}, [closeEditor, editorOpen]);
+	useModalEscape(editorOpen, closeEditor);
 
 	const invalidate = () => {
 		void queryClient.invalidateQueries({ queryKey: ["episodes", projectId] });
@@ -200,9 +195,7 @@ export function EpisodesPanel({ projectId }: { projectId: string }) {
 			{episodes.data && rows.length === 0 ? (
 				<p className="muted">还没有集数，点击“添加集数”开始。</p>
 			) : null}
-			{message && !editorOpen ? (
-				<p className="muted styles-message">{message}</p>
-			) : null}
+			<ResourceMessage message={message} editorOpen={editorOpen} />
 
 			{editorOpen ? (
 				<div

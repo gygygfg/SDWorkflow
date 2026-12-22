@@ -1,12 +1,26 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useState } from "react";
-
 import { effectsApi } from "../../shared/api/effects";
 import type {
 	EffectTemplate,
 	EffectTemplateInput,
 	ResourceScope,
 } from "../../shared/api/types";
+import { useModalEscape } from "../../shared/useModalEscape";
+import { useResourceScope } from "../../shared/useResourceScope";
+import {
+	completeResourceSave,
+	handleResourceMutationError,
+	invalidateResourceQueries,
+	LabeledInput,
+	LabeledTextarea,
+	ResourceEditorFooter,
+	ResourceMessage,
+	ResourceModalHeader,
+	ScopeBadges,
+	ScopeToolbar,
+	useResourceDeleteMutation,
+} from "../resources/resourceShared";
 
 const EMPTY: EffectTemplateInput = {
 	id: "",
@@ -38,18 +52,12 @@ export function EffectTemplatesPanel({
 	projectId: string | null;
 }) {
 	const queryClient = useQueryClient();
-	const [scope, setScope] = useState<ResourceScope>(
-		projectId ? "project" : "global",
-	);
+	const [scope, setScope] = useResourceScope(projectId);
 	const [editing, setEditing] = useState<EffectTemplate | null>(null);
 	const [form, setForm] = useState<EffectTemplateInput>({ ...EMPTY });
 	const [paramsText, setParamsText] = useState("{}");
 	const [message, setMessage] = useState<string | null>(null);
 	const [editorOpen, setEditorOpen] = useState(false);
-
-	useEffect(() => {
-		if (!projectId) setScope("global");
-	}, [projectId]);
 
 	useEffect(() => {
 		void projectId;
@@ -67,14 +75,7 @@ export function EffectTemplatesPanel({
 		setParamsText("{}");
 	}, []);
 
-	useEffect(() => {
-		if (!editorOpen) return;
-		const onKey = (event: KeyboardEvent) => {
-			if (event.key === "Escape") closeEditor();
-		};
-		window.addEventListener("keydown", onKey);
-		return () => window.removeEventListener("keydown", onKey);
-	}, [closeEditor, editorOpen]);
+	useModalEscape(editorOpen, closeEditor);
 
 	const list = useQuery({
 		queryKey: ["effects", "library", scope, projectId],
@@ -88,9 +89,8 @@ export function EffectTemplatesPanel({
 
 	const rows = list.data?.data ?? [];
 
-	const invalidate = () => {
-		void queryClient.invalidateQueries({ queryKey: ["effects"] });
-	};
+	const invalidate = () =>
+		invalidateResourceQueries(queryClient, [["effects"]]);
 
 	const save = useMutation({
 		mutationFn: (targetScope: ResourceScope) => {
@@ -124,30 +124,28 @@ export function EffectTemplatesPanel({
 			});
 		},
 		onSuccess: (_result, targetScope) => {
-			setMessage(
-				targetScope === "global"
-					? "已保存到全局特效模板"
-					: "已保存到工程特效模板",
-			);
-			if (targetScope === "project" && scope === "global") {
-				setScope("project");
-			}
-			closeEditor();
-			invalidate();
+			completeResourceSave({
+				targetScope,
+				scope,
+				setScope,
+				closeEditor,
+				invalidate,
+				setMessage,
+				message:
+					targetScope === "global"
+						? "已保存到全局特效模板"
+						: "已保存到工程特效模板",
+			});
 		},
-		onError: (error) =>
-			setMessage(error instanceof Error ? error.message : "保存失败"),
+		onError: (error) => handleResourceMutationError(error, setMessage),
 	});
 
-	const remove = useMutation({
+	const remove = useResourceDeleteMutation({
 		mutationFn: (id: string) => effectsApi.remove(id),
-		onSuccess: () => {
-			setMessage("已删除特效模板");
-			closeEditor();
-			invalidate();
-		},
-		onError: (error) =>
-			setMessage(error instanceof Error ? error.message : "删除失败"),
+		successMessage: "已删除特效模板",
+		setMessage,
+		closeEditor,
+		invalidate,
 	});
 
 	const pick = (effect: EffectTemplate) => {
@@ -179,33 +177,14 @@ export function EffectTemplatesPanel({
 			</header>
 
 			<section className="panel">
-				<div className="config-actions">
-					<button
-						type="button"
-						className={scope === "global" ? "nav-button active" : "nav-button"}
-						onClick={() => setScope("global")}
-					>
-						全局
-					</button>
-					<button
-						type="button"
-						className={scope === "project" ? "nav-button active" : "nav-button"}
-						onClick={() => setScope("project")}
-						disabled={!projectId}
-					>
-						工程
-					</button>
-					<button type="button" className="ghost" onClick={newCard}>
-						新建特效模板
-					</button>
-					<span className="muted">
-						{scope === "global"
-							? "内置 + 自定义全局"
-							: projectId
-								? "全局继承 + 当前工程"
-								: "先选择一个工程"}
-					</span>
-				</div>
+				<ScopeToolbar
+					scope={scope}
+					setScope={setScope}
+					projectId={projectId}
+					newLabel="新建特效模板"
+					newTestId="effect-new"
+					onNew={newCard}
+				/>
 				<ul className="effect-card-grid">
 					{rows.map((effect) => (
 						<li key={effect.id} className="effect-card">
@@ -222,16 +201,7 @@ export function EffectTemplatesPanel({
 								) : null}
 								<span className="character-card-badges">
 									<span className="badge">{effect.category || "effect"}</span>
-									{effect.builtin ? <span className="badge">内置</span> : null}
-									{!effect.builtin ? (
-										<span
-											className={
-												effect.scope === "global" ? "badge" : "badge active"
-											}
-										>
-											{effect.scope === "global" ? "全局" : "工程"}
-										</span>
-									) : null}
+									<ScopeBadges builtin={effect.builtin} scope={effect.scope} />
 								</span>
 							</button>
 							<div className="character-actions">
@@ -265,9 +235,11 @@ export function EffectTemplatesPanel({
 				) : null}
 			</section>
 
-			{message && !editorOpen ? (
-				<p className="muted styles-message">{message}</p>
-			) : null}
+			<ResourceMessage
+				message={message}
+				editorOpen={editorOpen}
+				testId="effect-message"
+			/>
 
 			{editorOpen ? (
 				<div
@@ -286,22 +258,14 @@ export function EffectTemplatesPanel({
 						onClick={(event) => event.stopPropagation()}
 						onKeyDown={(event) => event.stopPropagation()}
 					>
-						<header className="modal-head">
-							<div>
-								<b>{editing ? editing.name : "新建特效模板"}</b>
-								{editing?.builtin ? (
-									<span className="badge">内置 · 保存为副本</span>
-								) : null}
-							</div>
-							<button
-								type="button"
-								className="ghost small"
-								aria-label="关闭特效模板编辑"
-								onClick={closeEditor}
-							>
-								×
-							</button>
-						</header>
+						<ResourceModalHeader
+							name={editing?.name}
+							newLabel="新建特效模板"
+							builtin={editing?.builtin}
+							testIdPrefix="effect"
+							closeLabel="关闭特效模板编辑"
+							onClose={closeEditor}
+						/>
 						<div className="modal-body effect-edit-body">
 							{editing?.builtin ? (
 								<p className="muted">
@@ -319,15 +283,11 @@ export function EffectTemplatesPanel({
 										}
 									/>
 								</label>
-								<label className="prompt-field">
-									名称
-									<input
-										value={form.name}
-										onChange={(event) =>
-											setForm({ ...form, name: event.target.value })
-										}
-									/>
-								</label>
+								<LabeledInput
+									label="名称"
+									value={form.name}
+									onChange={(name) => setForm({ ...form, name })}
+								/>
 								<label className="prompt-field">
 									分类
 									<input
@@ -353,34 +313,21 @@ export function EffectTemplatesPanel({
 									/>
 								</label>
 							</div>
-							<label className="prompt-field">
-								摘要
-								<input
-									value={form.summary ?? ""}
-									onChange={(event) =>
-										setForm({ ...form, summary: event.target.value })
-									}
-								/>
-							</label>
-							<label className="prompt-field">
-								提示词
-								<textarea
-									rows={3}
-									value={form.prompt ?? ""}
-									onChange={(event) =>
-										setForm({ ...form, prompt: event.target.value })
-									}
-								/>
-							</label>
-							<label className="prompt-field">
-								负面提示
-								<input
-									value={form.negative ?? ""}
-									onChange={(event) =>
-										setForm({ ...form, negative: event.target.value })
-									}
-								/>
-							</label>
+							<LabeledInput
+								label="摘要"
+								value={form.summary}
+								onChange={(summary) => setForm({ ...form, summary })}
+							/>
+							<LabeledTextarea
+								label="提示词"
+								value={form.prompt}
+								onChange={(prompt) => setForm({ ...form, prompt })}
+							/>
+							<LabeledInput
+								label="负面提示"
+								value={form.negative}
+								onChange={(negative) => setForm({ ...form, negative })}
+							/>
 							<label className="prompt-field">
 								参数 JSON
 								<textarea
@@ -391,44 +338,17 @@ export function EffectTemplatesPanel({
 								/>
 							</label>
 
-							<div className="modal-actions effect-edit-actions">
-								<button
-									type="button"
-									onClick={() => save.mutate("global")}
-									disabled={!form.name.trim() || save.isPending}
-								>
-									{save.isPending ? "保存中…" : "保存到全局"}
-								</button>
-								<button
-									type="button"
-									className="ghost"
-									onClick={() => save.mutate("project")}
-									disabled={!projectId || !form.name.trim() || save.isPending}
-									title={!projectId ? "先选择一个工程" : undefined}
-								>
-									{save.isPending ? "保存中…" : "保存到项目"}
-								</button>
-								{editing && !editing.builtin && !editing.readonly ? (
-									<button
-										type="button"
-										className="ghost danger-text"
-										onClick={() => remove.mutate(editing.id)}
-										disabled={remove.isPending}
-									>
-										删除
-									</button>
-								) : null}
-								<button type="button" className="ghost" onClick={closeEditor}>
-									取消
-								</button>
-							</div>
-							{save.error instanceof Error ? (
-								<p className="form-error">{save.error.message}</p>
-							) : null}
-							{remove.error instanceof Error ? (
-								<p className="form-error">{remove.error.message}</p>
-							) : null}
-							{message ? <p className="muted">{message}</p> : null}
+							<ResourceEditorFooter
+								actionsClassName="effect-edit-actions"
+								editing={editing}
+								formName={form.name}
+								projectId={projectId}
+								save={save}
+								remove={remove}
+								closeEditor={closeEditor}
+								message={message}
+								testIdPrefix="effect"
+							/>
 						</div>
 					</section>
 				</div>

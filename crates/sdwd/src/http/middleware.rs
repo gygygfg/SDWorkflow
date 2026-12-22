@@ -203,7 +203,7 @@ pub async fn loopback_ui_cookie(
     resp
 }
 
-/// UI 文档不缓存：覆盖安装后 WebView2/浏览器不能拿旧的 index.html 去引用
+/// UI 文档不缓存：覆盖安装后浏览器/Android WebView 不能拿旧的 index.html 去引用
 /// 已经被替换掉的哈希资源。
 pub async fn ui_no_store(req: Request, next: Next) -> Response {
     let document =

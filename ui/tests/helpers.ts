@@ -1,4 +1,4 @@
-import { expect, type Page } from "@playwright/test";
+import { expect, type Locator, type Page, type Route } from "@playwright/test";
 
 /** 在已打开的 /ui/ 页面创建工程并等待编辑器就绪。 */
 export async function createProject(page: Page, name: string) {
@@ -30,4 +30,72 @@ export async function addAssetToTimeline(
 	const button = page.getByRole("button", { name: "加入时间轴" });
 	for (let i = 0; i < count; i += 1) await button.click();
 	await expect(page.locator(".timeline-clip")).toHaveCount(count);
+}
+
+export async function dispatchBrowserEvent(
+	page: Page,
+	name: string,
+	detail: unknown,
+) {
+	await page.evaluate(
+		(payload) => {
+			const event = new window.CustomEvent(payload.name, {
+				detail: payload.detail,
+			});
+			window.dispatchEvent(event);
+		},
+		{ name, detail },
+	);
+}
+
+export async function selectAllText(locator: Locator): Promise<string> {
+	return locator.evaluate((node) => {
+		const selection = window.getSelection();
+		const range = document.createRange();
+		range.selectNodeContents(node);
+		selection?.removeAllRanges();
+		selection?.addRange(range);
+		return selection?.toString() ?? "";
+	});
+}
+
+export async function openProjectWorkflow(page: Page, name: string) {
+	for (const testId of [
+		"tab-config",
+		"config-cat-workflows",
+		"workflow-scope-project",
+	]) {
+		await page.getByTestId(testId).click();
+	}
+	await page.getByTestId("workflow-name").fill(name);
+	await page.getByTestId("workflow-new").click();
+}
+
+export async function initializeProjectStorage(
+	page: Page,
+	projectId: string,
+	options?: { collapseAgent?: boolean },
+) {
+	await page.addInitScript(
+		({ id, collapseAgent }) => {
+			window.localStorage.setItem("sdw.project.id", id);
+			if (collapseAgent) {
+				window.localStorage.setItem("sdw.agent.collapsed", "1");
+			}
+		},
+		{ id: projectId, collapseAgent: Boolean(options?.collapseAgent) },
+	);
+}
+
+export function agentRouteContext(route: Route) {
+	const url = new URL(route.request().url());
+	const method = route.request().method();
+	return { url, method };
+}
+
+export async function expandAgentProcess(page: Page) {
+	await page
+		.locator(".agent-process-summary, .agent-run-summary")
+		.first()
+		.click();
 }

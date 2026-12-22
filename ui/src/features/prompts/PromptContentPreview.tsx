@@ -85,7 +85,10 @@ export function PromptContentPreview({
 			</header>
 
 			{!hasContent ? (
-				<div className="content-preview-empty" data-testid="prompt-preview-empty">
+				<div
+					className="content-preview-empty"
+					data-testid="prompt-preview-empty"
+				>
 					<strong>暂无提示词内容</strong>
 					<span className="muted">当前还没有输入或编译结果</span>
 				</div>
@@ -101,7 +104,12 @@ export function PromptContentPreview({
 
 					{projectSummary ? (
 						<div className="prompt-preview-context">
-							<span className="content-preview-kicker">自动引用项目设定</span>
+							<span
+								className="content-preview-kicker"
+								data-testid="prompt-preview-context-kicker"
+							>
+								自动引用项目设定
+							</span>
 							<span className="content-preview-value">{projectSummary}</span>
 						</div>
 					) : null}
@@ -130,10 +138,7 @@ export function PromptContentPreview({
 									<span className="content-preview-kicker">角色卡</span>
 									<div className="content-preview-character-list">
 										{characters.map((card) => (
-											<span
-												key={card.id}
-												className="content-preview-character"
-											>
+											<span key={card.id} className="content-preview-character">
 												<CharacterThumb
 													card={card}
 													className="content-preview-character-thumb"
@@ -174,10 +179,8 @@ export function PromptContentPreview({
 							className="content-preview-section"
 							data-testid="prompt-preview-output"
 						>
-							<h3>
-								{refinement
-									? "AI 循环细化结果"
-									: "确定性编译结果"}
+							<h3 data-testid="prompt-preview-output-title">
+								{refinement ? "AI 循环细化结果" : "确定性编译结果"}
 							</h3>
 							<pre className="content-preview-text">{output}</pre>
 							{outputNegative ? (

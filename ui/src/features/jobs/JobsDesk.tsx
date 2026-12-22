@@ -12,6 +12,7 @@ import type {
 import { workflowsApi } from "../../shared/api/workflows";
 import { must } from "../../shared/must";
 import { activePolling } from "../../shared/query";
+import { AiRefineRoundsSelect } from "./AiRefineRoundsSelect";
 import {
 	groupJobsByProject,
 	useAllJobsQuery,
@@ -339,18 +340,11 @@ export function JobsDesk({ projectId }: Props) {
 											onChange={(event) => setAiRefine(event.target.checked)}
 										/>
 										AI 循环细化
-										<select
-											aria-label="AI 细化轮数"
+										<AiRefineRoundsSelect
 											value={aiRefineRounds}
 											disabled={!aiRefine}
-											onChange={(event) =>
-												setAiRefineRounds(Number(event.target.value))
-											}
-										>
-											<option value={1}>1 轮</option>
-											<option value={2}>2 轮</option>
-											<option value={3}>3 轮</option>
-										</select>
+											onChange={setAiRefineRounds}
+										/>
 									</label>
 								) : null}
 								<button

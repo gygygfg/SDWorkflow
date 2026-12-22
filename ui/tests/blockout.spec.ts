@@ -228,23 +228,23 @@ test("blockout wheel moves the camera and keyframe editor updates animation", as
 	await expect(canvas).toBeVisible();
 	await canvas.hover();
 	await page.mouse.wheel(0, -320);
-	await page.getByRole("button", { name: "捕获当前视角" }).click();
+	await page.getByTestId("blockout-capture-view").click();
 	const afterWheel = await readScene();
 	expect(afterWheel.anim?.keys[0].position).not.toEqual(firstPosition);
 
 	await page.getByTestId("blockout-key-0").click();
-	await page.getByLabel("关键帧 FOV").fill("60");
+	await page.getByTestId("blockout-key-fov").fill("60");
 	await expect.poll(async () => (await readScene()).anim?.keys[0].fov).toBe(60);
 	await page.getByLabel("运镜时间").fill("1.5");
-	await page.getByRole("button", { name: "固定视角" }).click();
-	await page.getByRole("button", { name: "捕获当前视角" }).click();
+	await page.getByTestId("blockout-camera-fixed").click();
+	await page.getByTestId("blockout-capture-view").click();
 	await expect(page.getByText("3 个关键帧", { exact: true })).toBeVisible();
 
-	await page.getByRole("button", { name: "删除关键帧" }).click();
+	await page.getByTestId("blockout-delete-key").click();
 	await expect(page.getByText("2 个关键帧", { exact: true })).toBeVisible();
 
-	await page.getByRole("button", { name: "跟随视角" }).click();
-	await expect(page.getByRole("button", { name: "跟随视角" })).toHaveAttribute(
+	await page.getByTestId("blockout-camera-follow").click();
+	await expect(page.getByTestId("blockout-camera-follow")).toHaveAttribute(
 		"aria-pressed",
 		"true",
 	);

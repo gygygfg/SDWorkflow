@@ -1,8 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useRef, useState } from "react";
-
 import { projectsApi } from "../../shared/api/projects";
 import type { ProjectCreative } from "../../shared/api/types";
+import { useModalEscape } from "../../shared/useModalEscape";
 import {
 	EMPTY_PROJECT_CREATIVE,
 	ProjectCreativeForm,
@@ -89,12 +89,11 @@ export function ProjectCreativePanel({ projectId }: Props) {
 	};
 
 	const projectData = project.data;
-	const previewCreative =
-		projectData?.data.creative ?? {
-			...EMPTY_PROJECT_CREATIVE,
-			aspect_ratio: "",
-			language: "",
-		};
+	const previewCreative = projectData?.data.creative ?? {
+		...EMPTY_PROJECT_CREATIVE,
+		aspect_ratio: "",
+		language: "",
+	};
 	const closeEditor = useCallback(() => {
 		dirty.current = false;
 		setValue({
@@ -105,18 +104,14 @@ export function ProjectCreativePanel({ projectId }: Props) {
 		setEditorOpen(false);
 	}, [projectData]);
 
-	useEffect(() => {
-		if (!editorOpen) return;
-		const onKey = (event: KeyboardEvent) => {
-			if (event.key === "Escape") closeEditor();
-		};
-		window.addEventListener("keydown", onKey);
-		return () => window.removeEventListener("keydown", onKey);
-	}, [closeEditor, editorOpen]);
+	useModalEscape(editorOpen, closeEditor);
 
 	return (
 		<>
-			<section className="panel creative-panel" data-guide-id="project-creative">
+			<section
+				className="panel creative-panel"
+				data-guide-id="project-creative"
+			>
 				<div className="section-title">
 					项目创作设定
 					<span>{creativeSummary(value)}</span>
@@ -147,7 +142,12 @@ export function ProjectCreativePanel({ projectId }: Props) {
 					</button>
 				</div>
 				{message && !editorOpen ? (
-					<p className="muted styles-message">{message}</p>
+					<p
+						className="muted styles-message"
+						data-testid="creative-save-message"
+					>
+						{message}
+					</p>
 				) : null}
 			</section>
 

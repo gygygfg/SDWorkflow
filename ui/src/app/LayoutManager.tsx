@@ -1,5 +1,6 @@
-import { Fragment, useEffect, useMemo, useState } from "react";
-
+import { Fragment, useMemo, useState } from "react";
+import { useModalEscape } from "../shared/useModalEscape";
+import { ComponentVisibilityCheckbox } from "./ComponentVisibilityCheckbox";
 import {
 	COMPONENT_GROUPS,
 	type ComponentGroup,
@@ -7,7 +8,6 @@ import {
 	resetAllComponentPrefs,
 	resetComponentPrefs,
 	sortedComponentCatalog,
-	updateComponentPrefs,
 	useAllComponentPrefs,
 	writeComponentOrder,
 	writeLayoutDensity,
@@ -44,14 +44,7 @@ export function LayoutManager({
 	const [previewGroup, setPreviewGroup] = useState<ComponentGroup>("工程");
 	const ordered = useMemo(() => sortedComponentCatalog(prefs), [prefs]);
 
-	useEffect(() => {
-		if (!open) return;
-		const onKey = (event: KeyboardEvent) => {
-			if (event.key === "Escape") onClose();
-		};
-		window.addEventListener("keydown", onKey);
-		return () => window.removeEventListener("keydown", onKey);
-	}, [onClose, open]);
+	useModalEscape(open, onClose);
 
 	if (!open) return null;
 
@@ -233,19 +226,12 @@ export function LayoutManager({
 												⋮⋮
 											</span>
 										)}
-										<input
-											type="checkbox"
-											aria-label={`显示 ${item.label}`}
-											data-testid={`layout-visible-${item.id}`}
-											disabled={item.allowHide === false}
-											checked={
-												item.allowHide === false ? true : !itemPrefs.hidden
-											}
-											onChange={(event) =>
-												updateComponentPrefs(item.id, {
-													hidden: !event.target.checked,
-												})
-											}
+										<ComponentVisibilityCheckbox
+											id={item.id}
+											allowHide={item.allowHide}
+											hidden={itemPrefs.hidden}
+											ariaLabel={`显示 ${item.label}`}
+											testId={`layout-visible-${item.id}`}
 										/>
 										<span className="layout-component-name">{item.label}</span>
 										{itemPrefs.order != null ? (

@@ -4,7 +4,7 @@
 #   scripts/check-packaging.sh
 #
 # 分三层：
-#   1. 源文件/脚本存在、关键接线正确（CDP 调试端口、server_url、ui_ready 标记）；
+#   1. 源文件/脚本存在、关键接线正确（Rune 原生桌面端、server_url、ui_ready 标记）；
 #   2. 演练/占位开关门禁（build-windows.sh 退出码 3）；
 #   3. 已有产物冒烟：NSIS 安装包内容/依赖/无演练字符串，APK 包名/版本/签名/DEX。
 set -euo pipefail
@@ -49,12 +49,17 @@ grep -Fq 'BUILD_OUT="$(mktemp -d' scripts/windows/build-windows.sh \
   || fail "Windows 打包脚本没有在隐藏临时目录生成安装包"
 [ -f android/app/src/main/AndroidManifest.xml ] || fail "缺 Android Manifest"
 [ -f android/app/src/main/java/com/sdworkflow/app/MainActivity.kt ] || fail "缺 MainActivity.kt"
-[ -f third_party/webview2/WebView2Loader.dll ] || fail "缺 WebView2Loader.dll"
+[ ! -d third_party/webview2 ] || fail "third_party/webview2 已移除（桌面端不再使用 WebView）"
+if grep -Eq '^\s*(tao|wry)\s*=' crates/sdwd/Cargo.toml; then
+  fail "sdwd 仍依赖 tao/wry（Windows WebView 桌面壳应已删除）"
+fi
+[ ! -f crates/sdwd/src/desktop.rs ] || fail "crates/sdwd/src/desktop.rs 已移除（桌面窗口走 Rune 原生端）"
+[ -f crates/sdwd/src/platform.rs ] || fail "缺少 sdwd Windows 平台集成 platform.rs"
 
 grep -q 'File "${SRCDIR}\\SDWorkflow.exe"' scripts/windows/installer.nsi \
   || fail "NSIS 没安装原生默认入口 SDWorkflow.exe"
 grep -q 'File "${SRCDIR}\\sdwd.exe"' scripts/windows/installer.nsi \
-  || fail "NSIS 没安装后台服务/回退 sdwd.exe"
+  || fail "NSIS 没安装后台服务 sdwd.exe"
 grep -q 'File /nonfatal "${SRCDIR}\\frpc.exe"' scripts/windows/installer.nsi \
   || fail "NSIS 没安装随包 frpc.exe"
 grep -q 'File /r "${SRCDIR}\\ui"' scripts/windows/installer.nsi || fail "NSIS 没带 ui/dist"
@@ -74,15 +79,28 @@ grep -q 'usesCleartextTraffic="true"' android/app/src/main/AndroidManifest.xml \
 grep -q 'MainActivity' android/app/src/main/AndroidManifest.xml \
   || fail "Android Manifest 没注册 MainActivity"
 
-# 桌面壳只在设置 SDW_WEBVIEW_DEBUG_PORT 时开 CDP；验收脚本靠它读页面目标。
-grep -q 'SDW_WEBVIEW_DEBUG_PORT' crates/sdwd/src/desktop.rs \
-  || fail "desktop.rs 没接 SDW_WEBVIEW_DEBUG_PORT（WebView2 验收无法读 CDP）"
-grep -q 'remote-debugging-port' crates/sdwd/src/desktop.rs \
-  || fail "desktop.rs 没传 --remote-debugging-port"
-grep -q 'SDW_WEBVIEW_DEBUG_PORT' scripts/windows/acceptance.ps1 \
-  || fail "Windows 验收脚本没用 SDW_WEBVIEW_DEBUG_PORT"
-grep -q '/json' scripts/windows/acceptance.ps1 || fail "Windows 验收脚本没查 CDP /json"
-grep -q 'ui_ready' scripts/windows/acceptance.ps1 || fail "Windows 验收脚本没等 React 挂载"
+# Windows 桌面端只保留 Rune 原生入口；WebView 回退与调试端口已彻底删除。
+if grep -Eq '(^|[^A-Za-z])(wry|tao|WebView2Loader)([^A-Za-z]|$)' \
+  crates/sdwd/Cargo.toml crates/sdwd/src/*.rs \
+  scripts/windows/build-windows.sh scripts/windows/installer.nsi; then
+  fail "Windows 桌面端仍残留 WebView/wry/tao/WebView2Loader"
+fi
+if grep -q -- '--desktop' scripts/windows/acceptance.ps1 scripts/windows/ux-gui-test.ps1 \
+  scripts/windows/build-windows.sh scripts/windows/installer.nsi scripts/windows/ebk-oem/install.bat; then
+  fail "Windows 验收/安装脚本仍调用已删除的 --desktop"
+fi
+grep -q 'ux-gui-test.ps1' scripts/windows/acceptance.ps1 \
+  || fail "Windows 验收脚本没有调用 Rune 原生 UI 验收"
+grep -q 'startup_shows_skeleton_before_backend_is_ready' crates/sdw-desktop/src/main.rs \
+  || fail "桌面端没有启动占位骨架测试"
+grep -q 'ensure_service_connection' crates/sdw-desktop/src/app.rs \
+  || fail "桌面端没有异步连接/拉起后台服务"
+grep -q 'boot-skeleton' crates/sdw-desktop/src/ui.rs \
+  || fail "桌面端没有窗口启动骨架视图"
+grep -q 'rune::Tray::new' crates/sdw-desktop/src/main.rs \
+  || fail "Rune 原生桌面端没有托盘"
+grep -q 'rune::single_instance' crates/sdw-desktop/src/main.rs \
+  || fail "Rune 原生桌面端没有单实例"
 
 # ebk OEM hook：Windows VM 自动验收的入口。
 [ -f scripts/windows/ebk-oem/install.bat ] || fail "缺 scripts/windows/ebk-oem/install.bat"
@@ -90,19 +108,15 @@ grep -q 'sdw-acceptance.ps1' scripts/windows/ebk-oem/install.bat \
   || fail "OEM install.bat 没跑 acceptance.ps1"
 grep -q 'RESULT_winaccept.json' scripts/windows/ebk-oem/install.bat \
   || fail "OEM install.bat 没写 RESULT_winaccept.json"
-grep -q 'MicrosoftEdgeWebview2Setup.exe' scripts/windows/ebk-oem/install.bat \
-  || fail "OEM install.bat 没处理 WebView2 运行时"
-
-grep -q 'Input.dispatchDragEvent' scripts/windows/acceptance.ps1 \
-  || fail "Windows 验收脚本没做文件拖放"
-grep -q 'FindWindowEx' scripts/windows/acceptance.ps1 \
-  || fail "Windows 验收脚本没驱动系统文件框"
+if grep -qi 'WebView2' scripts/windows/ebk-oem/install.bat; then
+  fail "OEM install.bat 仍安装 WebView2 运行时"
+fi
+grep -q 'UIAutomationClient' scripts/windows/ux-gui-test.ps1 \
+  || fail "Rune 原生 UI 验收没有使用 UIAutomation"
+grep -q 'Start-Process -FilePath $script:DefaultExe' scripts/windows/ux-gui-test.ps1 \
+  || fail "Rune 原生 UI 验收没有启动 SDWorkflow.exe"
 grep -q 'assets-panel' ui/src/features/projects/ProjectView.tsx \
   || fail "前端素材面板没有拖放区域"
-grep -q 'SDWorkflowTray' crates/sdwd/src/desktop.rs \
-  || fail "桌面壳没有托盘窗口"
-grep -q 'SDWorkflowTray' scripts/windows/acceptance.ps1 \
-  || fail "Windows 验收没测托盘"
 [ -f scripts/windows/sign-pe.sh ] || fail "缺 Authenticode 签名脚本"
 grep -q 'Code signing : Yes' scripts/windows/sign-pe.sh \
   || fail "签名脚本没有校验 Code Signing EKU"
@@ -111,17 +125,19 @@ grep -q 'SDW_CODESIGN_PFX' scripts/windows/build-windows.sh \
 grep -q 'Get-AuthenticodeSignature' scripts/windows/acceptance.ps1 \
   || fail "Windows 验收没校验签名"
 
-# 设备 token + 桌面壳：回环 UI 必须自动下发 Cookie，否则 SDW_TOKEN 模式下桌面全 401。
+# 设备 token + 本机 UI：回环打开 UI 必须自动下发 Cookie，否则 SDW_TOKEN 模式下浏览器全 401。
 grep -q 'loopback_ui_cookie' crates/sdwd/src/http/middleware.rs \
   || fail "没有回环 UI 的 token Cookie 中间件"
 grep -q 'into_make_service_with_connect_info' crates/sdwd/src/main.rs \
   || fail "服务没接 ConnectInfo（回环 Cookie 拿不到对端地址）"
-grep -q 'SDW_TOKEN 桌面壳验收' scripts/windows/acceptance.ps1 \
-  || fail "Windows 验收没测 SDW_TOKEN 桌面壳"
+grep -q 'SDW_TOKEN 验收' scripts/windows/acceptance.ps1 \
+  || fail "Windows 验收没测 SDW_TOKEN"
 grep -q '启动失败诊断验收' scripts/windows/acceptance.ps1 \
   || fail "Windows 验收没测启动失败诊断"
-grep -q 'desktop.log' crates/sdwd/src/main.rs \
-  || fail "启动失败没有写桌面日志"
+grep -q 'fn run_service' crates/sdwd/src/main.rs \
+  || fail "sdwd 缺后台服务入口"
+grep -q 'Start-Process -FilePath $Exe -ArgumentList "--service"' scripts/windows/acceptance.ps1 \
+  || fail "Windows 启动失败诊断没有用后台服务入口"
 grep -q '覆盖安装验收' scripts/windows/acceptance.ps1 \
   || fail "Windows 验收没测覆盖安装"
 grep -q 'CloseRunningApp' scripts/windows/installer.nsi \
@@ -138,11 +154,11 @@ grep -q 'Call CloseRunningApp' scripts/windows/installer.nsi \
   && grep -q 'Call un.CloseRunningApp' scripts/windows/installer.nsi \
   || fail "安装/卸载没有都关闭运行中的实例"
 grep -q 'CreateShortcut .*"$INSTDIR\\${APP_EXE}" "" ' scripts/windows/installer.nsi \
-  || fail "默认快捷方式没有直接指向 SDWorkflow.exe（不应带 --desktop）"
+  || fail "默认快捷方式没有直接指向 SDWorkflow.exe（应无参数）"
 grep -q 'ExecShell "open" '\''"$INSTDIR\\${APP_EXE}"'\'' "" SW_SHOWNORMAL' scripts/windows/installer.nsi \
   || fail "安装完成页没有用默认原生入口 SDWorkflow.exe 启动"
 if grep -q '${APP_EXE}" --desktop' scripts/windows/installer.nsi; then
-  fail "默认入口仍带 --desktop（会启动 WebView2 回退壳）"
+  fail "默认入口仍带 --desktop"
 fi
 grep -q 'cargo build -p sdw-desktop --release --target x86_64-pc-windows-gnu' scripts/windows/build-windows.sh \
   || fail "打包脚本没有编译 Rune 原生桌面端"
@@ -164,7 +180,7 @@ grep -q 'Join-Path $InstallDir "frpc.exe"' scripts/windows/acceptance.ps1 \
 grep -q '& $Frpc --version' scripts/windows/acceptance.ps1 \
   || fail "Windows 验收脚本没验证随包 frpc.exe 可启动"
 grep -q 'Join-Path $InstallDir "sdwd.exe"' scripts/windows/acceptance.ps1 \
-  || fail "Windows 验收脚本没区分 sdwd.exe 回退入口"
+  || fail "Windows 验收脚本没检查后台服务 sdwd.exe"
 grep -q '原生默认入口验收' scripts/windows/acceptance.ps1 \
   || fail "Windows 验收没测快捷方式/原生默认入口"
 grep -q 'windows-native-default.png' scripts/windows/acceptance.ps1 \
@@ -253,12 +269,15 @@ SETUP="$(ls -1t dist/windows/*-setup.exe 2>/dev/null | head -1 || true)"
 if [ -n "$SETUP" ]; then
   if command -v 7z >/dev/null; then
     listing="$(7z l -ba "$SETUP" | awk '{print $NF}')"
-    for member in SDWorkflow.exe sdwd.exe frpc.exe WebView2Loader.dll ui/dist/index.html \
+    for member in SDWorkflow.exe sdwd.exe frpc.exe ui/dist/index.html \
       config/defaults.yaml config/pricing.yaml config/budget.yaml config/styles.yaml \
       config/library/style-frames/flat-vector.jpg \
       config/library/character-thumbnails/01900000-0000-7000-8000-000000000201.jpg; do
       grep -qx "$member" <<<"$listing" || fail "安装包缺 $member"
     done
+    if grep -qix 'WebView2Loader.dll' <<<"$listing"; then
+      fail "安装包仍带 WebView2Loader.dll（桌面端已移除 WebView）"
+    fi
     note "安装包内容完整: $(basename "$SETUP")"
 
     if [ "$(grep -c '^ui/dist/' <<<"$listing")" -lt 2 ]; then
@@ -293,15 +312,13 @@ if [ -n "$SETUP" ]; then
 
     if command -v objdump >/dev/null; then
       # 先收完整输出再 grep：`objdump | grep -q` 在 pipefail 下会因 SIGPIPE 假失败。
-      imports_legacy="$(objdump -p "$TMPDIR_SMOKE/win/sdwd.exe" 2>/dev/null || true)"
-      if ! grep -qi 'DLL Name: WebView2Loader.dll' <<<"$imports_legacy"; then
-        fail "sdwd.exe 没有依赖 WebView2Loader.dll（WebView2 回退不可用）"
-      fi
-      imports_native="$(objdump -p "$TMPDIR_SMOKE/win/SDWorkflow.exe" 2>/dev/null || true)"
-      if grep -qi 'DLL Name: WebView2Loader.dll' <<<"$imports_native"; then
-        fail "原生默认入口 SDWorkflow.exe 不应依赖 WebView2Loader.dll"
-      fi
-      note "sdwd.exe 依赖 WebView2Loader.dll；SDWorkflow.exe 为原生入口不依赖它"
+      for bin in SDWorkflow.exe sdwd.exe; do
+        imports="$(objdump -p "$TMPDIR_SMOKE/win/$bin" 2>/dev/null || true)"
+        if grep -qi 'DLL Name: WebView2Loader.dll' <<<"$imports"; then
+          fail "安装包里的 $bin 仍依赖 WebView2Loader.dll"
+        fi
+      done
+      note "SDWorkflow.exe 与 sdwd.exe 均不依赖 WebView2Loader.dll"
     else
       note "跳过 PE 依赖检查（没有 objdump）"
     fi

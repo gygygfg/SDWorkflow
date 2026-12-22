@@ -2,13 +2,27 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { charactersApi } from "../../shared/api/characters";
-import { projectsApi } from "../../shared/api/projects";
 import type {
 	CharacterCard,
 	CharacterInput,
 	ResourceScope,
 } from "../../shared/api/types";
+import { useModalEscape } from "../../shared/useModalEscape";
+import { useResourceScope } from "../../shared/useResourceScope";
 import { ResourcePickerDialog } from "../resources/ResourcePickerDialog";
+import {
+	completeResourceSave,
+	handleResourceMutationError,
+	invalidateResourceQueries,
+	ResourceEditorFooter,
+	ResourceMessage,
+	ResourceModalHeader,
+	ScopeBadges,
+	ScopeToolbar,
+	ThumbnailSelectionBox,
+	useProjectImages,
+	useResourceDeleteMutation,
+} from "../resources/resourceShared";
 
 type CharacterForm = {
 	name: string;
@@ -90,9 +104,7 @@ export function CharacterThumb({
 
 export function CharacterPanel({ projectId }: { projectId: string | null }) {
 	const queryClient = useQueryClient();
-	const [scope, setScope] = useState<ResourceScope>(
-		projectId ? "project" : "global",
-	);
+	const [scope, setScope] = useResourceScope(projectId);
 	const [message, setMessage] = useState<string | null>(null);
 	const [editorOpen, setEditorOpen] = useState(false);
 	const [editing, setEditing] = useState<CharacterCard | null>(null);
@@ -113,15 +125,6 @@ export function CharacterPanel({ projectId }: { projectId: string | null }) {
 				project_id: scope === "project" ? (projectId as string) : undefined,
 			}),
 	});
-	const assets = useQuery({
-		queryKey: ["assets", projectId],
-		enabled: !!projectId,
-		queryFn: () => projectsApi.assets(projectId as string, 100),
-	});
-
-	useEffect(() => {
-		if (!projectId) setScope("global");
-	}, [projectId]);
 
 	const previousProject = useRef(projectId);
 	useEffect(() => {
@@ -141,20 +144,14 @@ export function CharacterPanel({ projectId }: { projectId: string | null }) {
 		setAssetPicker(null);
 	}, []);
 
-	useEffect(() => {
-		if (!editorOpen) return;
-		const onKey = (event: KeyboardEvent) => {
-			if (event.key === "Escape") closeEditor();
-		};
-		window.addEventListener("keydown", onKey);
-		return () => window.removeEventListener("keydown", onKey);
-	}, [closeEditor, editorOpen]);
+	useModalEscape(editorOpen, closeEditor);
 
-	const invalidate = () => {
-		void queryClient.invalidateQueries({ queryKey: ["characters"] });
-		void queryClient.invalidateQueries({ queryKey: ["assets", projectId] });
-		void queryClient.invalidateQueries({ queryKey: ["jobs"] });
-	};
+	const invalidate = () =>
+		invalidateResourceQueries(queryClient, [
+			["characters"],
+			["assets", projectId],
+			["jobs"],
+		]);
 
 	const save = useMutation({
 		mutationFn: (targetScope: ResourceScope) => {
@@ -197,28 +194,25 @@ export function CharacterPanel({ projectId }: { projectId: string | null }) {
 					editing.scope === targetScope &&
 					(characterThumbnailId(editing) || editing.has_thumbnail),
 			);
-			setMessage(
-				`${targetScope === "global" ? "已保存到全局角色卡" : "已保存到工程角色卡"}${redrawRequested ? "；已自动请求重绘缩略图" : ""}`,
-			);
-			if (targetScope === "project" && scope === "global") {
-				setScope("project");
-			}
-			closeEditor();
-			invalidate();
+			completeResourceSave({
+				targetScope,
+				scope,
+				setScope,
+				closeEditor,
+				invalidate,
+				setMessage,
+				message: `${targetScope === "global" ? "已保存到全局角色卡" : "已保存到工程角色卡"}${redrawRequested ? "；已自动请求重绘缩略图" : ""}`,
+			});
 		},
-		onError: (error) =>
-			setMessage(error instanceof Error ? error.message : "保存失败"),
+		onError: (error) => handleResourceMutationError(error, setMessage),
 	});
 
-	const remove = useMutation({
+	const remove = useResourceDeleteMutation({
 		mutationFn: (id: string) => charactersApi.remove(id),
-		onSuccess: () => {
-			setMessage("已删除角色卡");
-			closeEditor();
-			invalidate();
-		},
-		onError: (error) =>
-			setMessage(error instanceof Error ? error.message : "删除失败"),
+		successMessage: "已删除角色卡",
+		setMessage,
+		closeEditor,
+		invalidate,
 	});
 
 	const setTurnaround = (index: number, assetId: string) => {
@@ -250,22 +244,7 @@ export function CharacterPanel({ projectId }: { projectId: string | null }) {
 		setEditorOpen(true);
 	};
 
-	const images = (assets.data?.data ?? []).filter(
-		(asset) => asset.kind === "image",
-	);
-	const imagePickerItems = images.map((asset) => ({
-		id: asset.id,
-		name: asset.rel_path.split("/").pop() ?? asset.id,
-		description: asset.rel_path,
-		visual: (
-			<img
-				className="resource-picker-thumb"
-				src={`/api/v1/assets/${encodeURIComponent(asset.id)}/thumb?w=320`}
-				alt=""
-				loading="lazy"
-			/>
-		),
-	}));
+	const { images, imagePickerItems } = useProjectImages(projectId);
 	const rows = cards.data?.data ?? [];
 	const selectedTurnaround = form.turnaround_asset_ids;
 
@@ -278,33 +257,15 @@ export function CharacterPanel({ projectId }: { projectId: string | null }) {
 			<p className="muted">
 				角色卡可绑定当前工程的人物设定、三视图和真实缩略图；全局角色卡可被所有工程继承。
 			</p>
-			<div className="config-actions">
-				<button
-					type="button"
-					className={scope === "global" ? "nav-button active" : "nav-button"}
-					onClick={() => setScope("global")}
-				>
-					全局
-				</button>
-				<button
-					type="button"
-					className={scope === "project" ? "nav-button active" : "nav-button"}
-					onClick={() => setScope("project")}
-					disabled={!projectId}
-				>
-					工程
-				</button>
-				<span className="muted">
-					{scope === "global"
-						? "内置与自定义全局角色"
-						: projectId
-							? "全局继承 + 当前工程"
-							: "先选择一个工程"}
-				</span>
-				<button type="button" className="ghost" onClick={newCard}>
-					新建角色卡
-				</button>
-			</div>
+			<ScopeToolbar
+				scope={scope}
+				setScope={setScope}
+				projectId={projectId}
+				newLabel="新建角色卡"
+				newTestId="character-new"
+				onNew={newCard}
+				hintGlobal="内置与自定义全局角色"
+			/>
 
 			<ul className="character-list character-card-grid">
 				{rows.map((card) => (
@@ -319,16 +280,7 @@ export function CharacterPanel({ projectId }: { projectId: string | null }) {
 							<span className="character-card-copy">
 								<strong>{card.name}</strong>
 								<span className="character-card-badges">
-									{card.builtin ? <span className="badge">内置</span> : null}
-									{!card.builtin ? (
-										<span
-											className={
-												card.scope === "global" ? "badge" : "badge active"
-											}
-										>
-											{card.scope === "global" ? "全局" : "工程"}
-										</span>
-									) : null}
+									<ScopeBadges builtin={card.builtin} scope={card.scope} />
 									{(card.turnaround_asset_ids?.length ?? 0) > 0 ? (
 										<span className="badge active">
 											{card.turnaround_asset_ids.length} 张三视图
@@ -366,9 +318,11 @@ export function CharacterPanel({ projectId }: { projectId: string | null }) {
 				) : null}
 			</ul>
 
-			{message && !editorOpen ? (
-				<p className="muted styles-message">{message}</p>
-			) : null}
+			<ResourceMessage
+				message={message}
+				editorOpen={editorOpen}
+				testId="character-message"
+			/>
 
 			{editorOpen ? (
 				<div
@@ -387,22 +341,14 @@ export function CharacterPanel({ projectId }: { projectId: string | null }) {
 						onClick={(event) => event.stopPropagation()}
 						onKeyDown={(event) => event.stopPropagation()}
 					>
-						<header className="modal-head">
-							<div>
-								<b>{editing ? editing.name : "新建角色卡"}</b>
-								{editing?.builtin ? (
-									<span className="badge">内置 · 保存为副本</span>
-								) : null}
-							</div>
-							<button
-								type="button"
-								className="ghost small"
-								aria-label="关闭角色卡编辑"
-								onClick={closeEditor}
-							>
-								×
-							</button>
-						</header>
+						<ResourceModalHeader
+							name={editing?.name}
+							newLabel="新建角色卡"
+							builtin={editing?.builtin}
+							testIdPrefix="character"
+							closeLabel="关闭角色卡编辑"
+							onClose={closeEditor}
+						/>
 						<div className="modal-body character-edit-body">
 							{editing?.builtin ? (
 								<p className="muted">
@@ -530,44 +476,19 @@ export function CharacterPanel({ projectId }: { projectId: string | null }) {
 										</div>
 									</div>
 
-									<div className="resource-selection-box">
-										<div>
-											<strong>卡片真实缩略图</strong>
-											<span className="muted">
-												{form.thumbnail_asset_id
-													? (images
-															.find(
-																(asset) => asset.id === form.thumbnail_asset_id,
-															)
-															?.rel_path.split("/")
-															.pop() ?? "已绑定工程图片")
-													: "自动使用第一张三视图 / 参考图"}
-											</span>
-										</div>
-										<div className="resource-selection-actions">
-											<button
-												type="button"
-												className="ghost small"
-												onClick={() => setAssetPicker({ mode: "thumbnail" })}
-											>
-												选择缩略图
-											</button>
-											{form.thumbnail_asset_id ? (
-												<button
-													type="button"
-													className="ghost small"
-													onClick={() =>
-														setForm({
-															...form,
-															thumbnail_asset_id: null,
-														})
-													}
-												>
-													自动选择
-												</button>
-											) : null}
-										</div>
-									</div>
+									<ThumbnailSelectionBox
+										thumbnailId={form.thumbnail_asset_id}
+										images={images}
+										emptyText="自动使用第一张三视图 / 参考图"
+										clearText="自动选择"
+										onPick={() => setAssetPicker({ mode: "thumbnail" })}
+										onClear={() =>
+											setForm({
+												...form,
+												thumbnail_asset_id: null,
+											})
+										}
+									/>
 									{form.thumbnail_asset_id ? (
 										<img
 											className="character-thumbnail-preview"
@@ -636,44 +557,17 @@ export function CharacterPanel({ projectId }: { projectId: string | null }) {
 								</p>
 							)}
 
-							<div className="modal-actions character-edit-actions">
-								<button
-									type="button"
-									onClick={() => save.mutate("global")}
-									disabled={!form.name.trim() || save.isPending}
-								>
-									{save.isPending ? "保存中…" : "保存到全局"}
-								</button>
-								<button
-									type="button"
-									className="ghost"
-									onClick={() => save.mutate("project")}
-									disabled={!projectId || !form.name.trim() || save.isPending}
-									title={!projectId ? "先选择一个工程" : undefined}
-								>
-									{save.isPending ? "保存中…" : "保存到项目"}
-								</button>
-								{editing && !editing.builtin && !editing.readonly ? (
-									<button
-										type="button"
-										className="ghost danger-text"
-										onClick={() => remove.mutate(editing.id)}
-										disabled={remove.isPending}
-									>
-										删除
-									</button>
-								) : null}
-								<button type="button" className="ghost" onClick={closeEditor}>
-									取消
-								</button>
-							</div>
-							{save.error instanceof Error ? (
-								<p className="form-error">{save.error.message}</p>
-							) : null}
-							{remove.error instanceof Error ? (
-								<p className="form-error">{remove.error.message}</p>
-							) : null}
-							{message ? <p className="muted">{message}</p> : null}
+							<ResourceEditorFooter
+								actionsClassName="character-edit-actions"
+								editing={editing}
+								formName={form.name}
+								projectId={projectId}
+								save={save}
+								remove={remove}
+								closeEditor={closeEditor}
+								message={message}
+								testIdPrefix="character"
+							/>
 						</div>
 					</section>
 				</div>

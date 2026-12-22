@@ -223,12 +223,18 @@ function GuidePopover({
 							<button
 								type="button"
 								className="primary small"
+								data-testid="ui-guide-advance"
 								onClick={onAdvance}
 							>
 								{isLast ? "完成引导" : "下一步"}
 							</button>
 						) : (
-							<button type="button" className="ghost small" onClick={onAdvance}>
+							<button
+								type="button"
+								className="ghost small"
+								data-testid="ui-guide-advance"
+								onClick={onAdvance}
+							>
 								{isLast ? "完成引导" : "跳过此步"}
 							</button>
 						)}

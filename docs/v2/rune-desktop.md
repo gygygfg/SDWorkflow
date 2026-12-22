@@ -1,8 +1,9 @@
 # Rune 原生桌面端（`crates/sdw-desktop`）
 
-v2 桌面端新增的 Rune 原生 GPU 视图，直接通过 HTTP 连接 `sdwd --service` 的 `/api/v1`，
-不再经过 WebView2/React。Windows 安装包默认入口已切换为它（`SDWorkflow.exe`）；
-现有 Web `/ui/`、`/api/v1` 契约和 `sdwd.exe --desktop`（WebView2）继续保留为回退。
+v2 桌面端使用 Rune 原生 GPU 视图，直接通过 HTTP 连接 `sdwd --service` 的 `/api/v1`，
+不经过 WebView。Windows 安装包默认入口是 `SDWorkflow.exe`；原 Windows WebView2 回退壳
+已彻底移除，`sdwd.exe` 只承担后台服务 / CLI。Web `/ui/` 与 `/api/v1` 契约继续供浏览器和
+Android 客户端使用。
 
 ## 运行
 
@@ -18,17 +19,15 @@ Windows 安装包里的布局：
 
 ```text
 SDWorkflow.exe   # Rune 原生桌面端（开始菜单/桌面快捷方式和安装完成页默认启动）
-sdwd.exe         # 后台服务 / CLI / WebView2 回退
-WebView2Loader.dll
+sdwd.exe         # 后台服务 / CLI
 ```
 
 - 默认启动：`SDWorkflow.exe`（无参数）；连不上服务时自动拉起同目录的
-  `sdwd.exe --service`。
-- 回退命令：`sdwd.exe --desktop`（WebView2/React 完整壳），或 `sdwd.exe --service`
-  仅启动后台服务。
+  `sdwd.exe --service`。窗口先显示完整占位骨架，再在后台线程连接 / 拉起服务，避免白屏。
+- 后台服务：`sdwd.exe --service`（仅 HTTP / 自动化 / worker）。
 - 原生端已支持单实例、系统托盘（图标 + 右键菜单「显示主窗口 / 退出」）、配置页的关闭行为
-  （默认收进托盘，可切换为退出进程）以及再次启动恢复窗口；WinRT 通知/任务栏进度目前仍由
-  `sdwd.exe --desktop` 回退路径提供。
+  （默认收进托盘，可切换为退出进程）以及再次启动恢复窗口；作业完成/失败 Toast 由后台服务
+  通过 WinRT 发送。
 - 配置页和各列表/审阅/Agent 滚动区在右侧显示常显滚动条（内容溢出时），支持鼠标滚轮与拖动；
   `ffmpeg` / `ffprobe` 等后台子进程统一使用 `CREATE_NO_WINDOW`，操作界面时不再闪命令行窗口。
 
@@ -104,9 +103,9 @@ WebView2Loader.dll
 - 交互快捷键：`Alt+1…9` 切换工作台、`Esc` 关闭审阅详情/Adobe 对话框/片段选择；
   后台每 8 秒刷新一次。
 
-原生端现已覆盖此前占位的编辑器，并作为 Windows 安装包默认入口；Web `/ui/` 与
-`sdwd --desktop`（WebView2）仍保留为完整功能回退。原生端已接入单实例、托盘与关闭行为；
-WinRT 系统通知/任务栏进度仍只在回退路径提供。
+原生端现已覆盖此前占位的编辑器，并作为 Windows 安装包唯一桌面入口；Web `/ui/` 只供浏览器
+和 Android 客户端访问。原生端已接入单实例、托盘、启动骨架与关闭行为；后台服务通过 WinRT
+发送作业完成/失败通知。
 
 ## 测试（Rune headless 测试框架）
 
@@ -132,15 +131,7 @@ SDW_TEST_API=http://127.0.0.1:8899 cargo test -p sdw-desktop -- --ignored --noca
 
 ## Windows 11 真机验证（ebk 容器）
 
-已用 `ebk-run` + Win11 golden 镜像跑过原生 Windows 构建：`sdw-desktop.exe` 与
-`sdwd.exe --service`（同目录带 `WebView2Loader.dll`）一起启动，服务健康检查、工程/素材创建、
-`SDWorkflow` 窗口、九工作台外壳和原生 3D 白模视口均通过截图与进程存活检查。
-安装包默认入口切换后，`scripts/windows/acceptance.ps1` 同时验收默认入口快捷方式与
-`SDWorkflow.exe` 启动冒烟，以及 `sdwd.exe --desktop` 的 WebView2/托盘/自动更新回退链路。
-新安装包（`2.0.0-alpha.1+sdworkflow.4ec0192f`）已在 Win11 golden VM 上跑完完整验收并 PASS：
-桌面/开始菜单快捷方式指向 `SDWorkflow.exe` 且无参数；原生入口窗口标题 `SDWorkflow`、自动拉起
-`sdwd.exe --service`、`/api/v1/health` 正常并截图确认；回退 `sdwd.exe --desktop` 的单实例/托盘/
-关窗恢复、CDP/React、真实上传/拖放/P 图、`SDW_TOKEN` Cookie、65MB 413、自签 CA、运行中覆盖安装
-（两个 exe 探针都被替换）和运行中卸载全部通过。
-原生入口现在也带系统托盘、单实例与关闭到托盘；WinRT 系统通知/任务栏进度仍由
-`sdwd.exe --desktop` 回退路径提供。
+`scripts/windows/acceptance.ps1` 现在验收原生默认入口、`sdwd.exe --service` API 链路、
+自动更新、签名、自签 CA、运行中覆盖安装与卸载；界面部分调用
+`scripts/windows/ux-gui-test.ps1`，通过 Windows UI Automation 操作真实 Rune 窗口。
+WebView2 CDP 与 `sdwd.exe --desktop` 路径已从测试和安装包中删除。

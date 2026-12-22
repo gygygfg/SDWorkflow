@@ -29,9 +29,9 @@ Windows 单机 AI 短剧生产工具的 **v2 全量重写分支**。
 - Agent 会话/消息持久化 + OpenAI tool calling + 工具调用循环 + 24k 字符历史裁剪 + 模型摘要压缩；前端 Agent 会话/消息/工具调用/输入；内置 5 个身份（通用助手/编剧/导演/提示词工程师/素材审片）开箱即用、可切换，无需配置
 - Agent 工具面：当前工程内的素材/作业/时间轴/配置/提示词（只读查询 + 受控创建/模型配置；工程管理、删除/归档/审阅/花费确认不暴露）+ `agent_subtask` 子 Agent（深度上限 2）+ 可配置工具调用审批（`agent/approval`）
 - 花费确认网关：`config/pricing.yaml` 程序估价、阈值/保守价、挂起排队、SSE + 前端弹窗、确认/改用本地/取消；`config/budget.yaml` 月度/单次预算与 `cost_usage` 记账；真实 token/秒/字符回写 + `/cost/usage` 对账面板 + 供应商账单导入/差额对账
-- Windows 桌面壳：`sdwd --desktop`（WebView2/wry）+ `sdwd --service` 独立后台服务，
-  `--lan`、单实例、系统托盘（默认关窗继续后台运行，可在配置切换为退出进程）；NSIS 安装包中
-  `sdwd.exe` 保留为服务/CLI/WebView2 回退入口
+- Windows 桌面端：`SDWorkflow.exe`（Rune 原生界面）+ `sdwd --service` 独立后台服务；
+  Windows WebView2 桌面壳已移除，`sdwd.exe` 只承担服务/CLI。`--lan`、单实例、系统托盘
+  （默认关窗继续后台运行，可在配置切换为退出进程）
 - Rune 原生桌面端（`crates/sdw-desktop`）：Windows 安装包默认入口 `SDWorkflow.exe`；
   原生 GPU 渲染九个工作台、V1 色板 + 紫色副强调、品牌徽标/字标 S 蓝 D 紫、右侧 Agent 栏、
   状态栏版本号；直接连接 `sdwd --service` 的 `/api/v1`；原生 P 图画布（画笔/橡皮/直线/矩形/
@@ -42,7 +42,7 @@ Windows 单机 AI 短剧生产工具的 **v2 全量重写分支**。
   [docs/v2/rune-desktop.md](docs/v2/rune-desktop.md)
 - Android WebView 客户端：局域网地址配置（http/https）、加载 `/ui/`、非 http(s) scheme 拒绝、debug/release APK
 - 手机配对：自签 CA 指纹二维码 + 一次性 6 位配对码（10 分钟、一次性、只留最近 5 个）、设备 token 只存 SHA-256、列表打码前缀、撤销立即 401；没有 CA 指纹时拒绝出码；P2P 仅如实返回未启用
-- 真机验收：Windows WebView2（ebk Win10/Win11 VM：前后端分离/单实例/托盘/关窗后台+再次打开恢复/窗口图标/CDP/同源 API/真实点击上传/CDP 拖放/Explorer 真拖拽/重复与空文件边界/签名校验/`SDW_TOKEN` 回环 Cookie/启动失败诊断/运行中覆盖安装/65MB 413/自动更新真实静默安装）、Android 模拟器/真机脚本（非法地址 + `ui_ready` + 截图）
+- 真机验收：Windows Rune 原生 UI（UIAutomation：九个工作台/Agent/托盘/单实例/关窗后台+再次打开恢复/缺省骨架/真实上传与拖放/签名校验/`SDW_TOKEN` 回环 Cookie/启动失败诊断/运行中覆盖安装/65MB 413/自动更新真实静默安装）、Android 模拟器/真机脚本（非法地址 + `ui_ready` + 截图）
 - Authenticode 签名流水线：`sign-pe.sh` + `SDW_CODESIGN_PFX`/`CERT+KEY`，拒绝 TLS 证书；测试自签名在 VM 里 `Get-AuthenticodeSignature = Valid`
 - 自动更新：清单 + Ed25519 验签 + SHA-256 + Windows Authenticode（`WinVerifyTrust`，可固定证书指纹）、`sdwd update check/apply`、`/api/v1/update/*`、配置页更新面板；Windows 静默安装（见 [updates.md](docs/v2/updates.md)）
 - 日志/诊断：`logs/sdwd.log` JSONL + 5MB×3 轮转、慢请求/5xx、panic→JSON 500、优雅退出、诊断 API 与配置页诊断面板（见 [diagnostics.md](docs/v2/diagnostics.md)）
@@ -158,7 +158,6 @@ scripts/build-installers.sh --windows-only --skip-ui --no-publish   # 只打包�
 | `SDW_MODELS_ROOT` | `$SDW_HOME/models` | 本地模型根目录；清单 `target` 相对它解析 |
 | `SDW_MODELS_LOCK` | `config/models.lock.yaml` | 模型文件清单路径；文件缺失时使用编译进二进制的同一份清单 |
 | `SDW_MODEL_MIRROR` | `modelscope` | 下载优先站：`modelscope` 或 `hf`（失败都会回落另一个） |
-| `SDW_WEBVIEW_DEBUG_PORT` | 空 | 仅验收用：给 Windows WebView2 开 CDP `--remote-debugging-port`；生产启动不设置 |
 | `MINIMAX_API_KEY` | 空 | 示例：云端 H3 的 key 环境变量名由 `models/video.api_key_env` 指定；key 只从环境变量读，不进仓库/不回显 |
 
 ## 测试

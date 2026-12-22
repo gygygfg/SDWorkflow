@@ -1,11 +1,11 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
-
 import { ApiError } from "../../shared/api/client";
 import { jobsApi } from "../../shared/api/jobs";
 import { projectsApi } from "../../shared/api/projects";
 import { timelineApi } from "../../shared/api/timeline";
 import type { Job, JobKind, JobState } from "../../shared/api/types";
+import { AiRefineRoundsSelect } from "./AiRefineRoundsSelect";
 import { JobSummaryFields, summarizeJob } from "./jobsShared";
 
 const KINDS: JobKind[] = [
@@ -305,18 +305,11 @@ export function JobsPanel({ projectId }: { projectId: string }) {
 							onChange={(event) => setAiRefine(event.target.checked)}
 						/>
 						AI 循环细化提示词
-						<select
-							aria-label="AI 细化轮数"
+						<AiRefineRoundsSelect
 							value={aiRefineRounds}
 							disabled={!aiRefine}
-							onChange={(event) =>
-								setAiRefineRounds(Number(event.target.value))
-							}
-						>
-							<option value={1}>1 轮</option>
-							<option value={2}>2 轮</option>
-							<option value={3}>3 轮</option>
-						</select>
+							onChange={setAiRefineRounds}
+						/>
 					</label>
 				) : null}
 				<button

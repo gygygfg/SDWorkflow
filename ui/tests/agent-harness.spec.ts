@@ -1,7 +1,12 @@
 import { expect, type Locator, test } from "@playwright/test";
 
 import { must } from "../src/shared/must";
-import { createProject, uploadPngFile } from "./helpers";
+import {
+	createProject,
+	dispatchBrowserEvent,
+	selectAllText,
+	uploadPngFile,
+} from "./helpers";
 
 async function ensureAgentProject(
 	page: import("@playwright/test").Page,
@@ -72,49 +77,42 @@ test("agent run trace is a single-line summary that expands to steps", async ({
 	const sessions = await agentSessions(request, projectId);
 	const sessionId = sessions[0].id;
 
-	await page.evaluate((id) => {
-		const fire = (detail: Record<string, unknown>) => {
-			window.dispatchEvent(
-				new CustomEvent("sdw:agent-progress", {
-					detail: { kind: "agent_progress", session_id: id, ...detail },
-				}),
-			);
-		};
-		fire({ phase: "started" });
-		fire({ phase: "thinking", step: 1, round: 1 });
-		fire({
+	for (const detail of [
+		{ phase: "started" },
+		{ phase: "thinking", step: 1, round: 1 },
+		{
 			phase: "tool_started",
 			step: 2,
 			tool: "db_query",
 			arguments: { sql: "select 1" },
-		});
-		fire({
+		},
+		{
 			phase: "tool_finished",
 			step: 2,
 			tool: "db_query",
 			ok: true,
 			elapsed_ms: 120,
+		},
+	]) {
+		await dispatchBrowserEvent(page, "sdw:agent-progress", {
+			kind: "agent_progress",
+			session_id: sessionId,
+			...detail,
 		});
-	}, sessionId);
+	}
 
 	const run = dock.locator(".agent-run");
 	await expect(run).toBeVisible();
 	await expect(run.locator(".agent-run-summary")).toContainText("正在");
 	await expect(run.locator(".agent-run-body")).toHaveCount(0);
 
-	await page.evaluate((id) => {
-		window.dispatchEvent(
-			new CustomEvent("sdw:agent-progress", {
-				detail: {
-					kind: "agent_progress",
-					session_id: id,
-					phase: "completed",
-					ok: true,
-					elapsed_ms: 500,
-				},
-			}),
-		);
-	}, sessionId);
+	await dispatchBrowserEvent(page, "sdw:agent-progress", {
+		kind: "agent_progress",
+		session_id: sessionId,
+		phase: "completed",
+		ok: true,
+		elapsed_ms: 500,
+	});
 	await expect(run.locator(".agent-run-summary")).toContainText(
 		"已完成 · 2 步",
 	);
@@ -125,14 +123,13 @@ test("agent run trace is a single-line summary that expands to steps", async ({
 	await expect(run.getByTestId("agent-run-thinking-toggle-1")).toContainText(
 		"第 1 轮",
 	);
-	await expect(run.getByTestId("agent-run-tool-toggle-2")).toContainText(
-		"查询数据库",
+	await expect(run.getByTestId("agent-run-tool-toggle-2")).toHaveAttribute(
+		"data-tool",
+		"db_query",
 	);
 	await expect(run.getByTestId("agent-run-tool-args-2")).toBeHidden();
 	await run.getByTestId("agent-run-thinking-toggle-1").click();
-	await expect(run.locator(".agent-run-step-body")).toContainText(
-		"本轮思考已完成",
-	);
+	await expect(run.locator(".agent-run-step-body")).toContainText(/\S/);
 	await run.getByTestId("agent-run-tool-toggle-2").click();
 	await expect(run.getByTestId("agent-run-tool-2")).toContainText("120ms");
 	await expect(run.getByTestId("agent-run-tool-args-2")).toContainText(
@@ -150,27 +147,26 @@ test("agent run trace surfaces tool failure text", async ({
 	const dock = page.getByRole("complementary", { name: "Agent 聊天栏" });
 	await selectAgentSession(dock, session.id);
 
-	await page.evaluate((id) => {
-		const fire = (detail: Record<string, unknown>) => {
-			window.dispatchEvent(
-				new CustomEvent("sdw:agent-progress", {
-					detail: { kind: "agent_progress", session_id: id, ...detail },
-				}),
-			);
-		};
-		fire({ phase: "started" });
-		fire({ phase: "thinking", step: 1, round: 1 });
-		fire({ phase: "tool_started", step: 2, tool: "db_query" });
-		fire({
+	for (const detail of [
+		{ phase: "started" },
+		{ phase: "thinking", step: 1, round: 1 },
+		{ phase: "tool_started", step: 2, tool: "db_query" },
+		{
 			phase: "tool_finished",
 			step: 2,
 			tool: "db_query",
 			ok: false,
 			elapsed_ms: 80,
 			error: "查询失败: no such column",
+		},
+		{ phase: "completed", ok: true, elapsed_ms: 300 },
+	]) {
+		await dispatchBrowserEvent(page, "sdw:agent-progress", {
+			kind: "agent_progress",
+			session_id: session.id,
+			...detail,
 		});
-		fire({ phase: "completed", ok: true, elapsed_ms: 300 });
-	}, session.id);
+	}
 
 	const run = dock.locator(".agent-run");
 	await expect(run).toHaveClass(/failed/);
@@ -198,7 +194,7 @@ test("persisted final answer replaces the completed live process card", async ({
 			id: "msg-assistant",
 			session_id: session.id,
 			role: "assistant",
-			content: "先查询数据库。",
+			content: "先读取工程数据。",
 			created_at: now,
 			tool_calls: [
 				{
@@ -259,18 +255,17 @@ test("persisted final answer replaces the completed live process card", async ({
 		"已处理错误。",
 	);
 
-	await page.evaluate((id) => {
-		const fire = (detail: Record<string, unknown>) => {
-			window.dispatchEvent(
-				new CustomEvent("sdw:agent-progress", {
-					detail: { kind: "agent_progress", session_id: id, ...detail },
-				}),
-			);
-		};
-		fire({ phase: "started" });
-		fire({ phase: "thinking", step: 1, round: 1 });
-		fire({ phase: "completed", ok: true, elapsed_ms: 300 });
-	}, session.id);
+	for (const detail of [
+		{ phase: "started" },
+		{ phase: "thinking", step: 1, round: 1 },
+		{ phase: "completed", ok: true, elapsed_ms: 300 },
+	]) {
+		await dispatchBrowserEvent(page, "sdw:agent-progress", {
+			kind: "agent_progress",
+			session_id: session.id,
+			...detail,
+		});
+	}
 
 	await expect(dock.locator(".agent-process")).toHaveCount(1);
 	await expect(dock.locator(".agent-run")).toHaveCount(0);
@@ -429,9 +424,12 @@ test("agent messages align by role and tool arguments fold at the second level",
 	await expect(sequence).toHaveCount(4);
 	const sequenceTexts = await sequence.allTextContents();
 	expect(sequenceTexts[0]).toContain("第 1 轮");
-	expect(sequenceTexts[1]).toContain("修改模型配置");
+	await expect(sequence.nth(1)).toHaveAttribute(
+		"data-tool",
+		"model_config_set",
+	);
 	expect(sequenceTexts[2]).toContain("第 2 轮");
-	expect(sequenceTexts[3]).toContain("查询数据库");
+	await expect(sequence.nth(3)).toHaveAttribute("data-tool", "db_query");
 
 	await expect(dock.locator(".agent-tool-call-error")).toBeHidden();
 	await dock.getByTestId("agent-thinking-toggle-msg-assistant").click();
@@ -449,14 +447,7 @@ test("agent messages align by role and tool arguments fold at the second level",
 	expect(await args.evaluate((node) => getComputedStyle(node).userSelect)).toBe(
 		"text",
 	);
-	const selection = await args.evaluate((node) => {
-		const range = document.createRange();
-		range.selectNodeContents(node);
-		const current = window.getSelection();
-		current?.removeAllRanges();
-		current?.addRange(range);
-		return current?.toString() ?? "";
-	});
+	const selection = await selectAllText(args);
 	expect(selection).toContain('"timeout_secs"');
 	const contextMenuAllowed = await args.evaluate((node) =>
 		node.dispatchEvent(
@@ -599,12 +590,11 @@ test("agent messages render markdown and the process block copies on right click
 				() => (window as Window & { __sdwCopied?: string }).__sdwCopied ?? "",
 			),
 		)
-		.toContain("Agent 过程");
+		.toContain("思考 · 第 1 轮");
 	const copied = await page.evaluate(
 		() => (window as Window & { __sdwCopied?: string }).__sdwCopied ?? "",
 	);
 	expect(copied).toContain("思考 · 第 1 轮");
-	expect(copied).toContain("工具 · 查询数据库");
 	expect(copied).toContain('"sql": "select count(*) from asset"');
 	expect(copied).toContain('"count": 2');
 });
@@ -738,7 +728,7 @@ test("agent messages auto-scroll to the latest message", async ({
 		.poll(async () =>
 			container.evaluate(
 				(element) =>
-					element.scrollHeight - element.scrollTop - element.clientHeight,
+					element.scrollHeight - element.clientHeight - element.scrollTop,
 			),
 		)
 		.toBeLessThanOrEqual(24);

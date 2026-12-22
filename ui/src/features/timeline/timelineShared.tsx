@@ -1,7 +1,9 @@
 import type { QueryClient } from "@tanstack/react-query";
-
+import type { MutableRefObject } from "react";
+import { useEffect } from "react";
 import { branchesApi } from "../../shared/api/branches";
 import { timelineApi } from "../../shared/api/timeline";
+
 import type {
 	Asset,
 	ClipTransform,
@@ -165,4 +167,127 @@ export function TransitionOptions() {
 
 export function requireProjectId(projectId: string | null): string {
 	return must(projectId);
+}
+
+export function syncServerTimelineDoc({
+	serverDoc,
+	docRef,
+	lastServerDocRef,
+	setDoc,
+}: {
+	serverDoc: TimelineDoc;
+	docRef: MutableRefObject<TimelineDoc | null>;
+	lastServerDocRef: MutableRefObject<TimelineDoc | null>;
+	setDoc: (doc: TimelineDoc | null) => void;
+}) {
+	const current = docRef.current;
+	const previousServer = lastServerDocRef.current;
+	const untouched =
+		!current ||
+		(previousServer !== null &&
+			JSON.stringify(current) === JSON.stringify(previousServer));
+	if (untouched) {
+		docRef.current = serverDoc;
+		setDoc(serverDoc);
+	}
+	lastServerDocRef.current = serverDoc;
+}
+
+export function applyTimelineSaveResult<
+	TResult extends { data: { doc: TimelineDoc } },
+>({
+	projectId,
+	branchId,
+	queryClient,
+	result,
+	context,
+	docRef,
+	setDoc,
+	cloneSaved,
+}: {
+	projectId: string | null;
+	branchId: string | undefined;
+	queryClient: QueryClient;
+	result: TResult;
+	context: { doc?: TimelineDoc | null; branchId?: string } | undefined;
+	docRef: MutableRefObject<TimelineDoc | null>;
+	setDoc: (doc: TimelineDoc | null) => void;
+	cloneSaved?: (doc: TimelineDoc) => TimelineDoc;
+}) {
+	if (projectId && context?.branchId) {
+		queryClient.setQueryData(["timeline", projectId, context.branchId], result);
+		void queryClient.invalidateQueries({
+			queryKey: ["export-check", projectId],
+		});
+	}
+	const latest = docRef.current;
+	const previousDoc = context?.doc;
+	if (
+		context?.branchId === branchId &&
+		latest &&
+		previousDoc &&
+		JSON.stringify(latest) === JSON.stringify(previousDoc)
+	) {
+		const saved = cloneSaved ? cloneSaved(result.data.doc) : result.data.doc;
+		docRef.current = saved;
+		setDoc(saved);
+	}
+}
+
+export function useTimelineAutosave({
+	doc,
+	branchId,
+	hasServerDoc,
+	dirty,
+	savePending,
+	failedSaveSignature,
+	saveSignature,
+	saveNow,
+	setFailedSaveSignature,
+}: {
+	doc: TimelineDoc | null;
+	branchId: string | undefined;
+	hasServerDoc: boolean;
+	dirty: boolean;
+	savePending: boolean;
+	failedSaveSignature: string | null;
+	saveSignature: string;
+	saveNow: (
+		variables: undefined,
+		options: {
+			onSuccess: () => void;
+			onError: () => void;
+		},
+	) => void;
+	setFailedSaveSignature: (signature: string | null) => void;
+}) {
+	useEffect(() => {
+		if (
+			!doc ||
+			!branchId ||
+			!hasServerDoc ||
+			!dirty ||
+			savePending ||
+			failedSaveSignature === saveSignature
+		) {
+			return;
+		}
+		const timer = window.setTimeout(() => {
+			saveNow(undefined, {
+				onSuccess: () => setFailedSaveSignature(null),
+				onError: () => setFailedSaveSignature(saveSignature),
+			});
+		}, 700);
+		return () => window.clearTimeout(timer);
+	}, [
+		branchId,
+		doc,
+		dirty,
+		failedSaveSignature,
+		hasServerDoc,
+		saveSignature,
+		saveNow,
+		savePending,
+		setFailedSaveSignature,
+	]);
 }

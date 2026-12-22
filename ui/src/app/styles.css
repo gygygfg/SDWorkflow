@@ -208,6 +208,13 @@ textarea:focus {
   cursor: pointer;
 }
 
+.project-select-loading {
+  display: inline-flex;
+  align-items: center;
+  color: var(--muted);
+  cursor: default;
+}
+
 .badge {
   padding: 2px 8px;
   border: 1px solid var(--line);

@@ -6,8 +6,10 @@ import { stylesApi } from "../../shared/api/styles";
 import type { ProjectCreative } from "../../shared/api/types";
 import { CharacterThumb } from "../characters/CharacterPanel";
 import { ResourcePickerDialog } from "../resources/ResourcePickerDialog";
-import { StyleThumb } from "../styles/StyleThumb";
-import { styleFamilyLabel } from "../styles/styleFamilies";
+import {
+	SelectedStyleCard,
+	stylePickerItems,
+} from "../styles/stylePickerItems";
 
 export const EMPTY_PROJECT_CREATIVE: ProjectCreative = {
 	genre: "",
@@ -255,25 +257,16 @@ export function ProjectCreativeForm({
 					className="resource-selection-box"
 					data-guide-id="creative-style-grid"
 				>
-					{selectedStyle ? (
-						<div className="resource-selection-current">
-							<StyleThumb
-								card={selectedStyle}
-								className="resource-selection-thumb"
-							/>
-							<div>
-								<strong>{selectedStyle.name}</strong>
-								<span>{selectedStyle.summary || "已绑定风格卡"}</span>
-							</div>
-						</div>
-					) : (
-						<span className="muted">还没有选择风格卡</span>
-					)}
+					<SelectedStyleCard
+						card={selectedStyle}
+						emptyText="还没有选择风格卡"
+					/>
 					<div className="resource-selection-actions">
 						<button
 							type="button"
 							className="ghost small"
 							data-guide-id="creative-style-select"
+							data-testid="creative-pick-style"
 							onClick={() => setPicker("style")}
 						>
 							选择风格卡
@@ -293,6 +286,7 @@ export function ProjectCreativeForm({
 					自定义画风
 					<textarea
 						rows={compact ? 2 : 3}
+						data-testid="creative-visual-style"
 						value={value.visual_style ?? ""}
 						onChange={(event) => patch("visual_style", event.target.value)}
 						placeholder="例如：冷蓝霓虹、湿润反光、电影级浅景深、低饱和青橙对比"
@@ -304,6 +298,7 @@ export function ProjectCreativeForm({
 				<label className="prompt-field">
 					题材/类型
 					<input
+						data-testid="creative-genre"
 						value={value.genre ?? ""}
 						onChange={(event) => patch("genre", event.target.value)}
 						placeholder="赛博悬疑 / 古风甜宠 / 都市奇幻"
@@ -321,6 +316,7 @@ export function ProjectCreativeForm({
 			<label className="prompt-field">
 				一句话故事
 				<input
+					data-testid="creative-logline"
 					value={value.logline ?? ""}
 					onChange={(event) => patch("logline", event.target.value)}
 					placeholder="失忆侦探在雨夜追查自己的过去"
@@ -349,6 +345,7 @@ export function ProjectCreativeForm({
 						<button
 							type="button"
 							className="ghost small"
+							data-testid="creative-pick-characters"
 							onClick={() => setPicker("characters")}
 						>
 							选择角色卡
@@ -397,7 +394,7 @@ export function ProjectCreativeForm({
 
 			<div className="creative-more">
 				<div className="creative-section-title">
-					<span>完整创作与辅助配置</span>
+					<span data-testid="creative-more-title">完整创作与辅助配置</span>
 					<span className="muted">
 						世界观、镜头、光影、声音、限制等 {MORE_FIELDS.length + 1} 项
 					</span>
@@ -413,6 +410,7 @@ export function ProjectCreativeForm({
 							{field.textarea ? (
 								<textarea
 									id={`creative-field-${field.key}`}
+									data-testid={`creative-field-${field.key}`}
 									rows={2}
 									value={(value[field.key] as string | undefined) ?? ""}
 									onChange={(event) => patch(field.key, event.target.value)}
@@ -421,6 +419,7 @@ export function ProjectCreativeForm({
 							) : (
 								<input
 									id={`creative-field-${field.key}`}
+									data-testid={`creative-field-${field.key}`}
 									value={(value[field.key] as string | undefined) ?? ""}
 									onChange={(event) => patch(field.key, event.target.value)}
 									placeholder={field.placeholder}
@@ -449,13 +448,7 @@ export function ProjectCreativeForm({
 			<ResourcePickerDialog
 				open={picker === "style"}
 				title="选择风格卡"
-				items={styleRows.map((card) => ({
-					id: card.id,
-					name: card.name,
-					description: card.summary,
-					meta: styleFamilyLabel(card.family),
-					visual: <StyleThumb card={card} className="resource-picker-thumb" />,
-				}))}
+				items={stylePickerItems(styleRows)}
 				selectedIds={selectedStyleId ? [selectedStyleId] : []}
 				emptyText="还没有风格卡，可在配置 → 风格卡新增。"
 				onClose={() => setPicker(null)}

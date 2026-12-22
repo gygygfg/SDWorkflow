@@ -21,6 +21,7 @@ type HeaderProps = {
 	healthLoading: boolean;
 	selectedId: string | null;
 	projectList: Project[];
+	projectsLoading: boolean;
 	onSelectProject: (id: string | null) => void;
 	view: View;
 	onSelectView: (view: View) => void;
@@ -41,6 +42,7 @@ export function AppHeader({
 	healthLoading,
 	selectedId,
 	projectList,
+	projectsLoading,
 	onSelectProject,
 	view,
 	onSelectView,
@@ -103,21 +105,34 @@ export function AppHeader({
 					<em>Workflow</em>
 				</span>
 			</div>
-			<select
-				className="proj-select"
-				data-testid="project-select"
-				data-guide-id="project-select"
-				aria-label="切换工程"
-				value={selectedId ?? ""}
-				onChange={(event) => onSelectProject(event.target.value || null)}
-			>
-				{projectList.length === 0 ? <option value="">未打开工程</option> : null}
-				{projectList.map((project) => (
-					<option key={project.id} value={project.id}>
-						{project.name}
-					</option>
-				))}
-			</select>
+			{projectsLoading ? (
+				<span
+					className="proj-select project-select-loading"
+					role="status"
+					aria-label="正在加载工程"
+					aria-busy="true"
+				>
+					加载工程…
+				</span>
+			) : (
+				<select
+					className="proj-select"
+					data-testid="project-select"
+					data-guide-id="project-select"
+					aria-label="切换工程"
+					value={selectedId ?? ""}
+					onChange={(event) => onSelectProject(event.target.value || null)}
+				>
+					{projectList.length === 0 ? (
+						<option value="">未打开工程</option>
+					) : null}
+					{projectList.map((project) => (
+						<option key={project.id} value={project.id}>
+							{project.name}
+						</option>
+					))}
+				</select>
+			)}
 			<button
 				type="button"
 				className="ghost"

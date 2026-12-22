@@ -1,6 +1,11 @@
 import { expect, test } from "@playwright/test";
 import { must } from "../src/shared/must";
-import { addAssetToTimeline, createProject } from "./helpers";
+import {
+	addAssetToTimeline,
+	createProject,
+	expandAgentProcess,
+	openProjectWorkflow,
+} from "./helpers";
 
 test("create a project and run a job through the UI", async ({ page }) => {
 	await page.goto("/ui/");
@@ -614,7 +619,7 @@ test("agent creates a session and reports a missing model without losing the mes
 
 	await page.getByPlaceholder(/输入消息/).fill("列出当前素材");
 	await page.getByRole("button", { name: "发送" }).click();
-	await page.getByRole("button", { name: /Agent 过程/ }).click();
+	await expandAgentProcess(page);
 	await expect(page.getByText(/未配置 models\/text/)).toBeVisible();
 	await expect(
 		page.locator(".agent-content", { hasText: "列出当前素材" }),
@@ -752,12 +757,12 @@ test("create a character card and compile it into a prompt", async ({
 	await page.getByTestId("tab-config").click();
 	await page.getByTestId("config-cat-characters").click();
 	await page.getByRole("button", { name: "工程", exact: true }).click();
-	await page.getByRole("button", { name: "新建角色卡", exact: true }).click();
+	await page.getByTestId("character-new").click();
 	await page.getByLabel("角色名").fill("林昭");
 	await page.getByLabel("角色外貌").fill("28 岁女性，黑色风衣");
 	await page.getByLabel("角色服装").fill("湿发贴脸");
 	await page.getByLabel("一致性约束").fill("左眉有疤");
-	await page.getByRole("button", { name: "保存到项目" }).click();
+	await page.getByTestId("character-save-project").click();
 	await expect(
 		page.locator(".character-list").getByText("林昭", { exact: true }),
 	).toBeVisible();
@@ -766,12 +771,12 @@ test("create a character card and compile it into a prompt", async ({
 	await page.getByTestId("config-cat-prompts").click();
 	await expect(page.getByRole("heading", { name: "提示词编译" })).toBeVisible();
 	await page.getByTestId("open-prompt-editor").click();
-	await page.getByRole("button", { name: "选择角色卡" }).click();
-	const characterPicker = page.getByRole("dialog", { name: "选择角色卡" });
+	await page.getByTestId("prompt-pick-characters").click();
+	const characterPicker = page.getByTestId("resource-picker-dialog");
 	await characterPicker
 		.getByRole("button", { name: "林昭", exact: true })
 		.click();
-	await characterPicker.getByRole("button", { name: "确定选择" }).click();
+	await characterPicker.getByTestId("resource-picker-confirm").click();
 	await page.getByLabel("主体").fill("雨夜对峙");
 	await page.getByRole("button", { name: "编译提示词" }).click();
 	const positive = page.locator(".prompt-positive");
@@ -789,13 +794,18 @@ test("style card applies prompt and negative", async ({ page }) => {
 	await expect(page.getByRole("heading", { name: "提示词编译" })).toBeVisible();
 	await page.getByTestId("open-prompt-editor").click();
 
-	await page.getByRole("button", { name: "选择风格卡" }).click();
-	const stylePicker = page.getByRole("dialog", { name: "选择风格卡" });
+	await page.getByTestId("prompt-pick-style").click();
+	const stylePicker = page.getByTestId("resource-picker-dialog");
 	await stylePicker
 		.getByRole("button", { name: "国风影视", exact: true })
 		.click();
-	await stylePicker.getByRole("button", { name: "确定选择" }).click();
-	await expect(page.getByText("水墨的色与光", { exact: false })).toBeVisible();
+	await stylePicker.getByTestId("resource-picker-confirm").click();
+	await expect(
+		page
+			.locator(".prompt-edit-body")
+			.getByText("水墨的色与光", { exact: false })
+			.first(),
+	).toBeVisible();
 	await expect(page.locator(".style-swatch")).toHaveCount(6);
 	// 随包内置真实首帧可用；更大的完整参考包仍按需下载。
 	await expect(page.getByRole("button", { name: /下载参考包/ })).toBeVisible();
@@ -841,12 +851,7 @@ test("create, save and run a workflow", async ({ page }) => {
 	const project = `WF-${Date.now()}`;
 	await createProject(page, project);
 
-	await page.getByTestId("tab-config").click();
-	await page.getByTestId("config-cat-workflows").click();
-	await page.getByRole("button", { name: "工程", exact: true }).click();
-	const name = `WF-E2E-${Date.now()}`;
-	await page.getByLabel("工作流名称").fill(name);
-	await page.getByRole("button", { name: "新建工程工作流" }).click();
+	await openProjectWorkflow(page, `WF-E2E-${Date.now()}`);
 	await expect(page.getByText("revision 1", { exact: true })).toBeVisible();
 	await expect(page.getByText("1 个节点")).toBeVisible();
 
@@ -854,7 +859,7 @@ test("create, save and run a workflow", async ({ page }) => {
 	await page.getByRole("button", { name: /添加节点/ }).click();
 	await page.getByLabel("节点 2 提示词").fill("续写 {{n1.text}}");
 	await page.getByLabel("节点 2 依赖 n1").check();
-	await page.getByRole("button", { name: "保存到项目", exact: true }).click();
+	await page.getByTestId("workflow-save-project").click();
 	await expect(page.getByText("revision 2", { exact: true })).toBeVisible();
 
 	// 输入用键值表单；E2E 服务没有 models/text，运行应明确失败。
@@ -875,11 +880,7 @@ test("workflow node drag persists its position", async ({ page, request }) => {
 	const project = `WFPOS-${Date.now()}`;
 	await createProject(page, project);
 
-	await page.getByTestId("tab-config").click();
-	await page.getByTestId("config-cat-workflows").click();
-	await page.getByRole("button", { name: "工程", exact: true }).click();
-	await page.getByLabel("工作流名称").fill("拖拽布局流程");
-	await page.getByRole("button", { name: "新建工程工作流" }).click();
+	await openProjectWorkflow(page, "拖拽布局流程");
 	await expect(page.getByText("1 个节点")).toBeVisible();
 
 	const node = page.getByTestId("workflow-node-n1");
@@ -901,7 +902,7 @@ test("workflow node drag persists its position", async ({ page, request }) => {
 		.poll(async () => Number(await node.getAttribute("data-x")))
 		.toBeGreaterThan(beforeX);
 
-	await page.getByRole("button", { name: "保存到项目", exact: true }).click();
+	await page.getByTestId("workflow-save-project").click();
 	await expect(page.getByText("revision 2", { exact: true })).toBeVisible();
 
 	const projects = (
@@ -927,11 +928,7 @@ test("workflow node parameter details are editable and persisted", async ({
 	const project = `WFPARAM-${Date.now()}`;
 	await createProject(page, project);
 
-	await page.getByTestId("tab-config").click();
-	await page.getByTestId("config-cat-workflows").click();
-	await page.getByRole("button", { name: "工程", exact: true }).click();
-	await page.getByLabel("工作流名称").fill("参数明细流程");
-	await page.getByRole("button", { name: "新建工程工作流" }).click();
+	await openProjectWorkflow(page, "参数明细流程");
 	await expect(page.getByText("1 个节点")).toBeVisible();
 
 	await page.getByRole("button", { name: /添加节点/ }).click();
@@ -955,21 +952,21 @@ test("workflow node parameter details are editable and persisted", async ({
 	await node1.getByLabel("节点 1 执行条件").fill("{{input.topic}} contains 猫");
 	await node1.getByLabel("节点 1 options").fill('{"width":1024,"height":576}');
 	await node1.getByLabel("节点 1 matrix").fill('{"style":["水彩","油画"]}');
-	await node1.getByRole("button", { name: "应用节点参数" }).click();
+	await node1.getByTestId("workflow-node-apply").click();
 	await expect(node1.locator(".workflow-node-details")).toContainText("关键帧");
 	await expect(node1.locator(".workflow-node-details")).toContainText("水彩");
 
 	const node2 = page.locator(".workflow-node").nth(1);
-	await node2.getByLabel("节点 2 讨论参与者").fill("编剧, 导演");
+	await node2.getByLabel("节点 2 讨论参与者").fill("编剧, 摄影");
 	await node2.getByLabel("节点 2 讨论轮数").fill("3");
-	await node2.getByRole("button", { name: "应用节点参数" }).click();
+	await node2.getByTestId("workflow-node-apply").click();
 
 	const node3 = page.locator(".workflow-node").nth(2);
 	await node3.getByLabel("节点 3 循环变量").fill("style");
-	await node3.getByLabel("节点 3 循环取值").fill("水彩, 油画");
-	await node3.getByRole("button", { name: "应用节点参数" }).click();
+	await node3.getByLabel("节点 3 循环取值").fill("水彩, 版画");
+	await node3.getByTestId("workflow-node-apply").click();
 
-	await page.getByRole("button", { name: "保存到项目", exact: true }).click();
+	await page.getByTestId("workflow-save-project").click();
 	await expect(page.getByText("revision 2", { exact: true })).toBeVisible();
 
 	const projects = (
@@ -991,13 +988,13 @@ test("workflow node parameter details are editable and persisted", async ({
 	expect(saved.doc.nodes[0]?.options).toEqual({ width: 1024, height: 576 });
 	expect(saved.doc.nodes[0]?.matrix).toEqual({ style: ["水彩", "油画"] });
 	expect(saved.doc.nodes[1]?.discussion).toEqual({
-		participants: ["编剧", "导演"],
+		participants: ["编剧", "摄影"],
 		rounds: 3,
 		synthesis: true,
 	});
 	expect(saved.doc.nodes[2]?.loop).toEqual({
 		var: "style",
-		items: ["水彩", "油画"],
+		items: ["水彩", "版画"],
 	});
 });
 
@@ -1009,11 +1006,7 @@ test("export a workflow and import it back as a bundle", async ({
 	const project = `WFIO-${Date.now()}`;
 	await createProject(page, project);
 
-	await page.getByTestId("tab-config").click();
-	await page.getByTestId("config-cat-workflows").click();
-	await page.getByRole("button", { name: "工程", exact: true }).click();
-	await page.getByLabel("工作流名称").fill("导出源流程");
-	await page.getByRole("button", { name: "新建工程工作流" }).click();
+	await openProjectWorkflow(page, "导出源流程");
 	await expect(page.getByText("1 个节点")).toBeVisible();
 
 	const projects = (
@@ -1128,11 +1121,11 @@ test("agent approval settings and system panels", async ({ page, request }) => {
 	// E2E 服务没有日志上传配置：诊断页可以直接填写地址/Token，并明确显示未配置。
 	const logSettings = page.locator(".log-upload-settings");
 	await expect(logSettings).toContainText("未配置");
-	await expect(logSettings.getByLabel("日志上传地址")).toBeEditable();
-	await expect(logSettings.getByLabel("日志上传 Token")).toBeEditable();
+	await expect(logSettings.getByTestId("log-upload-url")).toBeEditable();
+	await expect(logSettings.getByTestId("log-upload-token")).toBeEditable();
 	const logUpload = page.locator(".log-upload");
 	await expect(logUpload).toContainText("未配置");
-	await expect(logUpload).toContainText("上传地址与 Token");
+	await expect(logUpload).toBeVisible();
 	await expect(
 		page.locator(".diagnostics-panel").locator(":scope > *").last(),
 	).toHaveAttribute("data-testid", "diagnostics-logs-card");

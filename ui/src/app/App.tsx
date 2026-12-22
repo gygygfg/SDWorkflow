@@ -39,7 +39,6 @@ import type { View } from "./tabs";
 import {
 	useAdobeFileEvents,
 	useAdobeQueue,
-	useCloseBehaviorSync,
 	useDrawerKeyboardAndResize,
 	useGlobalFileDrop,
 	useInitialProject,
@@ -47,8 +46,6 @@ import {
 	usePersistAgentCollapse,
 	usePersistSelectedProject,
 	useSidebarMobileAutoClose,
-	useThemeAccent,
-	useToastNavigation,
 	useViewShortcuts,
 } from "./useAppShell";
 
@@ -123,7 +120,6 @@ export function App() {
 	);
 	usePersistSelectedProject(selectedId);
 	usePersistAgentCollapse(agentCollapsed);
-	useCloseBehaviorSync();
 	useDrawerKeyboardAndResize(setMobileSidebar, setMobileAgent);
 	useSidebarMobileAutoClose(mobileSidebar, setMobileSidebar);
 
@@ -169,8 +165,6 @@ export function App() {
 		};
 	}, []);
 	useViewShortcuts(selectView);
-	useToastNavigation(selectView);
-	useThemeAccent();
 
 	const healthy = health.data?.data.status === "ok";
 	const version = health.data?.data.version;
@@ -221,6 +215,7 @@ export function App() {
 				healthLoading={health.isLoading}
 				selectedId={selectedId}
 				projectList={projectList}
+				projectsLoading={projects.isLoading}
 				onSelectProject={setSelectedId}
 				view={view}
 				onSelectView={selectView}

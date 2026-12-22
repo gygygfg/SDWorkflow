@@ -758,7 +758,7 @@ try {
         if (-not (Test-Path $lnk)) { $shortcutOk = $false; continue }
         $sc = $wsh.CreateShortcut($lnk)
         if ($sc.TargetPath -ne $script:DefaultExe) { $shortcutOk = $false }
-        if ($sc.Arguments -match "--desktop") { $shortcutOk = $false }
+        if ($sc.Arguments.Trim() -ne "") { $shortcutOk = $false }
     }
     $script:Metrics.shortcutsOk = $shortcutOk
     $script:Metrics.installDir = $script:InstallDir

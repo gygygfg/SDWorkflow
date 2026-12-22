@@ -119,14 +119,14 @@
 
 ### M6 收口切换
 
-- [x] Windows WebView2 壳 + NSIS 安装包
-- [x] Windows 安装包默认入口切换为 Rune 原生 `SDWorkflow.exe`（`sdwd.exe` 保留服务/CLI/WebView2 回退）
+- [x] Windows Rune 原生桌面端 + NSIS 安装包（无 WebView/wry/tao 依赖）
+- [x] `SDWorkflow.exe` 先渲染完整启动骨架，再由后台线程连接/拉起 `sdwd.exe --service`
+- [x] 彻底移除 Windows WebView2 桌面壳、`sdwd --desktop`、`WebView2Loader.dll` 与 CDP 验收
 - [x] Android 局域网 WebView 客户端 + debug APK
 - [x] Android 模拟器自动验收（安装/启动/React 挂载/截图，已跑通）
-- [x] Windows WebView2 验收（ebk Win10 + Win11 VM：安装/启动/CDP/同源 API/窗口截图）
-- [x] WebView2 上传（OS 真实点击 + 系统文件框）与文件拖放（CDP 真实文件路径）
-- [x] Explorer 拖文件到窗口的 OS 级拖拽真手势
-- [x] 单实例（第二次 `--desktop` 聚焦已有窗口并退出）
+- [x] Windows Rune 原生 UI 验收（UIA：安装/启动/骨架/窗口/同源 API/功能与截图）
+- [x] 原生窗口上传、拖放与队列/时间轴/审阅/工作流全链路验收
+- [x] 单实例（第二次启动聚焦已有 Rune 窗口并退出）
 - [x] 系统托盘（显示 / 退出）、最小化后从托盘恢复
 - [x] Authenticode 签名流水线（测试自签名验证通过；生产待真实代码签名证书）
 - [x] 可选 HTTPS（独立 TLS 监听，HTTP 回环给桌面壳）

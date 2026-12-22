@@ -1,6 +1,6 @@
-# ADR-0019：Windows 用 WebView2 壳，Android 用最小 WebView 客户端
+# ADR-0019：Windows 桌面壳与 Android 最小 WebView 客户端（Windows 部分已废止）
 
-- 状态：接受（后续已将安装包默认入口切换为 Rune 原生 `SDWorkflow.exe`，见文末补充）
+- 状态：Windows 部分已废止（2026-12-22 起由 Rune 原生桌面端取代）；Android 部分继续有效
 - 日期：2026-12-07
 
 ## 背景
@@ -10,7 +10,7 @@ Android 需要一个能连到桌面端的客户端。v1 的桌面壳、配对、
 
 ## 决策
 
-### Windows
+### Windows（历史方案，已废止）
 
 - `sdwd` 增加 `--desktop`：后台线程启动 axum，主线程用 `wry` + `tao` 打开 WebView2，
   地址指向 `http://127.0.0.1:8801/ui/`。
@@ -32,7 +32,7 @@ Android 需要一个能连到桌面端的客户端。v1 的桌面壳、配对、
 - 移除 v1 的 iroh/zxing/配对源码，避免 APK 依赖 v2 服务端没有的能力。
 - debug APK 直接用 Android debug key；release 走 `android/keystore.properties`。
 
-### 验收
+### 验收（Windows 为历史方案，已废止）
 
 - Windows：`SDW_WEBVIEW_DEBUG_PORT` 仅给 WebView2 加 `--remote-debugging-port`，
   `scripts/windows/acceptance.ps1` 用 CDP 确认 `/ui/` 页面目标、React 挂载、
@@ -52,11 +52,12 @@ Android 需要一个能连到桌面端的客户端。v1 的桌面壳、配对、
 - Android 截图验收在模拟器上跑通；Windows CDP 验收脚本需在真 Windows 上执行一次，
   上传/拖放的真手势仍要人工点。
 
-## 补充：安装包默认入口切换（2026-12-16）
+## 补充：Windows 桌面端已改为纯 Rune 原生（2026-12-22）
 
-- 安装包现在带两个 exe：`SDWorkflow.exe` = `crates/sdw-desktop` 的 Rune 原生桌面端
-  （开始菜单/桌面快捷方式与安装完成页默认启动，无参数）；`sdwd.exe` = 后台服务 / CLI /
-  `--desktop` WebView2 回退壳。`WebView2Loader.dll` 仍随包分发供 `sdwd.exe` 使用。
-- 上文第 18-20 行关于单 `SDWorkflow.exe` 布局、快捷方式参数 `--desktop` 的描述只适用于
-  2026-12-16 之前的旧包；单实例/托盘/WinRT/通知等系统集成当前仍由 `sdwd --desktop`
-  回退路径提供，尚未迁入原生入口。
+- 安装包只带 `SDWorkflow.exe`（Rune 原生桌面端）与 `sdwd.exe`（后台服务 / CLI）。
+  `sdwd --desktop`、`WebView2Loader.dll`、wry/tao 和 CDP 验收路径均已删除。
+- `SDWorkflow.exe` 启动后先渲染完整窗口骨架，再由后台线程连接或拉起同目录
+  `sdwd.exe --service`；连接失败时在骨架内显示原因和重试入口。
+- 单实例、系统托盘、关闭行为、WinRT Toast 与快捷方式均由原生端/后台服务承担；
+  Windows 真机界面验收改用 `scripts/windows/ux-gui-test.ps1` 的 UIAutomation 流程。
+- Android 仍使用最小 WebView 客户端访问 `/ui/`，不属于本次 Windows 桌面端清理范围。

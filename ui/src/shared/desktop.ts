@@ -5,18 +5,6 @@ import { configApi } from "./api/config";
 
 export type CloseBehavior = "tray" | "exit";
 
-export type NativeBridge = {
-	version?: number;
-	platform?: string;
-	accent?: string;
-	dark?: boolean;
-	setCloseBehavior?: (mode: CloseBehavior) => void;
-};
-
-export function nativeBridge(): NativeBridge | undefined {
-	return (window as Window & { sdwNative?: NativeBridge }).sdwNative;
-}
-
 /** 只接受 tray / exit；缺省、旧配置或损坏值都回落到默认的 tray。 */
 export function readCloseBehavior(value: unknown): CloseBehavior {
 	if (value && typeof value === "object") {

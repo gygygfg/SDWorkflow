@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { agentRouteContext, initializeProjectStorage } from "./helpers";
 
 test("missing generation style opens ask_user in the Agent bar and submits a click", async ({
 	page,
@@ -30,14 +31,14 @@ test("missing generation style opens ask_user in the Agent bar and submits a cli
 				value: "ink-cinema",
 				label: "电影感水墨",
 				description: "留白、飞白与电影镜头语言",
-				group: "国风传统",
+				group: "group-a",
 				preview_url: "/api/v1/styles/ink-cinema/frame",
 			},
 			{
 				value: "flat-vector",
 				label: "极简扁平",
 				description: "留白、清晰边界和克制配色",
-				group: "极简图形信息",
+				group: "group-b",
 				preview_url: null,
 			},
 		],
@@ -48,15 +49,10 @@ test("missing generation style opens ask_user in the Agent bar and submits a cli
 	let answered = false;
 	let answerBody: { selected?: string[]; cancelled?: boolean } | null = null;
 
-	await page.addInitScript((id) => {
-		window.localStorage.setItem("sdw.project.id", id);
-		// 验证弹窗出现时会自动展开收起的 Agent 栏。
-		window.localStorage.setItem("sdw.agent.collapsed", "1");
-	}, projectId);
+	await initializeProjectStorage(page, projectId, { collapseAgent: true });
 
 	await page.route("**/api/v1/agent/**", async (route) => {
-		const url = new URL(route.request().url());
-		const method = route.request().method();
+		const { url, method } = agentRouteContext(route);
 		const reply = (body: unknown) =>
 			route.fulfill({
 				status: 200,

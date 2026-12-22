@@ -53,61 +53,6 @@ fn install_tray(handle: rune::AppHandle<app::State>) -> Option<rune::Tray> {
     }
 }
 
-/// 原生桌面端只负责前台窗口；连不上服务时尝试拉起同目录的 `sdwd --service`，
-/// 与 `sdwd --desktop` 的前后台分离保持一致。`SDW_DESKTOP_NO_SPAWN=1` 可关闭。
-fn ensure_service() {
-    if std::env::var("SDW_DESKTOP_NO_SPAWN").is_ok_and(|v| v == "1") {
-        return;
-    }
-    let client = api::Client::from_env();
-    if client.health().is_ok() {
-        return;
-    }
-    let Ok(current) = std::env::current_exe() else {
-        return;
-    };
-    let Some(dir) = current.parent() else {
-        return;
-    };
-    let candidates: Vec<std::path::PathBuf> = match std::env::var("SDW_SERVICE_EXE") {
-        Ok(path) if !path.trim().is_empty() => vec![std::path::PathBuf::from(path)],
-        _ => {
-            let mut names = vec!["sdwd"];
-            if cfg!(windows) {
-                names = vec!["sdwd.exe", "SDWorkflow.exe"];
-            }
-            names
-                .into_iter()
-                .map(|name| dir.join(name))
-                .filter(|path| path != &current && path.is_file())
-                .collect()
-        }
-    };
-    let Some(service_exe) = candidates.into_iter().next() else {
-        return;
-    };
-    let mut command = std::process::Command::new(service_exe);
-    command
-        .arg("--service")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000);
-    }
-    if command.spawn().is_err() {
-        return;
-    }
-    for _ in 0..80 {
-        if client.health().is_ok() {
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-}
-
 /// 真正退出原生桌面端时，顺手结束同目录 `sdwd.exe --service` 后台服务；
 /// 默认托盘关窗不触发退出，服务继续跑。
 fn stop_service() {
@@ -245,25 +190,23 @@ fn main() {
     #[cfg(not(windows))]
     let _ = rune::set_app_icon(APP_ICON_PNG);
     configure_rune_labels();
-    if !rune::single_instance(APP_INSTANCE_ID) {
+    let headless = rune::is_headless();
+    if !headless && !rune::single_instance(APP_INSTANCE_ID) {
         return;
     }
-    ensure_service();
     let app = rune::App::new(app::app_spec())
         .keep_running()
-        .on_close_request(app::close_request)
-        .on_quit(on_quit);
+        .on_close_request(app::close_request);
+    if headless {
+        app.run();
+        return;
+    }
+    let app = app.on_quit(on_quit);
     let handle = app.handle();
     let reopen = handle.clone();
     let app = app.on_open_args(move |_, _, _| reopen.open());
-    let _tray = install_tray(handle.clone());
-    app.on_ready(move |_| {
-        handle.update(|state, tx| {
-            state.start_refresh();
-            tx.instant();
-        });
-    })
-    .run();
+    let _tray = install_tray(handle);
+    app.run();
     rune::release_instance();
 }
 
@@ -273,6 +216,53 @@ mod tests {
     use super::configure_rune_labels;
     use crate::app::tests::fixture;
     use rune::{App, Env, Key, KeyEvent, Mods, Runtime};
+
+    #[test]
+    fn startup_shows_skeleton_before_backend_is_ready() {
+        let mut rt = Runtime::new(
+            State::new(),
+            crate::ui::view,
+            (1440.0, 900.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        assert!(rt.state.service_booting);
+        assert!(rt.find("boot-skeleton").is_some());
+        assert!(rt.find("boot-topbar").is_some());
+        assert!(rt.find("boot-sidebar").is_some());
+        assert!(rt.find("boot-main").is_some());
+        assert!(rt.find("boot-agent").is_some());
+        assert!(rt.find("boot-statusbar").is_some());
+        assert!(rt.find("boot-notice").is_some());
+        assert!(rt.find("tab-files").is_none());
+
+        let top = rect_of(&rt, "boot-topbar");
+        let side = rect_of(&rt, "boot-sidebar");
+        let main = rect_of(&rt, "boot-main");
+        let agent = rect_of(&rt, "boot-agent");
+        let status = rect_of(&rt, "boot-statusbar");
+        assert!(top[3] > 0.0 && side[2] > 0.0 && main[2] > 0.0 && agent[2] > 0.0);
+        assert!(side[0] >= top[0] && main[0] >= side[0] + side[2] - 1.0);
+        assert!(agent[0] >= main[0] + main[2] - 1.0);
+        assert!(status[1] >= side[1] + side[3] - 1.0);
+
+        rt.update(|state, _| {
+            state.service_booting = false;
+            state.service_error = Some("无法连接本地服务".into());
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("boot-skeleton").is_some());
+        assert!(rt.find("boot-retry").is_some());
+        assert!(rt.find("boot-detail").is_some());
+
+        rt.update(|state, _| {
+            state.service_error = None;
+            state.health = fixture().health;
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("boot-skeleton").is_none());
+        assert!(rt.find("tab-files").is_some());
+    }
 
     #[test]
     fn tabs_alt_keys_and_filters_work_headlessly() {

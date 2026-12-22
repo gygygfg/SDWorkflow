@@ -12,8 +12,7 @@ dist/windows/SDWorkflow-<version>-setup.exe
 
 ```text
 SDWorkflow.exe          # Rune 原生桌面端（默认入口），嵌入 app.ico
-sdwd.exe                # 后台服务 / CLI / WebView2 回退壳（wry/tao），嵌入 app.ico
-WebView2Loader.dll      # sdwd.exe 的 WebView2 回退所需；原生入口不依赖
+sdwd.exe                # 后台服务 / CLI，嵌入 app.ico
 app.ico                 # 安装包/欢迎页/完成页/托盘/快捷方式图标
 install-deps.ps1        # 安装期依赖引导（装完自删）
 ui/dist/                # 前端静态文件
@@ -33,24 +32,20 @@ Uninstall.exe
 
 ```text
 SDWorkflow.exe                  # Rune 原生桌面端（自动拉起同目录 sdwd.exe --service）
-sdwd.exe --desktop              # 服务 + WebView2 回退窗口（默认只监听 127.0.0.1）
-sdwd.exe --desktop --lan        # 服务监听 0.0.0.0:18765，手机可访问
 sdwd.exe --service              # 只启动 HTTP 服务（后台服务/控制台）
+sdwd.exe --service --lan        # 服务监听 0.0.0.0:18765，手机可访问
 sdwd.exe                        # 只启动 HTTP 服务（兼容旧命令）
 ```
 
 - 默认入口 `SDWorkflow.exe` 是 `crates/sdw-desktop` 的 Rune 原生 GPU 界面，连接
-  `/api/v1`；连不上服务时自动拉起同目录的 `sdwd.exe --service`。`sdwd.exe --desktop`
-  保留 WebView2/React 完整回退（同时提供托盘、单实例、WinRT 通知等旧壳能力；
-  原生端目前尚未接管这些系统集成）。
+  `/api/v1`；窗口先显示完整占位骨架，再在后台线程连接 / 拉起同目录的
+  `sdwd.exe --service`。原 `sdwd.exe --desktop` WebView2 回退已彻底删除，传入该参数会直接报错。
 - 启动不弹黑框：两个 exe 的 release 都按 Windows GUI 子系统链接（`windows_subsystem = "windows"`），
   双击/快捷方式不分配控制台；`sdwd.exe models`/`update`/`sources`/`style-assets` 等 CLI
   子命令启动时 `AttachConsole(ATTACH_PARENT_PROCESS)` 挂到调用方终端，输出照常可见。
 - 默认端口：`127.0.0.1:18765`（`--lan` 为 `0.0.0.0:18765`），避开常用的
   8801/8080/3000；`SDW_ADDR` 指定时仍以它为准。TLS 默认仍是 `0.0.0.0:8443`。
-- 窗口外观：`sdwd.exe --desktop` 启动时套 DWM 深色标题栏 / Mica 背景 / 圆角（Win11 原生应用
-  同一套合成属性），Win10 自动退化为深色标题栏；先隐藏窗口再套属性，避免启动闪白。
-  原生 `SDWorkflow.exe` 使用 Rune 原生 GPU 窗口（V1 深色色板 + 紫色副强调），
+- 窗口外观：`SDWorkflow.exe` 使用 Rune 原生 GPU 窗口（V1 深色色板 + 紫色副强调），
   通过 `build.rs` 嵌入 `app.ico` 并调用 `rune::set_app_icon_resource(1)` 设置窗口/任务栏图标。
 - 工作台：顶栏为「文件 / 剪辑 / 审阅 / 任务 / 3D / 素材源 / 平台 / 导出 / 配置」，
   切换标签会换一整套左侧栏与主区；`Alt+1…9` 快捷切换。
@@ -74,19 +69,13 @@ sdwd.exe                        # 只启动 HTTP 服务（兼容旧命令）
   「高级」折叠区，ComfyUI 工作流用 `.json` 文件导入。
 - 界面右侧常驻 322px Agent 聊天栏（所有工作台）：会话下拉 + 新对话 + 消息滚动 + 输入框，
   可收起成 36px 窄轨；窄屏隐藏。
-- 系统集成（WinRT/Win32，`sdwd.exe --desktop` 回退壳）：作业完成/失败弹 Windows 通知并
-  闪烁任务栏；有运行中作业时任务栏图标显示进度；点通知把窗口拉到前台并跳到任务页。
-  原生默认入口尚未接管这些系统集成；安装器默认快捷方式直接启动 `SDWorkflow.exe`（无参数）。
-- 界面主色跟随系统强调色：桌面壳读 `HKCU\...\DWM\ColorizationColor`，把强调色注入
-  `window.sdwNative.accent`，DOM 就绪后写 CSS 变量 `--accent`（系统换色 2.5s 内更新）；
-  浏览器里没有 `sdwNative` 时保持内置蓝 `#7aa2f7`。验收用 CDP 断言
-  `window.sdwNative` 存在且 `--accent` 为 `#rrggbb`。
+- 系统集成：后台服务通过 WinRT 发送作业完成/失败 Toast；Rune 原生端提供系统托盘、
+  单实例和关闭到托盘/退出进程配置。安装器默认快捷方式直接启动 `SDWorkflow.exe`（无参数）。
+- 浏览器 UI 不注入旧桌面桥：`window.sdwNative`、CDP 注入和 WebView2 主题脚本已删除；
+  `/ui/` 只作为浏览器 / Android 客户端页面使用。
 - 图标：`sdwd` 与 `sdw-desktop` 的 `build.rs` 都把 `scripts/windows/app.ico` 嵌进 exe；
   NSIS 用 `MUI_ICON`/`MUI_UNICON`，安装包、欢迎页、完成页、卸载器、桌面快捷方式和托盘都用同一张图标。
-  原生入口通过 `rune::set_app_icon_resource(1)` 使用 exe 图标资源；`sdwd --desktop` 回退壳的
-  窗口标题栏/任务栏图标单独由 `tao::window::Icon` 设置（资源是 `crates/sdwd/assets/app.png`）。
-- Windows 11 自带 WebView2；缺失时安装器用微软官方 Evergreen 引导器联网静默补装
-  （约 2MB，失败不阻塞，应用会回退浏览器）。
+  原生入口通过 `rune::set_app_icon_resource(1)` 使用 exe 图标资源。
 - ffmpeg/ffprobe：安装器下载到 `<安装目录>\bin`（npmmirror `ffmpeg-static b6.0`
   优先，gyan.dev 兜底；已存在则跳过）。`sdwd` 启动时把 `bin/` 和 `SDW_HOME/bin`
   加进 PATH，导出 MP4 / 视频体检不需要用户自己装 ffmpeg。
@@ -95,18 +84,16 @@ sdwd.exe                        # 只启动 HTTP 服务（兼容旧命令）
   ebk Win10 22H2 + Win11 25H2 实测：首次安装 **47–49s**（含下载、校验、解压），
   `install-deps.log` 记录 `ffmpeg/ffprobe 安装成功`；覆盖安装和自动更新会跳过已装依赖。
 - 安装包细节：`setup.exe` 写入四段文件版本与产品名（属性页可查）；升级前先删旧
-  `ui/`，避免带 hash 的前端资源越装越多；WebView2/ffmpeg 步骤都加 `nsExec` 超时兜底，
+  `ui/`，避免带 hash 的前端资源越装越多；ffmpeg 步骤加 `nsExec` 超时兜底，
   网络卡死不会让安装程序停在进度页；“应用和功能”里的 EstimatedSize 按实际量级写。
-- 前后端分离：`sdwd --service` 是独立的后台服务进程；原生 `SDWorkflow.exe` 与
-  `sdwd --desktop` 都只负责前台窗口。前台启动先探测本地 `/health`；连不上就自动拉起
-  `--service`，已经有服务就直接复用。`--desktop` 回退壳的托盘/任务栏在界面进程里，
+- 前后端分离：`sdwd --service` 是独立的后台服务进程；`SDWorkflow.exe` 只负责原生窗口。
+  前台启动先探测本地 `/health`；连不上就自动拉起 `--service`，已经有服务就直接复用。
   关进托盘后服务照常跑。
-- 单实例（`sdwd --desktop` 回退壳）：同一用户下第二次 `--desktop` 会把已有窗口
+- 单实例（Rune 原生端）：同一用户下第二次启动 `SDWorkflow.exe` 会把已有窗口
   （包括收进托盘的隐藏窗口）拉到前台并立刻退出，不会起第二个窗口，也不会重复起服务。
 - 默认入口与安装完成页：安装器创建的快捷方式和完成页「立即启动」都直接运行
-  `SDWorkflow.exe`（无 `--desktop`）；`sdwd.exe --desktop` 仅作回退命令。
-  `scripts/check-packaging.sh` 会静态检查这两行，并检查两个 exe 都被安装、
-  `SDWorkflow.exe` 不依赖 `WebView2Loader.dll` 而 `sdwd.exe` 依赖它。
+  `SDWorkflow.exe`（无参数）。`scripts/check-packaging.sh` 检查 WebView/wry/tao 与
+  `WebView2Loader.dll` 已不存在，并检查两个 exe 都不依赖 `WebView2Loader.dll`。
 - 系统托盘：右键/左键图标有“显示 SDWorkflow / 退出”。**默认关窗收进托盘继续后台运行**
   （`desktop/default.close_behavior=tray`）；配置 → 桌面可改为“退出进程”，
   此时前台与后台服务一起结束；托盘“退出”始终强制结束两者。
@@ -123,9 +110,8 @@ sdwd.exe                        # 只启动 HTTP 服务（兼容旧命令）
   禁止用于生产；没有 TLS 时还会打印明文警告。
   需要 token 时设置 `SDW_TOKEN`：**本机回环打开 `/ui/` 会自动下发 Cookie**，
   桌面壳/本机浏览器直接可用；手机 WebView 当前不会自动带 token，远程仍需 Bearer。
-- 启动失败（端口被占用、数据库损坏、配置缺失）会退出码 1，并写
-  `%LOCALAPPDATA%\SDWorkflow\logs\desktop.log`；交互启动还会弹错误框，
-  不会停在空白窗口。自动验收用 `SDW_NO_DIALOG=1` 跳过弹窗。
+- 启动失败（端口被占用、数据库损坏、配置缺失）：后台服务非零退出并输出错误；原生端在
+  启动骨架的错误面板显示原因、提供重试，不会停在空白窗口。
 
 ### 构建
 
@@ -417,30 +403,17 @@ powershell -ExecutionPolicy Bypass -File scripts\windows\acceptance.ps1
 2. 检查桌面/开始菜单快捷方式指向 `SDWorkflow.exe` 且不带参数；
    用临时 `SDW_HOME` 启动原生 `SDWorkflow.exe`，确认窗口标题 `SDWorkflow`、
    `/api/v1/health` 正常、自动拉起 1 个 `sdwd.exe --service`，截图后清理；
-3. 启动回退 `sdwd.exe --desktop`，等 `/health`、`/api/v1/health`，确认界面/后台服务
-   各 1 个进程；再启动第二个 `--desktop` 确认它很快退出、窗口仍只有 1 个
-   （单实例 + 前后端分离）；
-4. 托盘：找 `SDWorkflowTray` 隐藏窗口，最小化主窗口后发“显示”命令，窗口应恢复；
-   检查 `WM_GETICON`/窗口类图标非空；关窗应隐藏到托盘且进程不退出，再次
-   `--desktop` 只恢复窗口；配置 → 桌面能看到“最小化托盘 / 退出进程”；
-5. 设置 `SDW_WEBVIEW_DEBUG_PORT` 让 WebView2 开 CDP，轮询 `/json` 找到页面目标，
-   用 `Runtime.evaluate` 确认 `#root` 真的挂载了 React（`ui_ready`）；
-6. 用 `Page.captureScreenshot` 存 `dist/acceptance/windows-webview2.png`；
-7. 用 guest 内 GDI 再截一张交互桌面 `windows-desktop.png`（确认窗口真的在 Console 会话里）；
-8. 在页面里 `fetch('/api/v1/projects')` 确认同源 API 可用；
-9. UI 上传/拖放：创建工程 → OS 鼠标真实点击“导入素材” → 系统文件框里填绝对路径并确认 →
-   等素材出现；再用 CDP `Input.dispatchDragEvent`（带真实文件路径）拖进素材面板；
-10. Explorer 真拖拽：打开 `C:\OEM`，UIAutomation 找到 `sdw-osdrag.png`，OS 鼠标按住拖到
-    素材面板松手，等第三条件；
-11. 边界：同一文件重复拖拽必须去重、0 字节文件必须被拒绝并提示；
-12. 托盘“退出”命令，前台与后台进程都应结束；删除临时数据、静默卸载。
+3. 启动 `sdwd.exe --service`，检查 `/health`、`/api/v1/health`、诊断、同步快照、供应商、
+   结构化日志和本机 Cookie；
+4. 验证工程/分支/素材 API 数据链、`.sdwpack` 打包导入、审阅、回收站、工作流导出导入、
+   中文文件名上传、65MB 413、自动更新、签名、自签 CA、运行中覆盖安装；
+5. 调用 `scripts\windows\ux-gui-test.ps1`：用 Windows UI Automation 操作真实 Rune 窗口，
+   覆盖九个工作台、启动骨架、P 图、时间轴、3D、Agent、托盘、单实例、关窗后台和退出行为；
+6. 删除临时数据、静默卸载。
 
 参数：`-SkipInstall`（复用已安装版本）、`-SkipUninstall`、`-SkipUiTest`、`-KeepHome`、
 `-Setup <path>`、`-DataHome <dir>`、`-Artifacts <dir>`、`-ResultPath <file>`、`-Port 8801`、
-`-DebugPort 9333`、`-TimeoutSec 120`、`-NoScreenshot`。
-
-`SDW_WEBVIEW_DEBUG_PORT` 只在设置时给 WebView2 加 `--remote-debugging-port`，
-生产启动不带这个变量。
+`-TimeoutSec 120`。
 
 ### 自动化 VM 验收（ebk）
 
@@ -453,10 +426,9 @@ Linux 主机没有 Windows 时，可以用 ephemeral-build-kit 起一次性 Wind
 install.bat                          # 仓库模板 scripts/windows/ebk-oem/install.bat
 sdw-acceptance.ps1                   # 本仓库 scripts/windows/acceptance.ps1
 SDWorkflow-setup.exe                 # dist/installers/*-setup.exe
-MicrosoftEdgeWebview2Setup.exe       # 可选；Win10 缺 WebView2 时静默安装
 ```
 
-2. `install.bat` 会等共享目录、按需装 WebView2、延迟 45 秒（让 noVNC 录制先连上），
+2. `install.bat` 会等共享目录、延迟 45 秒（让 noVNC 录制先连上），
    然后运行 acceptance，把 `RESULT_winaccept.json` / 日志 / 截图写回 `\\host.lan\Data`。
    `RESULT` 的 `status=pass` 就是 ebk 的成功标记。
 
@@ -475,18 +447,18 @@ node <ebk>/scripts/ebk-run.mjs --os-id win10 --run-id winaccept \
 
 ```text
 <test-dir>/RESULT_winaccept.json        # {"status":"pass",...}
+<test-dir>/RESULT_uxgui.json            # Rune 原生窗口 UIA 验收结果
 <test-dir>/windows-acceptance.log       # UTF-8 步骤日志
-<test-dir>/windows-webview2.png         # CDP 页面截图
-<test-dir>/windows-desktop.png          # 交互桌面截图（含窗口和任务栏）
-<test-dir>/windows-tray.png             # 托盘“显示”后恢复的窗口
-<test-dir>/windows-ui-after-click.png   # 真实点击后的系统文件框
-<test-dir>/windows-ui-after-drop.png    # CDP 拖放后素材面板（2 条）
-<test-dir>/windows-ui-after-osdrag.png  # Explorer 真拖拽后素材面板（3 条）
+<test-dir>/windows-native-default.png   # 原生默认入口窗口截图
+<test-dir>/ux-gui.log                   # Rune 原生窗口操作日志
+<test-dir>/ux-detail.json               # UIA 检查项与指标
+<test-dir>/ux-*.png                     # 工作台、托盘与失败现场截图
 <test-dir>/install-deps.log             # 安装期 ffmpeg/ffprobe 下载与校验记录
 artifacts/.../page@*.webm               # noVNC 录制
 ```
 
-已实测：
+以下为历史 WebView2 构建的实测记录，保留用于追溯；当前 Windows 桌面端已不包含
+WebView2，验收以 Rune 原生窗口的 UIA 用例为准。
 
 | 系统 | 结果 |
 |---|---|
@@ -519,11 +491,9 @@ Windows 11 用官方 en-US Consumer ISO + `--version-url` 安装（本地 zh-CN 
 的 unattend 会被 Setup 忽略，停在产品密钥页）。VM 验收优先用 Win10 22H2、
 官方 en-US Consumer 25H2 或 dockur 支持的版本。
 
-实现细节：真实点击用 Win32 `SetCursorPos` + `mouse_event`；文件框架不用键盘输入
-（中文键盘布局会把 `\` 打成 `、`），而是 `FindWindowEx` 找文件名 Edit → `WM_SETTEXT`
-→ 给对话框发 `IDOK`。CDP 拖放用 `Input.setInterceptDrags` + `Input.dispatchDragEvent`
-的 `data.files` 传真实文件路径；Explorer 拖拽用 Shell.Application 开窗 + UI Automation
-定位文件图标，OS 鼠标按住移动到素材面板松手（OLE 拖放）。
+实现细节：现代码路径由 `acceptance.ps1` 启动独立 `sdwd.exe --service` 验证 HTTP/API，
+再调用 `ux-gui-test.ps1` 用 UIAutomation + Win32 鼠标事件操作真实 Rune 原生窗口；
+不再启动 WebView、CDP 或远程调试端口。
 
 注意：noVNC 录制可能漏掉硬件合成的窗口（画面里只有桌面），窗口是否真的出现要看
 `windows-desktop.png`（guest 内 GDI 截图）。
@@ -678,7 +648,7 @@ Code Signing 证书给 `frpc.exe` 做 Authenticode 签名（含 PE checksum）�
 ## 已知限制
 
 - Windows 安装包支持自动更新：更新源/公钥来自打包环境 `.env` 并写入安装包 `.env`（清单 + Ed25519 + SHA-256，见 `updates.md`），显式空关闭；代码签名、单实例、托盘、覆盖安装已支持。
-- Windows VM 验收覆盖安装/启动/WebView2 渲染/同源 API；上传、拖放的真手势仍要人工点一次。
+- Windows VM 验收覆盖安装/启动/Rune 原生窗口与 UIA/同源 API；上传、拖放的极端手势仍需真机复核。
 - Windows 11 25H2 ISO 的 unattend 会被 Setup 忽略（停产品密钥页），VM 验收先用 Win10 22H2 或 dockur 支持的 Win11 ISO。
 - noVNC 录制可能漏掉硬件合成窗口，窗口证据以 guest 内 `windows-desktop.png` 为准。
 - Android WebView 的上传/拖放手势仍需人工在真机点一次；自动化只覆盖

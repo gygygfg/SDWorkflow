@@ -758,8 +758,285 @@ fn project_name<'a>(s: &'a State, project_id: &'a str) -> &'a str {
 // ================================================================
 // 根视图
 // ================================================================
+fn skeleton_bar(p: &Palette, width: f32, height: f32) -> El {
+    el().w(width)
+        .max_w_full()
+        .h(height)
+        .radius((height * 0.28).min(7.0))
+        .fill(p.panel2)
+}
+
+fn boot_skeleton(s: &State, p: &Palette) -> El {
+    let mut top = row()
+        .key("boot-topbar")
+        .w_full()
+        .h(s.layout.topbar_height.max(42.0))
+        .px(12.0)
+        .gap(8.0)
+        .center_y()
+        .fill(p.panel)
+        .border(1.0, p.border)
+        .child(skeleton_bar(p, 112.0, 18.0))
+        .child(el().w(1.0).h(22.0).fill(p.border))
+        .child(skeleton_bar(p, 132.0, 28.0))
+        .child(skeleton_bar(p, 54.0, 28.0))
+        .child(skeleton_bar(p, 72.0, 28.0))
+        .child(skeleton_bar(p, 82.0, 26.0))
+        .child(el().w(1.0).h(22.0).fill(p.border));
+    for width in [46.0, 46.0, 46.0, 46.0, 44.0, 46.0, 46.0, 46.0, 46.0] {
+        top = top.child(skeleton_bar(p, width, 28.0));
+    }
+    top = top
+        .child(el().grow(1.0))
+        .child(skeleton_bar(p, 64.0, 28.0))
+        .child(skeleton_bar(p, 68.0, 28.0));
+
+    let mut sidebar = col()
+        .key("boot-sidebar")
+        .w(208.0)
+        .h_full()
+        .padding(12.0)
+        .gap(9.0)
+        .fill(p.panel)
+        .border(1.0, p.border)
+        .child(skeleton_bar(p, 52.0, 12.0))
+        .child(skeleton_bar(p, 182.0, 30.0))
+        .child(skeleton_bar(p, 182.0, 30.0))
+        .child(skeleton_bar(p, 182.0, 30.0))
+        .child(skeleton_bar(p, 182.0, 30.0));
+    sidebar = sidebar
+        .child(el().w_full().h(1.0).fill(p.border))
+        .child(skeleton_bar(p, 62.0, 12.0));
+    for _ in 0..4 {
+        sidebar = sidebar.child(skeleton_bar(p, 182.0, 46.0));
+    }
+
+    let mut main = col()
+        .key("boot-main")
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .padding(s.layout.main_padding.max(12.0))
+        .gap(s.layout.main_gap.max(9.0))
+        .fill(p.bg)
+        .child(
+            row()
+                .w_full()
+                .gap(10.0)
+                .center_y()
+                .child(skeleton_bar(p, 210.0, 20.0))
+                .child(el().grow(1.0))
+                .child(skeleton_bar(p, 70.0, 24.0))
+                .child(skeleton_bar(p, 70.0, 24.0)),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(10.0)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .h(94.0)
+                        .padding(12.0)
+                        .gap(8.0)
+                        .radius(8.0)
+                        .fill(p.card)
+                        .border(1.0, p.border)
+                        .child(skeleton_bar(p, 54.0, 10.0))
+                        .child(skeleton_bar(p, 92.0, 22.0))
+                        .child(skeleton_bar(p, 120.0, 10.0)),
+                )
+                .child(
+                    col()
+                        .grow(1.0)
+                        .h(94.0)
+                        .padding(12.0)
+                        .gap(8.0)
+                        .radius(8.0)
+                        .fill(p.card)
+                        .border(1.0, p.border)
+                        .child(skeleton_bar(p, 54.0, 10.0))
+                        .child(skeleton_bar(p, 92.0, 22.0))
+                        .child(skeleton_bar(p, 120.0, 10.0)),
+                )
+                .child(
+                    col()
+                        .grow(1.0)
+                        .h(94.0)
+                        .padding(12.0)
+                        .gap(8.0)
+                        .radius(8.0)
+                        .fill(p.card)
+                        .border(1.0, p.border)
+                        .child(skeleton_bar(p, 54.0, 10.0))
+                        .child(skeleton_bar(p, 92.0, 22.0))
+                        .child(skeleton_bar(p, 120.0, 10.0)),
+                ),
+        );
+    for row_width in [0.94, 0.82, 0.88, 0.72, 0.9, 0.63] {
+        main = main.child(
+            col()
+                .w_full()
+                .h(58.0)
+                .padding(11.0)
+                .gap(7.0)
+                .radius(8.0)
+                .fill(p.card)
+                .border(1.0, p.border)
+                .child(skeleton_bar(p, 110.0, 10.0))
+                .child(skeleton_bar(p, 600.0 * row_width, 12.0)),
+        );
+    }
+
+    let mut agent = col()
+        .key("boot-agent")
+        .w(318.0)
+        .h_full()
+        .padding(12.0)
+        .gap(9.0)
+        .fill(p.panel)
+        .border(1.0, p.border)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(skeleton_bar(p, 42.0, 14.0))
+                .child(skeleton_bar(p, 166.0, 28.0))
+                .child(skeleton_bar(p, 28.0, 28.0)),
+        );
+    for width in [220.0, 188.0, 236.0, 164.0] {
+        agent = agent.child(
+            col()
+                .w_full()
+                .padding(10.0)
+                .gap(6.0)
+                .radius(8.0)
+                .fill(p.card2)
+                .border(1.0, p.border)
+                .child(skeleton_bar(p, width * 0.72, 10.0))
+                .child(skeleton_bar(p, width, 10.0))
+                .child(skeleton_bar(p, width * 0.55, 10.0)),
+        );
+    }
+    agent = agent.child(el().grow(1.0)).child(
+        col()
+            .w_full()
+            .h(92.0)
+            .padding(10.0)
+            .gap(8.0)
+            .radius(9.0)
+            .fill(p.input)
+            .border(1.0, p.border)
+            .child(skeleton_bar(p, 204.0, 11.0))
+            .child(skeleton_bar(p, 150.0, 11.0))
+            .child(el().grow(1.0))
+            .child(skeleton_bar(p, 54.0, 26.0)),
+    );
+
+    let body = row()
+        .key("boot-body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .fill(p.bg)
+        .child(sidebar)
+        .child(main)
+        .child(agent);
+    let statusbar = row()
+        .key("boot-statusbar")
+        .w_full()
+        .h(s.layout.statusbar_height.max(26.0))
+        .px(12.0)
+        .gap(14.0)
+        .center_y()
+        .fill(p.panel)
+        .border(1.0, p.border)
+        .child(skeleton_bar(p, 64.0, 8.0))
+        .child(skeleton_bar(p, 74.0, 8.0))
+        .child(skeleton_bar(p, 120.0, 8.0))
+        .child(el().grow(1.0))
+        .child(skeleton_bar(p, 90.0, 8.0));
+
+    let (title, detail, tone) = if let Some(error) = &s.service_error {
+        ("无法连接本地服务", error.as_str(), p.danger)
+    } else if s.service_booting {
+        (
+            "正在启动 SDWorkflow",
+            "正在连接后台服务；未运行时会自动拉起 sdwd --service。",
+            p.accent,
+        )
+    } else {
+        (
+            "正在加载工作台",
+            "后台服务已就绪，正在读取当前工程与工作流。",
+            p.accent_alt,
+        )
+    };
+    let mut notice = col()
+        .key("boot-notice")
+        .w(430.0)
+        .max_w_frac(0.82)
+        .padding(22.0)
+        .gap(10.0)
+        .radius(10.0)
+        .fill(p.panel)
+        .border(1.0, tone.alpha(0.65))
+        .shadow(0.8, 18.0, p.shadow)
+        .child(text(title).font(theme::heading()).color(p.text))
+        .child(
+            copy_text(detail.to_string())
+                .key("boot-detail")
+                .font(theme::BODY)
+                .color(if s.service_error.is_some() {
+                    p.danger
+                } else {
+                    p.muted
+                })
+                .wrap(),
+        );
+    if s.service_error.is_some() {
+        notice = notice.child(
+            row().w_full().justify_end().child(
+                button("boot-retry", "重试连接", p, false)
+                    .on_press(|s: &mut State| s.retry_service_boot()),
+            ),
+        );
+    } else {
+        notice = notice.child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .child(el().w(76.0).h(5.0).radius(2.5).fill(tone.alpha(0.85)))
+                .child(el().grow(1.0).h(5.0).radius(2.5).fill(p.panel2)),
+        );
+    }
+    let scrim = el()
+        .key("boot-scrim")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .center()
+        .fill(Color::BLACK.alpha(0.46))
+        .child(notice);
+
+    col()
+        .key("boot-skeleton")
+        .w_full()
+        .h_full()
+        .fill(p.bg)
+        .child(top)
+        .child(body)
+        .child(statusbar)
+        .child(scrim)
+        .clip_rounded(0.0)
+}
+
 pub fn view(s: &State, _cx: &mut Cx<State>) -> El {
     let p = palette();
+    if s.waiting_for_first_snapshot() {
+        return boot_skeleton(s, &p);
+    }
     let top = topbar(s, &p);
     let project_bar = if s.project_menu_open {
         Some(project_menu(s, &p))

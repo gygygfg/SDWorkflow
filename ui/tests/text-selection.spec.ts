@@ -1,6 +1,6 @@
 import { expect, type Locator, test } from "@playwright/test";
 
-import { createProject } from "./helpers";
+import { createProject, openProjectWorkflow, selectAllText } from "./helpers";
 
 test("chrome labels stay unselectable while editable and copyable fields allow selection", async ({
 	page,
@@ -32,14 +32,7 @@ async function expectSelectableWithCopyMenu(locator: Locator) {
 		await locator.evaluate((node) => getComputedStyle(node).userSelect),
 	).toBe("text");
 
-	const selected = await locator.evaluate((node) => {
-		const range = document.createRange();
-		range.selectNodeContents(node);
-		const current = window.getSelection();
-		current?.removeAllRanges();
-		current?.addRange(range);
-		return current?.toString() ?? "";
-	});
+	const selected = await selectAllText(locator);
 	expect(selected.replace(/\s+/g, "")).toContain(expected.slice(0, 24));
 
 	const contextMenuAllowed = await locator.evaluate((node) =>
@@ -75,11 +68,7 @@ test("diagnostics, log upload and workflow parameters stay selectable", async ({
 	);
 
 	await createProject(page, `TEXT-COPY-${Date.now()}`);
-	await page.getByTestId("tab-config").click();
-	await page.getByTestId("config-cat-workflows").click();
-	await page.getByRole("button", { name: "工程", exact: true }).click();
-	await page.getByLabel("工作流名称").fill(`参数可复制-${Date.now()}`);
-	await page.getByRole("button", { name: "新建工程工作流" }).click();
+	await openProjectWorkflow(page, `参数可复制-${Date.now()}`);
 	await expect(page.getByText("1 个节点", { exact: true })).toBeVisible();
 
 	const details = page.locator(".workflow-node-details").first();

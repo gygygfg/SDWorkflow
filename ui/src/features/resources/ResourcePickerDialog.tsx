@@ -1,4 +1,5 @@
 import { type ReactNode, useEffect, useMemo, useState } from "react";
+import { useModalEscape } from "../../shared/useModalEscape";
 
 export type ResourcePickerItem = {
 	id: string;
@@ -47,14 +48,7 @@ export function ResourcePickerDialog({
 		setDraft(selectedKey ? selectedKey.split("\u0000") : []);
 	}, [open, selectedKey]);
 
-	useEffect(() => {
-		if (!open) return;
-		const onKey = (event: KeyboardEvent) => {
-			if (event.key === "Escape") onClose();
-		};
-		window.addEventListener("keydown", onKey);
-		return () => window.removeEventListener("keydown", onKey);
-	}, [onClose, open]);
+	useModalEscape(open, onClose);
 
 	const visible = useMemo(() => {
 		const needle = query.trim().toLowerCase();
@@ -184,7 +178,12 @@ export function ResourcePickerDialog({
 					<button type="button" className="ghost" onClick={onClose}>
 						取消
 					</button>
-					<button type="button" className="primary" onClick={confirm}>
+					<button
+						type="button"
+						className="primary"
+						data-testid="resource-picker-confirm"
+						onClick={confirm}
+					>
 						确定选择
 					</button>
 				</footer>

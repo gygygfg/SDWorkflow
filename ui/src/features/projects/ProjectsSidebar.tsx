@@ -93,7 +93,9 @@ export function ProjectsSidebar({ selectedId, onSelect }: Props) {
 					className="create-project-creative"
 					data-guide-id="new-project-creative"
 				>
-					<summary>创作设定（画风 / 人物 / 场景，可选）</summary>
+					<summary data-testid="new-project-creative-toggle">
+						创作设定（画风 / 人物 / 场景，可选）
+					</summary>
 					<ProjectCreativeForm
 						value={creative}
 						onChange={setCreative}

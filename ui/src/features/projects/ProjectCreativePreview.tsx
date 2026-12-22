@@ -61,7 +61,10 @@ const GROUPS = [
 	{ id: "constraints", title: "参考与约束", fields: CONSTRAINT_FIELDS },
 ];
 
-function textValue(creative: ProjectCreative, key: keyof ProjectCreative): string {
+function textValue(
+	creative: ProjectCreative,
+	key: keyof ProjectCreative,
+): string {
 	const value = creative[key];
 	if (typeof value !== "string") return "";
 	const trimmed = value.trim();
@@ -112,9 +115,7 @@ export function ProjectCreativePreview({
 		characterIds.length +
 		scenes.length +
 		keywords.length;
-	const hasVisual = Boolean(
-		styleId || customStyle || characterIds.length > 0,
-	);
+	const hasVisual = Boolean(styleId || customStyle || characterIds.length > 0);
 
 	return (
 		<section
@@ -130,7 +131,10 @@ export function ProjectCreativePreview({
 			</header>
 
 			{filledCount === 0 ? (
-				<div className="content-preview-empty" data-testid="creative-preview-empty">
+				<div
+					className="content-preview-empty"
+					data-testid="creative-preview-empty"
+				>
 					<strong>暂无项目设定</strong>
 					<span className="muted">当前工程还没有可预览的创作内容</span>
 				</div>
@@ -159,7 +163,9 @@ export function ProjectCreativePreview({
 										) : null}
 										{customStyle ? (
 											<>
-												<span className="content-preview-kicker">自定义画风</span>
+												<span className="content-preview-kicker">
+													自定义画风
+												</span>
 												<span className="content-preview-value">
 													{customStyle}
 												</span>
@@ -188,10 +194,7 @@ export function ProjectCreativePreview({
 													</span>
 												))
 											: characterIds.map((id) => (
-													<span
-														key={id}
-														className="content-preview-character"
-													>
+													<span key={id} className="content-preview-character">
 														<span>{id}</span>
 													</span>
 												))}
@@ -240,8 +243,8 @@ export function ProjectCreativePreview({
 						>
 							<h3>场景清单</h3>
 							<ul className="content-preview-list">
-								{scenes.map((scene, index) => (
-									<li key={`${scene}-${index}`}>{scene}</li>
+								{scenes.map((scene) => (
+									<li key={scene}>{scene}</li>
 								))}
 							</ul>
 						</section>

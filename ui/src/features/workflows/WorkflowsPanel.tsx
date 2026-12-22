@@ -551,6 +551,7 @@ function NodeParamsEditor({
 					<button
 						type="button"
 						className="ghost"
+						data-testid="workflow-node-apply"
 						onClick={apply}
 						disabled={disabled}
 					>
@@ -1061,6 +1062,7 @@ export function WorkflowsPanel({ projectId }: { projectId: string | null }) {
 					<button
 						type="button"
 						className={scope === "project" ? "nav-button active" : "nav-button"}
+						data-testid="workflow-scope-project"
 						onClick={() => {
 							setScope("project");
 							setEditorOpen(false);
@@ -1123,6 +1125,7 @@ export function WorkflowsPanel({ projectId }: { projectId: string | null }) {
 				<div className="config-actions">
 					<input
 						aria-label="工作流名称"
+						data-testid="workflow-name"
 						value={name}
 						placeholder="新工作流名称"
 						onChange={(event) => setName(event.target.value)}
@@ -1130,6 +1133,7 @@ export function WorkflowsPanel({ projectId }: { projectId: string | null }) {
 					<button
 						type="button"
 						className="ghost"
+						data-testid="workflow-new"
 						onClick={() => create.mutate()}
 						disabled={(scope === "project" && !projectId) || create.isPending}
 					>
@@ -1173,7 +1177,9 @@ export function WorkflowsPanel({ projectId }: { projectId: string | null }) {
 			</section>
 
 			{message && !editorOpen ? (
-				<p className="muted styles-message">{message}</p>
+				<p className="muted styles-message" data-testid="workflow-message">
+					{message}
+				</p>
 			) : null}
 			{actionError && !editorOpen ? (
 				<p className="form-error">{actionError}</p>
@@ -1209,12 +1215,15 @@ export function WorkflowsPanel({ projectId }: { projectId: string | null }) {
 									<span className="badge">revision {selected.revision}</span>
 								) : null}
 								{selected?.builtin ? (
-									<span className="badge">内置 · 保存为副本</span>
+									<span className="badge" data-testid="builtin-copy-badge">
+										内置 · 保存为副本
+									</span>
 								) : null}
 							</div>
 							<button
 								type="button"
 								className="ghost small"
+								data-testid="workflow-close-editor"
 								aria-label="关闭工作流编辑"
 								onClick={() => {
 									setEditorOpen(false);
@@ -1430,6 +1439,7 @@ export function WorkflowsPanel({ projectId }: { projectId: string | null }) {
 									</button>
 									<button
 										type="button"
+										data-testid="workflow-save-global"
 										onClick={() => saveTo.mutate("global")}
 										disabled={!selected || !parsedDoc || saveTo.isPending}
 									>
@@ -1438,6 +1448,7 @@ export function WorkflowsPanel({ projectId }: { projectId: string | null }) {
 									<button
 										type="button"
 										className="ghost"
+										data-testid="workflow-save-project"
 										onClick={() => saveTo.mutate("project")}
 										disabled={
 											!projectId || !selected || !parsedDoc || saveTo.isPending
@@ -1490,7 +1501,11 @@ export function WorkflowsPanel({ projectId }: { projectId: string | null }) {
 								{actionError ? (
 									<p className="form-error">{actionError}</p>
 								) : null}
-								{message ? <p className="muted">{message}</p> : null}
+								{message ? (
+									<p className="muted" data-testid="workflow-editor-message">
+										{message}
+									</p>
+								) : null}
 							</section>
 
 							<section className="panel">

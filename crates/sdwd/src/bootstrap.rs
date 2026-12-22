@@ -74,7 +74,7 @@ pub fn build_state(
         events.clone(),
     ));
     let projects = Arc::new(
-        ProjectService::new(db.clone(), db.clone(), events.clone())
+        ProjectService::new(db.clone(), db.clone(), db.clone(), events.clone())
             .with_default_root(home.join("projects")),
     );
     let assets = Arc::new(AssetService::new(

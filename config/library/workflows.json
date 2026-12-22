@@ -1,96 +1,96 @@
 {
-  "version": 1,
-  "workflows": [
-    {
-      "id": "01900000-0000-7000-8000-000000000101",
-      "name": "短剧三镜头起步",
-      "doc": {
-        "nodes": [
-          {
-            "id": "script",
-            "kind": "text",
-            "label": "分镜脚本",
-            "prompt": "你是短剧分镜编剧。围绕「{{input.topic}}」写出 3 个连续镜头：每个镜头包含景别、主体动作、环境、光线和情绪推进，语言具体可拍，不要写拍摄说明之外的空话。"
-          },
-          {
-            "id": "keyframe",
-            "kind": "image",
-            "label": "首帧图",
-            "depends_on": ["script"],
-            "prompt": "短剧电影感静帧，16:9，主体清晰，环境细节完整，构图经过设计；依据分镜：{{script.text}}",
-            "options": {
-              "width": 1280,
-              "height": 720
-            }
-          },
-          {
-            "id": "motion",
-            "kind": "video",
-            "label": "镜头视频",
-            "depends_on": ["keyframe"],
-            "prompt": "基于首帧 {{keyframe.text}} 生成 5 秒电影感镜头，动作自然连贯，镜头运动克制，保持人物和场景一致。",
-            "options": {
-              "seconds": 5,
-              "width": 1280,
-              "height": 720
-            }
-          }
-        ]
-      }
-    },
-    {
-      "id": "01900000-0000-7000-8000-000000000102",
-      "name": "多角色讨论剧本",
-      "doc": {
-        "nodes": [
-          {
-            "id": "discuss",
-            "kind": "text",
-            "label": "圆桌讨论",
-            "prompt": "围绕「{{input.topic}}」进行创作讨论，明确人物动机、冲突升级和结尾钩子。",
-            "discussion": {
-              "participants": ["编剧", "导演", "摄影指导"],
-              "rounds": 2,
-              "synthesis": true
-            }
-          },
-          {
-            "id": "script",
-            "kind": "text",
-            "label": "定稿提纲",
-            "depends_on": ["discuss"],
-            "prompt": "把讨论结论整理成 5 个镜头的拍摄提纲，逐镜头给出画面、台词和转场：{{discuss.text}}"
-          }
-        ]
-      }
-    },
-    {
-      "id": "01900000-0000-7000-8000-000000000103",
-      "name": "图像批量风格探索",
-      "doc": {
-        "nodes": [
-          {
-            "id": "image",
-            "kind": "image",
-            "label": "多风格样张",
-            "prompt": "围绕「{{input.topic}}」生成一张完成度高的主视觉，保持主体明确、构图干净，适合作为短剧关键帧。",
-            "matrix": {
-              "style": ["电影写实", "扁平插画", "东方水墨"]
-            },
-            "options": {
-              "width": 1024,
-              "height": 1024
-            }
-          },
-          {
-            "id": "compare",
-            "kind": "text",
-            "label": "风格取舍",
-            "depends_on": ["image"],
-            "prompt": "比较以下风格样张描述：{{image.outputs}}。选出最适合继续制作视频的一种，并说明理由和下一步画面调整。"
-          }
-        ]
-      }
-    }
-  ]
+	"version": 1,
+	"workflows": [
+		{
+			"id": "01900000-0000-7000-8000-000000000101",
+			"name": "短剧三镜头起步",
+			"doc": {
+				"nodes": [
+					{
+						"id": "script",
+						"kind": "text",
+						"label": "分镜脚本",
+						"prompt": "你是短剧分镜编剧。围绕「{{input.topic}}」写出 3 个连续镜头：每个镜头包含景别、主体动作、环境、光线和情绪推进，语言具体可拍，不要写拍摄说明之外的空话。"
+					},
+					{
+						"id": "keyframe",
+						"kind": "image",
+						"label": "首帧图",
+						"depends_on": ["script"],
+						"prompt": "短剧电影感静帧，16:9，主体清晰，环境细节完整，构图经过设计；依据分镜：{{script.text}}",
+						"options": {
+							"width": 1280,
+							"height": 720
+						}
+					},
+					{
+						"id": "motion",
+						"kind": "video",
+						"label": "镜头视频",
+						"depends_on": ["keyframe"],
+						"prompt": "基于首帧 {{keyframe.text}} 生成 5 秒电影感镜头，动作自然连贯，镜头运动克制，保持人物和场景一致。",
+						"options": {
+							"seconds": 5,
+							"width": 1280,
+							"height": 720
+						}
+					}
+				]
+			}
+		},
+		{
+			"id": "01900000-0000-7000-8000-000000000102",
+			"name": "多角色讨论剧本",
+			"doc": {
+				"nodes": [
+					{
+						"id": "discuss",
+						"kind": "text",
+						"label": "圆桌讨论",
+						"prompt": "围绕「{{input.topic}}」进行创作讨论，明确人物动机、冲突升级和结尾钩子。",
+						"discussion": {
+							"participants": ["编剧", "导演", "摄影指导"],
+							"rounds": 2,
+							"synthesis": true
+						}
+					},
+					{
+						"id": "script",
+						"kind": "text",
+						"label": "定稿提纲",
+						"depends_on": ["discuss"],
+						"prompt": "把讨论结论整理成 5 个镜头的拍摄提纲，逐镜头给出画面、台词和转场：{{discuss.text}}"
+					}
+				]
+			}
+		},
+		{
+			"id": "01900000-0000-7000-8000-000000000103",
+			"name": "图像批量风格探索",
+			"doc": {
+				"nodes": [
+					{
+						"id": "image",
+						"kind": "image",
+						"label": "多风格样张",
+						"prompt": "围绕「{{input.topic}}」生成一张完成度高的主视觉，保持主体明确、构图干净，适合作为短剧关键帧。",
+						"matrix": {
+							"style": ["电影写实", "扁平插画", "东方水墨"]
+						},
+						"options": {
+							"width": 1024,
+							"height": 1024
+						}
+					},
+					{
+						"id": "compare",
+						"kind": "text",
+						"label": "风格取舍",
+						"depends_on": ["image"],
+						"prompt": "比较以下风格样张描述：{{image.outputs}}。选出最适合继续制作视频的一种，并说明理由和下一步画面调整。"
+					}
+				]
+			}
+		}
+	]
 }

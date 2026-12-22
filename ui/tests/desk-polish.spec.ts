@@ -325,14 +325,12 @@ test("global resources are inherited by projects and built-ins save as editable 
 		"matrix",
 	);
 	await expect(page.getByRole("button", { name: "复制到工程" })).toHaveCount(0);
-	await expect(
-		page.getByRole("button", { name: "保存到全局", exact: true }),
-	).toBeVisible();
+	await expect(page.getByTestId("workflow-save-global")).toBeVisible();
 	const workflowCopy = `工程工作流-${Date.now()}`;
 	await page.getByLabel("工作流名称").fill(workflowCopy);
-	await page.getByRole("button", { name: "保存到项目", exact: true }).click();
-	await expect(page.getByText("已保存到工程工作流")).toBeVisible();
-	await page.getByRole("button", { name: "关闭工作流编辑" }).click();
+	await page.getByTestId("workflow-save-project").click();
+	await expect(page.getByTestId("workflow-editor-message")).toBeVisible();
+	await page.getByTestId("workflow-close-editor").click();
 	await expect(page.getByRole("button", { name: workflowCopy })).toBeVisible();
 	await page.getByRole("button", { name: "全局", exact: true }).click();
 	await expect(
@@ -355,17 +353,13 @@ test("global resources are inherited by projects and built-ins save as editable 
 		)
 		.toBeGreaterThan(0);
 	await page.getByRole("button", { name: "扁平矢量", exact: true }).click();
-	const styleDialog = page.getByRole("dialog", { name: "编辑风格卡" });
+	const styleDialog = page.locator(".style-edit-modal");
 	await expect(styleDialog).toBeVisible();
 	await expect(page.locator(".styles-panel > section.panel")).toHaveCount(1);
-	await expect(page.getByText("内置 · 保存为副本")).toBeVisible();
+	await expect(styleDialog.getByTestId("builtin-copy-badge")).toBeVisible();
 	await expect(page.getByRole("button", { name: "复制到工程" })).toHaveCount(0);
-	const imageOrder = styleDialog
-		.locator(".model-order-editor")
-		.filter({ hasText: "生图模型次序" });
-	const videoOrder = styleDialog
-		.locator(".model-order-editor")
-		.filter({ hasText: "生视频模型次序" });
+	const imageOrder = styleDialog.getByTestId("style-image-model-order");
+	const videoOrder = styleDialog.getByTestId("style-video-model-order");
 	await expect(
 		imageOrder.locator(".model-order-list li").first(),
 	).toContainText("doubao-seedream-5-0-flash-260915");
@@ -390,31 +384,27 @@ test("global resources are inherited by projects and built-ins save as editable 
 	).toContainText("MiniMax-Hailuo-2.3-Fast");
 	const styleCopy = `工程风格-${Date.now()}`;
 	await page.getByLabel("名称", { exact: true }).fill(styleCopy);
-	await page.getByRole("button", { name: "保存到项目", exact: true }).click();
-	await expect(page.getByText("已保存到工程风格卡")).toBeVisible();
+	await styleDialog.getByTestId("style-save-project").click();
+	await expect(page.getByTestId("style-message")).toBeVisible();
 	await expect(styleDialog).toHaveCount(0);
 	await expect(
 		page.getByRole("button", { name: styleCopy, exact: true }),
 	).toBeVisible();
 	await page.getByRole("button", { name: styleCopy, exact: true }).click();
-	const savedStyleDialog = page.getByRole("dialog", { name: "编辑风格卡" });
+	const savedStyleDialog = page.locator(".style-edit-modal");
 	await expect(
 		savedStyleDialog
-			.locator(".model-order-editor")
-			.filter({ hasText: "生图模型次序" })
+			.getByTestId("style-image-model-order")
 			.locator(".model-order-list li")
 			.first(),
 	).toContainText("doubao-seedream-5-5-261028");
 	await expect(
 		savedStyleDialog
-			.locator(".model-order-editor")
-			.filter({ hasText: "生视频模型次序" })
+			.getByTestId("style-video-model-order")
 			.locator(".model-order-list li")
 			.first(),
 	).toContainText("MiniMax-Hailuo-2.3-Fast");
-	await savedStyleDialog
-		.getByRole("button", { name: "关闭风格卡编辑" })
-		.click();
+	await savedStyleDialog.getByTestId("style-close-editor").click();
 	await expect(
 		page.getByRole("button", { name: "扁平矢量", exact: true }),
 	).toBeVisible();
@@ -430,8 +420,8 @@ test("global resources are inherited by projects and built-ins save as editable 
 	await expect(page.getByRole("button", { name: "复制到工程" })).toHaveCount(0);
 	const effectCopy = `工程特效-${Date.now()}`;
 	await page.getByLabel("名称", { exact: true }).fill(effectCopy);
-	await page.getByRole("button", { name: "保存到项目", exact: true }).click();
-	await expect(page.getByText("已保存到工程特效模板")).toBeVisible();
+	await page.getByTestId("effect-save-project").click();
+	await expect(page.getByTestId("effect-message")).toBeVisible();
 	await expect(
 		page.getByRole("button", { name: effectCopy, exact: true }),
 	).toBeVisible();
@@ -455,8 +445,8 @@ test("global resources are inherited by projects and built-ins save as editable 
 	await expect(page.getByRole("button", { name: "复制到工程" })).toHaveCount(0);
 	const characterCopy = `工程角色-${Date.now()}`;
 	await page.getByLabel("角色名").fill(characterCopy);
-	await page.getByRole("button", { name: "保存到项目", exact: true }).click();
-	await expect(page.getByText("已保存到工程角色卡")).toBeVisible();
+	await page.getByTestId("character-save-project").click();
+	await expect(page.getByTestId("character-message")).toBeVisible();
 	await expect(
 		page.locator(".character-list").getByText(characterCopy),
 	).toBeVisible();

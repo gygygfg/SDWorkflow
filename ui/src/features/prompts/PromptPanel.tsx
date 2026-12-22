@@ -1,6 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
-
 import { charactersApi } from "../../shared/api/characters";
 import { projectsApi } from "../../shared/api/projects";
 import { promptsApi } from "../../shared/api/prompts";
@@ -12,10 +11,13 @@ import type {
 	PromptProvider,
 } from "../../shared/api/types";
 import { must } from "../../shared/must";
+import { useModalEscape } from "../../shared/useModalEscape";
 import { CharacterThumb } from "../characters/CharacterPanel";
 import { ResourcePickerDialog } from "../resources/ResourcePickerDialog";
-import { StyleThumb } from "../styles/StyleThumb";
-import { styleFamilyLabel } from "../styles/styleFamilies";
+import {
+	SelectedStyleCard,
+	stylePickerItems,
+} from "../styles/stylePickerItems";
 import { PromptContentPreview } from "./PromptContentPreview";
 
 function creativeSummary(creative: ProjectCreative): string | null {
@@ -96,14 +98,7 @@ export function PromptPanel({ projectId }: { projectId: string | null }) {
 		setEditorOpen(false);
 	}, [projectId]);
 
-	useEffect(() => {
-		if (!editorOpen) return;
-		const onKey = (event: KeyboardEvent) => {
-			if (event.key === "Escape") setEditorOpen(false);
-		};
-		window.addEventListener("keydown", onKey);
-		return () => window.removeEventListener("keydown", onKey);
-	}, [editorOpen]);
+	useModalEscape(editorOpen, () => setEditorOpen(false));
 
 	useEffect(() => {
 		if (!projectId || !project.data || seededProject.current === projectId) {
@@ -264,7 +259,9 @@ export function PromptPanel({ projectId }: { projectId: string | null }) {
 							{projectCreative && projectCreativeSummary ? (
 								<div className="prompt-project-context">
 									<div>
-										<strong>将自动引用项目设定</strong>
+										<strong data-testid="prompt-project-context">
+											将自动引用项目设定
+										</strong>
 										<span className="muted">{projectCreativeSummary}</span>
 									</div>
 									<button
@@ -341,6 +338,7 @@ export function PromptPanel({ projectId }: { projectId: string | null }) {
 										<button
 											type="button"
 											className="ghost small"
+											data-testid="prompt-pick-characters"
 											disabled={!projectId}
 											onClick={() => setPicker("characters")}
 										>
@@ -370,25 +368,16 @@ export function PromptPanel({ projectId }: { projectId: string | null }) {
 							<div className="prompt-field">
 								风格卡
 								<div className="resource-selection-box">
-									{selectedStyle ? (
-										<div className="resource-selection-current">
-											<StyleThumb
-												card={selectedStyle}
-												className="resource-selection-thumb"
-											/>
-											<div>
-												<strong>{selectedStyle.name}</strong>
-												<span>{selectedStyle.summary || "已绑定风格卡"}</span>
-											</div>
-										</div>
-									) : (
-										<span className="muted">不使用风格卡</span>
-									)}
+									<SelectedStyleCard
+										card={selectedStyle}
+										emptyText="不使用风格卡"
+									/>
 									<div className="resource-selection-actions">
 										<button
 											type="button"
 											className="ghost small"
 											aria-label="选择风格卡"
+											data-testid="prompt-pick-style"
 											onClick={() => setPicker("style")}
 										>
 											选择风格卡
@@ -555,7 +544,10 @@ export function PromptPanel({ projectId }: { projectId: string | null }) {
 
 							{refinement ? (
 								<section className="panel prompt-refine-result">
-									<div className="section-title">
+									<div
+										className="section-title"
+										data-testid="prompt-refine-title"
+									>
 										AI 循环细化结果
 										<span>
 											{refinement.model} ·{" "}
@@ -597,13 +589,7 @@ export function PromptPanel({ projectId }: { projectId: string | null }) {
 			<ResourcePickerDialog
 				open={picker === "style"}
 				title="选择风格卡"
-				items={(styles.data?.data ?? []).map((card) => ({
-					id: card.id,
-					name: card.name,
-					description: card.summary,
-					meta: styleFamilyLabel(card.family),
-					visual: <StyleThumb card={card} className="resource-picker-thumb" />,
-				}))}
+				items={stylePickerItems(styles.data?.data ?? [])}
 				selectedIds={styleId ? [styleId] : []}
 				emptyText="还没有风格卡，可在配置 → 风格卡新增。"
 				onClose={() => setPicker(null)}

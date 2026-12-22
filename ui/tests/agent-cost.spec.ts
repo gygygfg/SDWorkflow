@@ -1,4 +1,9 @@
 import { expect, test } from "@playwright/test";
+import {
+	agentRouteContext,
+	expandAgentProcess,
+	initializeProjectStorage,
+} from "./helpers";
 
 const SESSION = {
 	id: "00000000-0000-0000-0000-000000000001",
@@ -44,13 +49,10 @@ test("cost confirmation dialog appears and cancel reaches the gateway", async ({
 	const projectId = (await projectResponse.json()).data.id as string;
 	const session = { ...SESSION, project_id: projectId };
 
-	await page.addInitScript((id) => {
-		window.localStorage.setItem("sdw.project.id", id);
-	}, projectId);
+	await initializeProjectStorage(page, projectId);
 
 	await page.route("**/api/v1/agent/**", async (route) => {
-		const url = new URL(route.request().url());
-		const method = route.request().method();
+		const { url, method } = agentRouteContext(route);
 		const reply = (body: unknown, status = 200) =>
 			route.fulfill({
 				status,
@@ -152,6 +154,6 @@ test("cost confirmation dialog appears and cancel reaches the gateway", async ({
 	await page.getByRole("button", { name: "取消" }).click();
 	await expect.poll(() => decision?.decision).toBe("cancel");
 	await expect(page.getByRole("dialog")).toBeHidden();
-	await page.getByRole("button", { name: /Agent 过程/ }).click();
+	await expandAgentProcess(page);
 	await expect(page.getByText(/已取消云端模型调用/)).toBeVisible();
 });

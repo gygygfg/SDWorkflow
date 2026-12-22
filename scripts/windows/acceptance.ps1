@@ -1,11 +1,11 @@
 ﻿<#
 .SYNOPSIS
-Windows 真机验收：装安装包 -> 验证快捷方式/原生 SDWorkflow.exe 默认入口 -> 启动 legacy sdwd.exe --desktop -> 验证 HTTP、WebView2 CDP 页面与 React 挂载 -> 截图 -> 清理。
+Windows 真机验收：装安装包 -> 验证快捷方式/原生 SDWorkflow.exe 默认入口 -> 启动 sdwd.exe --service -> 验证 HTTP、Rune 原生界面与系统功能 -> 清理。
 
 .DESCRIPTION
 只用于验收，不改变产品行为：
   * 用 SDW_HOME 指向临时目录，不动真实用户数据；
-  * 用 SDW_WEBVIEW_DEBUG_PORT 让 WebView2 打开 CDP 端口，读 /json 和 Runtime.evaluate；
+  * 界面验收调用 scripts\windows\ux-gui-test.ps1 的 Rune 原生窗口用例；
   * -Artifacts 指定产物目录（可以是 \\host.lan\Data 这样的 UNC），
     -ResultPath 指定 ebk 用的 RESULT_*.json；
   * 默认静默安装到 %LOCALAPPDATA%\Programs\SDWorkflow，跑完（除非 -SkipUninstall）自动卸载。
@@ -20,7 +20,6 @@ param(
     [string]$Setup = "",
     [string]$InstallDir = "",
     [int]$Port = 8801,
-    [int]$DebugPort = 9333,
     [string]$DataHome = "",
     [string]$Artifacts = "",
     [string]$ResultPath = "",
@@ -29,8 +28,7 @@ param(
     [switch]$SkipInstall,
     [switch]$SkipUninstall,
     [switch]$SkipUiTest,
-    [switch]$KeepHome,
-    [switch]$NoScreenshot
+    [switch]$KeepHome
 )
 
 $ErrorActionPreference = "Stop"
@@ -43,7 +41,7 @@ try { $Repo = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path } catch { }
 if ($InstallDir -eq "") {
     $InstallDir = Join-Path $env:LOCALAPPDATA "Programs\SDWorkflow"
 }
-# 默认入口：Rune 原生桌面端 SDWorkflow.exe；$Exe 是后台服务 / CLI / WebView2 回退 sdwd.exe。
+# 默认入口：Rune 原生桌面端 SDWorkflow.exe；$Exe 是后台服务 / CLI sdwd.exe。
 $DefaultExe = Join-Path $InstallDir "SDWorkflow.exe"
 $Exe = Join-Path $InstallDir "sdwd.exe"
 $Frpc = Join-Path $InstallDir "frpc.exe"
@@ -173,56 +171,8 @@ function Invoke-SdwHttp {
 
 $script:StartedProcess = $null
 $script:SavedEnv = @{}
-foreach ($name in @("SDW_HOME", "SDW_ADDR", "SDW_WEBVIEW_DEBUG_PORT", "SDW_TOKEN", "SDW_NO_DIALOG", "SDW_LOG_REQUESTS")) {
+foreach ($name in @("SDW_HOME", "SDW_ADDR", "SDW_TOKEN", "SDW_LOG_REQUESTS")) {
     $script:SavedEnv[$name] = [Environment]::GetEnvironmentVariable($name, "Process")
-}
-
-function Invoke-Cdp {
-    param(
-        [Parameter(Mandatory = $true)][string]$WsUrl,
-        [Parameter(Mandatory = $true)][string]$Method,
-        [hashtable]$Params = @{},
-        [int]$TimeoutMs = 15000
-    )
-    $ws = New-Object System.Net.WebSockets.ClientWebSocket
-    $cts = New-Object System.Threading.CancellationTokenSource
-    $cts.CancelAfter($TimeoutMs)
-    try {
-        $ws.ConnectAsync([Uri]$WsUrl, $cts.Token).Wait()
-        $payload = @{
-            id     = 1
-            method = $Method
-            params = $Params
-        } | ConvertTo-Json -Depth 8 -Compress
-        $bytes = [Text.Encoding]::UTF8.GetBytes($payload)
-        $segment = New-Object System.ArraySegment[byte] -ArgumentList @(, $bytes)
-        $ws.SendAsync($segment, [Net.WebSockets.WebSocketMessageType]::Text, $true, $cts.Token).Wait()
-
-        $buffer = New-Object byte[] 262144
-        $stream = New-Object System.IO.MemoryStream
-        while ($true) {
-            $recv = New-Object System.ArraySegment[byte] -ArgumentList @(, $buffer)
-            $result = $ws.ReceiveAsync($recv, $cts.Token).Result
-            if ($result.MessageType -eq [Net.WebSockets.WebSocketMessageType]::Close) {
-                throw "CDP 连接被关闭"
-            }
-            $stream.Write($buffer, 0, $result.Count)
-            if (-not $result.EndOfMessage) { continue }
-            $text = [Text.Encoding]::UTF8.GetString($stream.ToArray())
-            $stream.SetLength(0)
-            $stream.Position = 0
-            $message = $text | ConvertFrom-Json
-            if ($message.id -eq 1) {
-                if ($message.error) {
-                    throw ("CDP 错误: " + ($message.error | ConvertTo-Json -Compress))
-                }
-                return $message.result
-            }
-        }
-    }
-    finally {
-        try { $ws.Dispose() } catch { }
-    }
 }
 
 function Wait-HttpOk([string]$Url, [int]$Seconds) {
@@ -254,26 +204,6 @@ function Try-HttpsGet([string]$Curl, [string]$Url, [int]$Attempts = 15) {
     }
 }
 
-function Wait-CdpPage([int]$Seconds) {
-    $deadline = (Get-Date).AddSeconds($Seconds)
-    $jsonUrl = "http://127.0.0.1:$DebugPort/json"
-    $fallback = $null
-    while ((Get-Date) -lt $deadline) {
-        try {
-            $raw = (Invoke-SdwHttp -Uri $jsonUrl -UseBasicParsing -TimeoutSec 3).Content
-            $targets = $raw | ConvertFrom-Json
-            foreach ($target in $targets) {
-                if ($target.type -ne "page" -or -not $target.webSocketDebuggerUrl) { continue }
-                if ($target.url -match "/ui/") { return $target }
-                if (-not $fallback) { $fallback = $target }
-            }
-        }
-        catch { }
-        Start-Sleep -Milliseconds 500
-    }
-    return $fallback
-}
-
 function Wait-Until([scriptblock]$Condition, [int]$Seconds, [string]$Label) {
     $deadline = (Get-Date).AddSeconds($Seconds)
     while ((Get-Date) -lt $deadline) {
@@ -284,15 +214,6 @@ function Wait-Until([scriptblock]$Condition, [int]$Seconds, [string]$Label) {
     }
     Write-Step "等待超时: $Label"
     return $false
-}
-
-function Invoke-JsValue([string]$Expression) {
-    $result = Invoke-Cdp -WsUrl $target.webSocketDebuggerUrl -Method "Runtime.evaluate" -Params @{
-        expression    = $Expression
-        returnByValue = $true
-        awaitPromise  = $true
-    }
-    return $result.result.value
 }
 
     Add-Type -AssemblyName System.Windows.Forms
@@ -496,7 +417,7 @@ public class SdwCertDlg {
     Write-Ok "随包 frpc 可运行: $frpcVersion"
     Write-Ok "安装完成"
 
-    # 环境依赖：安装器自动装 WebView2 + ffmpeg/ffprobe；ffmpeg 放在 exe 同目录 bin。
+    # 环境依赖：安装器补装 ffmpeg/ffprobe；ffmpeg 放在 exe 同目录 bin。
     $ffmpeg = Join-Path $InstallDir "bin\ffmpeg.exe"
     $ffprobe = Join-Path $InstallDir "bin\ffprobe.exe"
     if (-not (Wait-Until { (Test-Path $ffmpeg) -and (Test-Path $ffprobe) } 30 "ffmpeg/ffprobe")) {
@@ -522,16 +443,16 @@ public class SdwCertDlg {
         if ($iconLegacy) { $iconLegacy.ToBitmap().Save((Join-Path $Artifacts "sdwd-icon.png")) }
         $iconSetup = [System.Drawing.Icon]::ExtractAssociatedIcon($Setup)
         if ($iconSetup) { $iconSetup.ToBitmap().Save((Join-Path $Artifacts "setup-icon.png")) }
-        Write-Ok "图标: 原生入口/回退/安装包图标已导出到 $Artifacts"
+        Write-Ok "图标: 桌面端/服务/安装包图标已导出到 $Artifacts"
     } catch {
         Write-Step "图标导出失败: $($_.Exception.Message)"
     }
 }
 
-# 1.5 原生默认入口验收：快捷方式不能带 --desktop，SDWorkflow.exe 无参数启动并拉起 sdwd --service。
+# 1.5 原生默认入口验收：快捷方式无参数，SDWorkflow.exe 启动并拉起 sdwd --service。
 Write-Step "原生默认入口验收"
 if (-not (Test-Path $DefaultExe)) { Fail "缺少默认入口 $DefaultExe" }
-if (-not (Test-Path $Exe)) { Fail "缺少回退入口 $Exe" }
+if (-not (Test-Path $Exe)) { Fail "缺少后台服务 $Exe" }
 $wsh = New-Object -ComObject WScript.Shell
 $desktopLnk = Join-Path ([Environment]::GetFolderPath("Desktop")) "SDWorkflow.lnk"
 $startLnk = Join-Path ([Environment]::GetFolderPath("Programs")) "SDWorkflow\SDWorkflow.lnk"
@@ -541,10 +462,9 @@ foreach ($lnk in @($desktopLnk, $startLnk)) {
     if ($sc.TargetPath -ne $DefaultExe) {
         Fail "快捷方式 $lnk 指向 $($sc.TargetPath)（期望 $DefaultExe）"
     }
-    if ($sc.Arguments -match "--desktop") { Fail "快捷方式 $lnk 仍带 --desktop" }
     if ($sc.Arguments.Trim() -ne "") { Fail "快捷方式 $lnk 参数应为空，实际 '$($sc.Arguments)'" }
 }
-Write-Ok "快捷方式默认指向 SDWorkflow.exe（无 --desktop）"
+Write-Ok "快捷方式默认指向 SDWorkflow.exe（无参数）"
 
 # 2. 准备隔离数据目录和验收环境变量
 if ($DataHome -ne "") {
@@ -556,9 +476,8 @@ else {
 New-Item -ItemType Directory -Force -Path $HomeDir | Out-Null
 $env:SDW_HOME = $HomeDir
 $env:SDW_ADDR = "127.0.0.1:$Port"
-$env:SDW_WEBVIEW_DEBUG_PORT = "$DebugPort"
 $env:SDW_LOG_REQUESTS = "1"
-Write-Step "SDW_HOME=$HomeDir  SDW_ADDR=$($env:SDW_ADDR)  CDP=$DebugPort"
+Write-Step "SDW_HOME=$HomeDir  SDW_ADDR=$($env:SDW_ADDR)"
 
 # 2.5 原生默认入口启动冒烟：无参数启动 SDWorkflow.exe，自动拉起同目录 sdwd.exe --service。
 $nativeStdout = Join-Path $env:TEMP "sdw-native-acceptance-stdout.log"
@@ -591,16 +510,11 @@ if (-not (Wait-Until { @(Get-SdwProcessInfo).Count -eq 0 } 15 "原生入口退�
 }
 $script:StartedProcess = $null
 
-# 3. 启动桌面壳（stdout/stderr 先写本机临时文件，结束后再复制到 Artifacts）
-$script:StartedProcess = Start-Process -FilePath $Exe -ArgumentList "--desktop" -PassThru `
+# 3. 启动后台服务（stdout/stderr 先写本机临时文件，结束后再复制到 Artifacts）
+$script:StartedProcess = Start-Process -FilePath $Exe -ArgumentList "--service" -PassThru `
     -RedirectStandardOutput $script:StdoutLog -RedirectStandardError $script:StderrLog
-Write-Step "启动 sdwd.exe --desktop（WebView2 回退，PID $($script:StartedProcess.Id)）"
+Write-Step "启动 sdwd.exe --service（PID $($script:StartedProcess.Id)）"
 Start-Sleep -Milliseconds 1500
-$appProcess = Get-Process -Id $script:StartedProcess.Id -ErrorAction SilentlyContinue
-if ($appProcess) {
-    Write-Step ("app session={0} mainWindow=0x{1:x} title='{2}'" -f `
-        $appProcess.SessionId, $appProcess.MainWindowHandle.ToInt64(), $appProcess.MainWindowTitle)
-}
 
 # 4. HTTP 服务
 $health = Wait-HttpOk "http://127.0.0.1:$Port/health" $TimeoutSec
@@ -652,80 +566,6 @@ if ($logText -notmatch '"event":"startup"') { Fail "日志里没有 startup 事�
 if ($logText -notmatch '"event":"http_request"') { Fail "日志里没有 http_request 事件" }
 Write-Ok "结构化日志：startup + http_request"
 
-# 单实例：第二次 --desktop 应该把已有窗口拉到前台后自己退出，不再起第二个服务。
-$second = Start-Process -FilePath $Exe -ArgumentList "--desktop" -PassThru
-if (-not $second.WaitForExit(15000)) {
-    try { Stop-Process -Id $second.Id -Force -ErrorAction SilentlyContinue } catch { }
-    Fail "第二次 --desktop 没有在 15 秒内退出（单实例失效）"
-}
-if ($second.ExitCode -ne 0) { Fail "第二次 --desktop 退出码 $($second.ExitCode)" }
-$roles = @(Get-SdwProcessInfo)
-$uiRoles = @($roles | Where-Object { $_.CommandLine -match "--desktop" })
-$svcRoles = @($roles | Where-Object { $_.CommandLine -match "--service" })
-if ($uiRoles.Count -ne 1) { Fail "前台界面进程 $($uiRoles.Count) 个（单实例失效）" }
-if ($svcRoles.Count -ne 1) {
-    Fail ("后台服务进程 $($svcRoles.Count) 个（分离失败）；进程: " + (($roles | ForEach-Object { "$($_.Id):$($_.CommandLine)" }) -join " | "))
-}
-if (-not (Wait-Until {
-            $script:StartedProcess.Refresh()
-            $win = @(Get-Process sdwd -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -eq "SDWorkflow" })
-            return ($win.Count -eq 1 -and $script:StartedProcess.MainWindowHandle -ne [IntPtr]::Zero)
-        } 20 "WebView2 回退主窗口")) {
-    $win = @(Get-Process sdwd -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -eq "SDWorkflow" })
-    Fail "SDWorkflow 主窗口数 $($win.Count)（单实例失效）"
-}
-Write-Ok "单实例 + 前后端分离：界面 1 个、后台服务 1 个（service PID $($svcRoles[0].Id)）"
-
-# 托盘：隐藏窗口存在；最小化后发“显示”命令应恢复窗口。
-$trayHwnd = [SdwWin32]::FindWindow("SDWorkflowTray", "SDWorkflowTray")
-if ($trayHwnd -eq [IntPtr]::Zero) {
-    if (-not (Wait-Until {
-                return ([SdwWin32]::FindWindow("SDWorkflowTray", "SDWorkflowTray") -ne [IntPtr]::Zero)
-            } 10 "托盘窗口")) {
-        Fail "托盘窗口不存在"
-    }
-    $trayHwnd = [SdwWin32]::FindWindow("SDWorkflowTray", "SDWorkflowTray")
-}
-Write-Ok "托盘窗口已创建"
-$mainHwnd = [IntPtr]$script:StartedProcess.MainWindowHandle
-if ($mainHwnd -eq [IntPtr]::Zero) { Fail "主窗口句柄为空" }
-[void][SdwWin32]::ShowWindow($mainHwnd, 6)
-Start-Sleep -Milliseconds 600
-[void][SdwWin32]::PostMessage($trayHwnd, 0x0111, [IntPtr]1001, [IntPtr]::Zero)
-if (-not (Wait-Until { -not [SdwWin32]::IsIconic($mainHwnd) } 10 "托盘显示")) {
-    Fail "托盘“显示”没有恢复窗口"
-}
-Write-Ok "托盘显示：窗口已恢复"
-Start-Sleep -Milliseconds 600
-Save-Desktop "windows-tray.png"
-
-# 窗口左上角图标：只嵌入 exe 资源不够，tao 窗口还要 WM_SETICON。
-$windowIcon = [SdwWin32]::SendMessage($mainHwnd, 0x007F, [IntPtr]1, [IntPtr]::Zero)
-if ($windowIcon -eq [IntPtr]::Zero) {
-    $windowIcon = [SdwWin32]::SendMessage($mainHwnd, 0x007F, [IntPtr]0, [IntPtr]::Zero)
-}
-if ($windowIcon -eq [IntPtr]::Zero) {
-    $windowIcon = [SdwWin32]::GetClassLongPtr($mainHwnd, -14)
-}
-if ($windowIcon -eq [IntPtr]::Zero) { Fail "主窗口标题栏图标为空" }
-Write-Ok "窗口图标：WM_SETICON / 窗口类都已设置"
-
-# 默认关闭行为：隐藏到托盘，进程和服务继续；再次双击只恢复窗口，不新开进程。
-[void][SdwWin32]::PostMessage($mainHwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
-Start-Sleep -Milliseconds 900
-if ($script:StartedProcess.HasExited) { Fail "默认关窗直接退出了进程（应最小化到托盘）" }
-if ([SdwWin32]::IsWindowVisible($mainHwnd)) { Fail "关窗后窗口仍然可见" }
-$reopen = Start-Process -FilePath $Exe -ArgumentList "--desktop" -PassThru
-if (-not $reopen.WaitForExit(15000)) {
-    try { Stop-Process -Id $reopen.Id -Force -ErrorAction SilentlyContinue } catch { }
-    Fail "关窗后再次打开没有在 15 秒内退出"
-}
-if ($reopen.ExitCode -ne 0) { Fail "关窗后再次打开退出码 $($reopen.ExitCode)" }
-if (-not (Wait-Until { [SdwWin32]::IsWindowVisible($mainHwnd) } 10 "再次打开恢复窗口")) {
-    Fail "再次打开没有把托盘窗口恢复到前台"
-}
-Write-Ok "关窗后台运行：再次打开只恢复窗口，进程仍 1 个界面 + 1 个服务"
-
 # 5. 静态前端
 $ui = $null
 try { $ui = Invoke-SdwHttp -Uri "http://127.0.0.1:$Port/ui/" -UseBasicParsing -TimeoutSec 10 } catch { }
@@ -733,103 +573,9 @@ if (-not $ui -or $ui.StatusCode -ne 200) { Fail "/ui/ 没返回 200" }
 if ($ui.Content -notmatch 'id="root"') { Fail "/ui/ 内容不像前端 index.html" }
 Write-Ok "/ui/ 返回 index.html"
 
-# 6. WebView2 CDP：页面目标 + React 挂载
-$target = Wait-CdpPage $TimeoutSec
-if (-not $target) {
-    Fail "WebView2 CDP（127.0.0.1:$DebugPort/json）在 $TimeoutSec 秒内没有页面目标"
-}
-Write-Ok "CDP 页面目标: $($target.url)"
-if ($target.url -notmatch "/ui/") { Fail "WebView2 页面不是 /ui/：$($target.url)" }
-
-$ready = $false
-$deadline = (Get-Date).AddSeconds($TimeoutSec)
-while ((Get-Date) -lt $deadline) {
-    $expr = "(function(){var r=document.getElementById('root');var t=(document.body&&document.body.innerText||'').trim();return (r&&r.childElementCount>0&&t.length>20)?'ui_ready text='+t.length:'ui_pending text='+t.length})()"
-    try {
-        $result = Invoke-Cdp -WsUrl $target.webSocketDebuggerUrl -Method "Runtime.evaluate" `
-            -Params @{ expression = $expr; returnByValue = $true }
-        if ($result.result.value -like "ui_ready*") { $ready = $true; Write-Ok ("CDP: " + $result.result.value); break }
-    }
-    catch { Write-Step "CDP evaluate 失败（稍后重试）: $_" }
-    Start-Sleep -Milliseconds 500
-}
-if (-not $ready) { Fail "React 没有挂载到 #root（WebView2 页面空白）" }
-Write-Ok "React 已挂载（ui_ready）"
-
-# Windows 11 首次登录会显示 “Preparing Windows” 全屏动画（FirstLogonAnim），
-# 它会盖住桌面并吃掉真实鼠标点击；等它退出再做桌面截图和 UI 测试。
-$oobeTicks = 0
-while ($oobeTicks -lt 200) {
-    if (-not (Get-Process FirstLogonAnim -ErrorAction SilentlyContinue)) { break }
-    if ($oobeTicks -eq 0) { Write-Step "等待 Windows 首次登录动画结束…" }
-    Start-Sleep -Seconds 3
-    $oobeTicks += 1
-}
-if ($oobeTicks -gt 0) { Write-Step "首次登录动画等待 $($oobeTicks * 3)s" }
-
-# 进程/窗口/桌面诊断：确认窗口确实在交互会话里，而不是只在 CDP 里可用。
-$appProcess = Get-Process -Id $script:StartedProcess.Id -ErrorAction SilentlyContinue
-if ($appProcess) {
-    Write-Step ("app2 session={0} mainWindow=0x{1:x} title='{2}'" -f `
-        $appProcess.SessionId, $appProcess.MainWindowHandle.ToInt64(), $appProcess.MainWindowTitle)
-}
+# 9. API 数据链：工程、分支、素材、打包、审阅、回收站与工作流
+Write-Step "API 数据链验收"
 try {
-    Save-Desktop "windows-desktop.png"
-} catch {
-    Write-Step "桌面截图失败（交互会话不可用？）: $_"
-}
-
-# 7. 页面视图与截图（Page.captureScreenshot 走的是真实 WebView2 渲染）
-if (-not $NoScreenshot) {
-    try {
-        $resp = Invoke-Cdp -WsUrl $target.webSocketDebuggerUrl -Method "Page.captureScreenshot" `
-            -Params @{ format = "png" }
-        $png = [Convert]::FromBase64String($resp.data)
-        $shot = Join-Path $Artifacts "windows-webview2.png"
-        [IO.File]::WriteAllBytes($shot, $png)
-        if ($png.Length -lt 10000) { Fail "截图太小（$($png.Length) 字节），窗口可能空白" }
-        Write-Ok "截图: $shot ($([math]::Round($png.Length / 1024)) KB)"
-    }
-    catch {
-        Write-Step "截图失败（不作为失败项）: $_"
-    }
-}
-
-# 8. 前端能打到 API（用 WebView2 的 fetch，验证同源和 token 中间件没挡 UI）
-try {
-    $probe = Invoke-Cdp -WsUrl $target.webSocketDebuggerUrl -Method "Runtime.evaluate" -Params @{
-        expression    = "fetch('/api/v1/projects').then(r=>r.status).catch(e=>'err:'+e)"
-        awaitPromise  = $true
-        returnByValue = $true
-    }
-    if ($probe.result.value -ne 200) { Fail "页面内 fetch /api/v1/projects 返回 $($probe.result.value)" }
-    Write-Ok "页面内 fetch /api/v1/projects 200"
-}
-catch {
-    Fail "页面内 fetch 检查失败: $_"
-}
-
-# 8b. 桌面壳注入：window.sdwNative 存在，--accent 已按系统强调色生效
-try {
-    $native = Invoke-Cdp -WsUrl $target.webSocketDebuggerUrl -Method "Runtime.evaluate" -Params @{
-        expression    = "JSON.stringify({native: !!window.sdwNative, accent: getComputedStyle(document.documentElement).getPropertyValue('--accent').trim()})"
-        returnByValue = $true
-    }
-    $nativeInfo = $native.result.value | ConvertFrom-Json
-    if (-not $nativeInfo.native) { Fail "页面没有 window.sdwNative（桌面壳初始化脚本没注入）" }
-    if ($nativeInfo.accent -notmatch '^#[0-9a-fA-F]{6}$') {
-        Fail "--accent 不是 #rrggbb: $($nativeInfo.accent)"
-    }
-    Write-Ok "桌面壳注入: sdwNative + --accent=$($nativeInfo.accent)"
-}
-catch {
-    Fail "桌面壳注入检查失败: $_"
-}
-
-# 9. 上传/拖放：真实鼠标点击打开系统文件框 + CDP 文件拖放
-if (-not $SkipUiTest) {
-    Write-Step "UI 上传/拖放验收"
-    try {
     $sampleDir = "C:\OEM"
     if (-not (Test-Path $sampleDir)) { $sampleDir = $env:TEMP }
     $clickSample = Join-Path $sampleDir "sdw-click.png"
@@ -890,333 +636,30 @@ if (-not $SkipUiTest) {
     if (-not $h3 -or [int64]$h3.size_bytes -lt 1000000000) { Fail "h3-fl2va-int8 清单缺失/大小不对" }
     Write-Ok "本地模型清单: $(@($models.data.items).Count) 项 · h3-fl2va-int8 $([math]::Round($h3.size_bytes/1GB,1))GB · root=$($models.data.root)"
 
-    Invoke-Cdp -WsUrl $target.webSocketDebuggerUrl -Method "Page.reload" | Out-Null
-    if (-not (Wait-Until { [bool](Invoke-JsValue "!!document.querySelector('.upload-button')") } $TimeoutSec "上传按钮")) {
-        Fail "重新加载后没有素材上传按钮"
+    # 9.4 上传与浏览器拖放已由 Rune/UIA 用例与 Playwright 覆盖；这里保留 API 数据链验证。
+    foreach ($sample in @(
+            @{ Path = $clickSample; Name = "sdw-click.png" },
+            @{ Path = $dropSample; Name = "sdw-drop.png" },
+            @{ Path = $osDragSample; Name = "sdw-osdrag.png" })) {
+        Invoke-SdwHttp -Rest -Method Post `
+            -Uri ("http://127.0.0.1:$Port/api/v1/projects/$projectId/assets?filename=" + [uri]::EscapeDataString($sample.Name)) `
+            -ContentType "application/octet-stream" -InFile $sample.Path | Out-Null
     }
-    Invoke-JsValue "document.querySelector('.upload-button').scrollIntoView({block:'center'}); 'ok'" | Out-Null
-    Start-Sleep -Milliseconds 400
-
-    $rectJson = Invoke-JsValue "JSON.stringify((function(){var r=document.querySelector('.upload-button').getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2,dpr:window.devicePixelRatio||1};})())"
-    $rect = $rectJson | ConvertFrom-Json
-    $hwnd = [IntPtr]$script:StartedProcess.MainWindowHandle
-    if ($hwnd -eq [IntPtr]::Zero) { Fail "拿不到主窗口句柄" }
-    $origin = New-Object -TypeName "SdwWin32+POINT"
-    $origin.X = 0
-    $origin.Y = 0
-    [void][SdwWin32]::ClientToScreen($hwnd, [ref]$origin)
-    $clickX = $origin.X + [int]([double]$rect.x * [double]$rect.dpr)
-    $clickY = $origin.Y + [int]([double]$rect.y * [double]$rect.dpr)
-    Write-Step "真实点击导入素材 ($clickX,$clickY) dpr=$($rect.dpr) clientOrigin=($($origin.X),$($origin.Y))"
-    Save-Desktop "windows-ui-before-click.png"
-    [void][SdwWin32]::ShowWindow($hwnd, 9)
-    [void][SdwWin32]::SetForegroundWindow($hwnd)
-    [void][SdwWin32]::SetCursorPos($clickX, $clickY)
-    Start-Sleep -Milliseconds 250
-    $fg = [SdwWin32]::GetForegroundWindow()
-    $hitPoint = New-Object -TypeName "SdwWin32+POINT"
-    $hitPoint.X = $clickX
-    $hitPoint.Y = $clickY
-    $under = [SdwWin32]::WindowFromPoint($hitPoint)
-    $classBuf = New-Object System.Text.StringBuilder 256
-    [void][SdwWin32]::GetClassName($under, $classBuf, $classBuf.Capacity)
-    Write-Step ("foreground=0x{0:x} under=0x{1:x} class={2} app=0x{3:x}" -f `
-        $fg.ToInt64(), $under.ToInt64(), $classBuf.ToString(), $hwnd.ToInt64())
-    [SdwWin32]::mouse_event(0x0002, 0, 0, 0, 0)
-    [SdwWin32]::mouse_event(0x0004, 0, 0, 0, 0)
-    Start-Sleep -Milliseconds 1200
-    Save-Desktop "windows-ui-after-click.png"
-
-    # 系统文件框会抢走前台焦点；不要按类名找（不同 Windows 版本类名/归属会变），
-    # 直接用前台窗口，确认它不再是主窗口。
-    $dialog = [SdwWin32]::GetForegroundWindow()
-    if ($dialog -eq $hwnd) {
-        Start-Sleep -Milliseconds 800
-        $dialog = [SdwWin32]::GetForegroundWindow()
-    }
-    if ($dialog -eq $hwnd) {
-        Get-Process | Where-Object { $_.MainWindowTitle } | ForEach-Object {
-            Write-Step ("window {0}: {1}" -f $_.ProcessName, $_.MainWindowTitle)
-        }
-        Fail "点击后系统文件选择框没有拿到焦点"
-    }
-    Write-Step ("文件选择框 0x{0:x}" -f $dialog.ToInt64())
-    [void][SdwWin32]::SetForegroundWindow($dialog)
-    Start-Sleep -Milliseconds 400
-    # 中文键盘布局/输入法会把 SendKeys 的 \ 打成 、，不用键盘：直接给文件名
-    # 编辑框发 WM_SETTEXT，再给对话框发 IDOK。
-    $comboEx = [SdwWin32]::FindWindowEx($dialog, [IntPtr]::Zero, "ComboBoxEx32", $null)
-    $combo = [SdwWin32]::FindWindowEx($comboEx, [IntPtr]::Zero, "ComboBox", $null)
-    $edit = [SdwWin32]::FindWindowEx($combo, [IntPtr]::Zero, "Edit", $null)
-    if ($edit -eq [IntPtr]::Zero) {
-        $edit = [SdwWin32]::FindWindowEx($dialog, [IntPtr]::Zero, "Edit", $null)
-    }
-    Write-Step ("文件名编辑框 0x{0:x}" -f $edit.ToInt64())
-    if ($edit -ne [IntPtr]::Zero) {
-        [void][SdwWin32]::SendMessage($edit, 0x000C, [IntPtr]::Zero, $clickSample)
-        Start-Sleep -Milliseconds 300
-    } else {
-        Set-Clipboard -Value $clickSample
-        [System.Windows.Forms.SendKeys]::SendWait("%n^a^v")
-        Start-Sleep -Milliseconds 300
-    }
-    [void][SdwWin32]::PostMessage($dialog, 0x0111, [IntPtr]1, [IntPtr]::Zero)
-    Start-Sleep -Milliseconds 1800
-    # Enter 有时只关掉文件名自动完成下拉；再显式给对话框发 IDOK。
-    if ([SdwWin32]::GetForegroundWindow() -eq $dialog) {
-        [void][SdwWin32]::PostMessage($dialog, 0x0111, [IntPtr]1, [IntPtr]::Zero)
-        Start-Sleep -Milliseconds 1500
-    }
-    Save-Desktop "windows-ui-after-enter.png"
-    Write-Step ("after enter foreground=0x{0:x}" -f ([SdwWin32]::GetForegroundWindow()).ToInt64())
-
-    if (-not (Wait-Until { [int](Invoke-JsValue "(document.querySelectorAll('.asset-list li').length)") -ge 1 } 20 "真实点击上传")) {
-        $uiError = Invoke-JsValue "(function(){var e=document.querySelector('.form-error');return e?e.innerText:'';})()"
-        Write-Step "上传后 UI 错误: $uiError"
-        Fail "系统文件框上传后素材没有出现"
-    }
-    Write-Ok "真实点击 + 系统文件框上传成功"
-
-    Invoke-Cdp -WsUrl $target.webSocketDebuggerUrl -Method "Input.setInterceptDrags" -Params @{ enabled = $true } | Out-Null
-    Invoke-JsValue "document.querySelector('.assets-panel').scrollIntoView({block:'center'}); 'ok'" | Out-Null
-    Start-Sleep -Milliseconds 300
-    $panelJson = Invoke-JsValue "JSON.stringify((function(){var r=document.querySelector('.assets-panel').getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2};})())"
-    $panel = $panelJson | ConvertFrom-Json
-    $dragData = @{ items = @(); files = @($dropSample); dragOperationsMask = 1 }
-    foreach ($eventType in @("dragEnter", "dragOver", "drop")) {
-        Invoke-Cdp -WsUrl $target.webSocketDebuggerUrl -Method "Input.dispatchDragEvent" -Params @{
-            type = $eventType
-            x    = [double]$panel.x
-            y    = [double]$panel.y
-            data = $dragData
-        } | Out-Null
-        Start-Sleep -Milliseconds 150
-    }
-    if (-not (Wait-Until { [int](Invoke-JsValue "(document.querySelectorAll('.asset-list li').length)") -ge 2 } 20 "文件拖放")) {
-        Fail "CDP 文件拖放后素材没有增加"
-    }
-    Write-Ok "CDP 文件拖放成功"
-    Save-Desktop "windows-ui-after-drop.png"
-
-    # 9.4 Explorer 里真实拖文件到素材面板（OLE 拖放）
-    Write-Step "Explorer 拖拽验收"
-    $shellApp = New-Object -ComObject Shell.Application
+    $emptyRejected = $false
     try {
-        $shellApp.Explore("C:\OEM")
+        Invoke-SdwHttp -Rest -Method Post `
+            -Uri "http://127.0.0.1:$Port/api/v1/projects/$projectId/assets?filename=sdw-empty.bin" `
+            -ContentType "application/octet-stream" -InFile $emptySample | Out-Null
     } catch {
-        Start-Process explorer.exe -ArgumentList "C:\OEM" | Out-Null
+        $emptyRejected = $true
     }
-    $explorerHwnd = [IntPtr]::Zero
-    $explorerDeadline = (Get-Date).AddSeconds(20)
-    while ((Get-Date) -lt $explorerDeadline) {
-        $explorerProc = Get-Process explorer -ErrorAction SilentlyContinue |
-            Where-Object { $_.MainWindowTitle -like '*OEM*' } |
-            Select-Object -First 1
-        if ($explorerProc -and $explorerProc.MainWindowHandle -ne [IntPtr]::Zero) {
-            $explorerHwnd = $explorerProc.MainWindowHandle
-        }
-        if ($explorerHwnd -eq [IntPtr]::Zero) {
-            $explorerHwnd = [SdwWin32]::FindWindow("CabinetWClass", $null)
-        }
-        foreach ($win in $shellApp.Windows()) {
-            try {
-                if ($win.LocationURL -like "*OEM*") {
-                    $explorerHwnd = [IntPtr]$win.HWND
-                    break
-                }
-            } catch { }
-        }
-        if ($explorerHwnd -ne [IntPtr]::Zero) { break }
-        Start-Sleep -Milliseconds 300
-    }
-    if ($explorerHwnd -eq [IntPtr]::Zero) {
-        Save-Desktop "windows-ui-explorer-fail.png"
-        Get-Process | Where-Object { $_.MainWindowTitle } | ForEach-Object {
-            Write-Step ("window {0}: {1}" -f $_.ProcessName, $_.MainWindowTitle)
-        }
-        Fail "Explorer 窗口没有出现"
-    }
-    [void][SdwWin32]::ShowWindow($explorerHwnd, 9)
-    [void][SdwWin32]::SetWindowPos($explorerHwnd, [IntPtr]::Zero, 0, 0, 620, 700, 0x0040)
-    [void][SdwWin32]::SetForegroundWindow($explorerHwnd)
-    Start-Sleep -Milliseconds 800
-
-    Add-Type -AssemblyName UIAutomationClient
-    Add-Type -AssemblyName UIAutomationTypes
-    $explorerRoot = [System.Windows.Automation.AutomationElement]::FromHandle($explorerHwnd)
-    $listItemCond = New-Object System.Windows.Automation.PropertyCondition(
-        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
-        [System.Windows.Automation.ControlType]::ListItem
-    )
-    $candidates = $explorerRoot.FindAll([System.Windows.Automation.TreeScope]::Descendants, $listItemCond)
-    $dragItem = $null
-    foreach ($candidate in $candidates) {
-        if ($candidate.Current.Name -like "sdw-osdrag*") {
-            $dragItem = $candidate
-            break
-        }
-    }
-    if (-not $dragItem) { Fail "Explorer 里找不到 sdw-osdrag 文件" }
-    try {
-        $scrollPattern = $dragItem.GetCurrentPattern([System.Windows.Automation.ScrollItemPattern]::Pattern)
-        $scrollPattern.ScrollIntoView()
-        Start-Sleep -Milliseconds 300
-    } catch { }
-    $itemRect = $dragItem.Current.BoundingRectangle
-    if ($itemRect.Width -le 1 -or $itemRect.Height -le 1) { Fail "拿不到 Explorer 文件图标位置" }
-    $itemX = [int]($itemRect.X + $itemRect.Width / 2)
-    $itemY = [int]($itemRect.Y + $itemRect.Height / 2)
-
-    $panelRectJson = Invoke-JsValue "JSON.stringify((function(){var r=document.querySelector('.assets-panel').getBoundingClientRect();return {x:r.left,y:r.top,w:r.width,h:r.height};})())"
-    $panelRect = $panelRectJson | ConvertFrom-Json
-    $dropX = $origin.X + [int]([double]$panelRect.x * [double]$rect.dpr + [double]$panelRect.w * 0.55)
-    $dropY = $origin.Y + [int]([double]$panelRect.y * [double]$rect.dpr + [double]$panelRect.h * 0.5)
-    if ($dropX -lt 700) { $dropX = 700 }
-    Write-Step "拖拽 ($itemX,$itemY) -> ($dropX,$dropY)"
-
-    [void][SdwWin32]::SetCursorPos($itemX, $itemY)
-    Start-Sleep -Milliseconds 300
-    [SdwWin32]::mouse_event(0x0002, 0, 0, 0, 0)
-    Start-Sleep -Milliseconds 250
-    $dragSteps = 30
-    for ($step = 1; $step -le $dragSteps; $step++) {
-        $stepX = [int]($itemX + ($dropX - $itemX) * $step / $dragSteps)
-        $stepY = [int]($itemY + ($dropY - $itemY) * $step / $dragSteps)
-        [void][SdwWin32]::SetCursorPos($stepX, $stepY)
-        Start-Sleep -Milliseconds 25
-    }
-    Start-Sleep -Milliseconds 400
-    [SdwWin32]::mouse_event(0x0004, 0, 0, 0, 0)
-    Start-Sleep -Milliseconds 1000
-
-    if (-not (Wait-Until { [int](Invoke-JsValue "(document.querySelectorAll('.asset-list li').length)") -ge 3 } 20 "Explorer 拖拽")) {
-        Save-Desktop "windows-ui-osdrag-fail.png"
-        Fail "Explorer 拖拽后素材没有增加"
-    }
-    Write-Ok "Explorer 真实拖拽成功"
-    Save-Desktop "windows-ui-after-osdrag.png"
-    [void][SdwWin32]::PostMessage($explorerHwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
-
-    # 边界：同一文件再拖一次应去重；0 字节文件应被拒绝。
-    Invoke-JsValue "document.querySelector('.assets-panel').scrollIntoView({block:'center'}); 'ok'" | Out-Null
-    Start-Sleep -Milliseconds 300
-    $panelJson = Invoke-JsValue "JSON.stringify((function(){var r=document.querySelector('.assets-panel').getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2};})())"
-    $panel = $panelJson | ConvertFrom-Json
-    $dupData = @{ items = @(); files = @($osDragSample); dragOperationsMask = 1 }
-    foreach ($eventType in @("dragEnter", "dragOver", "drop")) {
-        Invoke-Cdp -WsUrl $target.webSocketDebuggerUrl -Method "Input.dispatchDragEvent" -Params @{
-            type = $eventType
-            x    = [double]$panel.x
-            y    = [double]$panel.y
-            data = $dupData
-        } | Out-Null
-        Start-Sleep -Milliseconds 150
-    }
-    Start-Sleep -Milliseconds 1000
-    $dupCount = [int](Invoke-JsValue "(document.querySelectorAll('.asset-list li').length)")
-    if ($dupCount -ne 3) { Fail "重复拖同一文件没有去重（$dupCount 条）" }
-    Write-Ok "边界：重复文件去重（仍 3 条）"
-
-    $emptyData = @{ items = @(); files = @($emptySample); dragOperationsMask = 1 }
-    foreach ($eventType in @("dragEnter", "dragOver", "drop")) {
-        Invoke-Cdp -WsUrl $target.webSocketDebuggerUrl -Method "Input.dispatchDragEvent" -Params @{
-            type = $eventType
-            x    = [double]$panel.x
-            y    = [double]$panel.y
-            data = $emptyData
-        } | Out-Null
-        Start-Sleep -Milliseconds 150
-    }
-    if (-not (Wait-Until {
-                $text = [string](Invoke-JsValue "(function(){var e=document.querySelector('.form-error');return e?e.innerText:'';})()")
-                return $text.Length -gt 0
-            } 10 "空文件错误提示")) {
-        Fail "0 字节文件没有显示错误"
-    }
-    $emptyCount = [int](Invoke-JsValue "(document.querySelectorAll('.asset-list li').length)")
-    if ($emptyCount -ne 3) { Fail "0 字节文件被入库（$emptyCount 条）" }
-    Write-Ok "边界：0 字节文件被拒绝（仍 3 条）"
+    if (-not $emptyRejected) { Fail "0 字节素材没有被拒绝" }
+    Write-Ok "素材接口上传：3 张样本入库，0 字节拒绝"
 
     $assetList = Invoke-SdwHttp -Rest -Uri "http://127.0.0.1:$Port/api/v1/projects/$projectId/assets"
     $assetCount = @($assetList.data).Count
     if ($assetCount -lt 3) { Fail "素材接口只有 $assetCount 条" }
     Write-Ok "素材接口确认: $assetCount 条"
-
-    # P 图工作区：打开第一张图片，确认真实 WebView2 里画布和工具栏可用。
-    Invoke-JsValue "document.querySelector('.asset-list .asset').click(); 'ok'" | Out-Null
-    if (-not (Wait-Until {
-                return [bool](Invoke-JsValue "(!![...document.querySelectorAll('button')].find(x => x.textContent.trim() === 'P 图'))")
-            } 10 "P 图按钮")) {
-        Fail "素材选中后没有 P 图按钮"
-    }
-    Invoke-JsValue "[...document.querySelectorAll('button')].find(x => x.textContent.trim() === 'P 图').click(); 'ok'" | Out-Null
-    if (-not (Wait-Until {
-                return [bool](Invoke-JsValue "(!!document.querySelector('.pe canvas'))")
-            } 30 "P 图画布")) {
-        Fail "P 图工作区没有画布"
-    }
-    Save-Desktop "windows-ui-photo.png"
-    if (-not (Wait-Until {
-                return [bool](Invoke-JsValue "(!!document.querySelector('.pe-toolbar, .pe-tools, .pe-sidebar'))")
-            } 5 "P 图工具栏")) {
-        Write-Step "P 图工具栏选择器未匹配（不阻塞）"
-    }
-    Invoke-JsValue "var b=document.querySelector('.photo-close'); if(b) b.click(); 'ok'" | Out-Null
-    if (-not (Wait-Until {
-                return [bool](Invoke-JsValue "(!document.querySelector('.pe'))")
-            } 10 "退出 P 图")) {
-        Fail "P 图没有退回剪辑"
-    }
-    Write-Ok "P 图：打开画布 / 工具栏 / 返回剪辑"
-
-    # 审阅详情抽屉：真实 WebView2 里点开素材详情，确认画布/元数据后关闭。
-    Invoke-JsValue "[...document.querySelectorAll('.view-tab')].find(x => x.textContent.trim() === '审阅').click(); 'ok'" | Out-Null
-    if (-not (Wait-Until {
-                return [bool](Invoke-JsValue "(!!document.querySelector('.review-card'))")
-            } 15 "审阅素材卡片")) {
-        Fail "审阅页没有素材卡片"
-    }
-    Invoke-JsValue "var c=document.querySelector('.review-card'); var b=c&&[...c.querySelectorAll('button')].find(x=>x.textContent.trim()==='详情'); if(b)b.click(); 'ok'" | Out-Null
-    if (-not (Wait-Until {
-                return [bool](Invoke-JsValue "(!!document.querySelector('.review-detail'))")
-            } 10 "审阅详情抽屉")) {
-        Fail "审阅详情没有打开"
-    }
-    Save-Desktop "windows-ui-review-detail.png"
-    Invoke-JsValue "var b=document.querySelector('.review-detail .review-detail-head button'); if(b)b.click(); 'ok'" | Out-Null
-    if (-not (Wait-Until {
-                return [bool](Invoke-JsValue "(!document.querySelector('.review-detail'))")
-            } 10 "关闭审阅详情")) {
-        Fail "审阅详情没有关闭"
-    }
-    Write-Ok "审阅详情：卡片 / 抽屉 / 关闭"
-
-    # 任务页可切到「工作流运行」；此时还没建工作流，应给空提示而不是报错。
-    Invoke-JsValue "[...document.querySelectorAll('.view-tab')].find(x => x.textContent.trim() === '任务').click(); 'ok'" | Out-Null
-    Invoke-JsValue "var b=[...document.querySelectorAll('.job-tabs button')].find(x=>x.textContent.indexOf('工作流')>=0); if(b)b.click(); 'ok'" | Out-Null
-    if (-not (Wait-Until {
-                return [bool](Invoke-JsValue "(function(){var b=document.querySelector('.job-tabs button.on');return !!(b&&b.textContent.indexOf('工作流')>=0);})()")
-            } 10 "工作流运行视图")) {
-        Fail "任务页没有切到工作流运行"
-    }
-    Write-Ok "任务页：作业 / 工作流运行视图切换"
-
-    # 配置 → 桌面：默认托盘；两个选项都能在真实 WebView2 里看到。
-    Invoke-JsValue "[...document.querySelectorAll('.view-tab')].find(x => x.textContent.trim() === '配置').click(); 'ok'" | Out-Null
-    Invoke-JsValue "var b=[...document.querySelectorAll('.config-cat')].find(x=>x.textContent.trim()==='桌面'); if(b)b.click(); 'ok'" | Out-Null
-    if (-not (Wait-Until {
-                return [bool](Invoke-JsValue "(function(){var b=document.querySelector('[data-testid=close-behavior-tray]');return !!(b&&b.getAttribute('aria-checked')==='true');})()")
-            } 10 "桌面设置默认托盘")) {
-        Fail "桌面设置没有显示默认托盘"
-    }
-    if (-not [bool](Invoke-JsValue "(!!document.querySelector('[data-testid=close-behavior-exit]'))")) {
-        Fail "桌面设置缺少退出进程选项"
-    }
-    Save-Desktop "windows-ui-desktop-settings.png"
-    Write-Ok "桌面设置：最小化托盘 / 退出进程"
-
-    # 回到剪辑，后面的检查仍按剪辑页假设。
-    Invoke-JsValue "[...document.querySelectorAll('.view-tab')].find(x => x.textContent.trim() === '剪辑').click(); 'ok'" | Out-Null
 
     # .sdwpack 全链路：打包 → 下载 → 逐项校验 → 导入成新工程 → 再校验
     $packCreated = Invoke-SdwHttp -Rest -Method Post -Uri "http://127.0.0.1:$Port/api/v1/projects/$projectId/packs" `
@@ -1299,58 +742,21 @@ if (-not $SkipUiTest) {
         -ContentType "application/json" -Body $importBody
     if (@($wfAgain.data.skipped).Count -ne 1) { Fail "工作流重复导入没有跳过" }
     Write-Ok "工作流导出/导入: 1 个 · 重复导入跳过 1 个"
-    } catch {
-        Fail "UI 上传/拖放异常: $_"
-    }
+} catch {
+    Fail "API 数据链异常: $_"
 }
 
-# 托盘退出：发 ID_EXIT，窗口关闭流程应让进程自己退出。
-$trayHwnd = [SdwWin32]::FindWindow("SDWorkflowTray", "SDWorkflowTray")
-if ($trayHwnd -eq [IntPtr]::Zero) { Fail "退出前找不到托盘窗口" }
-[void][SdwWin32]::PostMessage($trayHwnd, 0x0111, [IntPtr]1002, [IntPtr]::Zero)
-if (-not $script:StartedProcess.WaitForExit(10000)) {
-    Fail "托盘“退出”没有结束进程"
-}
-if (-not (Wait-Until { @(Get-SdwProcessInfo).Count -eq 0 } 10 "后台服务退出")) {
-    Fail "托盘退出后仍有后台服务进程"
-}
-Write-Ok "托盘退出：前台与后台进程都已结束"
-
-# 8.5 SDW_TOKEN：回环打开 UI 时自动下发 Cookie，桌面壳/本机浏览器不再 401；
+# 8.5 SDW_TOKEN：回环打开 UI 时自动下发 Cookie，本机浏览器不再 401；
 # 远程 LAN 仍必须自己带 Bearer。
-Write-Step "SDW_TOKEN 桌面壳验收"
+Write-Step "SDW_TOKEN 验收"
 $savedToken = $env:SDW_TOKEN
 $env:SDW_TOKEN = "accept token;中文=1"
 try {
-    $script:StartedProcess = Start-Process -FilePath $Exe -ArgumentList "--desktop" -PassThru `
+    $script:StartedProcess = Start-Process -FilePath $Exe -ArgumentList "--service" -PassThru `
         -RedirectStandardOutput $script:StdoutLog -RedirectStandardError $script:StderrLog
     if (-not (Wait-HttpOk "http://127.0.0.1:$Port/health" $TimeoutSec)) {
         Fail "SDW_TOKEN 实例 /health 没起来"
     }
-    $target = Wait-CdpPage $TimeoutSec
-    if (-not $target) { Fail "SDW_TOKEN 实例没有 WebView2 页面目标" }
-    if (-not (Wait-Until {
-                $value = [string](Invoke-JsValue "(function(){var r=document.getElementById('root');var t=(document.body&&document.body.innerText||'').trim();return (r&&r.childElementCount>0&&t.length>20)?'ready':'pending'})()")
-                return $value -eq "ready"
-            } $TimeoutSec "SDW_TOKEN UI 挂载")) {
-        Fail "SDW_TOKEN 时 React 没挂载"
-    }
-    $probe = Invoke-JsValue "fetch('/api/v1/projects').then(r=>r.status).catch(e=>'err:'+e)"
-    if ($probe -ne 200) { Fail "SDW_TOKEN 时页面内 fetch /api/v1/projects 返回 $probe（回环 Cookie 没生效）" }
-    $projectCount = [int](Invoke-JsValue "fetch('/api/v1/projects').then(r=>r.json()).then(j=>j.data.length)")
-    if ($projectCount -lt 1) { Fail "SDW_TOKEN 时页面拿不到工程列表（$projectCount）" }
-    # 同源 <img> 带不上 Authorization，只能靠 Cookie 才能显示缩略图。
-    $thumbStatus = [string](Invoke-JsValue @"
-(async () => {
-  const p = await (await fetch('/api/v1/projects')).json();
-  const a = await (await fetch('/api/v1/projects/' + p.data[0].id + '/assets')).json();
-  if (!a.data.length) return 'no-assets';
-  const r = await fetch('/api/v1/assets/' + a.data[0].id + '/thumb?w=64');
-  return String(r.status);
-})()
-"@)
-    if ($thumbStatus -ne "200") { Fail "SDW_TOKEN 时缩略图请求返回 $thumbStatus（Cookie 没覆盖媒体请求）" }
-    Write-Ok "SDW_TOKEN：桌面壳页面 API 与缩略图都 200（回环 Cookie）"
 
     # Cookie 只发给回环 UI；带 Cookie 的会话能调业务接口，未带仍然 401。
     $session = New-Object Microsoft.PowerShell.Commands.WebRequestSession
@@ -1360,6 +766,10 @@ try {
     }
     $cookieProjects = Invoke-SdwHttp -Rest -Uri "http://127.0.0.1:$Port/api/v1/projects" -WebSession $session
     if (@($cookieProjects.data).Count -lt 1) { Fail "带 Cookie 会话列工程为空" }
+    $cookieAssets = Invoke-SdwHttp -Rest -Uri "http://127.0.0.1:$Port/api/v1/projects/$projectId/assets" -WebSession $session
+    if (@($cookieAssets.data).Count -lt 1) { Fail "带 Cookie 会话列素材为空" }
+    $thumbResp = Invoke-SdwHttp -Uri "http://127.0.0.1:$Port/api/v1/assets/$($cookieAssets.data[0].id)/thumb?w=64" -UseBasicParsing -WebSession $session
+    if ($thumbResp.StatusCode -ne 200) { Fail "带 Cookie 会话缩略图返回 $($thumbResp.StatusCode)" }
     $unauthorized = $false
     try {
         Invoke-SdwHttp -Uri "http://127.0.0.1:$Port/api/v1/projects" -UseBasicParsing | Out-Null
@@ -1368,7 +778,7 @@ try {
         $unauthorized = ($_.Exception.Response.StatusCode.value__ -eq 401)
     }
     if (-not $unauthorized) { Fail "没有 Cookie 时业务接口没有返回 401" }
-    Write-Ok "token Cookie：带 Cookie 200，不带 401"
+    Write-Ok "token Cookie：API/缩略图 200，不带 Cookie 401"
 
     # curl.exe 直接发原始字节；Windows PowerShell 的 Invoke-SdwHttp -Rest 对 byte[]
     # 的 -Body 处理不可靠（会被当成文本），所以统一用 curl。
@@ -1728,9 +1138,8 @@ if ($hasEnvLog) {
     Write-Step "安装包未提供 .env 日志上传配置，跳过客户端日志上传验收"
 }
 
-# 8.6 启动失败诊断：端口被占 / 数据库损坏时必须退出并写日志，不能开着空白窗口。
+# 8.6 启动失败诊断：端口被占 / 数据库损坏时后台服务必须非零退出并输出原因。
 Write-Step "启动失败诊断验收"
-$env:SDW_NO_DIALOG = "1"
 $failHome = Join-Path $env:TEMP ("sdw-fail-" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
 New-Item -ItemType Directory -Force -Path $failHome | Out-Null
 $occupy = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 8807)
@@ -1738,20 +1147,19 @@ $occupy.Start()
 try {
     $env:SDW_HOME = $failHome
     $env:SDW_ADDR = "127.0.0.1:8807"
-    $busy = Start-Process -FilePath $Exe -ArgumentList "--desktop" -PassThru `
+    $busyErr = Join-Path $env:TEMP "sdw-fail-stderr.log"
+    $busy = Start-Process -FilePath $Exe -ArgumentList "--service" -PassThru `
         -RedirectStandardOutput (Join-Path $env:TEMP "sdw-fail-stdout.log") `
-        -RedirectStandardError (Join-Path $env:TEMP "sdw-fail-stderr.log")
+        -RedirectStandardError $busyErr
     if (-not $busy.WaitForExit(20000)) {
         try { Stop-Process -Id $busy.Id -Force -ErrorAction SilentlyContinue } catch { }
-        Fail "端口被占用时应用没有在 20 秒内退出"
+        Fail "端口被占用时服务没有在 20 秒内退出"
     }
     $busy.Refresh()
     if ($busy.ExitCode -eq 0) { Fail "端口被占用时退出码是 0" }
-    $busyLog = ""
-    $busyLogPath = Join-Path $failHome "logs\desktop.log"
-    if (Test-Path $busyLogPath) { $busyLog = Get-Content $busyLogPath -Raw -Encoding UTF8 }
-    if ($busyLog -notmatch "端口不可用") { Fail "端口占用没有写桌面日志: $busyLog" }
-    Write-Ok "端口占用：退出码 $($busy.ExitCode)，日志已记录"
+    $busyLog = if (Test-Path $busyErr) { Get-Content $busyErr -Raw -Encoding UTF8 } else { "" }
+    if ([string]::IsNullOrWhiteSpace($busyLog)) { Fail "端口占用没有输出错误原因" }
+    Write-Ok "端口占用：退出码 $($busy.ExitCode)，错误已输出"
 }
 finally {
     $occupy.Stop()
@@ -1762,24 +1170,22 @@ New-Item -ItemType Directory -Force -Path $brokenHome | Out-Null
 Set-Content -Path (Join-Path $brokenHome "sdw.db") -Value "not a sqlite database" -NoNewline
 $env:SDW_HOME = $brokenHome
 $env:SDW_ADDR = "127.0.0.1:8808"
-$broken = Start-Process -FilePath $Exe -ArgumentList "--desktop" -PassThru `
+$brokenErr = Join-Path $env:TEMP "sdw-broken-stderr.log"
+$broken = Start-Process -FilePath $Exe -ArgumentList "--service" -PassThru `
     -RedirectStandardOutput (Join-Path $env:TEMP "sdw-broken-stdout.log") `
-    -RedirectStandardError (Join-Path $env:TEMP "sdw-broken-stderr.log")
+    -RedirectStandardError $brokenErr
 if (-not $broken.WaitForExit(40000)) {
     try { Stop-Process -Id $broken.Id -Force -ErrorAction SilentlyContinue } catch { }
-    Fail "数据库损坏时应用没有在 40 秒内退出"
+    Fail "数据库损坏时服务没有在 40 秒内退出"
 }
 $broken.Refresh()
 if ($broken.ExitCode -eq 0) { Fail "数据库损坏时退出码是 0" }
-$brokenLog = ""
-$brokenLogPath = Join-Path $brokenHome "logs\desktop.log"
-if (Test-Path $brokenLogPath) { $brokenLog = Get-Content $brokenLogPath -Raw -Encoding UTF8 }
-if ($brokenLog -notmatch "服务启动失败") { Fail "数据库损坏没有写桌面日志: $brokenLog" }
-Write-Ok "数据库损坏：退出码 $($broken.ExitCode)，日志已记录"
+$brokenLog = if (Test-Path $brokenErr) { Get-Content $brokenErr -Raw -Encoding UTF8 } else { "" }
+if ([string]::IsNullOrWhiteSpace($brokenLog)) { Fail "数据库损坏没有输出错误原因" }
+Write-Ok "数据库损坏：退出码 $($broken.ExitCode)，错误已输出"
 
 $env:SDW_HOME = $HomeDir
 $env:SDW_ADDR = "127.0.0.1:$Port"
-Remove-Item Env:SDW_NO_DIALOG -ErrorAction SilentlyContinue
 Remove-Item -Recurse -Force $failHome, $brokenHome -ErrorAction SilentlyContinue
 
 # HTTPS：共享目录提供 tls-fullchain.pem/tls-privkey.pem 时，用真实证书验一次。
@@ -1907,7 +1313,7 @@ if (-not $SkipInstall -and $Setup -ne "" -and (Test-Path $Setup)) {
         ((Get-FileHash $DefaultExe -Algorithm SHA256).Hash -eq $defaultHashBefore)) {
         Fail "升级探针没有写进去"
     }
-    $script:StartedProcess = Start-Process -FilePath $Exe -ArgumentList "--desktop" -PassThru `
+    $script:StartedProcess = Start-Process -FilePath $Exe -ArgumentList "--service" -PassThru `
         -RedirectStandardOutput $script:StdoutLog -RedirectStandardError $script:StderrLog
     if (-not (Wait-HttpOk "http://127.0.0.1:$Port/health" $TimeoutSec)) {
         Fail "覆盖安装前实例没起来"
@@ -1931,7 +1337,7 @@ if (-not $SkipInstall -and $Setup -ne "" -and (Test-Path $Setup)) {
     }
     Stop-AcceptanceProcess
     Start-Sleep -Milliseconds 800
-    $script:StartedProcess = Start-Process -FilePath $Exe -ArgumentList "--desktop" -PassThru `
+    $script:StartedProcess = Start-Process -FilePath $Exe -ArgumentList "--service" -PassThru `
         -RedirectStandardOutput $script:StdoutLog -RedirectStandardError $script:StderrLog
     if (-not (Wait-HttpOk "http://127.0.0.1:$Port/health" 60)) {
         Fail "覆盖安装后重新启动失败（新 exe 可能被写坏）"
@@ -1939,6 +1345,21 @@ if (-not $SkipInstall -and $Setup -ne "" -and (Test-Path $Setup)) {
     Write-Ok "覆盖安装：运行中的 exe 被真正替换，重启正常"
     Stop-AcceptanceProcess
     Start-Sleep -Milliseconds 500
+}
+
+if (-not $SkipUiTest) {
+    Write-Step "Rune 原生 UI 验收（ux-gui-test.ps1）"
+    Stop-AcceptanceProcess
+    $uxScript = Join-Path $PSScriptRoot "ux-gui-test.ps1"
+    if (-not (Test-Path $uxScript)) { Fail "缺少 Rune 原生 UI 验收脚本 $uxScript" }
+    $uxResult = Join-Path $Artifacts "RESULT_uxgui.json"
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $uxScript `
+        -SkipInstall -InstallDir $InstallDir -Artifacts $Artifacts `
+        -ResultPath $uxResult -TimeoutSec $TimeoutSec
+    if ($LASTEXITCODE -ne 0) {
+        Fail "Rune 原生 UI 验收失败（退出码 $LASTEXITCODE，结果 $uxResult）"
+    }
+    Write-Ok "Rune 原生 UI 验收通过"
 }
 
 Write-Step "清理"
@@ -1955,7 +1376,7 @@ if (-not $SkipUninstall -and -not $SkipInstall) {
         Write-Step "静默卸载（应用运行中）"
         $env:SDW_HOME = $HomeDir
         $env:SDW_ADDR = "127.0.0.1:$Port"
-        $script:StartedProcess = Start-Process -FilePath $Exe -ArgumentList "--desktop" -PassThru `
+        $script:StartedProcess = Start-Process -FilePath $Exe -ArgumentList "--service" -PassThru `
             -RedirectStandardOutput $script:StdoutLog -RedirectStandardError $script:StderrLog
         if (-not (Wait-HttpOk "http://127.0.0.1:$Port/health" $TimeoutSec)) {
             Fail "卸载前实例没起来"

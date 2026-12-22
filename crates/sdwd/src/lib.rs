@@ -4,13 +4,13 @@
 //! SQL 在 `sdw-store`，外部能力在 `sdw-adapters`。
 
 pub mod bootstrap;
-pub mod desktop;
 pub mod device_env;
 pub mod diagnostics;
 pub mod http;
 pub mod log_upload;
 pub mod logging;
 pub mod p2p;
+pub mod platform;
 pub mod relay;
 pub mod sources_bench;
 pub mod state;

@@ -5,12 +5,10 @@
 //! 调用方终端上，输出照常可见。
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-use std::io::Read;
 use std::net::SocketAddr;
-use std::net::TcpStream;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use sdw_adapters::{EventBus, FfmpegComposer, LocalPackWriter, ThumbnailCache};
 use sdw_app::worker::WorkerOutcome;
@@ -479,11 +477,11 @@ fn main() -> anyhow::Result<()> {
             .map(|arg| !arg.starts_with("--"))
             .unwrap_or(false);
         if cli {
-            sdwd::desktop::attach_parent_console();
+            sdwd::platform::attach_parent_console();
         }
     }
     // debug 构建还是控制台子系统：双击时藏掉独占的控制台窗口。
-    sdwd::desktop::hide_console();
+    sdwd::platform::hide_console();
 
     // 任务栏分组 / 通知标题 / 开始菜单快捷方式都用同一个 AUMID。
     #[cfg(windows)]
@@ -507,8 +505,11 @@ fn main() -> anyhow::Result<()> {
     );
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|arg| arg == "--stop-service") {
-        sdwd::desktop::stop_background_service();
+        sdwd::platform::stop_background_service();
         return Ok(());
+    }
+    if args.iter().any(|arg| arg == "--desktop" || arg == "--open") {
+        anyhow::bail!("sdwd 的桌面 WebView 窗口已移除；请启动同目录的 SDWorkflow.exe");
     }
     if args.get(1).map(String::as_str) == Some("update") {
         return run_update(&args);
@@ -528,7 +529,6 @@ fn main() -> anyhow::Result<()> {
     let service = args
         .iter()
         .any(|arg| arg == "--service" || arg == "--background");
-    let desktop = args.iter().any(|arg| arg == "--desktop" || arg == "--open");
     let lan = args.iter().any(|arg| arg == "--lan");
     let insecure_lan = args.iter().any(|arg| arg == "--insecure-lan");
     let home = std::env::var("SDW_HOME")
@@ -558,7 +558,6 @@ fn main() -> anyhow::Result<()> {
         sdwd::logging::Level::Info,
         "startup_mode",
         serde_json::json!({
-            "desktop": desktop,
             "lan": lan,
             "insecure_lan": insecure_lan,
             "addr": addr,
@@ -568,9 +567,6 @@ fn main() -> anyhow::Result<()> {
     );
     if service {
         return run_service(addr, tls_plan, home);
-    }
-    if desktop {
-        return run_desktop(addr, &args);
     }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -679,10 +675,13 @@ async fn run_server(
         matches!(tls_plan, sdwd::tls::TlsPlan::SelfSigned(_)),
     )?;
 
-    // 任务栏进度 + 系统通知：轮询本地作业表，谁跑的作业都能看到
+    // 系统通知：轮询本地作业表，谁跑的作业都能看到
     //（内部 worker、HTTP worker 或外部执行器），不依赖 SDW_WORKER_AUTO。
     #[cfg(windows)]
-    spawn_native_monitor(state.jobs.clone());
+    {
+        sdwd::winrt::init();
+        spawn_native_monitor(state.jobs.clone());
+    }
 
     if worker_auto_enabled() {
         let concurrency = worker_concurrency();
@@ -895,118 +894,13 @@ fn run_update(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn run_desktop(addr: String, args: &[String]) -> anyhow::Result<()> {
-    // 单实例：第二个 --desktop 只负责把已有窗口拉到前台，然后退出。
-    // 注意这里只锁「界面」；后台服务是另一个进程、另一个互斥量。
-    if !sdwd::desktop::claim_single_instance() {
-        eprintln!("SDWorkflow 已在运行，已切换到已有窗口。");
-        return Ok(());
-    }
-
-    // 前台界面与后台服务分离：先探测本地服务，连不上就自动拉起 sdwd --service。
-    let target = local_addr(&addr);
-    if !http_health_ok(&target) {
-        if !sdwd::desktop::background_service_running() {
-            // 没有服务在启动，但端口已经不可绑定：说明被别的程序占着，
-            // 拉起后台服务只会白等 30 秒。直接按启动失败处理。
-            if let Err(error) = std::net::TcpListener::bind(&addr) {
-                return Err(desktop_startup_error(&format!(
-                    "端口不可用（{addr}）：{error}"
-                )));
-            }
-            let mut child = spawn_background_service(args)?;
-            if !wait_for_health_or_child(&target, 30, &mut child) {
-                sdwd::desktop::stop_background_service();
-                return Err(desktop_startup_error(&format!(
-                    "服务启动失败：后台服务没有就绪（{target}）"
-                )));
-            }
-        } else if !wait_for_health(&target, 30) {
-            sdwd::desktop::stop_background_service();
-            return Err(desktop_startup_error(&format!(
-                "服务启动失败：已有后台服务没有在 30 秒内就绪（{target}）"
-            )));
-        }
-    }
-
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or_default();
-    let url = format!("http://{}/ui/?v={stamp}", local_addr(&addr));
-    let window_result = sdwd::desktop::open_window(&url);
-    if let Err(error) = &window_result {
-        eprintln!("桌面壳启动失败，改用系统浏览器: {error}");
-        sdwd::desktop::open_browser(&url);
-        // 浏览器/其它客户端继续用后台服务；服务不动。
-    }
-    Ok(())
-}
-
-/// 启动后台服务：独立进程、无窗口、无控制台；父进程（前台界面）退出时一起退出。
-fn spawn_background_service(args: &[String]) -> anyhow::Result<std::process::Child> {
-    use std::process::{Command, Stdio};
-
-    let exe =
-        std::env::current_exe().map_err(|error| anyhow::anyhow!("拿不到当前 exe 路径：{error}"))?;
-    let mut command = Command::new(exe);
-    command.arg("--service");
-    for arg in args.iter().skip(1) {
-        if matches!(
-            arg.as_str(),
-            "--desktop" | "--open" | "--service" | "--background"
-        ) {
-            continue;
-        }
-        command.arg(arg);
-    }
-    command.stdin(Stdio::null());
-    // 服务进程没有控制台；把输出落到 SDW_HOME/logs，排障时能直接看到崩溃/绑定错误。
-    if let Ok(home) = std::env::var("SDW_HOME") {
-        use std::fs::OpenOptions;
-        let logs = PathBuf::from(home).join("logs");
-        let _ = std::fs::create_dir_all(&logs);
-        if let Ok(file) = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(logs.join("service-stdout.log"))
-        {
-            command.stdout(Stdio::from(file));
-        }
-        if let Ok(file) = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(logs.join("service-stderr.log"))
-        {
-            command.stderr(Stdio::from(file));
-        }
-    } else {
-        command.stdout(Stdio::null()).stderr(Stdio::null());
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // CREATE_NO_WINDOW：release 是 GUI 子系统，这里再保险一点，不闪任何窗口。
-        command.creation_flags(0x0800_0000);
-    }
-    let child = command
-        .spawn()
-        .map_err(|error| anyhow::anyhow!("启动后台服务失败：{error}"))?;
-    sdwd::logging::log(
-        sdwd::logging::Level::Info,
-        "service_spawn",
-        serde_json::json!({ "pid": child.id(), "addr": "auto" }),
-    );
-    Ok(child)
-}
-
 /// 后台服务：无界面、无托盘，只托管 HTTP/自动化；单实例运行。
 fn run_service(addr: String, tls_plan: sdwd::tls::TlsPlan, home: PathBuf) -> anyhow::Result<()> {
-    if !sdwd::desktop::claim_service_instance() {
+    if !sdwd::platform::claim_service_instance() {
         eprintln!("SDWorkflow 后台服务已在运行。");
         return Ok(());
     }
-    sdwd::desktop::install_service_control();
+    sdwd::platform::install_service_control();
     sdwd::logging::log(
         sdwd::logging::Level::Info,
         "service_start",
@@ -1016,96 +910,6 @@ fn run_service(addr: String, tls_plan: sdwd::tls::TlsPlan, home: PathBuf) -> any
         .enable_all()
         .build()?;
     runtime.block_on(run_server(addr, tls_plan, home))
-}
-
-fn wait_for_health(target: &str, timeout_secs: u64) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
-    while Instant::now() < deadline {
-        if http_health_ok(target) {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    false
-}
-
-/// 等后台服务就绪，同时盯着刚拉起的子进程：它提前退出（端口冲突/数据库损坏）
-/// 就立刻失败，不要把用户晾在启动页上等满超时。
-fn wait_for_health_or_child(
-    target: &str,
-    timeout_secs: u64,
-    child: &mut std::process::Child,
-) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
-    while Instant::now() < deadline {
-        if http_health_ok(target) {
-            return true;
-        }
-        if matches!(child.try_wait(), Ok(Some(_))) {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    false
-}
-
-/// 用最小 HTTP 请求确认监听者真的是我们的服务（而不是端口上别的进程）。
-fn http_health_ok(target: &str) -> bool {
-    use std::io::Write;
-    let Ok(mut stream) = TcpStream::connect(target) else {
-        return false;
-    };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
-    let request = format!("GET /health HTTP/1.1\r\nHost: {target}\r\nConnection: close\r\n\r\n");
-    if stream.write_all(request.as_bytes()).is_err() {
-        return false;
-    }
-    let mut buf = [0u8; 2048];
-    let Ok(size) = stream.read(&mut buf) else {
-        return false;
-    };
-    let text = String::from_utf8_lossy(&buf[..size]);
-    text.starts_with("HTTP/1.1 200") && text.contains("\"status\":\"ok\"")
-}
-
-/// 桌面端启动失败：写 `SDW_HOME/logs/desktop.log`，并在 Windows 弹窗告知用户。
-/// 自动化验收用 `SDW_NO_DIALOG=1` 跳过弹窗（仍然写日志、返回非零）。
-fn desktop_startup_error(message: &str) -> anyhow::Error {
-    let text = format!("SDWorkflow 启动失败：{message}");
-    if let Some(home) = std::env::var_os("SDW_HOME") {
-        let logs = PathBuf::from(home).join("logs");
-        if std::fs::create_dir_all(&logs).is_ok() {
-            let stamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or_default();
-            use std::io::Write;
-            if let Ok(mut file) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(logs.join("desktop.log"))
-            {
-                let _ = writeln!(file, "[{stamp}] {text}");
-            }
-        }
-    }
-    eprintln!("{text}");
-    if std::env::var("SDW_NO_DIALOG").as_deref() != Ok("1") {
-        sdwd::desktop::show_error(&text);
-    }
-    anyhow::anyhow!(text)
-}
-
-/// 绑定地址 -> 本机可访问地址（0.0.0.0/[::] 不能直接放进 WebView URL）。
-fn local_addr(addr: &str) -> String {
-    if let Some(rest) = addr.strip_prefix("0.0.0.0:") {
-        format!("127.0.0.1:{rest}")
-    } else if let Some(rest) = addr.strip_prefix("[::]:") {
-        format!("127.0.0.1:{rest}")
-    } else {
-        addr.to_string()
-    }
 }
 
 /// 安装包把 UI/配置放在 exe 同目录；源码运行时优先用当前目录。
@@ -1166,7 +970,7 @@ fn set_if_unset(key: &str, value: PathBuf) {
     }
 }
 
-/// 任务栏进度 + 作业完成/失败通知。轮询本地作业表（2 秒一次），
+/// 作业完成/失败通知。轮询本地作业表（2 秒一次），
 /// 只对「状态发生变化」或「最近新建的作业」发通知，避免启动时把历史作业全弹一遍。
 #[cfg(windows)]
 fn spawn_native_monitor(jobs: std::sync::Arc<sdw_app::job::JobService>) {
@@ -1181,12 +985,6 @@ fn spawn_native_monitor(jobs: std::sync::Arc<sdw_app::job::JobService>) {
             let Ok(page) = jobs.list(None, 50, None) else {
                 continue;
             };
-            let running = page
-                .items
-                .iter()
-                .filter(|job| job.state == JobState::Running)
-                .count();
-            sdwd::winrt::progress(0, 0, if running > 0 { "indeterminate" } else { "none" });
 
             let now_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1211,7 +1009,6 @@ fn spawn_native_monitor(jobs: std::sync::Arc<sdw_app::job::JobService>) {
                             &format!("{} 已完成", native_job_kind(job.kind)),
                             &id,
                         );
-                        sdwd::winrt::flash();
                     }
                     JobState::Failed => {
                         let error = job.error.clone().unwrap_or_else(|| "执行失败".into());
@@ -1220,7 +1017,6 @@ fn spawn_native_monitor(jobs: std::sync::Arc<sdw_app::job::JobService>) {
                             &format!("{} · {error}", native_job_kind(job.kind)),
                             &id,
                         );
-                        sdwd::winrt::flash();
                     }
                     _ => {}
                 }

@@ -1,7 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { configApi } from "../../shared/api/config";
-import { projectsApi } from "../../shared/api/projects";
 import { stylesApi } from "../../shared/api/styles";
 import type {
 	ProviderCatalogItem,
@@ -9,7 +8,21 @@ import type {
 	StyleCard,
 	StyleCardInput,
 } from "../../shared/api/types";
+import { useModalEscape } from "../../shared/useModalEscape";
+import { useResourceScope } from "../../shared/useResourceScope";
 import { ResourcePickerDialog } from "../resources/ResourcePickerDialog";
+import {
+	applySavedScope,
+	invalidateResourceQueries,
+	LabeledInput,
+	LabeledTextarea,
+	ResourceEditorFooter,
+	ResourceMessage,
+	ScopeBadges,
+	ScopeToolbar,
+	ThumbnailSelectionBox,
+	useProjectImages,
+} from "../resources/resourceShared";
 import { isPortraitStyle, StyleThumb } from "./StyleThumb";
 import {
 	canonicalStyleFamily,
@@ -124,12 +137,14 @@ function sameOrder(left: string[], right: string[]): boolean {
 }
 
 function ModelOrderEditor({
+	testId,
 	title,
 	values,
 	options,
 	defaults,
 	onChange,
 }: {
+	testId: string;
 	title: string;
 	values: string[];
 	options: ModelOption[];
@@ -158,7 +173,7 @@ function ModelOrderEditor({
 	};
 
 	return (
-		<section className="model-order-editor">
+		<section className="model-order-editor" data-testid={testId}>
 			<div className="model-order-head">
 				<b>{title}</b>
 				<button
@@ -245,9 +260,7 @@ function ModelOrderEditor({
 
 export function StyleCardsPanel({ projectId }: { projectId: string | null }) {
 	const queryClient = useQueryClient();
-	const [scope, setScope] = useState<ResourceScope>(
-		projectId ? "project" : "global",
-	);
+	const [scope, setScope] = useResourceScope(projectId);
 	const [editing, setEditing] = useState<StyleCard | null>(null);
 	const [form, setForm] = useState<StyleCardInput>({ ...EMPTY });
 	const [message, setMessage] = useState<string | null>(null);
@@ -258,10 +271,6 @@ export function StyleCardsPanel({ projectId }: { projectId: string | null }) {
 	);
 
 	useEffect(() => {
-		if (!projectId) setScope("global");
-	}, [projectId]);
-
-	useEffect(() => {
 		void projectId;
 		setEditing(null);
 		setForm({ ...EMPTY });
@@ -269,15 +278,6 @@ export function StyleCardsPanel({ projectId }: { projectId: string | null }) {
 		setEditorOpen(false);
 		setThumbnailPickerOpen(false);
 	}, [projectId]);
-
-	useEffect(() => {
-		if (!editorOpen) return;
-		const onKey = (event: KeyboardEvent) => {
-			if (event.key === "Escape") setEditorOpen(false);
-		};
-		window.addEventListener("keydown", onKey);
-		return () => window.removeEventListener("keydown", onKey);
-	}, [editorOpen]);
 
 	const list = useQuery({
 		queryKey: ["styles", "library", scope, projectId],
@@ -301,32 +301,10 @@ export function StyleCardsPanel({ projectId }: { projectId: string | null }) {
 	const providers = providerCatalog.data?.providers ?? [];
 	const imageModelOptions = buildModelOptions(providers, "image");
 	const videoModelOptions = buildModelOptions(providers, "video");
-	const assets = useQuery({
-		queryKey: ["assets", projectId],
-		enabled: !!projectId,
-		queryFn: () => projectsApi.assets(projectId as string, 100),
-	});
-	const images = (assets.data?.data ?? []).filter(
-		(asset) => asset.kind === "image",
-	);
-	const imagePickerItems = images.map((asset) => ({
-		id: asset.id,
-		name: asset.rel_path.split("/").pop() ?? asset.id,
-		description: asset.rel_path,
-		visual: (
-			<img
-				className="resource-picker-thumb"
-				src={`/api/v1/assets/${encodeURIComponent(asset.id)}/thumb?w=320`}
-				alt=""
-				loading="lazy"
-			/>
-		),
-	}));
+	const { images, imagePickerItems } = useProjectImages(projectId);
 
-	const invalidate = () => {
-		void queryClient.invalidateQueries({ queryKey: ["styles"] });
-		void queryClient.invalidateQueries({ queryKey: ["jobs"] });
-	};
+	const invalidate = () =>
+		invalidateResourceQueries(queryClient, [["styles"], ["jobs"]]);
 
 	const save = useMutation({
 		mutationFn: (targetScope: ResourceScope) => {
@@ -368,11 +346,13 @@ export function StyleCardsPanel({ projectId }: { projectId: string | null }) {
 					? `已保存到全局风格卡${redrawRequested ? "；已自动请求重绘缩略图" : ""}`
 					: `已保存到工程风格卡${redrawRequested ? "；已自动请求重绘缩略图" : ""}`,
 			);
-			if (targetScope === "project" && scope === "global") {
-				setScope("project");
-			}
-			setEditorOpen(false);
-			invalidate();
+			applySavedScope({
+				targetScope,
+				scope,
+				setScope,
+				closeEditor: () => setEditorOpen(false),
+				invalidate,
+			});
 		},
 		onError: (error) =>
 			setMessage(error instanceof Error ? error.message : "保存失败"),
@@ -412,6 +392,7 @@ export function StyleCardsPanel({ projectId }: { projectId: string | null }) {
 		setMessage(null);
 		setThumbnailPickerOpen(false);
 	};
+	useModalEscape(editorOpen, closeEditor);
 
 	return (
 		<main className="main styles-panel">
@@ -426,33 +407,14 @@ export function StyleCardsPanel({ projectId }: { projectId: string | null }) {
 			</header>
 
 			<section className="panel">
-				<div className="config-actions">
-					<button
-						type="button"
-						className={scope === "global" ? "nav-button active" : "nav-button"}
-						onClick={() => setScope("global")}
-					>
-						全局
-					</button>
-					<button
-						type="button"
-						className={scope === "project" ? "nav-button active" : "nav-button"}
-						onClick={() => setScope("project")}
-						disabled={!projectId}
-					>
-						工程
-					</button>
-					<button type="button" className="ghost" onClick={newCard}>
-						新建风格卡
-					</button>
-					<span className="muted">
-						{scope === "global"
-							? "内置 + 自定义全局"
-							: projectId
-								? "全局继承 + 当前工程"
-								: "先选择一个工程"}
-					</span>
-				</div>
+				<ScopeToolbar
+					scope={scope}
+					setScope={setScope}
+					projectId={projectId}
+					newLabel="新建风格卡"
+					newTestId="style-new"
+					onNew={newCard}
+				/>
 				<div
 					className="style-family-filter"
 					role="toolbar"
@@ -513,16 +475,7 @@ export function StyleCardsPanel({ projectId }: { projectId: string | null }) {
 								</button>
 								<div className="style-library-meta">
 									<span className="badge">{styleFamilyLabel(card.family)}</span>
-									{card.builtin ? <span className="badge">内置</span> : null}
-									{!card.builtin ? (
-										<span
-											className={
-												card.scope === "global" ? "badge" : "badge active"
-											}
-										>
-											{card.scope === "global" ? "全局" : "工程"}
-										</span>
-									) : null}
+									<ScopeBadges builtin={card.builtin} scope={card.scope} />
 									{card.has_frame ? (
 										<span className="badge active">真实参考图</span>
 									) : null}
@@ -542,9 +495,11 @@ export function StyleCardsPanel({ projectId }: { projectId: string | null }) {
 				) : null}
 			</section>
 
-			{message && !editorOpen ? (
-				<p className="muted styles-message">{message}</p>
-			) : null}
+			<ResourceMessage
+				message={message}
+				editorOpen={editorOpen}
+				testId="style-message"
+			/>
 
 			{editorOpen ? (
 				<div
@@ -567,12 +522,15 @@ export function StyleCardsPanel({ projectId }: { projectId: string | null }) {
 							<div>
 								<b>{editing ? editing.name : "新建风格卡"}</b>
 								{editing?.builtin ? (
-									<span className="badge">内置 · 保存为副本</span>
+									<span className="badge" data-testid="builtin-copy-badge">
+										内置 · 保存为副本
+									</span>
 								) : null}
 							</div>
 							<button
 								type="button"
 								className="ghost small"
+								data-testid="style-close-editor"
 								aria-label="关闭风格卡编辑"
 								onClick={closeEditor}
 							>
@@ -586,15 +544,11 @@ export function StyleCardsPanel({ projectId }: { projectId: string | null }) {
 								</p>
 							) : null}
 							<div className="prompt-grid">
-								<label className="prompt-field">
-									名称
-									<input
-										value={form.name}
-										onChange={(event) =>
-											setForm({ ...form, name: event.target.value })
-										}
-									/>
-								</label>
+								<LabeledInput
+									label="名称"
+									value={form.name}
+									onChange={(name) => setForm({ ...form, name })}
+								/>
 								<label className="prompt-field">
 									英文名
 									<input
@@ -644,6 +598,7 @@ export function StyleCardsPanel({ projectId }: { projectId: string | null }) {
 							</div>
 							<div className="model-order-grid">
 								<ModelOrderEditor
+									testId="style-image-model-order"
 									title="生图模型次序"
 									values={form.image_model_order ?? []}
 									options={imageModelOptions}
@@ -653,6 +608,7 @@ export function StyleCardsPanel({ projectId }: { projectId: string | null }) {
 									}
 								/>
 								<ModelOrderEditor
+									testId="style-video-model-order"
 									title="生视频模型次序"
 									values={form.video_model_order ?? []}
 									options={videoModelOptions}
@@ -662,44 +618,26 @@ export function StyleCardsPanel({ projectId }: { projectId: string | null }) {
 									}
 								/>
 							</div>
-							<label className="prompt-field">
-								摘要
-								<input
-									value={form.summary ?? ""}
-									onChange={(event) =>
-										setForm({ ...form, summary: event.target.value })
-									}
-								/>
-							</label>
-							<label className="prompt-field">
-								图片提示词
-								<textarea
-									rows={3}
-									value={form.image_prompt ?? ""}
-									onChange={(event) =>
-										setForm({ ...form, image_prompt: event.target.value })
-									}
-								/>
-							</label>
-							<label className="prompt-field">
-								视频提示词
-								<textarea
-									rows={3}
-									value={form.video_prompt ?? ""}
-									onChange={(event) =>
-										setForm({ ...form, video_prompt: event.target.value })
-									}
-								/>
-							</label>
-							<label className="prompt-field">
-								负面提示
-								<input
-									value={form.negative ?? ""}
-									onChange={(event) =>
-										setForm({ ...form, negative: event.target.value })
-									}
-								/>
-							</label>
+							<LabeledInput
+								label="摘要"
+								value={form.summary}
+								onChange={(summary) => setForm({ ...form, summary })}
+							/>
+							<LabeledTextarea
+								label="图片提示词"
+								value={form.image_prompt}
+								onChange={(image_prompt) => setForm({ ...form, image_prompt })}
+							/>
+							<LabeledTextarea
+								label="视频提示词"
+								value={form.video_prompt}
+								onChange={(video_prompt) => setForm({ ...form, video_prompt })}
+							/>
+							<LabeledInput
+								label="负面提示"
+								value={form.negative}
+								onChange={(negative) => setForm({ ...form, negative })}
+							/>
 
 							<div className="creative-subsection">
 								<div className="creative-section-title">
@@ -1020,40 +958,15 @@ export function StyleCardsPanel({ projectId }: { projectId: string | null }) {
 								<span className="style-frame-placeholder">未生成参考图</span>
 							) : null}
 
-							<div className="resource-selection-box">
-								<div>
-									<strong>卡片真实缩略图</strong>
-									<span className="muted">
-										{form.thumbnail_asset_id
-											? (images
-													.find((asset) => asset.id === form.thumbnail_asset_id)
-													?.rel_path.split("/")
-													.pop() ?? "已绑定工程图片")
-											: "不绑定工程缩略图"}
-									</span>
-								</div>
-								<div className="resource-selection-actions">
-									<button
-										type="button"
-										className="ghost small"
-										disabled={!projectId}
-										onClick={() => setThumbnailPickerOpen(true)}
-									>
-										选择缩略图
-									</button>
-									{form.thumbnail_asset_id ? (
-										<button
-											type="button"
-											className="ghost small"
-											onClick={() =>
-												setForm({ ...form, thumbnail_asset_id: null })
-											}
-										>
-											不绑定
-										</button>
-									) : null}
-								</div>
-							</div>
+							<ThumbnailSelectionBox
+								thumbnailId={form.thumbnail_asset_id ?? null}
+								images={images}
+								emptyText="不绑定工程缩略图"
+								clearText="不绑定"
+								disabled={!projectId}
+								onPick={() => setThumbnailPickerOpen(true)}
+								onClear={() => setForm({ ...form, thumbnail_asset_id: null })}
+							/>
 							{form.thumbnail_asset_id ? (
 								<img
 									className="style-frame style-style-thumbnail-preview"
@@ -1062,38 +975,18 @@ export function StyleCardsPanel({ projectId }: { projectId: string | null }) {
 								/>
 							) : null}
 
-							<div className="modal-actions style-edit-actions">
-								<button
-									type="button"
-									onClick={() => save.mutate("global")}
-									disabled={!form.name.trim() || save.isPending}
-								>
-									{save.isPending ? "保存中…" : "保存到全局"}
-								</button>
-								<button
-									type="button"
-									className="ghost"
-									onClick={() => save.mutate("project")}
-									disabled={!projectId || !form.name.trim() || save.isPending}
-									title={!projectId ? "先选择一个工程" : undefined}
-								>
-									{save.isPending ? "保存中…" : "保存到项目"}
-								</button>
-								{editing && !editing.builtin && !editing.readonly ? (
-									<button
-										type="button"
-										className="ghost danger-text"
-										onClick={() => remove.mutate(editing.id)}
-										disabled={remove.isPending}
-									>
-										删除
-									</button>
-								) : null}
-								<button type="button" className="ghost" onClick={closeEditor}>
-									取消
-								</button>
-							</div>
-							{message ? <p className="form-error">{message}</p> : null}
+							<ResourceEditorFooter
+								actionsClassName="style-edit-actions"
+								editing={editing}
+								formName={form.name}
+								projectId={projectId}
+								save={save}
+								remove={remove}
+								closeEditor={closeEditor}
+								message={message}
+								testIdPrefix="style"
+								messageClassName="form-error"
+							/>
 						</div>
 					</section>
 				</div>

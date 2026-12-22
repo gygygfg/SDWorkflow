@@ -4,12 +4,11 @@ import { configApi } from "../../shared/api/config";
 import { systemApi } from "../../shared/api/system";
 import {
 	type CloseBehavior,
-	nativeBridge,
 	readCloseBehavior,
 	useDesktopConfig,
 } from "../../shared/desktop";
 
-/** 配置 → 桌面：关闭窗口时后台运行还是退出进程。仅 Windows 桌面壳生效。 */
+/** 配置 → 桌面：关闭窗口时后台运行还是退出进程。仅 Rune 原生桌面端生效。 */
 export function DesktopSettingsPanel() {
 	const queryClient = useQueryClient();
 	const resolved = useDesktopConfig();
@@ -26,8 +25,7 @@ export function DesktopSettingsPanel() {
 			configApi.set("desktop", "default", "global", null, {
 				close_behavior: next,
 			}),
-		onSuccess: (result) => {
-			nativeBridge()?.setCloseBehavior?.(readCloseBehavior(result.data.value));
+		onSuccess: () => {
 			void queryClient.invalidateQueries({ queryKey: ["desktop-config"] });
 		},
 	});
@@ -39,7 +37,6 @@ export function DesktopSettingsPanel() {
 
 	const online = health.data?.data.status === "ok";
 	const version = health.data?.data.version;
-	const native = Boolean(nativeBridge());
 
 	return (
 		<main className="main desktop-settings">
@@ -47,12 +44,10 @@ export function DesktopSettingsPanel() {
 				<div>
 					<h1>桌面</h1>
 					<p className="muted">
-						控制 Windows 桌面壳的关闭行为；后台服务与前台界面分开运行。
+						控制 Rune 原生桌面端的关闭行为；后台服务与前台界面分开运行。
 					</p>
 				</div>
-				<span className={`badge ${native ? "active" : ""}`}>
-					{native ? "Windows 桌面版" : "浏览器"}
-				</span>
+				<span className="badge active">桌面行为</span>
 			</header>
 
 			<section className="panel">

@@ -2,7 +2,7 @@ Unicode true
 
 ; SDWorkflow 安装程序 —— Windows 11 风格（浅色、圆角按钮、单页向导）
 ;
-; 默认入口 SDWorkflow.exe = Rune 原生桌面端；sdwd.exe = 后台服务 / CLI / WebView2 回退。
+; 默认入口 SDWorkflow.exe = Rune 原生桌面端；sdwd.exe = 后台服务 / CLI。
 ; 同时安装 UI（Web 回退与服务端 /ui/）+ 配置；运行内核由用户在界面里按需下载。
 ; 静默安装：setup.exe /S
 ; 自动更新静默安装：setup.exe /S /SDWAUTOSTART（装完自动拉起新版本）
@@ -31,7 +31,6 @@ Unicode true
 !define SERVICE_EXE "sdwd.exe"
 !define APP_ID "SDWorkflow"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_ID}"
-!define WEBVIEW2_KEY "SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
 
 Name "${APP_NAME}"
 Caption "SDWorkflow 安装程序"
@@ -280,7 +279,7 @@ Function WelcomeCreate
   StrCpy $R2 0x4b5563
   Call PageLabel
 
-  StrCpy $R0 "版本 ${APP_VERSION}$\r$\n安装到 $INSTDIR$\r$\n首次安装会补装 ffmpeg/ffprobe 与 WebView2 运行时"
+  StrCpy $R0 "版本 ${APP_VERSION}$\r$\n安装到 $INSTDIR$\r$\n首次安装会补装 ffmpeg/ffprobe"
   StrCpy $R1 $FontSmall
   StrCpy $R2 0x6b7280
   Call PageLabel
@@ -363,7 +362,7 @@ Function FinishCreate
   StrCpy $R2 0x4b5563
   Call PageLabel
 
-  StrCpy $R0 "工程、素材、日志都在 $LOCALAPPDATA\SDWorkflow。默认使用 Rune 原生桌面界面；WebView2 回退壳仍保留在同目录的 sdwd.exe --desktop。"
+  StrCpy $R0 "工程、素材、日志都在 $LOCALAPPDATA\SDWorkflow。桌面端使用 Rune 原生界面，后台服务在需要时自动启动。"
   StrCpy $R1 $FontSmall
   StrCpy $R2 0x8b93a1
   Call PageLabel
@@ -386,7 +385,7 @@ Function FinishLeave
     StrCpy $DoLaunch "0"
   ${EndIf}
   ; 点「完成」时才启动，避免安装程序还没退出就先弹窗口。
-  ; 默认入口是 Rune 原生桌面端 SDWorkflow.exe（GUI 子系统），不需要 --desktop。
+  ; 默认入口是 Rune 原生桌面端 SDWorkflow.exe（GUI 子系统）。
   ${If} $DoLaunch == "1"
     ExecShell "open" '"$INSTDIR\${APP_EXE}"' "" SW_SHOWNORMAL
   ${EndIf}
@@ -404,7 +403,6 @@ Section "Install"
   SetOutPath "$INSTDIR"
   File "${SRCDIR}\SDWorkflow.exe"
   File "${SRCDIR}\sdwd.exe"
-  File "${SRCDIR}\WebView2Loader.dll"
   ; 公网中转客户端；没有它只是中转不可用，P2P/局域网不受影响。
   File /nonfatal "${SRCDIR}\frpc.exe"
   File "${SRCDIR}\app.ico"
@@ -415,12 +413,9 @@ Section "Install"
   File /r "${SRCDIR}\config"
   File "${SRCDIR}\install-deps.ps1"
 
-  ; 环境依赖：WebView2（缺就联网补）+ ffmpeg/ffprobe（导出和视频体检要用）。
+  ; 环境依赖：ffmpeg/ffprobe（导出和视频体检要用）。
   ; 静默安装同样执行；失败不阻塞安装，应用仍可启动。
   ; nsExec 的超时是兜底：网络卡死时不能让安装程序永远停在进度页。
-  StrCpy $ProgressText "正在检查 WebView2 运行时（已安装会跳过）…"
-  Call SetProgressText
-  Call EnsureWebView2
   StrCpy $ProgressText "正在下载运行依赖 ffmpeg/ffprobe（首次约 58MB，请稍候）…"
   Call SetProgressText
   Call EnsureFfmpeg
@@ -445,33 +440,18 @@ Section "Install"
   ; 约 22MB sdwd + 48MB 原生入口 + 17MB frpc + 150MB ffmpeg/ffprobe（仅影响“应用和功能”里的显示）
   WriteRegDWORD HKCU "${UNINST_KEY}" "EstimatedSize" 240000
 
-  ReadRegStr $0 HKLM "${WEBVIEW2_KEY}" "pv"
-  ReadRegStr $1 HKCU "Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" "pv"
-  ${If} $0 == ""
-  ${AndIf} $1 == ""
-    MessageBox MB_ICONEXCLAMATION|MB_OK "没有检测到 Microsoft Edge WebView2 Runtime。Windows 11 一般自带；如果应用打不开，请到微软官网安装 WebView2 Runtime。"
-  ${EndIf}
 SectionEnd
 
 ; 关掉正在运行的 SDWorkflow，避免升级覆盖 exe 时被静默跳过。
 !macro CloseRunningAppBody
-  System::Call 'user32::FindWindowW(w "SDWorkflowTray", w "SDWorkflowTray") i .r1'
-  ${If} $1 == 0
-    System::Call 'user32::FindWindowW(p 0, w "SDWorkflow") i .r1'
-  ${EndIf}
+  System::Call 'user32::FindWindowW(p 0, w "SDWorkflow") i .r1'
   ${If} $1 != 0
     ${IfNot} ${Silent}
       MessageBox MB_OKCANCEL|MB_ICONINFORMATION "SDWorkflow 正在运行，继续安装会先关闭它。" IDOK +2
       Abort
     ${EndIf}
-    ; 托盘“退出”命令（ID 1002）走正常关闭流程。
-    System::Call 'user32::PostMessageW(i r1, i 0x0111, i 1002, i 0) i .r2'
-    Sleep 1200
-  ${EndIf}
-  ; 原生窗口按配置的关闭行为处理（默认收进托盘）：再发 WM_CLOSE，随后对两个进程名兜底强杀。
-  System::Call 'user32::FindWindowW(p 0, w "SDWorkflow") i .r2'
-  ${If} $2 != 0
-    System::Call 'user32::PostMessageW(i r2, i 0x0010, i 0, i 0) i .r2'
+    ; 原生窗口按配置的关闭行为处理（默认收进托盘）：发 WM_CLOSE，随后对两个进程名兜底强杀。
+    System::Call 'user32::PostMessageW(i r1, i 0x0010, i 0, i 0) i .r2'
     Sleep 800
   ${EndIf}
   nsExec::Exec 'taskkill /IM SDWorkflow.exe /F'
@@ -491,45 +471,6 @@ Function SetProgressText
         SendMessage $1 ${WM_SETTEXT} 0 "STR:$ProgressText"
       ${EndIf}
     ${EndIf}
-  ${EndIf}
-FunctionEnd
-
-; ---------- WebView2 运行时 ----------
-; Windows 11 自带；Win10 精简版 / 没装过 Edge 的机器可能没有。
-; 缺的时候用微软官方 Evergreen 引导器补装（约 2MB，运行时本体由它下载）。
-; 非管理员运行时默认装到当前用户，不需要提权；装不上不阻塞安装。
-Function HasWebView2
-  StrCpy $0 ""
-  ReadRegStr $0 HKLM "SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" "pv"
-  ${If} $0 == ""
-    ReadRegStr $0 HKCU "Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" "pv"
-  ${EndIf}
-  ${If} $0 == "0.0.0.0"
-    StrCpy $0 ""
-  ${EndIf}
-  ${If} $0 == ""
-    IfFileExists "$LOCALAPPDATA\Microsoft\EdgeWebView\Application\*\msedgewebview2.exe" 0 no_wv2_file
-    StrCpy $0 "per-user"
-    no_wv2_file:
-  ${EndIf}
-FunctionEnd
-
-Function EnsureWebView2
-  Call HasWebView2
-  ${If} $0 != ""
-    DetailPrint "WebView2 运行时：已安装（$0）"
-    Return
-  ${EndIf}
-
-  DetailPrint "WebView2 运行时：未安装，正在下载微软官方引导器（约 2MB）…"
-  ; $$ 是 NSIS 的转义：交给 PowerShell 的是 $ErrorActionPreference / $dst 这些变量。
-  nsExec::ExecToLog /TIMEOUT=480000 `powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$ErrorActionPreference='Stop'; $$ProgressPreference='SilentlyContinue'; $$log=Join-Path $$env:TEMP 'sdw-webview2.log'; function Note($$m){ $$m | Tee-Object -FilePath $$log -Append }; $$dst=Join-Path $$env:TEMP 'MicrosoftEdgeWebview2Setup.exe'; try { Invoke-WebRequest -UseBasicParsing -TimeoutSec 60 -Uri 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile $$dst } catch { Note ('download_failed: ' + $$_.Exception.Message); exit 2 }; try { $$p=Start-Process -FilePath $$dst -ArgumentList '/silent','/install' -PassThru -ErrorAction Stop; if (-not $$p.WaitForExit(360000)) { $$p.Kill(); Note 'setup_timeout' } else { Note ('setup_exit=' + $$p.ExitCode) } } catch { Note ('setup_failed: ' + $$_.Exception.Message); exit 3 }"`
-  Pop $0
-  Call HasWebView2
-  ${If} $0 != ""
-    DetailPrint "WebView2 运行时：安装完成（$0）"
-  ${Else}
-    DetailPrint "WebView2 运行时：没有装上（$TEMP\sdw-webview2.log）；应用会先回退到浏览器"
   ${EndIf}
 FunctionEnd
 
