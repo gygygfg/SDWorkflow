@@ -42,7 +42,7 @@ v1 参考清单在 `docs/v2/inventory/`（330 条路由、45 个 Agent 工具）
 | 花费确认网关 + 月度预算 | ✓ | ✓ | 价格只来自 `pricing.yaml`；Agent 不能传金额；真实 token/秒回写 + `/cost/usage` 与账单对账 |
 | 工程打包 `.sdwpack` | ✓ | ✓ | manifest + 素材 + 下载 + 导入（新工程/素材重建/时间轴重映射）+ 逐项校验 |
 | 导出 MP4 | ✓ | ✓ | ffmpeg；图片/视频 clip + 转场 xfade + 音频混音 + 字幕烧录 |
-| 一键导出剪映草稿 | — | ✓ | 时间轴 → 剪映草稿包 ZIP（`draft_content.json` / `draft_meta_info.json` / `media/*`），不依赖 ffmpeg；返回映射 `warnings` |
+| 一键导出剪映草稿 | — | ✓ | 时间轴 → 剪映草稿包 ZIP（`draft_content.json` / `draft_meta_info.json` / `media/*`），不依赖 ffmpeg；桌面端自动装入剪映草稿库、重写媒体路径并拉起剪映；返回映射 `warnings` |
 | Agent 会话/消息/工具循环 | ✓ | ✓ | 固定通用助手身份；7 个注册工具（`job_create` / `prompt_compile` / `config_resolve` / `model_config_set` / `db_query` / `python_run` / `ui_guide`）+ 服务端注入 `agent_subtask`；工具轮数不限；会话按工程隔离；SSE 运行进度与界面引导高亮；可配置工具审批；超预算摘要压缩 |
 | 组件自定义与布局 | — | ✓ | 每个主要组件可自定义标题/密度/折叠/强调色并直达对应配置；全局布局可调密度、分栏宽度、组件显隐与组内拖拽排序；分栏拖动按窗口动态计算边界 |
 | 统一配置（全局/工程、revision、历史） | ✓ | ✓ | 配置页 + YAML 默认值 |
@@ -55,7 +55,7 @@ v1 参考清单在 `docs/v2/inventory/`（330 条路由、45 个 Agent 工具）
 | 平台登录/发布/作品指标 | ✓ | 已实现，未对真实账号验收 | 有头浏览器人工登录 + 本机 profile 复用 + 发布作业 + 作品/指标同步；真实扫码、发布、指标必须用用户账号复核 |
 | 手机配对 / P2P | ✓ | ✓ | 设备表/一次性配对码/二维码/token 哈希/撤销 + iroh P2P + 公网中转回退（随包签名 frpc）；手机 WebView 走 P2P 时 `http://127.0.0.1`，不需要装本地 CA |
 | Windows 桌面端 / NSIS / 托盘 / 单实例 | ✓ | ✓ | Rune 原生 `SDWorkflow.exe`，先渲染启动骨架再后台连接/拉起 `sdwd --service`；无 WebView/wry/tao；UIA 真机验收 |
-| Android WebView 客户端 | ✓ | ✓ | debug APK + 模拟器验收 |
+| Android WebView 客户端 | ✓ | ✓ | release 自签 APK + 16 KB 页对齐 + 模拟器验收 |
 | 自动更新 | ✓ | ✓ | 清单签名 + SHA-256 + Authenticode |
 | 日志/诊断 | ✓ | ✓ | JSONL 轮转、诊断 API/页面；日志上传设置（完整 env/安装包只读、半配置回退可编辑、`SDW_HOME` 可编辑、Token 打码）、打包自动注入 `.env` 配置并跳过半配置 |
 

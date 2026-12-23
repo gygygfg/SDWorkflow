@@ -94,7 +94,7 @@ echo "==> 2/4 交叉编译 sdwd.exe + SDWorkflow.exe（Rune 原生桌面端）"
 cargo build -p sdwd --release --target x86_64-pc-windows-gnu
 EXE="$REPO/target/x86_64-pc-windows-gnu/release/sdwd.exe"
 [ -f "$EXE" ] || { echo "没找到 $EXE"; exit 1; }
-cargo build -p sdw-desktop --release --target x86_64-pc-windows-gnu
+cargo build -p sdw-desktop --release --target x86_64-pc-windows-gnu --no-default-features
 NATIVE="$REPO/target/x86_64-pc-windows-gnu/release/sdw-desktop.exe"
 [ -f "$NATIVE" ] || { echo "没找到 $NATIVE"; exit 1; }
 cp -f "$EXE" "$STAGE/sdwd.exe"

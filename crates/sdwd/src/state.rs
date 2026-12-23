@@ -38,6 +38,21 @@ pub struct ModelDownloadState {
     pub error: Option<String>,
 }
 
+#[derive(Debug)]
+pub(crate) struct TestTempRoot(PathBuf);
+
+impl TestTempRoot {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self(path)
+    }
+}
+
+impl Drop for TestTempRoot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// 每个请求可见的服务集合。刻意按域拆开，而不是一个几十字段的 `AppState`。
 pub struct AppState {
     pub projects: Arc<ProjectService>,
@@ -89,6 +104,7 @@ pub struct AppState {
     pub schema_version: i64,
     pub started_at_ms: i64,
     pub started: Instant,
+    pub(crate) test_root: Option<TestTempRoot>,
 }
 
 impl AppState {

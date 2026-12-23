@@ -1482,6 +1482,28 @@ async fn config_global_crud_and_history() {
 }
 
 #[tokio::test]
+async fn cost_confirmation_setting_is_persisted_for_desktop_config_page() {
+    let (router, _) = app();
+    let path = "/api/v1/config/cost/confirmation?scope=global";
+    let resp = router
+        .clone()
+        .oneshot(put_json(path, json!({"value": {"enabled": false}})))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let saved = json_body(resp).await;
+    assert_eq!(saved["data"]["value"]["enabled"], false);
+
+    let resp = router
+        .oneshot(get("/api/v1/config/cost/confirmation/resolve?scope=global"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resolved = json_body(resp).await;
+    assert_eq!(resolved["data"]["value"]["enabled"], false);
+}
+
+#[tokio::test]
 async fn config_project_scope_is_separate_and_requires_project() {
     let (router, _) = app();
     let project = create_project(&router, "p").await;
@@ -3027,6 +3049,141 @@ async fn agent_generation_without_style_waits_for_ask_user_selection() {
         .is_empty());
 }
 
+#[tokio::test]
+async fn agent_cancel_stops_pending_ask_and_route_reports_accepted() {
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(|Json(_body): Json<Value>| async move {
+            Json(json!({"choices": [{"message": {
+                "content": null,
+                "tool_calls": [{
+                    "id": "call-create-image",
+                    "type": "function",
+                    "function": {
+                        "name": "job_create",
+                        "arguments": json!({
+                            "kind": "image",
+                            "prompt": "雨夜霓虹街景",
+                            "ai_refine": false
+                        }).to_string()
+                    }
+                }]
+            }}]}))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let state = sdwd::bootstrap::test_state();
+    state
+        .config
+        .set(
+            "models",
+            "text",
+            ConfigScope::Global,
+            None,
+            json!({
+                "enabled": true,
+                "provider": "openai_compatible",
+                "base_url": format!("http://{addr}/v1"),
+                "model": "mock-cancel-agent",
+                "timeout_secs": 5
+            }),
+        )
+        .unwrap();
+    let router = sdwd::http::router(state.clone());
+    let project = create_project(&router, "agent-cancel-ask").await;
+    let project_id = project["id"].as_str().unwrap().to_string();
+    let created = router
+        .clone()
+        .oneshot(post_json(
+            "/api/v1/agent/sessions",
+            json!({"project_id": project_id}),
+        ))
+        .await
+        .unwrap();
+    let session_id = json_body(created).await["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let chat_state = state.clone();
+    let chat_session: sdw_domain::ids::AgentSessionId = session_id.parse().unwrap();
+    let chat = tokio::spawn(async move {
+        chat_state
+            .agent
+            .chat(chat_session, "帮我生成一张雨夜街景")
+            .await
+    });
+
+    let mut saw_ask = false;
+    for _ in 0..120 {
+        let resp = router
+            .clone()
+            .oneshot(get("/api/v1/agent/user-asks/pending"))
+            .await
+            .unwrap();
+        let body = json_body(resp).await;
+        if body["data"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty())
+        {
+            saw_ask = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(saw_ask, "应当先进入 ask_user 等待");
+
+    let cancelled = router
+        .clone()
+        .oneshot(post_json(
+            &format!("/api/v1/agent/sessions/{session_id}/cancel"),
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(cancelled.status(), StatusCode::OK);
+    assert_eq!(json_body(cancelled).await["data"]["accepted"], true);
+
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), chat)
+        .await
+        .expect("取消应快速结束")
+        .unwrap()
+        .unwrap();
+    assert_eq!(outcome.messages.last().unwrap().content, "已暂停本次运行。");
+
+    let mut cleared = false;
+    for _ in 0..40 {
+        let resp = router
+            .clone()
+            .oneshot(get("/api/v1/agent/user-asks/pending"))
+            .await
+            .unwrap();
+        if json_body(resp).await["data"]
+            .as_array()
+            .is_some_and(|items| items.is_empty())
+        {
+            cleared = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(cleared, "暂停后挂起的 ask_user 应被清理");
+
+    let again = router
+        .oneshot(post_json(
+            &format!("/api/v1/agent/sessions/{session_id}/cancel"),
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(json_body(again).await["data"]["accepted"], false);
+}
+
 async fn agent_mock_state() -> Arc<AppState> {
     let app = Router::new().route(
         "/v1/chat/completions",
@@ -3201,7 +3358,7 @@ async fn cloud_image_job_waits_for_cost_approval_and_records_usage() {
             kind: sdw_domain::job::JobKind::Image,
             // 这条用例只验证图片作业本身的花费确认；AI 细化有独立用例。
             input: json!({
-                "prompt": "云上图片",
+                "prompt": "云上图片主体清晰，光线、材质、镜头构图与色彩层次具体可观察，画面无文字和水印。".repeat(6),
                 "width": 1024,
                 "height": 1024,
                 "ai_refine": false
@@ -3482,8 +3639,13 @@ async fn cloud_mock_state() -> (Arc<AppState>, Router, std::net::SocketAddr) {
     let app = Router::new()
         .route(
             "/v1/chat/completions",
-            post(|Json(_body): Json<Value>| async {
-                Json(json!({"choices": [{"message": {"content": "云端回复"}}]}))
+            post(|Json(body): Json<Value>| async move {
+                let content = if body.to_string().contains("任务级提示词子会话") {
+                    "霓虹雨夜中的失忆侦探站在天台边缘，深色风衣被潮湿夜风吹起，远处广告牌冷蓝反光落入积水，低机位广角镜头缓慢推近，浅景深保留前景雨滴与远景城市灯带，35mm电影颗粒、真实皮肤与布料材质清晰，环境层次、光线方向、主体动作和连续状态明确，画面无字幕、无水印、无多余肢体。".repeat(2)
+                } else {
+                    "云端回复".into()
+                };
+                Json(json!({"choices": [{"message": {"content": content}}]}))
             }),
         )
         .route(
@@ -3574,7 +3736,11 @@ async fn comfy_worker_generates_image_asset() {
         .create(sdw_app::job::NewJob {
             project_id: project.id,
             kind: sdw_domain::job::JobKind::Image,
-            input: json!({"prompt": "a cat"}),
+            // 本用例只验证 ComfyUI 图片生成，不依赖文本模型或外部 API Key。
+            input: json!({
+                "prompt": "一只橘猫坐在窗边，主体动作与环境层次清晰，光线、色彩、材质和镜头构图具体可观察，画面无多余文字、无水印、无畸形肢体。".repeat(4),
+                "ai_refine": false
+            }),
         })
         .unwrap();
 
@@ -3715,7 +3881,14 @@ async fn openai_video_worker_generates_video_asset() {
         .create(sdw_app::job::NewJob {
             project_id: project.id,
             kind: sdw_domain::job::JobKind::Video,
-            input: json!({"prompt": "海浪", "seconds": 3, "width": 640, "height": 360}),
+            // 本用例只验证视频模型适配器，不依赖文本模型或外部 API Key。
+            input: json!({
+                "prompt": "海浪反复拍打礁石，主体动作与环境层次清晰，光线、色彩、材质和镜头构图具体可观察，画面无多余文字、无水印、无畸形肢体。".repeat(4),
+                "seconds": 3,
+                "width": 640,
+                "height": 360,
+                "ai_refine": false
+            }),
         })
         .unwrap();
 
@@ -4451,6 +4624,12 @@ async fn project_pack_contains_manifest_and_asset() {
     let pack_id = pack["id"].as_str().unwrap();
     assert!(pack["size_bytes"].as_u64().unwrap() > 0);
     assert_eq!(pack["sha256"].as_str().unwrap().len(), 64);
+    assert!(
+        pack["file_path"]
+            .as_str()
+            .is_some_and(|path| Path::new(path).is_file()),
+        "工程包响应应带可定位的绝对文件路径：{pack}"
+    );
 
     let resp = router
         .clone()
@@ -4772,7 +4951,20 @@ async fn jianying_export_produces_draft_zip_without_ffmpeg() {
         export["filename"].as_str().unwrap().ends_with(".zip"),
         "{export}"
     );
+    assert!(
+        export["file_path"]
+            .as_str()
+            .is_some_and(|path| Path::new(path).is_file()),
+        "剪映导出应返回可定位的绝对文件路径：{export}"
+    );
     assert!(!data["draft_name"].as_str().unwrap().is_empty());
+    assert!(
+        data["draft_dir"].as_str().is_some_and(|path| {
+            let dir = Path::new(path);
+            dir.join("draft_info.json").is_file() && dir.join("draft_content.json").is_file()
+        }),
+        "剪映导出应返回已展开的草稿目录：{data}"
+    );
     assert_eq!(data["clip_count"].as_u64(), Some(2));
     assert!(data["duration_ms"].as_u64().unwrap() >= 1200);
     assert!(data["warnings"].is_array());
@@ -4807,6 +4999,10 @@ async fn jianying_export_produces_draft_zip_without_ffmpeg() {
         names
             .iter()
             .any(|name| name.ends_with("draft_content.json")),
+        "{names:?}"
+    );
+    assert!(
+        names.iter().any(|name| name.ends_with("draft_info.json")),
         "{names:?}"
     );
     assert!(
@@ -4917,6 +5113,12 @@ async fn timeline_export_composites_overlay_track() {
     let export = json_body(resp).await["data"].clone();
     let export_id = export["id"].as_str().unwrap();
     assert!(export["size_bytes"].as_u64().unwrap() > 100);
+    assert!(
+        export["file_path"]
+            .as_str()
+            .is_some_and(|path| Path::new(path).is_file()),
+        "MP4 导出应返回绝对文件路径：{export}"
+    );
 
     let resp = router
         .clone()
@@ -5012,6 +5214,44 @@ async fn batch_export_continues_after_one_project_fails() {
         resp.headers()[header::CONTENT_TYPE].to_str().unwrap(),
         "video/mp4"
     );
+}
+
+#[tokio::test]
+async fn export_check_warns_when_export_directory_exceeds_five_gb() {
+    let (router, state) = app();
+    let project = create_project(&router, "export-dir-large").await;
+    let project_id = project["id"].as_str().unwrap();
+    let export_dir = state
+        .exports
+        .export_directory()
+        .expect("local export directory");
+    std::fs::create_dir_all(&export_dir).unwrap();
+    let sparse = Path::new(&export_dir).join("oversized.bin");
+    std::fs::File::create(&sparse)
+        .unwrap()
+        .set_len(sdw_app::export::EXPORT_DIR_WARN_BYTES + 1)
+        .unwrap();
+
+    let resp = router
+        .clone()
+        .oneshot(get(&format!("/api/v1/projects/{project_id}/export-check")))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    let data = &body["data"];
+    assert_eq!(
+        Path::new(data["export_dir"].as_str().unwrap()),
+        Path::new(&export_dir)
+    );
+    assert!(data["export_total_bytes"].as_u64().unwrap() > sdw_app::export::EXPORT_DIR_WARN_BYTES);
+    assert!(data["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["code"] == "export_dir_large"));
+
+    let _ = std::fs::remove_file(sparse);
 }
 
 #[tokio::test]

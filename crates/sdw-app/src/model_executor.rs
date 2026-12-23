@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use url::Url;
 
 use sdw_domain::character::CharacterInput;
-use sdw_domain::ids::CharacterId;
+use sdw_domain::ids::{AgentSessionId, CharacterId};
 use sdw_domain::job::{Job, JobKind};
 use sdw_domain::project::ProjectCreative;
 use sdw_domain::prompt::{compile, PromptCharacter, PromptLanguage, PromptProvider, PromptRequest};
@@ -23,13 +23,14 @@ use crate::cost::CostService;
 use crate::error::AppError;
 use crate::library::ResourceCardService;
 use crate::ports::{
-    AssetBytes, AssetFileSource, DetectedShots, ExecutorError, FrameExtractor, GatewayError,
-    GeneratedAssetSink, ImageEditRequest, JobExecutor, MediaCostInput, MediaRequest, ModelGateway,
-    ModelRoute, ModelRouteRequirement, ModelRouteResolver, ProjectRepo, ShotDetector, UsageStats,
+    AgentRepo, AssetBytes, AssetFileSource, DetectedShots, ExecutorError, FrameExtractor,
+    GatewayError, GeneratedAssetSink, ImageEditRequest, JobExecutor, MediaCostInput, MediaRequest,
+    ModelGateway, ModelRoute, ModelRouteRequirement, ModelRouteResolver, ProjectRepo, ShotDetector,
+    UsageStats,
 };
 use crate::prompt::{
-    project_context_for_refine, PromptRefiner, DEFAULT_PROMPT_REFINE_ROUNDS,
-    MAX_PROMPT_REFINE_ROUNDS,
+    project_context_for_refine, select_prompt_skill, PromptRefiner, PromptTarget,
+    DEFAULT_PROMPT_REFINE_ROUNDS, MAX_PROMPT_REFINE_ROUNDS, PROMPT_MIN_CHARS_EXCLUSIVE,
 };
 use crate::styles::{fill_style_model_orders, StyleFamily};
 
@@ -72,6 +73,7 @@ struct ImportedMediaCall {
     asset: sdw_domain::asset::Asset,
     mime: String,
     usage: UsageStats,
+    options: Value,
 }
 
 struct MediaBatchResult {
@@ -180,6 +182,12 @@ impl ModelExecutor {
     ) -> Self {
         self.shots = shots;
         self.frames = frames;
+        self
+    }
+
+    /// 装配任务级提示词子会话。每个图片/视频任务会独立保存多轮改版上下文。
+    pub fn with_prompt_sessions(mut self, sessions: Arc<dyn AgentRepo>) -> Self {
+        self.refiner = self.refiner.clone().with_sessions(sessions);
         self
     }
 
@@ -362,7 +370,7 @@ impl JobExecutor for ModelExecutor {
             (prompt_from_input(&job.input)?, String::new())
         };
         let mut refine_info = None;
-        if matches!(job.kind, JobKind::Image | JobKind::Video) && self.projects.is_some() {
+        if matches!(job.kind, JobKind::Image | JobKind::Video) {
             let explicit = job.input.get("ai_refine").and_then(Value::as_bool);
             let has_edit_base = job
                 .input
@@ -371,8 +379,14 @@ impl JobExecutor for ModelExecutor {
                 .map(str::trim)
                 .is_some_and(|value| !value.is_empty());
             let wants_refine = explicit.unwrap_or(!has_edit_base);
-            if wants_refine {
-                let rounds = job
+            let prompt_chars = prompt.chars().count();
+            if !wants_refine && prompt_chars <= PROMPT_MIN_CHARS_EXCLUSIVE {
+                return Err(ExecutorError::Failed(format!(
+                    "提示词硬约束未满足：当前仅 {prompt_chars} 字符，必须大于 {PROMPT_MIN_CHARS_EXCLUSIVE} 字符；请开启 AI 细化或补足提示词"
+                )));
+            }
+            if wants_refine && self.projects.is_some() {
+                let requested_rounds = job
                     .input
                     .get("ai_refine_rounds")
                     .or_else(|| job.input.get("refine_rounds"))
@@ -380,17 +394,38 @@ impl JobExecutor for ModelExecutor {
                     .map(|value| value as u32)
                     .unwrap_or(DEFAULT_PROMPT_REFINE_ROUNDS)
                     .min(MAX_PROMPT_REFINE_ROUNDS);
+                let rounds = if requested_rounds == 0 && prompt_chars <= PROMPT_MIN_CHARS_EXCLUSIVE
+                {
+                    1
+                } else {
+                    requested_rounds
+                };
                 if rounds > 0 {
                     let context = project_creative_for_job(job, self.projects.as_deref())?
                         .map(|creative| project_context_for_refine(&creative));
+                    let target = routes.first().map(|route| PromptTarget {
+                        kind: job.kind,
+                        provider: route.provider.clone(),
+                        model: route.model.clone(),
+                    });
+                    let session_id = prompt_session_id(job, true);
+                    let revision = job
+                        .input
+                        .get("revision_request")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|text| !text.is_empty());
                     match self
                         .refiner
-                        .refine(
+                        .refine_for_target(
                             job.project_id,
                             &prompt,
                             context.as_deref(),
                             rounds,
                             &format!("job:{}", job.id),
+                            target,
+                            session_id,
+                            revision,
                         )
                         .await
                     {
@@ -401,6 +436,13 @@ impl JobExecutor for ModelExecutor {
                                 "model": outcome.model,
                                 "prompt_tokens": outcome.usage.prompt_tokens,
                                 "completion_tokens": outcome.usage.completion_tokens,
+                                "skill_id": outcome.skill_id,
+                                "skill_title": outcome.skill_title,
+                                "skill_source_kind": outcome.skill_source_kind,
+                                "skill_source_url": outcome.skill_source_url,
+                                "session_id": outcome.session_id,
+                                "min_chars": outcome.min_chars,
+                                "prompt_chars": prompt.chars().count(),
                                 "steps": outcome.rounds.iter().map(|round| json!({
                                     "round": round.round,
                                     "focus": round.focus,
@@ -409,14 +451,29 @@ impl JobExecutor for ModelExecutor {
                             }));
                         }
                         Err(error) => {
+                            let current_chars = prompt.chars().count();
+                            if current_chars <= PROMPT_MIN_CHARS_EXCLUSIVE {
+                                return Err(ExecutorError::Failed(format!(
+                                    "提示词细化失败，当前仅 {current_chars} 字符，未满足大于 {PROMPT_MIN_CHARS_EXCLUSIVE} 字符的硬约束: {error}"
+                                )));
+                            }
                             refine_info = Some(json!({
                                 "skipped": true,
                                 "reason": error.to_string(),
+                                "prompt_chars": current_chars,
                             }));
                         }
                     }
                 }
             }
+        }
+        if matches!(job.kind, JobKind::Image | JobKind::Video)
+            && prompt.chars().count() <= PROMPT_MIN_CHARS_EXCLUSIVE
+        {
+            return Err(ExecutorError::Failed(format!(
+                "提示词硬约束未满足：最终仅 {} 字符，必须大于 {PROMPT_MIN_CHARS_EXCLUSIVE} 字符",
+                prompt.chars().count()
+            )));
         }
         let subject = format!("job:{}", job.id);
         let summary = if job.kind == JobKind::Asr {
@@ -445,6 +502,15 @@ impl JobExecutor for ModelExecutor {
                             object.insert("fallback_from".into(), json!(primary_model.clone()));
                             object.insert("fallback_used".into(), json!(route.model.clone()));
                             object.insert("fallback_index".into(), json!(index));
+                            if let Some(execution) =
+                                object.get_mut("execution").and_then(Value::as_object_mut)
+                            {
+                                execution
+                                    .insert("fallback_from".into(), json!(primary_model.clone()));
+                                execution
+                                    .insert("fallback_used".into(), json!(route.model.clone()));
+                                execution.insert("fallback_index".into(), json!(index));
+                            }
                         }
                     }
                     return Ok(value);
@@ -554,6 +620,14 @@ impl ModelExecutor {
                 let first = batch.calls.first().ok_or_else(|| {
                     RouteAttemptError::stop(ExecutorError::Failed("模型没有返回生成结果".into()))
                 })?;
+                let execution = media_execution_metadata(
+                    job,
+                    route,
+                    media_input,
+                    &batch,
+                    refine_info.as_ref(),
+                    prompt.chars().count(),
+                );
                 let asset_ids: Vec<_> = batch.calls.iter().map(|call| call.asset.id).collect();
                 let assets: Vec<Value> = batch
                     .calls
@@ -579,10 +653,18 @@ impl ModelExecutor {
                     "invocations": batch.invocations,
                     "hash": first.asset.hash,
                     "mime": first.mime,
+                    "provider": route.provider.clone(),
                     "model": route.model.clone(),
+                    "seed": execution.get("seed").cloned().unwrap_or(Value::Null),
+                    "seeds": execution.get("seeds").cloned().unwrap_or_else(|| json!([])),
+                    "width": media_input.width,
+                    "height": media_input.height,
+                    "fps": media_input.fps,
+                    "duration_s": media_input.duration_s,
                     "edited": batch.edited,
                     "final_prompt": prompt,
                     "ai_refine": refine_info,
+                    "execution": execution,
                     "usage": usage_json(batch.usage)
                 }))
             }
@@ -905,8 +987,15 @@ impl ModelExecutor {
             let ticket = tickets
                 .next()
                 .ok_or_else(|| ExecutorError::Failed("批量模型调用缺少花费凭证".into()))?;
-            let options =
-                media_invocation_options(&base_options, &route.options, index, invocations, job_id);
+            let options = media_invocation_options(
+                &base_options,
+                &route.options,
+                &route.provider,
+                index,
+                invocations,
+                job_id,
+            );
+            let recorded_options = options.clone();
             let request = MediaRequest {
                 kind: media_input.kind,
                 prompt: prompt.to_string(),
@@ -947,7 +1036,7 @@ impl ModelExecutor {
                     usage.media_seconds = media_input.duration_s;
                 }
                 costs.settle(&ticket, usage).map_err(cost_error)?;
-                Ok((index, media, usage))
+                Ok((index, media, usage, recorded_options))
             });
         }
 
@@ -957,7 +1046,7 @@ impl ModelExecutor {
         let mut first_error = None;
         for result in results {
             match result {
-                Ok((index, media, usage)) => {
+                Ok((index, media, usage, options)) => {
                     let filename = generated_filename(&media.mime);
                     let asset = self
                         .assets
@@ -971,6 +1060,7 @@ impl ModelExecutor {
                         asset,
                         mime: media.mime,
                         usage,
+                        options,
                     });
                 }
                 Err(error) => {
@@ -1883,34 +1973,244 @@ fn merge_usage(total: &mut UsageStats, usage: UsageStats) {
 fn media_invocation_options(
     base: &Value,
     route_options: &Value,
+    provider: &str,
     index: u64,
     invocations: u64,
     job_id: sdw_domain::ids::JobId,
 ) -> Value {
     let mut options = base.clone();
-    if invocations <= 1 {
-        return options;
-    }
     let Some(map) = options.as_object_mut() else {
         return options;
     };
-    let fallback_job_id = job_id.to_string();
-    let base_job_id = map
-        .get("job_id")
-        .and_then(Value::as_str)
-        .unwrap_or(&fallback_job_id);
-    map.insert(
-        "job_id".into(),
-        json!(format!("{base_job_id}-{}", index + 1)),
-    );
+    if invocations > 1 {
+        let fallback_job_id = job_id.to_string();
+        let base_job_id = map
+            .get("job_id")
+            .and_then(Value::as_str)
+            .unwrap_or(&fallback_job_id);
+        map.insert(
+            "job_id".into(),
+            json!(format!("{base_job_id}-{}", index + 1)),
+        );
+    }
     let base_seed = map
         .get("seed")
         .and_then(Value::as_u64)
         .or_else(|| route_options.get("seed").and_then(Value::as_u64));
-    if let Some(seed) = base_seed {
+    let local_comfy =
+        provider.eq_ignore_ascii_case("comfyui") || provider.eq_ignore_ascii_case("comfy_local");
+    let seed = base_seed.or_else(|| local_comfy.then(fresh_media_seed));
+    if let Some(seed) = seed {
         map.insert("seed".into(), json!(seed.saturating_add(index)));
     }
     options
+}
+
+/// ComfyUI 未显式传 seed 时会自行选种；执行器提前生成并写进请求，
+/// 让任务详情记录的值与真正提交给工作流的值完全一致。
+fn fresh_media_seed() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(0);
+    nanos ^ COUNTER.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed)
+}
+
+fn prompt_session_id(job: &Job, create: bool) -> Option<AgentSessionId> {
+    job.input
+        .get("prompt_session_id")
+        .and_then(Value::as_str)
+        .and_then(|raw| raw.trim().parse().ok())
+        .or_else(|| create.then(AgentSessionId::new))
+}
+
+fn media_execution_metadata(
+    job: &Job,
+    route: &ModelRoute,
+    media: MediaCostInput,
+    batch: &MediaBatchResult,
+    refine_info: Option<&Value>,
+    final_prompt_chars: usize,
+) -> Value {
+    let first_options = batch
+        .calls
+        .first()
+        .map(|call| &call.options)
+        .unwrap_or(&Value::Null);
+    let seeds: Vec<u64> = batch
+        .calls
+        .iter()
+        .filter_map(|call| call.options.get("seed").and_then(Value::as_u64))
+        .collect();
+    let first_seed = seeds.first().copied();
+
+    let mut parameters = serde_json::Map::new();
+    for key in [
+        "steps",
+        "cfg",
+        "sampler",
+        "sampler_name",
+        "scheduler",
+        "shift",
+        "denoise",
+        "resolution",
+        "ratio",
+        "duration",
+        "generate_audio",
+        "output_format",
+    ] {
+        if let Some(value) = route
+            .options
+            .get(key)
+            .filter(|value| safe_execution_value(value))
+        {
+            parameters.insert(key.to_string(), value.clone());
+        }
+    }
+    if let Some(input) = job.input.as_object() {
+        for (key, value) in input {
+            if execution_input_hidden(key) || !safe_execution_value(value) {
+                continue;
+            }
+            parameters.insert(key.clone(), value.clone());
+        }
+    }
+    for key in [
+        "steps",
+        "cfg",
+        "sampler",
+        "sampler_name",
+        "scheduler",
+        "shift",
+        "denoise",
+        "resolution",
+        "ratio",
+        "duration",
+        "generate_audio",
+        "negative",
+    ] {
+        if let Some(value) = first_options
+            .get(key)
+            .filter(|value| safe_execution_value(value))
+        {
+            parameters.insert(key.to_string(), value.clone());
+        }
+    }
+    let target = PromptTarget {
+        kind: job.kind,
+        provider: route.provider.clone(),
+        model: route.model.clone(),
+    };
+    let skill = select_prompt_skill(Some(&target));
+    let skill_json = json!({
+        "id": refine_info
+            .and_then(|info| info.get("skill_id"))
+            .and_then(Value::as_str)
+            .or_else(|| skill.map(|item| item.id.as_str())),
+        "title": refine_info
+            .and_then(|info| info.get("skill_title"))
+            .and_then(Value::as_str)
+            .or_else(|| skill.map(|item| item.title.as_str())),
+        "source_kind": refine_info
+            .and_then(|info| info.get("skill_source_kind"))
+            .and_then(Value::as_str)
+            .or_else(|| skill.map(|item| item.source_kind.as_str())),
+        "source_url": refine_info
+            .and_then(|info| info.get("skill_source_url"))
+            .and_then(Value::as_str)
+            .or_else(|| {
+                skill
+                    .and_then(|item| item.source_urls.first())
+                    .map(String::as_str)
+            }),
+    });
+    let original_prompt = job
+        .input
+        .get("prompt")
+        .and_then(Value::as_str)
+        .or_else(|| job.input.get("description").and_then(Value::as_str))
+        .unwrap_or_default();
+    let session_id = refine_info
+        .and_then(|info| info.get("session_id"))
+        .and_then(Value::as_str)
+        .or_else(|| job.input.get("prompt_session_id").and_then(Value::as_str));
+    let first_frame_asset_id = job
+        .input
+        .get("first_frame_asset_id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty());
+    let edit_asset_id = job
+        .input
+        .get("asset_id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty());
+    let mask_asset_id = job
+        .input
+        .get("mask_asset_id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty());
+
+    json!({
+        "provider": route.provider,
+        "model": route.model,
+        "operation": if batch.edited { "edit" } else { "generate" },
+        "width": media.width,
+        "height": media.height,
+        "fps": media.fps,
+        "duration_s": media.duration_s,
+        "count": batch.invocations,
+        "seed": first_seed,
+        "seeds": seeds,
+        "parameters": Value::Object(parameters),
+        "references": {
+            "first_frame_asset_id": first_frame_asset_id,
+            "base_asset_id": edit_asset_id,
+            "mask_asset_id": mask_asset_id,
+        },
+        "prompt": {
+            "session_id": session_id,
+            "original_chars": original_prompt.chars().count(),
+            "final_chars": final_prompt_chars,
+            "skill": skill_json,
+            "refine": refine_info.cloned().unwrap_or(Value::Null),
+        },
+    })
+}
+
+fn execution_input_hidden(key: &str) -> bool {
+    matches!(
+        key,
+        "prompt"
+            | "description"
+            | "prompt_session_id"
+            | "revision_of"
+            | "revision_request"
+            | "width"
+            | "height"
+            | "fps"
+            | "duration_s"
+            | "count"
+            | "n"
+            | "seed"
+            | "first_frame_asset_id"
+            | "asset_id"
+            | "mask_asset_id"
+            | "first_frame_image"
+            | "mask_image"
+            | "redraw_card"
+            | "workflow"
+    )
+}
+
+fn safe_execution_value(value: &Value) -> bool {
+    match value {
+        Value::String(text) => !text.trim_start().starts_with("data:"),
+        Value::Number(_) | Value::Bool(_) | Value::Null => true,
+        Value::Array(items) => items.iter().all(safe_execution_value),
+        Value::Object(_) => false,
+    }
 }
 
 fn generated_filename(mime: &str) -> &'static str {
@@ -2302,6 +2602,13 @@ mod tests {
         Job::new(JobId::new(), ProjectId::new(), kind, input).unwrap()
     }
 
+    fn media_prompt(lead: &str) -> String {
+        format!(
+            "{lead}；{}",
+            "主体动作与环境层次清晰，光线、色彩、材质和镜头构图具体可观察，保持人物与场景连续，画面无多余文字、无水印、无畸形肢体。".repeat(4)
+        )
+    }
+
     fn executor(
         route: Option<ModelRoute>,
         gateway: Arc<Gateway>,
@@ -2347,7 +2654,7 @@ mod tests {
             sink.clone(),
         );
         let out = ex
-            .execute(&job(JobKind::Image, json!({"prompt": "cat"})))
+            .execute(&job(JobKind::Image, json!({"prompt": media_prompt("cat")})))
             .await
             .unwrap();
         assert!(out["asset_id"].as_str().is_some());
@@ -2370,7 +2677,10 @@ mod tests {
             gateway.clone(),
             sink.clone(),
         );
-        let batch_job = job(JobKind::Image, json!({"prompt": "cat", "n": 3, "seed": 9}));
+        let batch_job = job(
+            JobKind::Image,
+            json!({"prompt": media_prompt("cat"), "n": 3, "seed": 9}),
+        );
         let out = ex.execute(&batch_job).await.unwrap();
 
         assert_eq!(out["asset_id"], out["asset_ids"][0]);
@@ -2391,6 +2701,121 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn execution_metadata_records_model_seed_and_references_without_data_url() {
+        struct FrameSource(AssetId);
+        impl crate::ports::AssetFileSource for FrameSource {
+            fn read(
+                &self,
+                id: AssetId,
+            ) -> Result<crate::ports::AssetBytes, crate::error::AppError> {
+                if id != self.0 {
+                    return Err(crate::error::AppError::not_found("frame"));
+                }
+                Ok(crate::ports::AssetBytes {
+                    bytes: b"frame-png".to_vec(),
+                    mime: "image/png".into(),
+                })
+            }
+        }
+
+        let frame_id = AssetId::new();
+        let gateway = Arc::new(Gateway::media(b"mp4", "video/mp4"));
+        let sink = Arc::new(Sink::default());
+        let (costs, _gate, _ledger) = cost_service(0.0, CostDecision::Approve);
+        let mut media_route = route("https://api.example.com/v1");
+        media_route.provider = "ark".into();
+        media_route.model = "doubao-seedance-2-0-fast-260128".into();
+        let ex = ModelExecutor::new(
+            Arc::new(Route {
+                route: Some(media_route),
+            }),
+            gateway,
+            sink,
+            costs,
+        )
+        .with_asset_source(Arc::new(FrameSource(frame_id)));
+        let out = ex
+            .execute(&job(
+                JobKind::Video,
+                json!({
+                    "prompt": media_prompt("雨夜跟拍"),
+                    "width": 1280,
+                    "height": 720,
+                    "duration_s": 5,
+                    "count": 2,
+                    "seed": 11,
+                    "steps": 20,
+                    "sampler": "euler",
+                    "first_frame_asset_id": frame_id.to_string()
+                }),
+            ))
+            .await
+            .unwrap();
+
+        assert_eq!(out["execution"]["provider"], "ark");
+        assert_eq!(out["execution"]["model"], "doubao-seedance-2-0-fast-260128");
+        assert_eq!(out["execution"]["seed"], 11);
+        assert_eq!(out["execution"]["seeds"], json!([11, 12]));
+        assert_eq!(out["execution"]["width"], 1280);
+        assert_eq!(out["execution"]["height"], 720);
+        assert_eq!(out["execution"]["duration_s"], 5.0);
+        assert_eq!(out["execution"]["parameters"]["steps"], 20);
+        assert_eq!(out["execution"]["parameters"]["sampler"], "euler");
+        assert_eq!(
+            out["execution"]["references"]["first_frame_asset_id"],
+            frame_id.to_string()
+        );
+        let serialized = serde_json::to_string(&out["execution"]).unwrap();
+        assert!(!serialized.contains("data:image"));
+        assert!(!serialized.contains("frame-png"));
+    }
+
+    #[tokio::test]
+    async fn comfyui_generated_seed_is_recorded_from_the_actual_request() {
+        let gateway = Arc::new(Gateway::image(b"png"));
+        let sink = Arc::new(Sink::default());
+        let mut comfy_route = route("http://127.0.0.1:8188");
+        comfy_route.provider = "comfyui".into();
+        comfy_route.model = "sdxl-fp8".into();
+        let ex = executor(Some(comfy_route), gateway.clone(), sink);
+        let out = ex
+            .execute(&job(
+                JobKind::Image,
+                json!({
+                    "prompt": media_prompt("雨夜街角"),
+                    "ai_refine": false
+                }),
+            ))
+            .await
+            .unwrap();
+        let request_seed = gateway.media_requests.lock().unwrap()[0].options["seed"]
+            .as_u64()
+            .expect("ComfyUI 请求必须带真实 seed");
+        assert_eq!(out["seed"], request_seed);
+        assert_eq!(out["execution"]["seed"], request_seed);
+        assert_eq!(out["execution"]["seeds"], json!([request_seed]));
+    }
+
+    #[tokio::test]
+    async fn media_prompt_hard_limit_rejects_short_prompt_even_without_project_context() {
+        let ex = executor(
+            Some(route("http://localhost:8080/v1")),
+            Arc::new(Gateway::image(b"png")),
+            Arc::new(Sink::default()),
+        );
+        let error = ex
+            .execute(&job(
+                JobKind::Image,
+                json!({"prompt": "太短", "ai_refine": false}),
+            ))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, ExecutorError::Failed(message) if message.contains("大于 200 字符"))
+        );
+    }
+
+    #[tokio::test]
     async fn batch_video_job_applies_duration_fallback_per_invocation() {
         let gateway = Arc::new(Gateway::media(b"mp4", "video/mp4"));
         let sink = Arc::new(Sink::default());
@@ -2402,7 +2827,11 @@ mod tests {
         let out = ex
             .execute(&job(
                 JobKind::Video,
-                json!({"prompt": "推镜", "count": 2, "duration_s": 2.5}),
+                json!({
+                    "prompt": media_prompt("推镜"),
+                    "count": 2,
+                    "duration_s": 2.5
+                }),
             ))
             .await
             .unwrap();
@@ -2463,7 +2892,10 @@ mod tests {
             costs,
         );
         let out = ex
-            .execute(&job(JobKind::Image, json!({"prompt": "cat", "n": 4})))
+            .execute(&job(
+                JobKind::Image,
+                json!({"prompt": media_prompt("cat"), "n": 4}),
+            ))
             .await
             .unwrap();
 
@@ -2544,7 +2976,7 @@ mod tests {
         let out = ex
             .execute(&job(
                 JobKind::Image,
-                json!({"prompt": "cat", "n": 1, "ai_refine": false}),
+                json!({"prompt": media_prompt("cat"), "n": 1, "ai_refine": false}),
             ))
             .await
             .unwrap();
@@ -2612,7 +3044,10 @@ mod tests {
             costs,
         );
         let error = ex
-            .execute(&job(JobKind::Image, json!({"prompt": "cat", "n": 3})))
+            .execute(&job(
+                JobKind::Image,
+                json!({"prompt": media_prompt("cat"), "n": 3}),
+            ))
             .await
             .unwrap_err();
 
@@ -2700,11 +3135,12 @@ mod tests {
             costs,
         )
         .with_asset_source(Arc::new(EditAssets { base, mask }));
+        let prompt = media_prompt("把背景换成夜空");
         let out = ex
             .execute(&job(
                 JobKind::Image,
                 json!({
-                    "prompt": "把背景换成夜空",
+                    "prompt": prompt.clone(),
                     "asset_id": base.to_string(),
                     "mask_asset_id": mask.to_string(),
                     "width": 768,
@@ -2718,7 +3154,7 @@ mod tests {
         assert_eq!(sink.imports.lock().unwrap()[0].2, b"edited-png");
         let requests = gateway.requests.lock().unwrap();
         assert_eq!(requests[0].bytes, b"base-png");
-        assert_eq!(requests[0].prompt, "把背景换成夜空");
+        assert_eq!(requests[0].prompt, prompt);
         assert_eq!(requests[0].width, 768);
         assert_eq!(requests[0].height, 512);
         assert_eq!(requests[0].mask.as_ref().unwrap().bytes, b"mask-png");
@@ -2747,7 +3183,10 @@ mod tests {
         let error = ex
             .execute(&job(
                 JobKind::Image,
-                json!({"prompt": "重绘", "asset_id": AssetId::new().to_string()}),
+                json!({
+                    "prompt": media_prompt("重绘"),
+                    "asset_id": AssetId::new().to_string()
+                }),
             ))
             .await
             .unwrap_err();
@@ -3211,7 +3650,7 @@ mod tests {
             .execute(&job(
                 JobKind::Video,
                 json!({
-                    "prompt": "推镜",
+                    "prompt": media_prompt("推镜"),
                     "first_frame_asset_id": AssetId::new().to_string()
                 }),
             ))
@@ -3241,7 +3680,7 @@ mod tests {
             .execute(&job(
                 JobKind::Video,
                 json!({
-                    "prompt": "推镜",
+                    "prompt": media_prompt("推镜"),
                     "first_frame_asset_id": AssetId::new().to_string()
                 }),
             ))

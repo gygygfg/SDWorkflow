@@ -15,13 +15,14 @@ use crate::http::error::{from_app, HttpError};
 use crate::http::extractors::{ApiBytes, ApiQuery, IdPath, ReqId};
 use crate::state::AppState;
 
-fn response(record: &sdw_app::ports::PackRecord) -> PackResponse {
+fn response(record: &sdw_app::ports::PackRecord, file_path: Option<String>) -> PackResponse {
     PackResponse {
         id: record.id.clone(),
         project_id: record.project_id,
         size_bytes: record.size_bytes,
         sha256: record.sha256.clone(),
         created_at: record.created_at,
+        file_path,
     }
 }
 
@@ -34,9 +35,10 @@ pub async fn create(
         .packs
         .create(project_id)
         .map_err(|e| from_app(e, &req.0))?;
+    let file_path = state.packs.file_path_for(&record);
     Ok((
         StatusCode::CREATED,
-        Json(Data::with_request_id(response(&record), req.0)),
+        Json(Data::with_request_id(response(&record, file_path), req.0)),
     ))
 }
 
@@ -49,7 +51,10 @@ pub async fn list(
         .packs
         .list(project_id)
         .map_err(|e| from_app(e, &req.0))?;
-    let items = records.iter().map(response).collect();
+    let items = records
+        .iter()
+        .map(|record| response(record, state.packs.file_path_for(record)))
+        .collect();
     Ok(Json(List::new(items, None).with_request_id(req.0)))
 }
 
@@ -59,7 +64,11 @@ pub async fn get(
     req: ReqId,
 ) -> Result<Json<Data<PackResponse>>, HttpError> {
     let record = state.packs.get(&id).map_err(|e| from_app(e, &req.0))?;
-    Ok(Json(Data::with_request_id(response(&record), req.0)))
+    let file_path = state.packs.file_path_for(&record);
+    Ok(Json(Data::with_request_id(
+        response(&record, file_path),
+        req.0,
+    )))
 }
 
 pub async fn file(
@@ -126,7 +135,7 @@ pub async fn import(
         StatusCode::CREATED,
         Json(Data::with_request_id(
             PackImportResponse {
-                pack: response(&outcome.record),
+                pack: response(&outcome.record, state.packs.file_path_for(&outcome.record)),
                 project: ProjectResponse::from(outcome.project),
                 source_project_id: outcome.source_project_id,
                 source_project_name: outcome.source_project_name,

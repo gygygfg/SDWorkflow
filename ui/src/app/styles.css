@@ -1412,6 +1412,54 @@ textarea:focus {
   gap: 8px;
 }
 
+.job-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 8px;
+  align-items: start;
+}
+
+.job-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.job-field-label {
+  color: var(--muted);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.job-field input,
+.job-field textarea {
+  width: 100%;
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--input, #0f1116);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.45;
+  padding: 6px 8px;
+  user-select: text;
+}
+
+.job-field input {
+  height: 31px;
+}
+
+.job-field textarea {
+  min-height: 74px;
+  resize: vertical;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .job-retry-input {
   width: 100%;
   min-height: 150px;
@@ -11145,5 +11193,123 @@ button.small {
 
   .live-layout-window {
     height: 340px;
+  }
+}
+
+/* Android WebView / 窄屏最终覆盖：保持顶栏一行主操作、一行标签和紧凑状态栏。 */
+@media (max-width: 800px) {
+  html,
+  body {
+    overscroll-behavior: none;
+  }
+
+  .app {
+    grid-template-rows: auto minmax(0, 1fr) auto;
+  }
+
+  .topbar {
+    height: auto;
+    min-height: 0;
+    padding: 6px 8px;
+    gap: 6px;
+    row-gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .topbar > .spacer,
+  .topbar > .badge,
+  .topbar > .ghost:not(.sidebar-toggle):not(.agent-toggle) {
+    display: none;
+  }
+
+  .topbar > .sidebar-toggle {
+    display: inline-flex;
+    flex: 0 0 auto;
+    align-items: center;
+    justify-content: center;
+    width: 34px;
+    height: 34px;
+    padding: 0;
+  }
+
+  .topbar > .logo {
+    flex: 0 0 auto;
+    min-width: 0;
+    font-size: 13px;
+  }
+
+  .topbar > .proj-select,
+  .topbar > .project-select-loading {
+    flex: 1 1 90px;
+    width: auto;
+    max-width: none;
+    min-width: 0;
+    height: 34px;
+    padding: 4px 7px;
+  }
+
+  .topbar > .agent-toggle {
+    display: inline-flex;
+    flex: 0 0 auto;
+    align-items: center;
+    height: 34px;
+    padding: 0 10px;
+  }
+
+  .topbar > .views {
+    order: 99;
+    flex: 1 0 100%;
+    width: 100%;
+    max-width: 100%;
+    gap: 3px;
+    padding: 3px;
+    overflow-x: auto;
+  }
+
+  .topbar .view-tab {
+    flex: 0 0 auto;
+    min-height: 32px;
+    padding: 5px 11px;
+    font-size: 12px;
+  }
+
+  .content,
+  .main {
+    min-width: 0;
+  }
+
+  .main {
+    padding: 8px;
+  }
+
+  .statusbar {
+    height: auto;
+    min-height: 28px;
+    gap: 8px;
+    padding: 4px 8px;
+    overflow: hidden;
+    font-size: 10px;
+  }
+
+  .statusbar .status-project-count,
+  .statusbar .status-jobs,
+  .statusbar .status-schema,
+  .statusbar .status-ui {
+    display: none;
+  }
+
+  .statusbar .spacer {
+    display: block;
+    min-width: 4px;
+  }
+
+  .statusbar .status-current {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .statusbar .status-version {
+    flex: 0 0 auto;
   }
 }

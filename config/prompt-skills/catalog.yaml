@@ -1,0 +1,234 @@
+version: 1
+hard_min_chars: 200
+
+# 模型级提示词 skills。
+# 每条记录都必须保留可追溯来源；系统按 provider / model / job kind 自动选择，
+# 结果会写进任务 execution.skill，便于核对实际使用的是哪条规范。
+skills:
+  - id: volcengine-seedream
+    title: 火山方舟 Seedream 4.0-5.5 图片提示词
+    source_kind: official
+    source_urls:
+      - https://www.volcengine.com/docs/82379/1541523
+      - https://ark.volcengine.com/region:cn-beijing/docs/seedream-4-0-5-0-prompt-guide
+      - https://seed.bytedance.com/zh/seedream5_5
+    notes: 图片 API 页面给出字数建议，Seedream 4.0-5.0 提示词指南给出主体、行为、环境与美学要素写法。
+    providers: [ark]
+    models: [seedream]
+    kinds: [image]
+    recommended_max_chars: 300
+    instructions: |
+      1. 官方支持中英文提示词；优先用与画面文化语境一致的自然语言，不堆砌无意义标签。
+      2. 官方建议单条中文提示词不超过 300 字、英文不超过 600 词；本系统硬约束要求最终正文必须超过 200 字符，因此目标区间是 220–300 个中文字符。
+      3. 官方指南建议用简洁连贯的自然语言写清“主体 + 行为 + 环境”，再补充风格、色彩、光影、构图等美学要素；最重要信息放前面。
+      4. 有明确风格要求时使用准确风格词或说明参考图的风格；参考图编辑时明确“图一/图二”等编号，以及替换、保留或迁移的具体对象和区域。
+      5. 参考图能力与人物一致性要写成可见锚点（发型、服装、配饰、站位、光学特征），不要只写“保持参考图一致”。
+      6. 需要画面文字时，用引号给出原文并说明位置、字号、字体与颜色；不要把组图触发词“一系列/一套/组图”用于单图任务，避免冲突要求。
+    template: |
+      [主体与身份]；[行为/表情]；[场景与空间层次]；[风格、色彩、光影和材质]；[景别、机位与构图]；[参考图编号与保留/替换规则]；[画面文字或限制条件]
+
+  - id: volcengine-seedance
+    title: 火山方舟 Seedance 2.0-2.6 视频提示词
+    source_kind: official
+    source_urls:
+      - https://www.volcengine.com/docs/82379/1520757
+      - https://ark.volcengine.com/region:cn-beijing/docs/seedance-2-0-prompt-guide
+      - https://seed.bytedance.com/zh/seedance2_0
+    notes: 官方视频 API 说明给出字数建议，Seedance 2.0 提示词指南强调主体绑定、时间轴分镜、动作衔接和单一运镜。
+    providers: [ark]
+    models: [seedance]
+    kinds: [video]
+    recommended_max_chars: 500
+    instructions: |
+      1. 官方建议中文不超过 500 字、英文不超过 1000 词；系统硬约束要求最终正文超过 200 字符，目标区间为 260–500 个中文字符。
+      2. 官方进阶公式为“精准主体 + 动作细节 + 场景环境 + 光影色调 + 镜头运镜 + 视觉风格 + 画质 + 约束条件”；按“空间层有什么、时间层如何变化”组织。
+      3. 参考素材用“图片N / 视频N / 音频N”标明编号和作用；多参考任务先把素材里的主体定义为“主体1/主体2”等稳定标签，后续始终使用同一标签。
+      4. 复杂叙事按“镜头1 / 镜头2 / 镜头3”写时间轴分镜，每个镜头写明运镜或切换、主体动作与表情、空间变化、声音信息。
+      5. 动作写到手、腿、头部、肩背等具体部位，并补充幅度、速度、力度和前后承接；优先低缓连续的小动作，避免矛盾特征和语义冲突。
+      6. 一个镜头尽量只指定一种运镜方式；需要跟随、环绕、推拉等多个运镜时拆成多个镜头。声音写清对白（引号）、环境声、音效和音乐氛围。
+    template: |
+      [画幅、时长与风格]；[图片/视频/音频编号与主体定义]；[镜头1：运镜 + 主体动作与表情 + 空间位置 + 声音]；[镜头2：...]；[连续性、光线色彩与限制条件]
+
+  - id: minimax-h3
+    title: MiniMax H3 多模态视频提示词
+    source_kind: official
+    source_urls:
+      - https://platform.minimaxi.com/docs/guides/video-generation.md
+      - https://platform.minimaxi.com/docs/guides/video-prompt.md
+      - https://platform.minimaxi.com/docs/guides/local-deploy-h3.md
+      - https://help.aliyun.com/zh/model-studio/minimax-h3.md
+    notes: 官方文档给出提示词字符上限、首尾帧/全能参考用法、H3 示例及本地 ComfyUI 参考素材标记。
+    providers: [minimax, bailian, comfyui, comfy_local, h3_local]
+    models: [MiniMax-H3, minimax-h3, h3]
+    kinds: [video]
+    recommended_max_chars: 1800
+    instructions: |
+      1. MiniMax 官方视频提示词上限为 7000 字符；为控制信息密度，本系统目标为约 260–1800 个中文字符，并始终超过 200 字符。
+      2. 先写明时长、画幅、写实/动画/商业片气质，再写主体、动作、场景、镜头与声音；多模态素材按“图1/图2/视频1/音频1”说明各自负责身份、风格、动作、节奏或音色。
+      3. 本地 ComfyUI H3 工作流使用 `<Picture 1>`、`<Video 1>`、`<Audio 1>` 引用素材；云端 API 可用自然语言“图1”等。两种写法要与实际输入一致。
+      4. 人物身份、服装、发型、配饰和场景锚点要明确；视频编辑任务要说明“改变什么、保留什么、作用区域”。
+      5. 对白用引号，音效与环境声单独写清；镜头运动要写清起止、方向和速度，避免互相冲突。
+    template: |
+      [时长、画幅与整体质感]；[主体/角色与参考素材角色]；[按时间顺序的动作和情绪变化]；[景别、机位、运动与剪辑节奏]；[环境、光线、材质和连续性]；[对白、环境声、音效与音乐]；[结束状态与保留/禁止项]
+
+  - id: minimax-h3-image
+    title: MiniMax H3 图片生成与编辑提示词
+    source_kind: official
+    source_urls:
+      - https://platform.minimaxi.com/docs/guides/image-generation.md
+      - https://platform.minimaxi.com/docs/api-reference/image-generation-h3-generations.md
+      - https://platform.minimaxi.com/docs/api-reference/image-generation-h3-edits.md
+    notes: 官方文档说明 MiniMax-H3-Image 支持文生图和 1–16 张参考图编辑，Prompt 增强默认开启，支持自定义宽高或宽高比与面积档位。
+    providers: [minimax, bailian, comfyui, comfy_local, h3_local, openai_compatible]
+    models: [MiniMax-H3-Image, minimax-h3-image, h3-image, h3_image]
+    kinds: [image]
+    recommended_max_chars: 900
+    instructions: |
+      1. 官方提示词上限为 32000 字符；关闭 Prompt 增强时只读取约前 4096 token。系统硬约束要求最终正文超过 200 字符，目标约 260–900 个中文字符。
+      2. 文生图先写主体身份、关键动作、场景空间、镜头构图、光线色彩和材质；主体和关键要求放前面，避免把大量无关标签堆在后面。
+      3. 图片编辑要用“图1/图2”等编号明确每张参考图的角色，写清要改什么、保留什么、作用区域与风格参考；多图融合时分别说明主体、服装、场景和风格来源。
+      4. 官方暂不支持透明背景和局部 mask 编辑；不要把透明底或精确蒙版能力写进提示词。
+      5. 需要画面文字时用引号给出原文，明确位置、字体、字号和颜色；宽高比、面积档位和输出格式由任务参数决定，不要在提示词里与参数冲突。
+    template: |
+      [主体与身份]；[动作/表情]；[场景空间]；[景别、机位与构图]；[光线、色彩与材质]；[风格]；[参考图编号与修改/保留规则]；[画面文字与限制条件]
+
+  - id: minimax-hailuo
+    title: MiniMax Hailuo 2.3 视频提示词
+    source_kind: official
+    source_urls:
+      - https://platform.minimaxi.com/docs/api-reference/video-generation-t2v.md
+      - https://platform.minimaxi.com/docs/api-reference/video-generation-i2v.md
+    notes: 官方 API 参考说明 Hailuo 提示词上限为 2000 字符，并定义 15 种方括号运镜指令。
+    providers: [minimax, bailian]
+    models: [MiniMax-Hailuo, Hailuo]
+    kinds: [video]
+    recommended_max_chars: 800
+    instructions: |
+      1. 官方单条提示词上限为 2000 字符；系统硬约束要求超过 200 字符，目标区间为 260–800 个中文字符。
+      2. Hailuo 2.3 支持标准运镜指令：[左移]、[右移]、[左摇]、[右摇]、[推进]、[拉远]、[上升]、[下降]、[上摇]、[下摇]、[变焦推近]、[变焦拉远]、[晃动]、[跟随]、[固定]。每处组合不超过 3 个，并说明先后顺序。
+      3. 首帧图生视频时，不要重复虚构与首帧冲突的外貌；补充动作、情绪、镜头、光影变化和结束状态。
+      4. 用自然语言写清主体、动作、环境、时间、光线和风格；声音与对白按需写明，不要写字幕或水印。
+    template: |
+      [画幅与时长]；[首帧主体和场景]；[动作过程与表情变化]；[标准运镜指令与镜头节奏]；[光线、色彩和环境变化]；[声音设计]；[结束状态与禁止项]
+
+  - id: bailian-wan-image
+    title: 阿里百炼万相图片提示词
+    source_kind: official
+    source_urls:
+      - https://help.aliyun.com/zh/model-studio/text-to-image-prompt.md
+      - https://help.aliyun.com/zh/model-studio/wan2-2-t2i-flash.md
+      - https://help.aliyun.com/zh/model-studio/text-to-image.md
+    notes: 百炼官方文生图 Prompt 指南给出基础/进阶公式、景别/视角/镜头/风格/光线词典，并说明负向提示词与 prompt_extend 智能改写。
+    providers: [bailian, openai_compatible, comfyui, comfy_local]
+    models: [wan2.2-t2i, wan2.1-t2i, wan2.7-image, wan2.6-t2i, wan2.5-t2i, wanx, wan-image]
+    kinds: [image]
+    recommended_max_chars: 800
+    instructions: |
+      1. 官方基础公式为“主体 + 场景 + 风格”，进阶公式为“主体描述 + 场景描述 + 风格定义 + 镜头语言 + 氛围词 + 细节修饰”；系统硬约束要求最终正文超过 200 字符。
+      2. 先明确主体特征与动作，再写环境层次、风格、色彩、光线、景别、视角、镜头和氛围；原文越精确丰富，结果越贴近目标。
+      3. 可直接写景别（特写/近景/中景/远景）、视角（平视/俯视/仰视/航拍）和镜头类型（微距/广角/长焦/鱼眼），但只选与画面目标一致的组合。
+      4. 负向内容单独保持为负向词，不要混入正向正文；启用智能改写时用清晰自然的正向指令，不要写互相冲突的风格或元素。
+      5. 中文写生图任务时避免把“组图/多图/海报多版”等词混入单图提示词；需要文字时用引号并明确位置、字体和颜色。
+    template: |
+      [主体与身份]；[动作/状态]；[场景与环境层次]；[风格]；[景别/视角/镜头]；[光线/色彩/氛围]；[细节修饰与限制条件]
+
+  - id: bailian-qwen-image
+    title: 阿里百炼千问图片生成与编辑提示词
+    source_kind: official
+    source_urls:
+      - https://help.aliyun.com/zh/model-studio/qwen-image-edit-guide.md
+      - https://help.aliyun.com/zh/model-studio/qwen-image-3-0-pro.md
+    notes: 百炼官方 Qwen-Image 文档支持文生图与参考图编辑，要求明确保留主体特征，并说明文字渲染、风格迁移和多图输入的具体操作。
+    providers: [bailian, openai_compatible, comfyui, comfy_local]
+    models: [qwen-image, qwen_image]
+    kinds: [image]
+    recommended_max_chars: 1200
+    instructions: |
+      1. 系统硬约束要求最终正文超过 200 字符；文生图按“主体与身份 → 动作/表情 → 场景 → 穿搭/道具 → 光线色彩 → 构图 → 画质与风格”展开。
+      2. 图片编辑先说明输入图和参考图的编号与用途，再明确“保留什么、替换什么、移动/增删什么、作用在哪个区域”，不要只写“按图修改”。
+      3. 保持人物一致性时写清可观察锚点：脸型、发型、眉眼、肤色、服装材质、配饰和比例；需要换装或迁移风格时，同时说明保留的场景和背景。
+      4. 文字渲染需求使用引号给出原文，说明位置、字号、字体、颜色和排版层级；不要要求不可见的品牌标识或水印。
+      5. 多图融合时逐图说明承担的角色（主体、服装、场景、风格），避免多个参考图之间未说明的冲突。
+    template: |
+      [参考图编号与用途]；[主体身份与一致性锚点]；[动作/表情/姿态]；[服装、道具与场景]；[要修改/保留/新增的内容]；[光线、色彩、镜头与构图]；[画内文字与限制条件]
+
+  - id: bailian-wan-video
+    title: 阿里百炼万相视频提示词
+    source_kind: official
+    source_urls:
+      - https://help.aliyun.com/zh/model-studio/text-to-video-prompt.md
+      - https://help.aliyun.com/zh/model-studio/wan2-2-t2v-plus.md
+      - https://help.aliyun.com/zh/model-studio/wan2-2-i2v-flash.md
+    notes: 百炼官方视频 Prompt 指南定义主体+场景+运动、图生视频的“运动+运镜”、声音公式、多镜头时间戳和参考素材指代规则。
+    providers: [bailian, openai_compatible, comfyui, comfy_local, h3_local]
+    models: [wan2.2-t2v, wan2.2-i2v, wan2.2-kf2v, wan2.2-ti2v, wan2.1-t2v, wan2.1-ti2v, wanx2.1-t2v, wan3, wan2.7, wan2.6, wan2.5]
+    kinds: [video]
+    recommended_max_chars: 1200
+    instructions: |
+      1. 官方基础公式为“主体 + 场景 + 运动”，进阶公式为“主体描述 + 场景描述 + 运动描述 + 美学控制 + 风格化”；系统硬约束要求最终正文超过 200 字符。
+      2. 图生视频时首帧已经确定主体、场景和风格，提示词重点写“运动 + 运镜”，明确主体动作幅度、速度、方向、前后衔接和镜头是否固定。
+      3. 需要声音时按“人声 + 音效 + 背景音乐”分别描述：人声写台词、情绪、语调、语速、音色；音效写音源材质、动作和空间；背景音乐写风格与节奏。
+      4. 参考生视频用“图1/图2/视频1/视频2”指代素材，序号与上传顺序一致；先说明素材角色，再写动作、场景、台词和音乐。
+      5. 多镜头任务按“总体描述 + 镜头序号 + 时间戳 + 分镜内容”组织，每个镜头写清机位、动作、场景与音频；单镜头尽量只保留一种主要运镜。
+      6. 只有 Wan 2.5 及以上系列按声音公式写对白、音效和配乐；Wan 2.2 系列不要要求原生声音输出。
+    template: |
+      [画幅、时长与整体风格]；[主体/参考素材编号与身份]；[按时间顺序的运动与表情]；[景别、机位、运镜与节奏]；[场景、光线、色彩与连续性]；[人声/音效/背景音乐]；[结束状态与限制条件]
+
+  - id: black-forest-labs-flux
+    title: Black Forest Labs FLUX.2 / FLUX Klein 图片提示词
+    source_kind: official
+    source_urls:
+      - https://docs.bfl.ai/guides/prompting_guide_flux2
+      - https://docs.bfl.ai/guides/prompting_guide_flux2.md
+      - https://docs.bfl.ml/flux_2/flux2_text_to_image.md
+    notes: 官方提示词指南明确 FLUX.2 不使用 negative prompt，并推荐 Subject + Action + Style + Context。
+    providers: [comfy_local, comfyui, openai_compatible]
+    models: [flux, flux-klein, klein]
+    kinds: [image]
+    recommended_max_chars: 480
+    instructions: |
+      1. FLUX.2 不支持 negative prompt，禁止输出“不要/负面词/negative prompt”列表；把需要避免的情况改写成正向、可观察的画面要求。
+      2. 使用官方框架 Subject + Action + Style + Context，重要元素前置：主体 → 动作 → 核心风格 → 必要环境 → 次要细节。
+      3. 系统硬约束要求最终提示词超过 200 个字符；目标约 220–480 个中文字符或等量自然语言细节。
+      4. 写实画面可用相机、镜头、胶片和光线术语，例如 35mm、浅景深、柔光、侧逆光；不要只写笼统的“专业摄影”。
+      5. 需要文字时用引号给出原文，并明确位置、字体风格、大小和颜色；精确品牌色用十六进制色值。
+      6. 优先自然语言段落；不要堆砌互不相关的风格标签。
+    template: |
+      [最重要主体与身份]；[关键动作/状态]；[画面风格与媒介]；[场景、年代、时间、天气与氛围]；[镜头、构图、光线与精确颜色]；[次要细节和画面内文字（如有）]
+
+  - id: comfyui-sdxl
+    title: ComfyUI / Stable Diffusion 图片提示词
+    source_kind: official
+    source_urls:
+      - https://docs.comfy.org/tutorials/basic/text-to-image
+      - https://platform.stability.ai/docs/guides-and-concepts/guides/prompting
+    notes: ComfyUI 官方文生图教程说明正向/负向提示词、短句逗号分隔、采样步数与种子复现；Stability 官方提示词文档说明主体、媒介、风格、光线与镜头写法。
+    providers: [comfy_local, comfyui]
+    models: [sdxl, sd3.5, sd35, sd15, sd1.5, stable-diffusion]
+    kinds: [image]
+    recommended_max_chars: 420
+    instructions: |
+      1. 系统硬约束要求最终提示词超过 200 字符；目标约 220–420 个字符，核心主体、媒介、风格和构图放最前面，避免后续被长上下文稀释。
+      2. 使用简洁短语与英文逗号组织要素：主体、动作、媒介/风格、环境、光线、色彩、镜头、材质和画质；负向词单独维护，不要混进正向正文。
+      3. SDXL / SD3.5 / SD1.5 的提示词编码长度有限，若必须严格超过 200 字符，应把最重要的身份、构图和风格锚点前置，并避免重复堆叠。
+      4. 不堆砌权重语法或互相冲突的艺术家/媒介；保持同一视觉体系，写出具体媒介（摄影、插画、油画、3D、水彩等）、光线和镜头。
+      5. 固定 seed 才能复现；任务详情要记录实际发送的 seed、steps、sampler 和尺寸。
+    template: |
+      [主体与身份]，[关键动作]，[媒介或画风]，[环境与时代]，[光线与色彩]，[构图与镜头]，[材质与细节]，[画质要求]
+
+  - id: generic-media
+    title: 通用图片/视频提示词
+    source_kind: project
+    source_urls: []
+    notes: 用于未匹配到模型专属规范时的保守兜底，要求具体、可观察、可复现。
+    providers: []
+    models: []
+    kinds: [image, video]
+    recommended_max_chars: 800
+    instructions: |
+      1. 最终提示词必须超过 200 个字符，同时保持以用户原始意图为中心。
+      2. 用具体可见的信息替换空泛形容词：主体身份、动作、表情、场景层次、道具、服装、光线、色彩、材质、镜头、气氛与连续性。
+      3. 图片强调瞬间构图；视频强调按时间顺序的动作、镜头运动和声音设计。
+      4. 不要输出标题、解释、Markdown、JSON、引号包裹或多版本对比，只输出可直接提交给媒体模型的最终正文。
+    template: |
+      [主体与身份]；[动作和表情]；[场景与环境层次]；[光线、色彩和材质]；[镜头、构图和运镜]；[风格和连续性锚点]；[必要的禁止项或声音设计]

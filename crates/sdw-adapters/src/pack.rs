@@ -28,6 +28,10 @@ impl LocalPackWriter {
 }
 
 impl PackWriter for LocalPackWriter {
+    fn root(&self) -> Option<&Path> {
+        Some(&self.root)
+    }
+
     fn write(
         &self,
         project_id: &ProjectId,

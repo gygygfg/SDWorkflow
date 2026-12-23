@@ -97,7 +97,7 @@ export function FilesDesk({
 					<div className="main empty">
 						<div>
 							<h1>从一个工程开始</h1>
-							<p className="muted">在左侧新建或导入工程，再进入剪辑。</p>
+							<p className="muted">新建或导入工程后，再进入剪辑。</p>
 						</div>
 					</div>
 				) : project.isLoading ? (

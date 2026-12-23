@@ -9,8 +9,33 @@ publish = false
 name = "sdw-desktop"
 path = "src/main.rs"
 
+[features]
+default = ["rune-inspect"]
+# 本地开发、回归和 UI 截图钩子依赖 Rune 的 headless inspect CLI；无窗口 Linux
+# 截图环境还需要内置 CJK/SEA 分词词典，避免系统 ICU 回退日志拖慢首次排版。
+# 正式安装包通过 `--no-default-features` 关闭，避免交付二进制带开发/测试工具链。
+rune-inspect = ["rune/devtools", "rune/segmenter-dictionaries"]
+
 [dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "a62478cae0c205a4cf28b81a6b234e56e10c5cb6", default-features = true, features = ["tooling"] }
+# The desktop app decodes media thumbnails itself via `image`; keep only the Rune
+# capabilities the native UI uses. Platform-specific features are no-ops off their target.
+rune = { git = "https://github.com/anomalyco/rune", rev = "a62478cae0c205a4cf28b81a6b234e56e10c5cb6", default-features = false, features = [
+    "accessibility",
+    "cpu-boot",
+    "dbus",
+    "gles",
+    "json",
+    "macos-media",
+    "macos-standard-menus",
+    "media",
+    "metal-backend",
+    "metal-ray-query",
+    "metal-wgsl-compiler",
+    "png",
+    "wgpu-metal-fallback",
+    "windows-media",
+    "x11",
+] }
 rune-kit-core = { git = "https://github.com/anomalyco/rune", rev = "a62478cae0c205a4cf28b81a6b234e56e10c5cb6", default-features = false }
 dotenvy = "0.15"
 reqwest = { workspace = true, features = ["blocking"] }
@@ -21,3 +46,5 @@ image = { workspace = true }
 skrifa = "0.44"
 tiny-skia = "0.12"
 qrcode = { version = "0.14", default-features = false }
+zip.workspace = true
+uuid.workspace = true

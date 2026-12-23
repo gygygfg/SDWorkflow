@@ -468,6 +468,12 @@ pub const ROUTES: &[RouteInfo] = &[
         auth: true,
     },
     RouteInfo {
+        method: "POST",
+        path: "/api/v1/agent/sessions/:id/cancel",
+        feature: "agent",
+        auth: true,
+    },
+    RouteInfo {
         method: "GET",
         path: "/api/v1/agent/tools",
         feature: "agent",

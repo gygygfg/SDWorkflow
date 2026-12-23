@@ -226,8 +226,22 @@ fn run_style_assets_generate(
                     .as_deref()
                     .unwrap_or_else(|| sdw_app::style_assets::frame_size(&card));
                 let prompt = sdw_app::style_assets::frame_prompt(&card);
+                let (width, height) = requested_size
+                    .split_once('x')
+                    .and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?)))
+                    .unwrap_or((1024, 1024));
+                let request = sdw_app::ports::MediaRequest {
+                    kind: sdw_domain::job::JobKind::Image,
+                    prompt,
+                    count: 1,
+                    width,
+                    height,
+                    fps: 0,
+                    duration_s: 0.0,
+                    options: serde_json::json!({}),
+                };
                 let result = gateway
-                    .generate_image(&route, &prompt, requested_size)
+                    .generate_image(&route, &request)
                     .await
                     .map_err(|error| error.to_string())
                     .and_then(|media| {
@@ -468,6 +482,34 @@ fn main() -> anyhow::Result<()> {
         }
     }
     let _ = dotenvy::dotenv();
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(index) = args.iter().position(|arg| arg == "--reveal-file") {
+        let path = args
+            .get(index + 1)
+            .ok_or_else(|| anyhow::anyhow!("--reveal-file 缺少文件路径"))?;
+        sdwd::platform::reveal_file(std::path::Path::new(path))
+            .map_err(|error| anyhow::anyhow!(error))?;
+        return Ok(());
+    }
+    if let Some(index) = args.iter().position(|arg| arg == "--open-directory") {
+        let path = args
+            .get(index + 1)
+            .ok_or_else(|| anyhow::anyhow!("--open-directory 缺少目录路径"))?;
+        sdwd::platform::open_directory(std::path::Path::new(path))
+            .map_err(|error| anyhow::anyhow!(error))?;
+        return Ok(());
+    }
+    if let Some(index) = args
+        .iter()
+        .position(|arg| arg == "--activate-jianying-draft")
+    {
+        let draft_name = args
+            .get(index + 1)
+            .ok_or_else(|| anyhow::anyhow!("--activate-jianying-draft 缺少草稿名"))?;
+        sdwd::jianying_focus::open_draft(draft_name, Duration::from_secs(20))
+            .map_err(|error| anyhow::anyhow!(error))?;
+        return Ok(());
+    }
     // release 是 GUI 子系统：从 cmd/PowerShell 跑 CLI 时挂到父控制台；
     // 双击/快捷方式（没有子命令）不挂，避免出现黑框。
     #[cfg(windows)]
@@ -503,7 +545,6 @@ fn main() -> anyhow::Result<()> {
             "home": home.display().to_string(),
         }),
     );
-    let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|arg| arg == "--stop-service") {
         sdwd::platform::stop_background_service();
         return Ok(());
@@ -717,8 +758,7 @@ async fn run_server(
     };
     if let (Some(cert), Some(key), kind) = (tls_cert, tls_key, tls_kind) {
         let socket: std::net::SocketAddr = tls_addr.parse()?;
-        // 依赖里同时启用了 aws-lc-rs 和 ring，rustls 不会自动选；显式装一个。
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        // 依赖图只启用 rustls 的 ring provider，由 rustls 自动选用。
         let config = axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key).await?;
         let tls_router = router.clone();
         eprintln!("sdwd TLS listening on https://{tls_addr} ({kind})");

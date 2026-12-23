@@ -44,7 +44,7 @@ use sdw_store::{Db, StoreError};
 use sdw_tools::ToolRegistry;
 use serde_json::Value;
 
-use crate::state::{AppState, ModelDownloadState};
+use crate::state::{AppState, ModelDownloadState, TestTempRoot};
 
 pub const VERSION: &str = env!("SDW_VERSION");
 /// 本次构建时间（UTC ISO8601），用于忽略发布时间早于当前构建的旧更新清单。
@@ -198,12 +198,15 @@ pub fn build_state(
         events.clone(),
     ));
     let billing = Arc::new(BillingService::new(db.clone(), db.clone()));
-    let costs = Arc::new(CostService::new(
-        Arc::new(PricingEstimator::load()),
-        Arc::new(CostHub::new(events.clone())),
-        db.clone(),
-        load_budget(),
-    ));
+    let costs = Arc::new(
+        CostService::new(
+            Arc::new(PricingEstimator::load()),
+            Arc::new(CostHub::new(events.clone())),
+            db.clone(),
+            load_budget(),
+        )
+        .with_config(config.clone()),
+    );
     let prompt_refiner = Arc::new(PromptRefiner::new(
         routes.clone(),
         model_gateway.clone(),
@@ -231,6 +234,7 @@ pub fn build_state(
     let model_executor = Arc::new(
         ModelExecutor::new(routes.clone(), model_gateway, assets.clone(), costs.clone())
             .with_project_context(db.clone(), characters.clone(), cards.clone())
+            .with_prompt_sessions(db.clone())
             .with_asset_source(assets.clone())
             .with_home(home.to_path_buf())
             .with_video_tools(
@@ -299,6 +303,7 @@ pub fn build_state(
         schema_version,
         started_at_ms: sdw_domain::time::now_ms(),
         started: std::time::Instant::now(),
+        test_root: None,
         db,
         home: home.to_path_buf(),
         require_device_auth_remote,
@@ -348,7 +353,7 @@ pub fn test_state_with_device(
     let thumbs = Arc::new(ThumbnailCache::new(&root));
     let pack_writer = Arc::new(LocalPackWriter::new(&root));
     let video_composer = Arc::new(FfmpegComposer::new(&root));
-    build_state(
+    let mut state = build_state(
         db,
         events,
         blobs,
@@ -364,7 +369,11 @@ pub fn test_state_with_device(
         }),
         false,
     )
-    .expect("test state")
+    .expect("test state");
+    Arc::get_mut(&mut state)
+        .expect("new test state is uniquely owned")
+        .test_root = Some(TestTempRoot::new(root));
+    state
 }
 
 /// 模型根目录：`SDW_MODELS_ROOT` 或 `$SDW_HOME/models`。

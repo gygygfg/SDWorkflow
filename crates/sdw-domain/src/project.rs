@@ -169,6 +169,55 @@ impl ProjectCreative {
         self
     }
 
+    /// Agent 系统提示词使用的项目环境变量。列表值用 `,` 连接，空值保留为空字符串，
+    /// 方便模型明确知道该设定当前未填写。
+    pub fn environment_variables(&self) -> Vec<(&'static str, String)> {
+        vec![
+            ("PROJECT_GENRE", self.genre.clone()),
+            ("PROJECT_LOGLINE", self.logline.clone()),
+            ("PROJECT_PREMISE", self.premise.clone()),
+            ("PROJECT_THEME", self.theme.clone()),
+            ("PROJECT_TONE", self.tone.clone()),
+            ("PROJECT_AUDIENCE", self.audience.clone()),
+            ("PROJECT_ERA", self.era.clone()),
+            ("PROJECT_REGION", self.region.clone()),
+            ("PROJECT_WORLD_RULES", self.world_rules.clone()),
+            ("PROJECT_VISUAL_STYLE_ID", self.visual_style_id.clone()),
+            ("PROJECT_VISUAL_STYLE", self.visual_style.clone()),
+            ("PROJECT_COLOR_PALETTE", self.color_palette.clone()),
+            ("PROJECT_LIGHTING", self.lighting.clone()),
+            ("PROJECT_CAMERA_LANGUAGE", self.camera_language.clone()),
+            ("PROJECT_COMPOSITION", self.composition.clone()),
+            ("PROJECT_TEXTURE", self.texture.clone()),
+            ("PROJECT_ASPECT_RATIO", self.aspect_ratio.clone()),
+            ("PROJECT_PACING", self.pacing.clone()),
+            ("PROJECT_TARGET_DURATION", self.target_duration.clone()),
+            ("PROJECT_LANGUAGE", self.language.clone()),
+            ("PROJECT_STRUCTURE", self.structure.clone()),
+            ("PROJECT_MOOD_CURVE", self.mood_curve.clone()),
+            ("PROJECT_CONFLICT", self.conflict.clone()),
+            (
+                "PROJECT_CHARACTER_IDS",
+                self.character_ids
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ),
+            ("PROJECT_CAST", self.cast.clone()),
+            ("PROJECT_SCENES", self.scenes.join(",")),
+            ("PROJECT_PROPS", self.props.clone()),
+            ("PROJECT_COSTUME", self.costume.clone()),
+            ("PROJECT_SOUND", self.sound.clone()),
+            ("PROJECT_DIALOGUE_STYLE", self.dialogue_style.clone()),
+            ("PROJECT_REFERENCES", self.references.clone()),
+            ("PROJECT_CONSTRAINTS", self.constraints.clone()),
+            ("PROJECT_NEGATIVE", self.negative.clone()),
+            ("PROJECT_NOTES", self.notes.clone()),
+            ("PROJECT_KEYWORDS", self.keywords.join(",")),
+        ]
+    }
+
     pub fn validate(&self) -> Result<(), DomainError> {
         for (label, value) in self.fields() {
             if value.chars().count() > MAX_CREATIVE_FIELD_CHARS {

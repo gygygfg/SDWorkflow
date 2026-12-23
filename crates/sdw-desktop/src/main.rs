@@ -8,15 +8,18 @@
 
 mod api;
 mod app;
+mod jianying_launcher;
+mod job_fields;
 mod model;
 mod photo;
 mod scene3d;
+mod system_files;
 mod theme;
 mod timeline;
 mod ui;
+mod video_preview;
 mod workflow;
 
-const APP_INSTANCE_ID: &str = "com.sdworkflow.desktop";
 const APP_ICON_PNG: &[u8] = include_bytes!("../../sdwd/assets/app.png");
 
 /// 托盘图标与菜单：左键/「显示主窗口」恢复窗口，「退出」结束前台进程。
@@ -24,7 +27,7 @@ fn install_tray(handle: rune::AppHandle<app::State>) -> Option<rune::Tray> {
     let icon = rune::TrayIcon::from_png_resized(APP_ICON_PNG, 32)
         .ok()?
         .with_representation(rune::TrayIcon::from_png_resized(APP_ICON_PNG, 16).ok()?);
-    let spec = rune::TraySpec::new(APP_INSTANCE_ID, "SDWorkflow", icon)
+    let spec = rune::TraySpec::new(app::APP_INSTANCE_ID, "SDWorkflow", icon)
         .tooltip("SDWorkflow")
         .menu(vec![
             rune::TrayItem::Action {
@@ -93,7 +96,8 @@ fn stop_service() {
     let _ = command.status();
 }
 
-fn on_quit(_: &mut app::State, _: &mut rune::Tx) {
+fn on_quit(state: &mut app::State, _: &mut rune::Tx) {
+    app::flush_window_placement(state);
     stop_service();
 }
 
@@ -178,6 +182,41 @@ fn configure_rune_labels() {
     rune::set_labels(chinese_label);
 }
 
+fn configure_headless_temp_dir() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(dir) = exe.parent() else {
+        return;
+    };
+    let tmp = dir.join("rune-headless-tmp");
+    if std::env::temp_dir() == tmp {
+        return;
+    }
+    if std::fs::create_dir_all(&tmp).is_err() {
+        return;
+    }
+    let mut command = std::process::Command::new(&exe);
+    command.args(std::env::args_os().skip(1));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.env("TMPDIR", &tmp);
+        let error = command.exec();
+        eprintln!("切换 headless 临时目录失败，继续使用系统临时目录: {error}");
+    }
+    #[cfg(windows)]
+    {
+        command.env("TEMP", &tmp).env("TMP", &tmp);
+        match command.status() {
+            Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+            Err(error) => {
+                eprintln!("切换 headless 临时目录失败，继续使用系统临时目录: {error}");
+            }
+        }
+    }
+}
+
 fn main() {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -185,18 +224,33 @@ fn main() {
         }
     }
     let _ = dotenvy::dotenv();
+    let headless = rune::is_headless();
+    if headless {
+        configure_headless_temp_dir();
+    }
     #[cfg(windows)]
     rune::set_app_icon_resource(1);
     #[cfg(not(windows))]
     let _ = rune::set_app_icon(APP_ICON_PNG);
     configure_rune_labels();
-    let headless = rune::is_headless();
-    if !headless && !rune::single_instance(APP_INSTANCE_ID) {
+    if !headless && !rune::single_instance(app::APP_INSTANCE_ID) {
         return;
     }
-    let app = rune::App::new(app::app_spec())
+    let mut app = rune::App::new(app::app_spec())
         .keep_running()
         .on_close_request(app::close_request);
+    if !headless {
+        app = app.on_placement(app::on_window_placement);
+        if let Some(placement) = app::load_window_placement() {
+            app = app.window_placement(placement);
+        }
+    }
+    // 后台线程必须经 AppHandle 唤醒：headless inspect 下裸 Waker 只解除等待，
+    // 不会把窗口标记为待重绘，启动骨架会停住。
+    let wake_handle = app.handle();
+    let state =
+        app::State::new().with_service_waker(std::sync::Arc::new(move || wake_handle.wake()));
+    let app = app.with_state(state);
     if headless {
         app.run();
         return;
@@ -215,7 +269,16 @@ mod tests {
     use super::app::*;
     use super::configure_rune_labels;
     use crate::app::tests::fixture;
+    use crate::video_preview::VideoPreview;
     use rune::{App, Env, Key, KeyEvent, Mods, Runtime};
+
+    #[cfg(feature = "rune-inspect")]
+    #[test]
+    fn default_build_keeps_rune_inspect_cli_available() {
+        let flags = rune::tooling::flags();
+        assert!(flags.iter().any(|flag| flag.name == "--realtime"));
+        assert!(flags.iter().any(|flag| flag.name == "--inspect-socket"));
+    }
 
     #[test]
     fn startup_shows_skeleton_before_backend_is_ready() {
@@ -360,6 +423,69 @@ mod tests {
             rt.find("update-apply").is_none(),
             "已是最新时不应显示安装按钮"
         );
+    }
+
+    #[test]
+    fn job_detail_renders_model_parameters_and_seed_as_fields() {
+        let mut s = fixture();
+        s.tab = Tab::Jobs;
+        s.job_selected = Some("j1".into());
+        s.jobs[0].state = "succeeded".into();
+        s.jobs[0].input = serde_json::json!({
+            "prompt": "雨夜天台",
+            "width": 1024,
+            "height": 1024,
+            "ai_refine": true,
+            "seed": 42
+        });
+        s.jobs[0].output = serde_json::json!({
+            "asset_id": "a1",
+            "provider": "ark",
+            "model": "doubao-seedream-5-0-flash-260915",
+            "seed": 42,
+            "execution": {
+                "provider": "ark",
+                "model": "doubao-seedream-5-0-flash-260915",
+                "width": 1024,
+                "height": 1024,
+                "seed": 42,
+                "seeds": [42],
+                "parameters": {"steps": 28, "sampler": "euler"},
+                "prompt": {
+                    "final_chars": 230,
+                    "skill": {
+                        "id": "volcengine-seedream",
+                        "source_kind": "official"
+                    }
+                }
+            }
+        });
+
+        let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("job-input-detail").is_some());
+        assert!(rt.find("job-output-detail").is_some());
+        let elements = rt.elements();
+        let input_fields = elements
+            .iter()
+            .filter(|element| {
+                element
+                    .key
+                    .as_deref()
+                    .is_some_and(|key| key.starts_with("job-input-field-"))
+            })
+            .count();
+        let output_fields = elements
+            .iter()
+            .filter(|element| {
+                element
+                    .key
+                    .as_deref()
+                    .is_some_and(|key| key.starts_with("job-output-field-"))
+            })
+            .count();
+        assert!(input_fields >= 4, "input fields: {input_fields}");
+        assert!(output_fields >= 8, "output fields: {output_fields}");
     }
 
     #[test]
@@ -944,6 +1070,8 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.timeline_tool, TimelineTool::Select);
         rt.click("clip-c1");
+        assert_eq!(rt.state.selected_clip_id, None);
+        rt.click("clip-c1");
         assert_eq!(rt.state.selected_clip_id.as_deref(), Some("c1"));
         rt.key(KeyEvent::from(Key::Delete));
         rt.frame(1.0 / 60.0);
@@ -958,6 +1086,9 @@ mod tests {
         assert!(
             crate::timeline::clip_value(rt.state.timeline_doc.as_ref().unwrap(), "c1").is_some()
         );
+        rt.key(KeyEvent::from(Key::Home));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.playhead_ms, 0);
         rt.key(KeyEvent::from(Key::Right));
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.playhead_ms, 100);
@@ -1193,6 +1324,145 @@ mod tests {
         assert!(
             rt.find("agent-run").is_none(),
             "完成后的历史过程不应再叠加实时过程"
+        );
+    }
+
+    #[test]
+    fn live_agent_run_replaces_matching_persisted_process_group() {
+        use crate::app::AgentRunTrace;
+        use crate::model::{AgentMessage, AgentSessionDetail};
+
+        let mut s = fixture();
+        s.agent_detail = Some(AgentSessionDetail {
+            session: s.agent_sessions[0].clone(),
+            messages: vec![
+                AgentMessage {
+                    id: "m-live-call".into(),
+                    session_id: "s1".into(),
+                    role: "assistant".into(),
+                    content: String::new(),
+                    created_at: 101,
+                    tool_calls: vec![serde_json::json!({
+                        "id": "call-live",
+                        "name": "ask_user",
+                        "arguments": {"question": "选一个"}
+                    })],
+                    tool_call_id: None,
+                },
+                AgentMessage {
+                    id: "m-live-tool".into(),
+                    session_id: "s1".into(),
+                    role: "tool".into(),
+                    content: "{}".into(),
+                    created_at: 102,
+                    tool_calls: Vec::new(),
+                    tool_call_id: Some("call-live".into()),
+                },
+            ],
+        });
+        s.agent_run = Some(AgentRunTrace {
+            active: true,
+            started_at_ms: 100,
+            ..Default::default()
+        });
+
+        let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("agent-process-m-live-call").is_none());
+        assert!(rt.find("agent-run").is_some());
+        assert!(rt.find("agent-run-card").is_some());
+    }
+
+    #[test]
+    fn agent_user_ask_dialog_renders_options_and_collects_multi_choice() {
+        use crate::model::{AgentUserAsk, AgentUserAskOption};
+
+        let mut s = fixture();
+        s.agent_sending = true;
+        s.action_pending = true;
+        s.agent_user_ask = Some(AgentUserAsk {
+            id: "ask-1".into(),
+            session_id: "s1".into(),
+            project_id: Some("p1".into()),
+            kind: "visual_style".into(),
+            question: "选择画面方向".into(),
+            detail: "可多选".into(),
+            options: vec![
+                AgentUserAskOption {
+                    value: "cyber".into(),
+                    label: "赛博霓虹".into(),
+                    description: "雨夜蓝紫灯光".into(),
+                    group: Some("科幻".into()),
+                    preview_url: None,
+                },
+                AgentUserAskOption {
+                    value: "film".into(),
+                    label: "胶片写实".into(),
+                    description: "低饱和暖调".into(),
+                    group: Some("写实".into()),
+                    preview_url: None,
+                },
+            ],
+            multiple: true,
+            allow_cancel: true,
+            created_at: 1,
+        });
+        let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("agent-user-ask-dialog").is_some());
+        assert!(rt.find("agent-user-ask-option-0").is_some());
+        assert!(rt.find("agent-user-ask-option-1").is_some());
+        assert!(rt.find("agent-user-ask-cancel").is_some());
+        rt.click("agent-user-ask-option-0");
+        rt.click("agent-user-ask-option-1");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.agent_ask_selected.contains("cyber"));
+        assert!(rt.state.agent_ask_selected.contains("film"));
+        rt.click("agent-user-ask-confirm");
+        assert_eq!(
+            rt.state.toast.as_deref(),
+            Some("测试状态：动作未发送到服务")
+        );
+    }
+
+    #[test]
+    fn agent_running_button_can_be_clicked_to_request_pause() {
+        use crate::app::AgentRunTrace;
+
+        let mut s = fixture();
+        s.agent_sending = true;
+        s.action_pending = true;
+        s.agent_run = Some(AgentRunTrace {
+            active: true,
+            started_at_ms: 1,
+            ..Default::default()
+        });
+        let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.click("agent-send");
+        assert_eq!(
+            rt.state.toast.as_deref(),
+            Some("测试状态：动作未发送到服务")
+        );
+    }
+
+    #[test]
+    fn agent_input_asset_reference_respects_character_limit() {
+        use crate::app::{AGENT_INPUT_MAX_CHARS, AssetDragPayload};
+
+        let mut s = fixture();
+        s.agent_input = rune::TextEdit::new("x".repeat(AGENT_INPUT_MAX_CHARS - 2));
+        let before = s.agent_input.text.clone();
+        s.insert_agent_asset_ref(&AssetDragPayload {
+            id: "a1".into(),
+            name: "素材".into(),
+        });
+        assert_eq!(s.agent_input.text, before);
+        assert!(s.agent_input.text.chars().count() <= AGENT_INPUT_MAX_CHARS);
+        assert!(
+            s.toast
+                .as_deref()
+                .is_some_and(|toast| toast.contains("最多"))
         );
     }
 
@@ -1512,6 +1782,531 @@ mod tests {
     }
 
     #[test]
+    fn agent_input_wraps_spaces_and_grows_within_its_limit() {
+        let mut s = fixture();
+        s.agent_input = rune::TextEdit::new("短句");
+        let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        let short_scroll = rect_of(&rt, "agent-input-scroll")[3];
+        let short_input = rect_of(&rt, "agent-input")[3];
+
+        let long = "111111 ".repeat(120);
+        rt.update(|s, _| s.agent_input = rune::TextEdit::new(long));
+        for _ in 0..120 {
+            rt.frame(1.0 / 60.0);
+        }
+        let grown_scroll = rect_of(&rt, "agent-input-scroll")[3];
+        let grown_input = rect_of(&rt, "agent-input")[3];
+        let input = rect_of(&rt, "agent-input");
+        let composer = rect_of(&rt, "agent-composer");
+        assert!(
+            grown_input > short_input + 20.0,
+            "空格分隔的长文本应换行并撑高输入框：short={short_input}, grown={grown_input}"
+        );
+        assert!(
+            grown_scroll > short_scroll + 20.0,
+            "输入容器应随内容自动扩容：short={short_scroll}, grown={grown_scroll}"
+        );
+        assert!(
+            grown_scroll <= 200.5,
+            "自动扩容应遵守最大高度：{grown_scroll}"
+        );
+        assert!(
+            input[0] >= composer[0] - 1.0 && input[0] + input[2] <= composer[0] + composer[2] + 1.0,
+            "换行后的输入框不应横向溢出：input={input:?}, composer={composer:?}"
+        );
+    }
+
+    #[test]
+    fn sending_without_session_creates_one_and_keeps_pending_message_visible() {
+        let mut s = fixture();
+        s.agent_sessions.clear();
+        s.agent_session_id = None;
+        s.agent_detail = None;
+        s.agent_input = rune::TextEdit::new("没有会话时也要自动发送");
+        let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.click("agent-send");
+        rt.frame(1.0 / 60.0);
+
+        assert!(rt.state.agent_auto_send);
+        let pending = rt
+            .state
+            .agent_pending_user
+            .as_ref()
+            .expect("pending user message");
+        assert_eq!(pending.session_id, "");
+        assert_eq!(pending.content, "没有会话时也要自动发送");
+        assert!(
+            rt.find("agent-pending-user").is_some(),
+            "空会话发送时也应先渲染用户消息"
+        );
+        assert!(rt.state.agent_input.text.is_empty());
+    }
+
+    #[test]
+    fn cost_confirmation_toggle_lives_on_the_cost_config_page() {
+        let mut s = fixture();
+        s.tab = Tab::Config;
+        s.config_cat = ConfigCat::Cost;
+        let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("cost-confirmation-panel").is_some());
+        assert!(rt.find("cost-confirmation-toggle").is_some());
+        assert!(rt.state.cost_confirmation_enabled);
+        rt.click("cost-confirmation-toggle");
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.cost_confirmation_enabled);
+        rt.click("cost-confirmation-toggle");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.cost_confirmation_enabled);
+    }
+
+    #[test]
+    fn review_and_editor_render_image_thumbnails_and_review_opens_large_preview() {
+        let pixel = || rune::Pixels::from_rgba(2, 2, [255u8, 90, 40, 255].repeat(4));
+        let mut s = fixture();
+        s.tab = Tab::Review;
+        s.review_filter = 0;
+        s.thumbnails.insert("a1".into(), pixel());
+        s.thumbnails.insert("a3".into(), pixel());
+        let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("review-thumb-a1").is_some());
+        assert!(rt.find("review-thumb-a3").is_some());
+        assert!(
+            rt.find("review-thumb-a2").is_some(),
+            "视频素材应显示缩略图和播放入口"
+        );
+        assert!(
+            rt.find("review-thumb-a4").is_none(),
+            "音频素材不应伪装成图片或视频卡片"
+        );
+
+        rt.click("review-thumb-a1");
+        rt.frame(0.0);
+        assert!(rt.find("review-preview-dialog").is_some());
+        assert!(rt.find("review-preview-box").is_some());
+        rt.update(|s, _| {
+            s.review_preview_doc = Some(crate::photo::PhotoDoc::from_rgba(
+                "a1".into(),
+                "a1.png".into(),
+                2,
+                2,
+                [255u8, 90, 40, 255].repeat(4),
+            ));
+        });
+        rt.frame(0.0);
+        assert!(rt.find("review-preview-image").is_some());
+        rt.click("review-preview-close");
+        rt.frame(0.0);
+        assert!(rt.find("review-preview-dialog").is_none());
+
+        rt.click("tab-editor");
+        rt.frame(0.0);
+        rt.click("asset-a1");
+        rt.frame(0.0);
+        assert!(rt.find("asset-thumb-a1").is_some());
+        assert!(rt.find("editor-image-preview").is_some());
+    }
+
+    #[test]
+    fn review_rework_opens_edit_dialog_for_single_and_batch_actions() {
+        let mut s = fixture();
+        s.tab = Tab::Review;
+        s.review_filter = 0;
+        let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        rt.click("review-rework-a1");
+        rt.frame(0.0);
+        assert_eq!(rt.state.review_rework_ids, vec!["a1".to_string()]);
+        assert!(rt.find("review-rework-dialog").is_some());
+        assert!(rt.find("review-rework-box").is_some());
+        assert!(rt.find("review-rework-note").is_some());
+
+        rt.click("review-rework-cancel");
+        rt.frame(0.0);
+        assert!(rt.state.review_rework_ids.is_empty());
+        assert!(rt.find("review-rework-dialog").is_none());
+
+        rt.update(|state, _| {
+            state.review_picked = vec!["a1".into(), "a3".into()];
+        });
+        rt.frame(0.0);
+        rt.click("review-batch-rework");
+        rt.frame(0.0);
+        assert_eq!(rt.state.review_rework_ids.len(), 2);
+        assert!(rt.find("review-rework-dialog").is_some());
+
+        rt.update(|state, _| {
+            state.review_rework_note = rune::TextEdit::new("调整构图和光线后重做");
+        });
+        rt.frame(0.0);
+        rt.click("review-rework-submit");
+        rt.frame(0.0);
+        assert!(rt.state.review_rework_ids.is_empty());
+        assert!(rt.state.review_picked.is_empty());
+        assert!(rt.find("review-rework-dialog").is_none());
+    }
+
+    #[test]
+    fn editor_and_photo_actions_use_side_rails() {
+        let pixel = || rune::Pixels::from_rgba(2, 2, [255u8, 90, 40, 255].repeat(4));
+        let mut s = fixture();
+        s.tab = Tab::Editor;
+        s.selected_asset_id = Some("a1".into());
+        s.thumbnails.insert("a1".into(), pixel());
+        let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+
+        let preview = rect_of(&rt, "editor-preview");
+        let image = rect_of(&rt, "editor-image-preview");
+        let rail = rect_of(&rt, "editor-asset-rail");
+        assert!(
+            rail[0] > image[0],
+            "素材操作应位于预览右侧：image={image:?}, rail={rail:?}"
+        );
+        assert!(
+            rail[0] >= preview[0] + preview[2] * 0.6,
+            "操作轨应贴近右侧而不是占满顶部：preview={preview:?}, rail={rail:?}"
+        );
+
+        rt.click("editor-mode-photo");
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        let canvas = rect_of(&rt, "photo-canvas");
+        let side = rect_of(&rt, "photo-side-rail");
+        assert!(
+            side[0] >= canvas[0] + canvas[2] - 1.0,
+            "P 图操作栏应位于画布右侧：canvas={canvas:?}, side={side:?}"
+        );
+        assert!(
+            canvas[3] > 420.0,
+            "P 图画布应获得主要高度：canvas={canvas:?}, side={side:?}"
+        );
+        assert!(rt.find("photo-header").is_some());
+    }
+
+    #[test]
+    fn review_and_editor_expose_video_thumbnail_and_native_player() {
+        let pixel = || rune::Pixels::from_rgba(2, 2, [40u8, 170, 255, 255].repeat(4));
+        let mut s = fixture();
+        s.tab = Tab::Review;
+        s.review_filter = 0;
+        s.thumbnails.insert("a2".into(), pixel());
+        let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.click("review-thumb-a2");
+        rt.frame(0.0);
+        assert!(rt.find("review-preview-dialog").is_some());
+        assert!(rt.find("review-video-thumbnail").is_some());
+        assert!(rt.find("review-video-retry").is_some());
+        rt.click("review-preview-close");
+        rt.frame(0.0);
+
+        rt.click("tab-editor");
+        rt.frame(0.0);
+        rt.click("asset-a2");
+        rt.frame(0.0);
+        assert!(rt.find("asset-thumb-a2").is_some());
+        assert!(rt.find("editor-video-thumbnail").is_some());
+        assert!(rt.find("editor-video-play").is_some());
+
+        let video = VideoPreview::stub(pixel());
+        rt.update(|state, _| {
+            state.editor_video_asset_id = Some("a2".into());
+            state.editor_video = Some(video);
+            state.editor_video_loading = false;
+            state.editor_video_error = None;
+        });
+        rt.frame(0.0);
+        assert!(
+            rt.find("editor-video-player").is_some(),
+            "视频加载后应显示可更新的视频帧"
+        );
+        assert!(
+            rt.find("editor-video-controls").is_some(),
+            "播放器应显示播放、静音和进度控件"
+        );
+    }
+
+    #[test]
+    fn media_drop_creates_missing_timeline_and_merges_into_existing_track() {
+        let mut s = fixture();
+        s.timeline_doc = None;
+        s.playhead_ms = 0;
+
+        assert!(s.add_asset_to_timeline_by_id("a2", None));
+        assert!(s.timeline_dirty);
+        assert!(
+            s.timeline_message
+                .as_deref()
+                .is_some_and(|message| message.contains("自动创建时间轴"))
+        );
+        let doc = s.timeline_doc.as_ref().expect("自动创建的时间轴");
+        let tracks = crate::timeline::tracks(doc);
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0]["kind"], "video");
+        assert_eq!(tracks[0]["clips"].as_array().unwrap().len(), 1);
+        assert_eq!(tracks[0]["clips"][0]["asset_id"], "a2");
+
+        assert!(s.add_asset_to_timeline_by_id("a1", Some(0)));
+        let doc = s.timeline_doc.as_ref().unwrap();
+        let tracks = crate::timeline::tracks(doc);
+        assert_eq!(tracks.len(), 1, "图片和视频应合并到同一条视频轨");
+        let clips = tracks[0]["clips"].as_array().unwrap();
+        assert_eq!(clips.len(), 2);
+        assert_eq!(clips[1]["asset_id"], "a1");
+        let first = &clips[0];
+        let second = &clips[1];
+        let first_end = crate::timeline::clip_start(first) + crate::timeline::clip_duration(first);
+        assert!(
+            crate::timeline::clip_start(second) >= first_end,
+            "重叠投放应自动避让并顺序合并"
+        );
+        assert!(s.selected_clip_id.as_deref() == second["id"].as_str());
+    }
+
+    #[test]
+    fn window_placement_is_queued_for_debounced_save() {
+        let mut s = fixture();
+        s.window_placement = Some(rune::WindowPlacement {
+            position: (120, 80),
+            content_position: (128, 112),
+            content_size: (1440, 900),
+            scale: 1.0,
+            maximized: false,
+            minimized: false,
+            full_screen: false,
+            restore: None,
+            display: None,
+            work_area: None,
+        });
+        let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.poll = Some(crate::app::poll);
+        rt.frame(0.0);
+        assert!(
+            rt.state
+                .window_placement_flush_at
+                .is_some_and(|deadline| (deadline - 0.4).abs() < 1e-6)
+        );
+        assert!(rt.state.window_placement.is_some());
+    }
+
+    #[test]
+    fn editor_timeline_uses_content_height_and_preview_keeps_remaining_space() {
+        let mut s = fixture();
+        s.tab = Tab::Editor;
+        let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        let preview = rect_of(&rt, "editor-preview");
+        let timeline = rect_of(&rt, "timeline-panel");
+        let scroll = rect_of(&rt, "timeline-scroll");
+        assert!(rt.find("timeline-sub-row").is_none());
+        assert!(
+            preview[3] > 300.0,
+            "预览区应吸收剩余高度：preview={preview:?}, timeline={timeline:?}"
+        );
+        assert!(
+            timeline[3] < 340.0,
+            "时间轴不应再占满剩余空间：timeline={timeline:?}"
+        );
+        let tracks = rt
+            .state
+            .timeline_doc
+            .as_ref()
+            .and_then(|doc| doc.get("tracks"))
+            .and_then(serde_json::Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0);
+        let expected = (tracks as f32 * (60.0 + 5.0)).clamp(93.0, 330.0);
+        assert!(
+            (scroll[3] - expected).abs() <= 1.0,
+            "时间轴应按轨道内容高度显示：scroll={scroll:?}, expected={expected}, tracks={tracks}"
+        );
+    }
+
+    #[test]
+    fn timeline_clip_and_lane_interactions_switch_editor_preview_asset() {
+        let mut s = fixture();
+        s.tab = Tab::Editor;
+        s.selected_asset_id = None;
+        s.timeline_doc = Some(serde_json::json!({
+            "fps": 30,
+            "width": 1920,
+            "height": 1080,
+            "tracks": [{
+                "id": "v1",
+                "kind": "video",
+                "clips": [
+                    {
+                        "id": "c1",
+                        "asset_id": "a1",
+                        "start_ms": 0,
+                        "duration_ms": 1000,
+                        "label": "第一镜",
+                        "enabled": true
+                    },
+                    {
+                        "id": "c2",
+                        "asset_id": "a2",
+                        "start_ms": 1000,
+                        "duration_ms": 1000,
+                        "source_in_ms": 300,
+                        "label": "第二镜",
+                        "enabled": true
+                    }
+                ]
+            }]
+        }));
+        let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+
+        let first = rect_of(&rt, "clip-c1");
+        let first_x = first[0] + first[2] * 0.5;
+        let first_y = first[1] + first[3] * 0.5;
+        rt.pointer_down(first_x, first_y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.selected_clip_id, None);
+        assert_eq!(rt.state.playhead_ms, 500);
+        assert_eq!(rt.state.selected_asset_id.as_deref(), Some("a1"));
+        rt.pointer_up(first_x, first_y);
+        rt.frame(1.0 / 60.0);
+
+        let drag_start = first[0] + first[2] * 0.25;
+        let drag_end = first[0] + first[2] * 0.75;
+        rt.pointer_down(drag_start, first_y);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(drag_end, first_y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.selected_clip_id, None);
+        assert_eq!(
+            rt.state.playhead_ms, 750,
+            "未选中片段拖动时应在 Move 阶段连续更新播放头"
+        );
+        rt.pointer_up(drag_end, first_y);
+        rt.frame(1.0 / 60.0);
+
+        rt.click("clip-c1");
+        assert_eq!(rt.state.selected_clip_id, None);
+        rt.click("clip-c1");
+        assert_eq!(rt.state.selected_clip_id.as_deref(), Some("c1"));
+
+        assert!(
+            rt.find("timeline-ruler").is_none(),
+            "不应再保留单独用于移动播放头的顶部块"
+        );
+        let lane = rect_of(&rt, "timeline-lane-v1");
+        rt.pointer_down(lane[0] + lane[2] - 20.0, lane[1] + lane[3] * 0.5);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.selected_clip_id, None);
+        assert_eq!(
+            rt.state.playhead_ms,
+            crate::timeline::duration_ms(rt.state.timeline_doc.as_ref().unwrap()),
+            "单击空白轨道应移动播放头并清除片段选中"
+        );
+        rt.pointer_move(lane[0] + 8.0 + 1.75 * 56.0, lane[1] + lane[3] * 0.5);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.playhead_ms, 1750);
+        rt.pointer_up(lane[0] + 8.0 + 1.75 * 56.0, lane[1] + lane[3] * 0.5);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.selected_clip_id, None);
+        assert_eq!(rt.state.playhead_ms, 1750);
+        assert_eq!(rt.state.selected_asset_id.as_deref(), Some("a2"));
+        assert_eq!(rt.state.editor_video_seek_ms, Some(1050));
+    }
+
+    #[test]
+    fn timeline_play_button_advances_playhead_and_keeps_gap_blank() {
+        let mut s = fixture();
+        s.tab = Tab::Editor;
+        s.timeline_doc = Some(serde_json::json!({
+            "fps": 30,
+            "width": 1920,
+            "height": 1080,
+            "tracks": [{
+                "id": "v1",
+                "kind": "video",
+                "clips": [
+                    {
+                        "id": "c1",
+                        "asset_id": "a1",
+                        "start_ms": 0,
+                        "duration_ms": 600,
+                        "enabled": true
+                    },
+                    {
+                        "id": "c2",
+                        "asset_id": "a3",
+                        "start_ms": 1000,
+                        "duration_ms": 500,
+                        "enabled": true
+                    }
+                ]
+            }]
+        }));
+        s.playhead_ms = 700;
+        s.timeline_preview_gap = true;
+        let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.poll = Some(crate::app::poll);
+        rt.frame(0.0);
+        assert!(rt.find("timeline-play").is_some());
+        assert!(
+            rt.find("editor-timeline-gap").is_some(),
+            "时间指针落在片段间空缺时应渲染黑场"
+        );
+
+        rt.click("timeline-play");
+        rt.frame(0.0);
+        assert!(rt.state.timeline_playing);
+        rt.frame(0.2);
+        assert!(
+            rt.state.playhead_ms > 700,
+            "播放时时间指针应随播放推进：playhead={}, playing={}, loading={}",
+            rt.state.playhead_ms,
+            rt.state.timeline_playing,
+            rt.state.editor_video_loading
+        );
+        rt.click("timeline-play");
+        rt.frame(0.0);
+        assert!(!rt.state.timeline_playing);
+    }
+
+    #[test]
+    fn timeline_long_press_selects_clip() {
+        let mut s = fixture();
+        s.tab = Tab::Editor;
+        s.selected_clip_id = None;
+        let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+
+        let clip = rect_of(&rt, "clip-c1");
+        let x = clip[0] + clip[2] * 0.5;
+        let y = clip[1] + clip[3] * 0.5;
+        rt.pointer_down(x, y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.selected_clip_id, None);
+        for _ in 0..40 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(rt.state.selected_clip_id.as_deref(), Some("c1"));
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+    }
+
+    #[test]
     fn dragging_asset_into_agent_composer_inserts_reference() {
         let mut rt = Runtime::new(
             fixture(),
@@ -1541,8 +2336,17 @@ mod tests {
 
     #[test]
     fn library_scope_diagnostics_and_jianying_export_views_render() {
-        use crate::model::LogUploadSettings;
+        library_scope_styles_render();
+        library_scope_effects_render();
+        library_scope_pairing_render();
+        library_scope_log_upload_editable_render();
+        library_scope_log_upload_readonly_render();
+        library_scope_exports_render();
+        library_scope_packs_render();
+    }
 
+    #[inline(never)]
+    fn library_scope_styles_render() {
         // 风格卡：全局/工程切换、编辑与保存作用域入口（不再有复制按钮）。
         let mut s = fixture();
         s.tab = Tab::Config;
@@ -1593,7 +2397,11 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert!(!rt.state.style_editor_open);
         assert!(rt.find("style-dialog-box").is_none());
+        drop(rt);
+    }
 
+    #[inline(never)]
+    fn library_scope_effects_render() {
         // 特效模板：默认按 scope 展示全局，可切回工程。
         let mut s = fixture();
         s.tab = Tab::Config;
@@ -1627,7 +2435,11 @@ mod tests {
         rt.click("library-scope-project");
         rt.frame(1.0 / 60.0);
         assert!(rt.find("effect-card-effect-project").is_some());
+        drop(rt);
+    }
 
+    #[inline(never)]
+    fn library_scope_pairing_render() {
         // 设备配对：生成配对码后显示二维码与配对信息。
         let mut s = fixture();
         s.tab = Tab::Config;
@@ -1644,6 +2456,12 @@ mod tests {
         assert!(rt.find("pairing-create").is_some());
         assert!(rt.find("pairing-qr").is_some());
         assert!(rt.find("device-revoke-d1").is_none());
+        drop(rt);
+    }
+
+    #[inline(never)]
+    fn library_scope_log_upload_editable_render() {
+        use crate::model::LogUploadSettings;
 
         // 诊断 → 日志上传设置：本机可编辑时提供保存/上传，环境/安装包只读。
         let mut s = fixture();
@@ -1665,6 +2483,12 @@ mod tests {
         assert!(rt.find("log-upload-token").is_some());
         assert!(rt.find("log-upload-save").is_some());
         assert!(rt.find("log-upload-submit").is_some());
+        drop(rt);
+    }
+
+    #[inline(never)]
+    fn library_scope_log_upload_readonly_render() {
+        use crate::model::LogUploadSettings;
 
         let mut s = fixture();
         s.tab = Tab::Config;
@@ -1682,13 +2506,56 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find("log-upload-save").is_none());
         assert!(rt.find("log-upload-submit").is_some());
+        drop(rt);
+    }
 
+    #[inline(never)]
+    fn library_scope_exports_render() {
         let mut s = fixture();
         s.tab = Tab::Exports;
         s.export_message = Some("已生成剪映草稿「演示」\n/tmp/demo.zip".into());
+        s.export_check.as_mut().unwrap().export_total_bytes = 6 * 1024 * 1024 * 1024;
         let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env::new(true, 1.0));
         rt.frame(0.0);
         assert!(rt.find("create-jianying-export").is_some());
         assert!(rt.find("export-message").is_some());
+        assert!(rt.find("open-export-dir").is_some());
+        assert!(rt.find("export-dir-warning").is_some());
+        assert!(rt.find("export-record-e1").is_some());
+        rt.click("export-record-e1");
+        rt.click("export-record-e1");
+        assert!(
+            rt.state
+                .toast
+                .as_deref()
+                .is_some_and(|toast| toast.contains("测试状态")),
+            "双击导出记录应触发定位文件动作"
+        );
+        drop(rt);
+    }
+
+    #[inline(never)]
+    fn library_scope_packs_render() {
+        let mut s = fixture();
+        s.tab = Tab::Files;
+        s.packs = vec![crate::model::Pack {
+            id: "pack-1".into(),
+            project_id: "p1".into(),
+            size_bytes: 1024,
+            created_at: 1,
+            file_path: Some("/tmp/pack-1.sdwpack".into()),
+        }];
+        let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("pack-record-pack-1").is_some());
+        rt.click("pack-record-pack-1");
+        rt.click("pack-record-pack-1");
+        assert!(
+            rt.state
+                .toast
+                .as_deref()
+                .is_some_and(|toast| toast.contains("测试状态")),
+            "双击打包记录应触发定位文件动作"
+        );
     }
 }

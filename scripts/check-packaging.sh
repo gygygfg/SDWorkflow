@@ -11,6 +11,9 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 ROOT="$(pwd)"
+TMP_ROOT="${SDW_CHECK_TMPDIR:-$ROOT/target/tmp}"
+mkdir -p "$TMP_ROOT"
+export TMPDIR="$TMP_ROOT" TEMP="$TMP_ROOT" TMP="$TMP_ROOT"
 # shellcheck source=scripts/lib/load-env.sh
 . "$ROOT/scripts/lib/load-env.sh"
 sdw_load_env
@@ -42,6 +45,8 @@ grep -Fq 'OUT_STAGE="$(mktemp -d' scripts/build-installers.sh \
   || fail "一键打包脚本没有先在隐藏临时目录构建产物"
 grep -Fq 'sha256sum "${DELIVERABLES[@]}" > SHA256SUMS.txt' scripts/build-installers.sh \
   || fail "一键打包脚本没有按实际交付产物生成 SHA256SUMS.txt"
+grep -Fq 'Windows 构建没有关闭 Rune inspect/测试工具链' scripts/build-installers.sh \
+  || fail "一键打包脚本没有禁止默认产物携带 Rune inspect/测试工具链"
 if grep -Eq '^[[:space:]]*rm -rf "\$OUT"[[:space:]]*$' scripts/build-installers.sh; then
   fail "一键打包脚本会在构建前清空正式产物目录，导致并发检查看到空目录"
 fi
@@ -78,6 +83,22 @@ grep -q 'usesCleartextTraffic="true"' android/app/src/main/AndroidManifest.xml \
   || fail "Android 没允许局域网 HTTP"
 grep -q 'MainActivity' android/app/src/main/AndroidManifest.xml \
   || fail "Android Manifest 没注册 MainActivity"
+grep -q 'buildToolsVersion = "35.0.0"' android/app/build.gradle.kts \
+  || fail "Android 没有使用提供 16 KB 对齐能力的 Build-Tools 35"
+grep -q 'useLegacyPackaging = false' android/app/build.gradle.kts \
+  || fail "Android 没有保留未压缩 .so 供 16 KB 对齐"
+grep -q 'isDebuggable = false' android/app/build.gradle.kts \
+  || fail "Android release 没有明确关闭 debuggable"
+grep -q 'zipalign" -P 16 -f 4' scripts/android/build-apk.sh \
+  || fail "Android 构建脚本没有按 16 KB 页对齐 APK"
+grep -q 'zipalign" -c -P 16 4' scripts/android/build-apk.sh \
+  || fail "Android 构建脚本没有校验 16 KB 页对齐"
+grep -q 'apksigner" sign' scripts/android/build-apk.sh \
+  || fail "Android 构建脚本没有在对齐后重新签名"
+grep -q 'ANDROID_DEBUG=0' scripts/build-installers.sh \
+  || fail "一键打包默认没有构建 Android release APK"
+grep -Fq '"darwin-aarch64/**"' android/app/build.gradle.kts \
+  || fail "Android 打包没有排除 iroh 的桌面宿主库"
 
 # Windows 桌面端只保留 Rune 原生入口；WebView 回退与调试端口已彻底删除。
 if grep -Eq '(^|[^A-Za-z])(wry|tao|WebView2Loader)([^A-Za-z]|$)' \
@@ -160,8 +181,8 @@ grep -q 'ExecShell "open" '\''"$INSTDIR\\${APP_EXE}"'\'' "" SW_SHOWNORMAL' scrip
 if grep -q '${APP_EXE}" --desktop' scripts/windows/installer.nsi; then
   fail "默认入口仍带 --desktop"
 fi
-grep -q 'cargo build -p sdw-desktop --release --target x86_64-pc-windows-gnu' scripts/windows/build-windows.sh \
-  || fail "打包脚本没有编译 Rune 原生桌面端"
+grep -q 'cargo build -p sdw-desktop --release --target x86_64-pc-windows-gnu --no-default-features' scripts/windows/build-windows.sh \
+  || fail "打包脚本没有编译不含开发工具链的 Rune 原生桌面端"
 grep -q 'cp -f "$NATIVE" "$STAGE/SDWorkflow.exe"' scripts/windows/build-windows.sh \
   || fail "打包脚本没把原生端复制为 SDWorkflow.exe"
 grep -q 'cp -f "$EXE" "$STAGE/sdwd.exe"' scripts/windows/build-windows.sh \
@@ -262,7 +283,7 @@ set -e
 [ "$code" -eq 3 ] || fail "build-windows.sh 没有以退出码 3 拒绝 SDW_STUB_RENDER（实际 $code）"
 
 # ---- 3. 产物冒烟 ----
-TMPDIR_SMOKE="$(mktemp -d)"
+TMPDIR_SMOKE="$(mktemp -d "$TMP_ROOT/packaging.XXXXXX")"
 trap 'rm -rf "$TMPDIR_SMOKE"' EXIT
 
 SETUP="$(ls -1t dist/windows/*-setup.exe 2>/dev/null | head -1 || true)"
@@ -341,6 +362,8 @@ if [ -n "$APK" ]; then
   if [ -n "$SDK" ] && [ -d "$SDK/build-tools" ]; then
     BUILD_TOOLS="$(ls -d "$SDK"/build-tools/* 2>/dev/null | sort -V | tail -1)"
   fi
+  apk_files="$TMPDIR_SMOKE/apk-files.txt"
+  unzip -Z1 "$APK" >"$apk_files" || fail "unzip 读不了 APK"
 
   if [ -n "$BUILD_TOOLS" ] && [ -x "$BUILD_TOOLS/aapt" ]; then
     badging="$TMPDIR_SMOKE/badging.txt"
@@ -350,17 +373,38 @@ if [ -n "$APK" ]; then
     grep -q "launchable-activity: name='com.sdworkflow.app.MainActivity'" "$badging" \
       || fail "APK 启动 Activity 不是 MainActivity"
     note "APK badging 正常: $(grep -m1 '^package:' "$badging" | cut -d' ' -f2-3)"
+    if grep -Eq '^(darwin|linux|win32)-' "$apk_files"; then
+      fail "APK 仍包含 iroh 桌面宿主库"
+    fi
+    note "APK 不含桌面宿主库"
+
+    if [ -f dist/installers/BUILD.txt ] && grep -q '^android_mode: debug' dist/installers/BUILD.txt; then
+      fail "dist/installers 交付了 debug APK，必须使用 release"
+    fi
+    if [[ "$(basename "$APK")" == *-release.apk ]] && grep -q '^application-debuggable' "$badging"; then
+      fail "release APK 仍带 android:debuggable"
+    fi
+
+    if [ -x "$BUILD_TOOLS/zipalign" ]; then
+      "$BUILD_TOOLS/zipalign" -c -P 16 4 "$APK" >/dev/null 2>&1 \
+        || fail "APK 未通过 16 KB 页对齐检查"
+      note "APK 16 KB 页对齐正常"
+    else
+      fail "缺 Android zipalign，无法校验 16 KB 页对齐"
+    fi
 
     if [ -x "$BUILD_TOOLS/apksigner" ]; then
       "$BUILD_TOOLS/apksigner" verify "$APK" >/dev/null 2>&1 || fail "APK 签名校验失败"
       note "APK 签名有效"
+    else
+      fail "缺 Android apksigner，无法校验 APK 签名"
     fi
   else
     note "跳过 APK badging/签名检查（没有 Android build-tools）"
   fi
 
   dex_hit=0
-  for dex in $(unzip -Z1 "$APK" | grep -E '^classes[0-9]*\.dex$'); do
+  for dex in $(grep -E '^classes[0-9]*\.dex$' "$apk_files"); do
     # grep -c 会读完整个流，避免 pipefail 把 unzip 的 SIGPIPE 当成失败。
     if unzip -p "$APK" "$dex" | grep -a -c 'server_url' >/dev/null; then
       dex_hit=1

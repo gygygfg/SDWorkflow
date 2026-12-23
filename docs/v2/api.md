@@ -997,11 +997,15 @@ GET /api/v1/projects/:id/export-check?branch_id=
     "video_clips": 3, "overlay_clips": 1, "audio_clips": 1, "subtitles": 2
   },
   "ffmpeg": true,
-  "subtitle_font": true
+  "subtitle_font": true,
+  "export_dir": "/home/me/.sdw/exports",
+  "export_total_bytes": 5368709121
 }
 ```
 
 - 只读：不创建导出记录、不动文件；前端进入导出面板时自动跑一次，也可手动重新检查
+- `export_dir` / `export_total_bytes` 给出导出目录绝对路径与当前占用；超过 5 GB 时额外返回
+  `export_dir_large` warning
 - 不传 `branch_id` 时检查当前分支；显式分支必须属于该工程
 - **blockers**（会阻止导出，前端禁用按钮）：
   - `no_timeline` / `no_video_clips`：没有时间轴或主轨空
@@ -1011,6 +1015,7 @@ GET /api/v1/projects/:id/export-check?branch_id=
   - `clip_without_asset` / `asset_not_found` / `asset_other_project` /
     `asset_kind_unsupported` / `asset_missing` / `asset_file_missing` / `asset_trashed`
 - **warnings**（不阻止）：
+  - `export_dir_large`：导出目录占用超过 5 GB
   - `stills_on_video_track`：主轨静帧总时长
   - `unreviewed_assets`：时间轴素材还没审阅通过（`unreviewed` 给明细）
   - `main_track_gaps`：主轨片段间有空隙，导出会顺序拼接不保留空隙
@@ -1056,16 +1061,19 @@ GET  /api/v1/exports/:id/file
     "export": {
       "id": "…", "project_id": "…", "branch_id": "…",
       "format": "zip", "filename": "<id>.zip",
-      "size_bytes": 12345, "sha256": "…", "created_at": 0
+      "size_bytes": 12345, "sha256": "…", "created_at": 0,
+      "file_path": "/home/me/.sdw/exports/jianying/<project>/<id>.zip"
     },
     "draft_name": "工程名_<short_id>",
+    "draft_dir": "/home/me/.sdw/exports/jianying/<project>/<id>/工程名_<short_id>",
     "duration_ms": 3000,
     "clip_count": 2,
     "warnings": []
   }
   ```
 - 导出记录落 `project_export`，`GET /exports/:id/file` 按 `.zip` 返回 `application/zip`；
-  ZIP 内草稿目录可直接复制到剪映草稿位置。剪映版本差异仍需按对应版本核对。
+  `draft_dir` 是服务端已展开的草稿目录。桌面端会安全复制到剪映草稿库、重写媒体绝对路径并
+  拉起剪映；ZIP 仍保留供下载。剪映版本差异仍需按对应版本核对。
 
 ## 工作流导出 / 导入
 

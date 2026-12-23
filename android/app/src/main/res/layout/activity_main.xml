@@ -8,31 +8,31 @@
         android:id="@+id/web_panel"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
+        android:background="@color/bg"
         android:orientation="vertical"
         android:visibility="gone">
 
         <LinearLayout
             android:layout_width="match_parent"
-            android:layout_height="48dp"
+            android:layout_height="38dp"
             android:background="@color/panel"
             android:gravity="center_vertical"
             android:orientation="horizontal"
-            android:paddingStart="14dp"
-            android:paddingEnd="6dp">
+            android:paddingStart="12dp"
+            android:paddingEnd="5dp">
 
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="SDWorkflow"
-                android:textColor="@color/text"
-                android:textSize="15sp"
-                android:textStyle="bold" />
+                android:text="●"
+                android:textColor="@color/ok"
+                android:textSize="9sp" />
 
             <TextView
                 android:id="@+id/conn_label"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
-                android:layout_marginStart="10dp"
+                android:layout_marginStart="6dp"
                 android:layout_weight="1"
                 android:ellipsize="middle"
                 android:singleLine="true"
@@ -42,15 +42,17 @@
             <Button
                 android:id="@+id/settings_btn"
                 android:layout_width="wrap_content"
-                android:layout_height="36dp"
-                android:backgroundTint="#223052"
+                android:layout_height="30dp"
+                android:background="@drawable/bg_button_ghost"
+                android:backgroundTint="@null"
                 android:minWidth="0dp"
-                android:paddingStart="12dp"
-                android:paddingEnd="12dp"
-                android:text="设置"
+                android:paddingStart="11dp"
+                android:paddingEnd="11dp"
+                android:stateListAnimator="@null"
+                android:text="连接"
                 android:textAllCaps="false"
                 android:textColor="@color/text"
-                android:textSize="12sp" />
+                android:textSize="11sp" />
         </LinearLayout>
 
         <ProgressBar
@@ -74,97 +76,166 @@
         android:id="@+id/setup_panel"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
+        android:clipToPadding="false"
         android:fillViewport="true">
 
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:gravity="center"
             android:orientation="vertical"
-            android:padding="26dp">
+            android:padding="20dp">
 
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="SDWorkflow 手机端"
-                android:textColor="@color/text"
-                android:textSize="24sp"
-                android:textStyle="bold" />
-
-            <TextView
+            <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="10dp"
-                android:lineSpacingExtra="3dp"
-                android:text="输入电脑上生成的配对码即可从任何网络连接（优先 P2P 直连，打不通自动走公网中转）。也可以直接填电脑地址：同 Wi-Fi 用局域网地址，外网用 https://&lt;你的公网域名&gt;。"
-                android:textColor="@color/muted"
-                android:textSize="12sp" />
+                android:background="@drawable/bg_card"
+                android:orientation="vertical"
+                android:padding="20dp">
 
-            <EditText
-                android:id="@+id/pair_code"
-                android:layout_width="match_parent"
-                android:layout_height="50dp"
-                android:layout_marginTop="22dp"
-                android:backgroundTint="@color/accent"
-                android:hint="配对码（电脑 → 配置 → 手机配对）"
-                android:inputType="text"
-                android:maxLength="16"
-                android:maxLines="1"
-                android:textColor="@color/text"
-                android:textColorHint="@color/muted"
-                android:textSize="16sp" />
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:background="@drawable/bg_pill"
+                    android:paddingStart="11dp"
+                    android:paddingTop="4dp"
+                    android:paddingEnd="11dp"
+                    android:paddingBottom="4dp"
+                    android:text="远程工作台"
+                    android:textColor="@color/accent"
+                    android:textSize="11sp" />
 
-            <EditText
-                android:id="@+id/server_url"
-                android:layout_width="match_parent"
-                android:layout_height="50dp"
-                android:layout_marginTop="12dp"
-                android:backgroundTint="@color/accent"
-                android:hint="http://192.168.1.10:8801 或 https://&lt;你的公网域名&gt;"
-                android:inputType="textUri"
-                android:maxLines="1"
-                android:textColor="@color/text"
-                android:textColorHint="@color/muted"
-                android:textSize="14sp" />
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="14dp"
+                    android:fontFamily="sans-serif-medium"
+                    android:text="SDWorkflow 手机端"
+                    android:textColor="@color/text"
+                    android:textSize="26sp" />
 
-            <Button
-                android:id="@+id/connect_btn"
-                android:layout_width="match_parent"
-                android:layout_height="48dp"
-                android:layout_marginTop="16dp"
-                android:backgroundTint="#2a3550"
-                android:text="连接（优先 P2P）"
-                android:textAllCaps="false"
-                android:textColor="@color/text"
-                android:textSize="14sp" />
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:lineSpacingExtra="3dp"
+                    android:layout_marginTop="8dp"
+                    android:text="输入电脑上的配对码，即可通过 P2P 或公网中继连接。也可以直接填写电脑的局域网地址。"
+                    android:textColor="@color/muted"
+                    android:textSize="13sp" />
 
-            <Button
-                android:id="@+id/clear_btn"
-                android:layout_width="match_parent"
-                android:layout_height="42dp"
-                android:layout_marginTop="12dp"
-                android:backgroundTint="#1a2029"
-                android:text="清除已保存地址"
-                android:textAllCaps="false"
-                android:textColor="@color/muted"
-                android:textSize="12sp" />
+                <Button
+                    android:id="@+id/pair_scan_btn"
+                    android:layout_width="match_parent"
+                    android:layout_height="50dp"
+                    android:layout_marginTop="18dp"
+                    android:background="@drawable/bg_button_scan"
+                    android:backgroundTint="@null"
+                    android:stateListAnimator="@null"
+                    android:text="扫码配对"
+                    android:textAllCaps="false"
+                    android:textColor="@color/text"
+                    android:textSize="14sp" />
 
-            <TextView
-                android:id="@+id/setup_status"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="18dp"
-                android:lineSpacingExtra="2dp"
-                android:textColor="@color/muted"
-                android:textSize="12sp" />
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="18dp"
+                    android:text="配对码"
+                    android:textColor="@color/muted"
+                    android:textSize="11sp" />
 
-            <TextView
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="22dp"
-                android:lineSpacingExtra="2dp"
-                android:text="配对码一次性有效（10 分钟）。配对成功后 token 存在手机本地，之后不用再输码；撤销设备后需要重新配对。"
-                android:textColor="@color/muted"
-                android:textSize="11sp" />
+                <EditText
+                    android:id="@+id/pair_code"
+                    android:layout_width="match_parent"
+                    android:layout_height="50dp"
+                    android:layout_marginTop="6dp"
+                    android:background="@drawable/bg_input"
+                    android:backgroundTint="@null"
+                    android:hint="电脑 → 配置 → 手机配对"
+                    android:importantForAutofill="no"
+                    android:inputType="textNoSuggestions"
+                    android:maxLength="16"
+                    android:maxLines="1"
+                    android:paddingStart="13dp"
+                    android:paddingEnd="13dp"
+                    android:textColor="@color/text"
+                    android:textColorHint="@color/muted"
+                    android:textSize="15sp" />
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="16dp"
+                    android:text="电脑地址（可选）"
+                    android:textColor="@color/muted"
+                    android:textSize="11sp" />
+
+                <EditText
+                    android:id="@+id/server_url"
+                    android:layout_width="match_parent"
+                    android:layout_height="50dp"
+                    android:layout_marginTop="6dp"
+                    android:background="@drawable/bg_input"
+                    android:backgroundTint="@null"
+                    android:hint="http://192.168.1.10:8801"
+                    android:importantForAutofill="no"
+                    android:inputType="textUri"
+                    android:maxLines="1"
+                    android:paddingStart="13dp"
+                    android:paddingEnd="13dp"
+                    android:textColor="@color/text"
+                    android:textColorHint="@color/muted"
+                    android:textSize="14sp" />
+
+                <Button
+                    android:id="@+id/connect_btn"
+                    android:layout_width="match_parent"
+                    android:layout_height="50dp"
+                    android:layout_marginTop="18dp"
+                    android:background="@drawable/bg_button_primary"
+                    android:backgroundTint="@null"
+                    android:stateListAnimator="@null"
+                    android:text="连接（优先 P2P）"
+                    android:textAllCaps="false"
+                    android:textColor="#edf3ff"
+                    android:textSize="14sp" />
+
+                <Button
+                    android:id="@+id/clear_btn"
+                    android:layout_width="match_parent"
+                    android:layout_height="42dp"
+                    android:layout_marginTop="10dp"
+                    android:background="@drawable/bg_button_ghost"
+                    android:backgroundTint="@null"
+                    android:stateListAnimator="@null"
+                    android:text="清除已保存地址"
+                    android:textAllCaps="false"
+                    android:textColor="@color/muted"
+                    android:textSize="12sp" />
+
+                <TextView
+                    android:id="@+id/setup_status"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="14dp"
+                    android:background="@drawable/bg_status"
+                    android:lineSpacingExtra="2dp"
+                    android:padding="11dp"
+                    android:textColor="@color/text"
+                    android:textSize="12sp"
+                    android:visibility="gone" />
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="16dp"
+                    android:background="@drawable/bg_note"
+                    android:lineSpacingExtra="2dp"
+                    android:padding="12dp"
+                    android:text="配对码 10 分钟内有效。配对成功后设备 token 保存在手机本地，之后无需重复输入；撤销设备后需要重新配对。"
+                    android:textColor="@color/muted"
+                    android:textSize="11sp" />
+            </LinearLayout>
         </LinearLayout>
     </ScrollView>
 </FrameLayout>

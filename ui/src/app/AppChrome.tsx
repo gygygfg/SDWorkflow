@@ -282,27 +282,35 @@ export function AppStatusBar({
 }: StatusBarProps) {
 	return (
 		<footer className="statusbar">
-			<span className={healthy ? "" : "offline"}>
+			<span className={`status-service${healthy ? "" : " offline"}`}>
 				<i className={`dot ${healthy ? "live" : "bad"}`} />
 				{healthy ? "服务在线" : "服务离线"}
 			</span>
-			<span>
+			<span className="status-project-count">
 				工程 <b>{projectCount}</b>
 			</span>
-			<span>
+			<span className="status-jobs">
 				等待 <b>{queued}</b> · 正在工作 <b>{running}</b>
 			</span>
-			<span>
+			<span className="status-current">
 				当前 <b>{selectedName ?? "未打开"}</b>
 			</span>
 			<div className="spacer" />
-			<span data-testid="app-version" title="服务端版本">
+			<span
+				className="status-version"
+				data-testid="app-version"
+				title="服务端版本"
+			>
 				版本 <b>{version ? `v${version}` : "…"}</b>
 			</span>
-			<span>
+			<span className="status-schema">
 				schema <b>{schema ?? "…"}</b>
 			</span>
-			<span data-testid="ui-build" title="界面构建时间；刷新后没变说明用了缓存">
+			<span
+				className="status-ui"
+				data-testid="ui-build"
+				title="界面构建时间；刷新后没变说明用了缓存"
+			>
 				UI <b>{__UI_BUILD__}</b>
 			</span>
 		</footer>

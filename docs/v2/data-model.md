@@ -247,6 +247,8 @@ rel_path, size_bytes, sha256, created_at
 - 剪映导出的草稿目录同时落在 `$SDW_HOME/exports/jianying/<project_id>/<export_id>/<draft_name>/`
   （`draft_content.json`、`draft_meta_info.json`、`README.txt`、`media/*`）；表本身不存格式列，
   下载接口按 `rel_path` 后缀区分 `.mp4` / `.zip` 和 MIME。
+- 桌面端会把这个展开目录复制到本机剪映草稿库，重写媒体绝对路径与 `root_meta_info.json`，
+  再拉起剪映；导出接口同时返回 `file_path` / `draft_dir` 供定位。
 - 工程删除级联删除导出记录。
 
 ### `agent_session` / `agent_message`（0007）

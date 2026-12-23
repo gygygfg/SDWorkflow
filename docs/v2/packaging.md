@@ -79,6 +79,8 @@ sdwd.exe                        # 只启动 HTTP 服务（兼容旧命令）
 - ffmpeg/ffprobe：安装器下载到 `<安装目录>\bin`（npmmirror `ffmpeg-static b6.0`
   优先，gyan.dev 兜底；已存在则跳过）。`sdwd` 启动时把 `bin/` 和 `SDW_HOME/bin`
   加进 PATH，导出 MP4 / 视频体检不需要用户自己装 ffmpeg。
+  视频预览与导出会自动探测硬件编解码能力：优先 NVIDIA CUDA + NVENC/NVDEC，
+  其次 QSV / AMF / VideoToolbox；实测不可用或运行失败时自动回退软件解码与 `libx264`。
   首次约 58MB：ffmpeg/ffprobe 并行下载，先写 `*.new.exe`、跑得起来才原子替换；单个
   文件失败不影响另一个。关掉了 PowerShell 进度条渲染（PS 5.1 下会拖慢数倍）。
   ebk Win10 22H2 + Win11 25H2 实测：首次安装 **47–49s**（含下载、校验、解压），
@@ -129,6 +131,11 @@ scripts/windows/build-windows.sh            # 全量
 scripts/windows/build-windows.sh --skip-ui  # 复用 ui/dist
 scripts/build-installers.sh --windows-only --skip-ui
 ```
+
+Windows 打包对 `sdw-desktop` 使用 `--no-default-features`，关闭仅供本地开发、回归测试和
+截图钩子使用的 `rune-inspect`（Rune headless inspect）工具链，保持交付二进制精简。
+`scripts/build-installers.sh` 默认执行同样检查并拒绝缺少该开关的 Windows 构建，
+`BUILD.txt` 会记录 `windows_test_tools: excluded`。
 
 `scripts/build-installers.sh` 在 Windows 安装包构建完成后默认调用
 `scripts/update/publish.sh` 自动发布。需要 `.env` 配置更新地址
@@ -457,6 +464,61 @@ node <ebk>/scripts/ebk-run.mjs --os-id win10 --run-id winaccept \
 artifacts/.../page@*.webm               # noVNC 录制
 ```
 
+### 真实图片 / 视频生成 EBK 剧本
+
+`scripts/windows/ebk-generation.sh` 用同一个 EBK 容器跑真实的 Rune 桌面端图片 → 视频链路：
+
+1. 静默安装当前 Windows 安装包，启动 `SDWorkflow.exe` 与后台服务；
+2. 通过本地配置接口把 `models/text`、`models/image`、`models/video` 指向真实火山方舟
+   模型（默认 `doubao-seed-2-0-lite-260428` /
+   `doubao-seedream-5-0-pro-260628` /
+   `doubao-seedance-2-0-fast-260128`）；
+3. **通过 Windows UI Automation 真实点击 Rune 界面**：新建工程、在任务页选择
+   `image`、填写尺寸/数量/种子/提示词并提交；如果出现云端花费弹窗，脚本只点击界面的
+   `cost-approve`，不调用决策接口绕过用户确认；
+4. 等待真实作业成功，下载生成的图片并解码检查非空、尺寸合理且不是纯色占位；
+5. 切到 `video`，用刚生成的图片作为首帧，再次通过任务页提交并确认花费；
+6. 下载视频，用安装包自带的 `ffprobe.exe` / `ffmpeg.exe` 校验视频流、尺寸、时长和
+   完整解码；
+7. 核对任务输出里的真实 `provider`、`model`、`seed`、尺寸、时长、最终提示词字符数
+   （必须大于 200）、提示词 skill 与任务专属子会话 id，并确认图片/视频使用不同会话；
+8. 在 Rune 任务详情中确认参数被拆成多个字段输入框展示，而不是直接渲染 JSON 原文。
+
+运行前需要：可用的 Windows golden、`dist/installers/` 中最新安装包、Docker、
+`/dev/kvm`、`/dev/net/tun`，以及用户自己提供的真实 `ARK_API_KEY`（或
+`DOUBAO_API_KEY`）。缺少任意一项都会在启动 VM 前以退出码 2 失败；不会降级到演练、
+占位图或占位视频。
+
+```bash
+# 环境变量直接提供密钥（推荐 .env / secret manager，不要写进仓库）
+ARK_API_KEY=... scripts/windows/ebk-generation.sh
+
+# 或从用户自己的 env 文件读取；脚本只在临时 OEM 文件里传递，退出即删除
+scripts/windows/ebk-generation.sh \
+  --env-file ~/.config/sdw/ark.env \
+  --run-id generation-real-1 \
+  --keep
+```
+
+可选环境变量：`ARK_BASE_URL`、`SDW_GEN_IMAGE_MODEL`、`SDW_GEN_VIDEO_MODEL`、
+`SDW_GEN_TEXT_MODEL`、`SDW_GEN_SEED`。主机侧脚本不会打印密钥内容；
+临时 OEM 目录权限为 `700`，其中 `generation.env` 权限为 `600`，脚本退出即删除。
+
+默认产物在 `dist/ebk-generation/<run-id>/tests/`：
+
+```text
+RESULT_<run-id>.json         # {"status":"pass", ...} 或失败（error_hex，不泄明文）
+generation-detail.json       # 同轮结构化指标
+generated-image.png|jpg|webp # 真实 API 生成并下载的图片
+generated-video.mp4          # 真实 API 生成并下载的视频
+generation-*.png             # Rune 窗口截图（含花费确认、图片/视频详情）
+generation-gui.log           # UI 操作步骤日志
+generation-sdwd.log          # 后台结构化日志
+```
+
+EBK 的 `artifacts/.../` 还会收集 `*.json` / `*.log` 和 noVNC 录制；图片与视频原始文件
+保留在 `tests/` 目录中。
+
 以下为历史 WebView2 构建的实测记录，保留用于追溯；当前 Windows 桌面端已不包含
 WebView2，验收以 Rune 原生窗口的 UIA 用例为准。
 
@@ -503,9 +565,8 @@ Windows 11 用官方 en-US Consumer ISO + `--version-url` 安装（本地 zh-CN 
 ### 产物
 
 ```text
-dist/android/SDWorkflow-<version>-debug.apk
-dist/android/SDWorkflow-<version>-release.apk        (配置签名后)
-dist/android/SDWorkflow-<version>-release-unsigned.apk
+dist/android/SDWorkflow-<version>-release.apk
+dist/android/SDWorkflow-<version>-debug.apk          (仅本地调试，不用于交付)
 ```
 
 v2 手机端是一个最小 WebView 壳：
@@ -514,7 +575,9 @@ v2 手机端是一个最小 WebView 壳：
 - 桌面端需要用 `--lan` 监听局域网；
 - 支持验收/调试用 intent extra：`adb shell am start -n com.sdworkflow.app/.MainActivity -e server_url http://10.0.2.2:18765`；
 - 日志标记：`connect <url>` / `connect_error invalid_url` / `page_loaded <url>` / `page_error <desc>` / `ui_probe ui_ready text=<n>`；
-- 当前没有二维码、CA 指纹、客户端证书、公网 P2P、token 注入；
+- 支持配对码换 iroh P2P ticket，失败回落中转地址；设备 token 保存在本机并注入 WebView Cookie；
+- 设置页提供「扫码配对」入口，扫描桌面端二维码后提取一次性配对码并走 P2P 优先连接；
+- 当前没有平台扫码登录、CA 指纹或客户端证书；
 - 只允许 http/https：显式写 `ftp://` 等其它 scheme 直接拒绝，缺 scheme 时补 `http://`；
 - 桌面端配好 `SDW_TLS_*` 后可直接填 `https://<证书域名>:8443`；Let's Encrypt 证书无需额外信任；
   地址非法会停在设置页提示；
@@ -522,17 +585,24 @@ v2 手机端是一个最小 WebView 壳：
 
 ### 构建
 
-依赖：Android SDK Platform 34 + Build-Tools 34.0.0 + JDK 17。
+依赖：Android SDK Platform 34 + Build-Tools 35.0.0 + JDK 17。
 
 ```bash
-scripts/android/build-apk.sh              # debug
-scripts/android/build-apk.sh --release    # 需要 android/keystore.properties
-scripts/android/build-apk.sh --install    # adb install -r
-scripts/build-installers.sh --android-only
+scripts/android/build-apk.sh              # release（默认）
+scripts/android/build-apk.sh --release    # 同上
+scripts/android/build-apk.sh --debug      # 仅本地调试
+scripts/android/build-apk.sh --install    # 构建并 adb install -r
+scripts/build-installers.sh --android-only # 默认交付 release
 ```
 
-release 签名文件模板在 `android/keystore.properties.example`，真实 `keystore.properties`
-已被 gitignore。
+release 会优先复用 `android/keystore.properties`；没有时自动生成
+`android/keystore/sdworkflow-release.jks` 和随机密码配置（均已被 gitignore）。
+构建后用 `zipalign -P 16` 对齐未压缩 `.so`，再用 `apksigner` 重新签名，并校验
+`zipalign -c -P 16 4`、APK 签名以及 release 不包含 `application-debuggable`。
+release 默认只交付 `arm64-v8a`，避免把模拟器 `x86_64` 和旧机 `armeabi-v7a` 的
+iroh 原生库一起塞进安装包；`--debug` 仍包含三套 ABI 供模拟器验收。需要覆盖旧机时
+可用 `SDW_ANDROID_ABIS=arm64-v8a,armeabi-v7a` 显式指定。同时排除 `computer.iroh`
+通用 JAR 里携带的 macOS/Linux/Windows 宿主库，避免把约 11 MB 无关桌面包塞进 APK。
 
 ### 云端 H3（MiniMax 原生协议）
 
@@ -573,9 +643,11 @@ release 签名文件模板在 `android/keystore.properties.example`，真实 `ke
 ### 校验
 
 ```bash
-/opt/android-sdk/build-tools/34.0.0/aapt dump badging dist/android/*.apk
+/opt/android-sdk/build-tools/35.0.0/aapt dump badging dist/android/*-release.apk
+/opt/android-sdk/build-tools/35.0.0/zipalign -c -P 16 4 dist/android/*-release.apk
+/opt/android-sdk/build-tools/35.0.0/apksigner verify --verbose dist/android/*-release.apk
 unzip -l dist/android/*.apk
-scripts/check-packaging.sh     # 包名/版本/启动 Activity/签名/DEX
+scripts/check-packaging.sh     # 包名/版本/启动 Activity/16 KB 对齐/签名/DEX
 ```
 
 ### 真机/模拟器验收

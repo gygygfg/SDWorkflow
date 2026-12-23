@@ -40,7 +40,7 @@ Windows 单机 AI 短剧生产工具的 **v2 全量重写分支**。
   工作流 DAG 画布、提示词编译表单、平台发布表单、Adobe 导入/导出对话框；使用 Rune headless
   `Runtime` 与真实服务测试（`cargo test -p sdw-desktop`），见
   [docs/v2/rune-desktop.md](docs/v2/rune-desktop.md)
-- Android WebView 客户端：局域网地址配置（http/https）、加载 `/ui/`、非 http(s) scheme 拒绝、debug/release APK
+- Android WebView 客户端：配对码 P2P/局域网配置、加载 `/ui/`、非 http(s) scheme 拒绝、release 自签 APK
 - 手机配对：自签 CA 指纹二维码 + 一次性 6 位配对码（10 分钟、一次性、只留最近 5 个）、设备 token 只存 SHA-256、列表打码前缀、撤销立即 401；没有 CA 指纹时拒绝出码；P2P 仅如实返回未启用
 - 真机验收：Windows Rune 原生 UI（UIAutomation：九个工作台/Agent/托盘/单实例/关窗后台+再次打开恢复/缺省骨架/真实上传与拖放/签名校验/`SDW_TOKEN` 回环 Cookie/启动失败诊断/运行中覆盖安装/65MB 413/自动更新真实静默安装）、Android 模拟器/真机脚本（非法地址 + `ui_ready` + 截图）
 - Authenticode 签名流水线：`sign-pe.sh` + `SDW_CODESIGN_PFX`/`CERT+KEY`，拒绝 TLS 证书；测试自签名在 VM 里 `Get-AuthenticodeSignature = Valid`
@@ -110,7 +110,7 @@ target/debug/sdwd models status
 # Windows 安装包（需要 mingw-w64 + NSIS + Windows target）
 scripts/windows/build-windows.sh --skip-ui
 
-# Android debug APK（需要 Android SDK 34 + JDK 17）
+# Android release APK（需要 Android SDK 34 + Build-Tools 35 + JDK 17）
 scripts/android/build-apk.sh
 
 # 一键打 Windows + Android；Windows 包默认自动发布到更新站点
@@ -168,7 +168,7 @@ cargo test --workspace          # 领域/契约/仓储/应用/HTTP 集成
 scripts/check-arch.sh           # 依赖方向 / 直接 fetch / HTTP 层 SQL
 scripts/check-packaging.sh      # 安装脚本 / APK 壳 / 演练开关门禁 / 产物冒烟
 scripts/windows/build-windows.sh --skip-ui   # Windows 安装包
-scripts/android/build-apk.sh                 # Android debug APK
+scripts/android/build-apk.sh                 # Android release APK（自动自签 + 16 KB 对齐）
 scripts/perf.sh                              # 大工程性能/长稳压测（release，见 docs/v2/performance.md）
 
 # 真机/模拟器验收（需要设备，参数见 docs/v2/packaging.md）

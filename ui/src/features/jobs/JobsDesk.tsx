@@ -14,7 +14,12 @@ import { must } from "../../shared/must";
 import { activePolling } from "../../shared/query";
 import { AiRefineRoundsSelect } from "./AiRefineRoundsSelect";
 import {
+	EditableJobFields,
 	groupJobsByProject,
+	type JobField,
+	restoreJobFields,
+	retryJobFields,
+	StructuredJobFields,
 	useAllJobsQuery,
 	useProjectNames,
 } from "./jobsShared";
@@ -34,12 +39,10 @@ const STATES: { value: "all" | JobState; label: string }[] = [
 
 const KINDS: JobKind[] = ["text", "image", "video", "audio", "asr", "vision"];
 
-function pretty(value: unknown): string {
-	try {
-		return JSON.stringify(value, null, 2);
-	} catch {
-		return String(value);
-	}
+function hasOutput(value: unknown): boolean {
+	if (!value) return false;
+	if (typeof value === "object") return Object.keys(value).length > 0;
+	return true;
 }
 
 function runDuration(run: WorkflowRun): string {
@@ -63,7 +66,7 @@ export function JobsDesk({ projectId }: Props) {
 	const [runWorkflowId, setRunWorkflowId] = useState<string | null>(null);
 	const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
 	const [retryEditing, setRetryEditing] = useState(false);
-	const [retryInput, setRetryInput] = useState("{}");
+	const [retryFields, setRetryFields] = useState<JobField[]>([]);
 	const retryJobLocks = useRef(new Set<string>());
 	const retryRunLocks = useRef(new Set<string>());
 	const [retryingJobIds, setRetryingJobIds] = useState<Set<string>>(
@@ -109,12 +112,13 @@ export function JobsDesk({ projectId }: Props) {
 		visible.find((job) => job.id === selected) ?? visible[0] ?? null;
 
 	const activeId = active?.id;
+	const activeKind = active?.kind;
 	const activeInput = active?.input;
 	useEffect(() => {
 		void activeId;
 		setRetryEditing(false);
-		setRetryInput(activeInput ? pretty(activeInput) : "{}");
-	}, [activeId, activeInput]);
+		setRetryFields(activeKind ? retryJobFields(activeKind, activeInput) : []);
+	}, [activeId, activeKind, activeInput]);
 
 	const runRows = runs.data?.data ?? [];
 	const activeRun =
@@ -224,10 +228,10 @@ export function JobsDesk({ projectId }: Props) {
 		let input: unknown;
 		if (useModifiedInput) {
 			try {
-				input = JSON.parse(retryInput);
+				input = restoreJobFields(active.input, retryFields);
 			} catch (error) {
 				setMessage(
-					`输入不是合法 JSON：${error instanceof Error ? error.message : String(error)}`,
+					`字段不合法：${error instanceof Error ? error.message : String(error)}`,
 				);
 				return;
 			}
@@ -574,11 +578,11 @@ export function JobsDesk({ projectId }: Props) {
 
 							<section className="panel">
 								<div className="section-title">输入</div>
-								<pre className="job-json">{pretty(activeRun.input)}</pre>
+								<StructuredJobFields value={activeRun.input} />
 							</section>
 							<section className="panel">
 								<div className="section-title">输出</div>
-								<pre className="job-json">{pretty(activeRun.output)}</pre>
+								<StructuredJobFields value={activeRun.output} />
 								{activeRun.error ? (
 									<pre className="job-json error">{activeRun.error}</pre>
 								) : null}
@@ -675,13 +679,9 @@ export function JobsDesk({ projectId }: Props) {
 									修改失败任务输入
 									<span>原失败记录会保留</span>
 								</div>
-								<textarea
-									aria-label="重做任务输入"
-									className="job-retry-input"
-									rows={8}
-									spellCheck={false}
-									value={retryInput}
-									onChange={(event) => setRetryInput(event.target.value)}
+								<EditableJobFields
+									fields={retryFields}
+									onChange={setRetryFields}
 								/>
 								<div className="config-actions">
 									<button
@@ -699,7 +699,11 @@ export function JobsDesk({ projectId }: Props) {
 									<button
 										type="button"
 										className="ghost"
-										onClick={() => setRetryInput(pretty(active.input))}
+											onClick={() =>
+												setRetryFields(
+													retryJobFields(active.kind, active.input),
+												)
+											}
 									>
 										恢复原输入
 									</button>
@@ -716,12 +720,12 @@ export function JobsDesk({ projectId }: Props) {
 
 						<section className="panel">
 							<div className="section-title">输入</div>
-							<pre className="job-json">{pretty(active.input)}</pre>
+							<StructuredJobFields value={active.input} />
 						</section>
 						<section className="panel">
 							<div className="section-title">输出</div>
-							{active.output ? (
-								<pre className="job-json">{pretty(active.output)}</pre>
+							{hasOutput(active.output) ? (
+								<StructuredJobFields value={active.output} />
 							) : (
 								<p className="muted">还没有输出。</p>
 							)}

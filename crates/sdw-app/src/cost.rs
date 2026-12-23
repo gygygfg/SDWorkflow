@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use sdw_domain::cost::{CostConfidence, CostDecision, CostEstimate};
 use sdw_domain::ids::ProjectId;
 
+use crate::config::ConfigService;
 use crate::error::AppError;
 use crate::model_executor::is_loopback_url;
 use crate::ports::{
@@ -94,6 +95,7 @@ pub struct CostService {
     gate: Arc<dyn CostGate>,
     ledger: Arc<dyn CostLedger>,
     budget: BudgetPolicy,
+    config: Option<Arc<ConfigService>>,
     record_lock: Mutex<()>,
 }
 
@@ -109,7 +111,32 @@ impl CostService {
             gate,
             ledger,
             budget,
+            config: None,
             record_lock: Mutex::new(()),
+        }
+    }
+
+    /// 让花费确认策略从 `cost/confirmation` 配置实时解析，而不是只在进程启动时固定。
+    pub fn with_config(mut self, config: Arc<ConfigService>) -> Self {
+        self.config = Some(config);
+        self
+    }
+
+    fn confirmation_enabled(&self, project_id: Option<ProjectId>) -> bool {
+        let Some(config) = &self.config else {
+            return true;
+        };
+        match config.resolve("cost", "confirmation", project_id) {
+            Ok(Some(resolved)) => resolved
+                .value
+                .get("enabled")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true),
+            Ok(None) => true,
+            Err(error) => {
+                eprintln!("读取花费确认配置失败，按默认启用处理: {error}");
+                true
+            }
         }
     }
 
@@ -226,7 +253,11 @@ impl CostService {
         }
 
         self.check_budget(&aggregate)?;
-        if require_confirmation || aggregate.needs_confirmation(self.threshold_cny()) {
+        // 自动重绘等显式要求确认的调用不能被全局开关绕过；普通阈值确认遵循配置。
+        if require_confirmation
+            || (self.confirmation_enabled(project_id)
+                && aggregate.needs_confirmation(self.threshold_cny()))
+        {
             let decision = self
                 .gate
                 .ask(
@@ -295,7 +326,9 @@ impl CostService {
         // 先快速失败，避免为一个注定被预算拒绝的调用弹确认框。
         self.check_budget(&estimate)?;
 
-        if estimate.needs_confirmation(self.threshold_cny()) {
+        if self.confirmation_enabled(project_id)
+            && estimate.needs_confirmation(self.threshold_cny())
+        {
             let decision = self
                 .gate
                 .ask(
@@ -460,15 +493,20 @@ pub fn text_estimate_chars(messages: &[sdw_domain::agent::AgentMessage]) -> usiz
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::sync::Mutex;
 
     use async_trait::async_trait;
     use serde_json::json;
 
     use super::*;
-    use crate::ports::{CostAsk, RepoResult};
+    use crate::config::ConfigService;
+    use crate::ports::{ConfigRepo, CostAsk, EventSink, ProjectRepo, RepoError, RepoResult};
+    use sdw_domain::config::{ConfigItem, ConfigKey, ConfigScope, ConfigVersion};
     use sdw_domain::cost::{CostConfidence, CostItem};
+    use sdw_domain::events::EventTopic;
     use sdw_domain::job::JobKind;
+    use sdw_domain::project::Project;
 
     struct Estimator {
         total: f64,
@@ -603,6 +641,119 @@ mod tests {
         (svc, gate, ledger)
     }
 
+    #[derive(Default)]
+    struct ConfirmationConfigs {
+        item: Mutex<Option<ConfigItem>>,
+    }
+
+    impl ConfigRepo for ConfirmationConfigs {
+        fn list(
+            &self,
+            _kind: &str,
+            _scope: ConfigScope,
+            _project_id: Option<&ProjectId>,
+        ) -> RepoResult<Vec<ConfigItem>> {
+            Ok(self.item.lock().unwrap().iter().cloned().collect())
+        }
+
+        fn get(&self, key: &ConfigKey) -> RepoResult<Option<ConfigItem>> {
+            Ok(self
+                .item
+                .lock()
+                .unwrap()
+                .as_ref()
+                .filter(|item| &item.key == key)
+                .cloned())
+        }
+
+        fn upsert(&self, item: &ConfigItem) -> RepoResult<()> {
+            *self.item.lock().unwrap() = Some(item.clone());
+            Ok(())
+        }
+
+        fn delete(&self, key: &ConfigKey) -> RepoResult<()> {
+            Err(RepoError::NotFound(format!("{}/{}", key.kind, key.name)))
+        }
+
+        fn versions(&self, _key: &ConfigKey) -> RepoResult<Vec<ConfigVersion>> {
+            Ok(Vec::new())
+        }
+    }
+
+    struct NoProjects;
+
+    impl ProjectRepo for NoProjects {
+        fn insert(&self, _project: &Project) -> RepoResult<()> {
+            Err(RepoError::Other("unused".into()))
+        }
+
+        fn list(&self, _limit: usize, _after: Option<&str>) -> RepoResult<Vec<Project>> {
+            Ok(Vec::new())
+        }
+
+        fn get(&self, _id: &ProjectId) -> RepoResult<Option<Project>> {
+            Ok(None)
+        }
+
+        fn update(&self, _project: &Project) -> RepoResult<()> {
+            Err(RepoError::Other("unused".into()))
+        }
+
+        fn delete(&self, _id: &ProjectId) -> RepoResult<()> {
+            Err(RepoError::Other("unused".into()))
+        }
+    }
+
+    struct NoEvents;
+
+    impl EventSink for NoEvents {
+        fn publish(&self, _topic: EventTopic, _project_id: Option<String>) {}
+    }
+
+    fn service_with_confirmation(
+        enabled: bool,
+        total: f64,
+        threshold: f64,
+        spent: f64,
+        budget: BudgetPolicy,
+    ) -> (CostService, Arc<Gate>, Arc<Ledger>) {
+        let config = ConfigService::new(
+            Arc::new(ConfirmationConfigs::default()),
+            Arc::new(NoProjects),
+            Arc::new(NoEvents),
+            Arc::new(BTreeMap::new()),
+        );
+        config
+            .set(
+                "cost",
+                "confirmation",
+                ConfigScope::Global,
+                None,
+                json!({ "enabled": enabled }),
+            )
+            .unwrap();
+        let gate = Arc::new(Gate {
+            asks: Mutex::new(Vec::new()),
+            decision: Mutex::new(CostDecision::Approve),
+        });
+        let ledger = Arc::new(Ledger {
+            usages: Mutex::new(Vec::new()),
+            spent,
+        });
+        let svc = CostService::new(
+            Arc::new(Estimator {
+                total,
+                media_total: 0.5,
+                threshold,
+            }),
+            gate.clone(),
+            ledger.clone(),
+            budget,
+        )
+        .with_config(Arc::new(config));
+        (svc, gate, ledger)
+    }
+
     fn budget() -> BudgetPolicy {
         BudgetPolicy::new(200.0, 50.0)
     }
@@ -660,6 +811,61 @@ mod tests {
         .unwrap();
         assert_eq!(gate.asks.lock().unwrap()[0].estimate.total, 2.0);
         assert_eq!(ledger.usages.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn config_toggle_skips_ordinary_confirmation_but_keeps_forced_and_budget_checks() {
+        let (svc, gate, ledger) = service_with_confirmation(false, 2.0, 1.0, 0.0, budget());
+        svc.authorize_text(
+            &route("https://api.example.com/v1"),
+            "关闭确认后的云端调用",
+            100,
+            100,
+            "agent:test",
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(gate.asks.lock().unwrap().is_empty());
+        assert_eq!(ledger.usages.lock().unwrap().len(), 1);
+
+        let media = MediaCostInput {
+            kind: JobKind::Image,
+            count: 1,
+            duration_s: 0.0,
+            width: 1024,
+            height: 1024,
+            fps: 24,
+        };
+        svc.authorize_media_invocations_with_confirmation(
+            &route("https://api.example.com/v1"),
+            media,
+            "卡片缩略图强制重绘",
+            "style:demo",
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(gate.asks.lock().unwrap().len(), 1);
+
+        let (svc, gate, ledger) =
+            service_with_confirmation(false, 2.0, 1.0, 0.0, BudgetPolicy::new(200.0, 1.0));
+        assert!(matches!(
+            svc.authorize_text(
+                &route("https://api.example.com/v1"),
+                "超过单次预算",
+                100,
+                100,
+                "agent:test",
+                None,
+            )
+            .await
+            .unwrap_err(),
+            AppError::Conflict(_)
+        ));
+        assert!(gate.asks.lock().unwrap().is_empty());
+        assert!(ledger.usages.lock().unwrap().is_empty());
     }
 
     /// 云端调用失败时预记账必须作废：生产机实测 401 也记了 3 元。

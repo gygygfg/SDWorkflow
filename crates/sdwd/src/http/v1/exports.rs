@@ -28,9 +28,10 @@ pub async fn create(
         .exports
         .create(project_id, query.branch_id)
         .map_err(|e| from_app(e, &req.0))?;
+    let file_path = state.exports.file_path_for(&record);
     Ok((
         StatusCode::CREATED,
-        Json(Data::with_request_id(to_response(record), req.0)),
+        Json(Data::with_request_id(to_response(record, file_path), req.0)),
     ))
 }
 
@@ -44,12 +45,14 @@ pub async fn create_jianying(
         .exports
         .create_jianying(project_id, query.branch_id)
         .map_err(|e| from_app(e, &req.0))?;
+    let file_path = state.exports.file_path_for(&outcome.record);
     Ok((
         StatusCode::CREATED,
         Json(Data::with_request_id(
             JianYingExportResponse {
-                export: to_response(outcome.record),
+                export: to_response(outcome.record, file_path),
                 draft_name: outcome.draft_name,
+                draft_dir: outcome.draft_dir,
                 duration_ms: outcome.duration_ms,
                 clip_count: outcome.clip_count,
                 warnings: outcome.warnings,
@@ -68,7 +71,13 @@ pub async fn list(
         .exports
         .list(project_id)
         .map_err(|e| from_app(e, &req.0))?;
-    let items = records.into_iter().map(to_response).collect();
+    let items = records
+        .into_iter()
+        .map(|record| {
+            let file_path = state.exports.file_path_for(&record);
+            to_response(record, file_path)
+        })
+        .collect();
     Ok(Json(List::new(items, None).with_request_id(req.0)))
 }
 
@@ -78,7 +87,11 @@ pub async fn get(
     req: ReqId,
 ) -> Result<Json<Data<ExportResponse>>, HttpError> {
     let record = state.exports.get(&id).map_err(|e| from_app(e, &req.0))?;
-    Ok(Json(Data::with_request_id(to_response(record), req.0)))
+    let file_path = state.exports.file_path_for(&record);
+    Ok(Json(Data::with_request_id(
+        to_response(record, file_path),
+        req.0,
+    )))
 }
 
 pub async fn file(
@@ -147,6 +160,8 @@ pub async fn check(
             }),
             ffmpeg: report.ffmpeg,
             subtitle_font: report.subtitle_font,
+            export_dir: report.export_dir,
+            export_total_bytes: report.export_total_bytes,
         },
         req.0,
     )))
@@ -167,7 +182,10 @@ pub async fn batch(
         .map(|item| BatchExportItemResponse {
             project_id: item.project_id,
             ok: item.export.is_some(),
-            export: item.export.map(to_response),
+            export: item.export.map(|record| {
+                let file_path = state.exports.file_path_for(&record);
+                to_response(record, file_path)
+            }),
             error: item.error,
         })
         .collect();
@@ -189,7 +207,7 @@ fn export_format(record: &sdw_app::ports::ExportRecord) -> (&'static str, &'stat
     }
 }
 
-fn to_response(record: sdw_app::ports::ExportRecord) -> ExportResponse {
+fn to_response(record: sdw_app::ports::ExportRecord, file_path: Option<String>) -> ExportResponse {
     let (format, _) = export_format(&record);
     let filename = format!("{}.{format}", record.id);
     ExportResponse {
@@ -201,5 +219,6 @@ fn to_response(record: sdw_app::ports::ExportRecord) -> ExportResponse {
         size_bytes: record.size_bytes,
         sha256: record.sha256,
         created_at: record.created_at,
+        file_path,
     }
 }

@@ -5,11 +5,11 @@ use axum::http::StatusCode;
 use axum::Json;
 
 use sdw_contract::dto::{
-    AgentChatRequest, AgentChatResponse, AgentMessageResponse, AgentSessionDetailResponse,
-    AgentSessionResponse, AgentToolResponse, AgentUserAskAnswerRequest, AgentUserAskAnswerResponse,
-    AgentUserAskOptionResponse, AgentUserAskResponse, CreateAgentSessionRequest,
-    ListAgentMessagesQuery, ListAgentSessionsQuery, ToolAskResponse, ToolDecisionRequest,
-    ToolDecisionResponse, UpdateAgentSessionRequest,
+    AgentCancelResponse, AgentChatRequest, AgentChatResponse, AgentMessageResponse,
+    AgentSessionDetailResponse, AgentSessionResponse, AgentToolResponse, AgentUserAskAnswerRequest,
+    AgentUserAskAnswerResponse, AgentUserAskOptionResponse, AgentUserAskResponse,
+    CreateAgentSessionRequest, ListAgentMessagesQuery, ListAgentSessionsQuery, ToolAskResponse,
+    ToolDecisionRequest, ToolDecisionResponse, UpdateAgentSessionRequest,
 };
 use sdw_contract::envelope::{Data, List};
 use sdw_domain::ids::AgentSessionId;
@@ -151,6 +151,18 @@ pub async fn chat(
         },
         req.0,
     )))
+}
+
+pub async fn cancel_chat(
+    State(state): State<Arc<AppState>>,
+    IdPath(id): IdPath<AgentSessionId>,
+    req: ReqId,
+) -> Json<Data<AgentCancelResponse>> {
+    let accepted = state.agent.cancel_chat(id);
+    Json(Data::with_request_id(
+        AgentCancelResponse { accepted },
+        req.0,
+    ))
 }
 
 pub async fn tool_approvals_pending(

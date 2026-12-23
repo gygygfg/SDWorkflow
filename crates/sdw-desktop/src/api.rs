@@ -15,6 +15,8 @@ use crate::model::*;
 const AGENT_CHAT_TIMEOUT: Duration = Duration::from_secs(3600);
 /// 平台登录要先启动有头浏览器、等待 CDP 端口并导航登录页，正常也可能超过 15 秒。
 const PLATFORM_LOGIN_TIMEOUT: Duration = Duration::from_secs(90);
+/// 视频导出、剪映草稿打包和工程打包会同步合成大文件，不能套用普通接口的 15 秒超时。
+const EXPORT_TIMEOUT: Duration = Duration::from_secs(3600);
 
 #[derive(Clone)]
 pub struct Client {
@@ -86,6 +88,9 @@ pub struct Snapshot {
     pub agent_sessions: Vec<AgentSession>,
     pub agent_session_id: Option<String>,
     pub agent_detail: Option<AgentSessionDetail>,
+    pub agent_user_ask: Option<AgentUserAsk>,
+    pub cost_pending: Option<CostAsk>,
+    pub cost_confirmation_enabled: bool,
     pub errors: Vec<String>,
 }
 
@@ -115,6 +120,8 @@ pub struct ActionResult {
     pub export_message: Option<String>,
     pub log_upload_settings: Option<LogUploadSettings>,
     pub desktop_config: Option<serde_json::Value>,
+    pub cancel_accepted: Option<bool>,
+    pub agent_cancelled: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -148,7 +155,14 @@ pub enum Action {
     CreateJob {
         project_id: String,
         kind: String,
-        prompt: String,
+        input: serde_json::Value,
+    },
+    DecideCost {
+        id: String,
+        decision: String,
+    },
+    SaveCostConfirmation {
+        enabled: bool,
     },
     CancelJob {
         id: String,
@@ -185,6 +199,12 @@ pub enum Action {
     BatchExport {
         project_ids: Vec<String>,
     },
+    OpenExportDirectory {
+        path: String,
+    },
+    RevealExportFile {
+        path: String,
+    },
     CreatePack {
         project_id: String,
     },
@@ -194,6 +214,14 @@ pub enum Action {
     SendAgentMessage {
         session_id: String,
         content: String,
+    },
+    AnswerAgentUserAsk {
+        id: String,
+        selected: Vec<String>,
+        cancelled: bool,
+    },
+    CancelAgentChat {
+        session_id: String,
     },
     DeleteAgentSession {
         id: String,
@@ -418,11 +446,7 @@ impl Client {
     }
 
     /// 读取全应用 SSE，只把 Agent 运行进度回传给 UI 线程；返回 `false` 表示接收端已关闭。
-    pub fn stream_agent_progress<F: Fn()>(
-        &self,
-        tx: &Sender<AgentProgressEvent>,
-        wake: &F,
-    ) -> bool {
+    pub fn stream_agent_events<F: Fn()>(&self, tx: &Sender<AgentLiveEvent>, wake: &F) -> bool {
         let Ok(http) = reqwest::blocking::Client::builder()
             .timeout(None)
             .connect_timeout(Duration::from_secs(4))
@@ -458,11 +482,16 @@ impl Client {
             let Some(progress) = value.get("data") else {
                 continue;
             };
-            if progress.get("kind").and_then(serde_json::Value::as_str) != Some("agent_progress") {
-                continue;
-            }
-            let Ok(event) = serde_json::from_value::<AgentProgressEvent>(progress.clone()) else {
-                continue;
+            let event = match progress.get("kind").and_then(serde_json::Value::as_str) {
+                Some("agent_progress") => {
+                    let Ok(event) = serde_json::from_value::<AgentProgressEvent>(progress.clone())
+                    else {
+                        continue;
+                    };
+                    AgentLiveEvent::Progress(event)
+                }
+                Some("agent_user_ask") => AgentLiveEvent::UserAskChanged,
+                _ => continue,
             };
             if tx.send(event).is_err() {
                 return false;
@@ -548,8 +577,19 @@ impl Client {
     }
 
     fn get_bytes(&self, path: &str) -> Result<Vec<u8>, String> {
+        self.get_bytes_with_timeout(path, None)
+    }
+
+    fn get_bytes_with_timeout(
+        &self,
+        path: &str,
+        timeout: Option<Duration>,
+    ) -> Result<Vec<u8>, String> {
         let url = format!("{}{}", self.base, path);
         let mut req = self.http.get(url);
+        if let Some(timeout) = timeout {
+            req = req.timeout(timeout);
+        }
         if let Some(token) = &self.token {
             req = req.bearer_auth(token);
         }
@@ -568,6 +608,14 @@ impl Client {
         res.bytes()
             .map(|b| b.to_vec())
             .map_err(|e| format!("读取资源失败：{e}"))
+    }
+
+    /// 读取视频源文件供原生预览播放器使用；大文件允许更长的下载时间。
+    pub fn fetch_asset_file_bytes(&self, asset_id: &str) -> Result<Vec<u8>, String> {
+        self.get_bytes_with_timeout(
+            &format!("/api/v1/assets/{}/file", q(asset_id)),
+            Some(Duration::from_secs(300)),
+        )
     }
 
     /// 读取图片素材原始字节；PSD 素材走合成预览 PNG。
@@ -670,6 +718,11 @@ impl Client {
                 .and_then(|data| data.get("value"))
                 .cloned();
         }
+        snap.cost_confirmation_enabled = self
+            .get_value("/api/v1/config/cost/confirmation/resolve?scope=global")
+            .ok()
+            .and_then(|payload| payload.get("data")?.get("value")?.get("enabled")?.as_bool())
+            .unwrap_or(true);
 
         let note_err = |snap: &mut Snapshot, what: &str, err: String| {
             if snap.errors.len() < 6 {
@@ -684,6 +737,10 @@ impl Client {
         match self.get_tab::<Job>("/api/v1/jobs?limit=100") {
             Ok(list) => snap.jobs = list,
             Err(e) => note_err(&mut snap, "作业列表", e),
+        }
+        match self.get_tab::<CostAsk>("/api/v1/cost/pending") {
+            Ok(list) => snap.cost_pending = list.into_iter().next(),
+            Err(e) => note_err(&mut snap, "云端花费确认", e),
         }
 
         // 请求里记的工程已不存在时回落到第一个工程。
@@ -1002,6 +1059,11 @@ impl Client {
                 }
             }
         }
+        if let Ok(asks) = self.get_tab::<AgentUserAsk>("/api/v1/agent/user-asks/pending") {
+            snap.agent_user_ask = asks
+                .into_iter()
+                .find(|ask| snap.agent_session_id.as_deref() == Some(ask.session_id.as_str()));
+        }
         Ok(snap)
     }
 
@@ -1076,17 +1138,47 @@ impl Client {
             Action::CreateJob {
                 project_id,
                 kind,
-                prompt,
+                input,
             } => {
                 let job: Job = self.post_data(
                     "/api/v1/jobs",
                     serde_json::json!({
                         "project_id": project_id,
                         "kind": kind,
-                        "input": { "prompt": prompt, "description": prompt }
+                        "input": input
                     }),
                 )?;
+                out.created_job_id = Some(job.id.clone());
                 out.message = Some(format!("作业已创建：{}", job.id));
+            }
+            Action::DecideCost { id, decision } => {
+                let result: CostDecisionResponse = self.post_data(
+                    &format!("/api/v1/cost/{id}/decision"),
+                    serde_json::json!({ "decision": decision }),
+                )?;
+                out.message = Some(if result.accepted {
+                    match decision.as_str() {
+                        "approve" => "已确认云端花费，继续生成".into(),
+                        "use_local" => "已选择改用本地模型".into(),
+                        _ => "已取消云端花费".into(),
+                    }
+                } else {
+                    "花费请求已失效或已被处理".into()
+                });
+            }
+            Action::SaveCostConfirmation { enabled } => {
+                self.request(
+                    reqwest::Method::PUT,
+                    "/api/v1/config/cost/confirmation?scope=global",
+                    Some(&serde_json::json!({
+                        "value": { "enabled": enabled }
+                    })),
+                )?;
+                out.message = Some(if *enabled {
+                    "云端花费确认弹窗已启用".into()
+                } else {
+                    "云端花费确认弹窗已关闭，预算限制仍然生效".into()
+                });
             }
             Action::CancelJob { id } => {
                 self.post_data::<serde_json::Value>(
@@ -1166,9 +1258,10 @@ impl Client {
                     .as_ref()
                     .map(|b| format!("?branch_id={}", q(b)))
                     .unwrap_or_default();
-                self.post_data::<Export>(
+                self.post_data_with_timeout::<Export>(
                     &format!("/api/v1/projects/{project_id}/exports{query}"),
                     serde_json::json!({}),
+                    EXPORT_TIMEOUT,
                 )?;
                 out.message = Some("导出任务已提交".into());
             }
@@ -1180,19 +1273,42 @@ impl Client {
                     .as_ref()
                     .map(|b| format!("?branch_id={}", q(b)))
                     .unwrap_or_default();
-                let result: JianYingExport = self.post_data(
+                let result: JianYingExport = self.post_data_with_timeout(
                     &format!("/api/v1/projects/{project_id}/exports/jianying{query}"),
                     serde_json::json!({}),
+                    EXPORT_TIMEOUT,
                 )?;
-                let bytes =
-                    self.get_bytes(&format!("/api/v1/exports/{}/file", q(&result.export.id)))?;
+                let bytes = self.get_bytes_with_timeout(
+                    &format!("/api/v1/exports/{}/file", q(&result.export.id)),
+                    Some(EXPORT_TIMEOUT),
+                )?;
                 let folder = download_dir();
                 std::fs::create_dir_all(&folder)
                     .map_err(|error| format!("创建下载目录失败：{error}"))?;
                 let filename = safe_download_name(&result.export.filename, &result.export.id);
                 let target = folder.join(filename);
-                std::fs::write(&target, bytes)
+                std::fs::write(&target, &bytes)
                     .map_err(|error| format!("保存剪映草稿包失败：{error}"))?;
+                let install_result = if let Some(draft_dir) = result
+                    .draft_dir
+                    .as_deref()
+                    .map(std::path::Path::new)
+                    .filter(|path| path.is_dir())
+                {
+                    crate::jianying_launcher::install_and_launch(draft_dir, &result.draft_name)
+                } else {
+                    match crate::jianying_launcher::extract_draft_zip(&bytes, &result.export.id) {
+                        Ok(extracted) => crate::jianying_launcher::install_and_launch(
+                            extracted.draft_dir(),
+                            &result.draft_name,
+                        ),
+                        Err(error) => Err(error),
+                    }
+                };
+                let install_message = match install_result {
+                    Ok(message) => message,
+                    Err(error) => format!("未自动装入剪映：{error}"),
+                };
                 let mut message = format!(
                     "剪映草稿「{}」已保存到 {}（{} 段 / {:.1}s）",
                     result.draft_name,
@@ -1200,28 +1316,41 @@ impl Client {
                     result.clip_count,
                     result.duration_ms as f64 / 1000.0
                 );
+                message.push('；');
+                message.push_str(&install_message);
                 if !result.warnings.is_empty() {
-                    message.push_str("；");
+                    message.push('；');
                     message.push_str(&result.warnings.join("；"));
                 }
                 out.message = Some(message);
                 out.export_message = Some(format!(
-                    "已生成剪映草稿「{}」\n{}",
+                    "已生成剪映草稿「{}」\n{}\n{}",
                     result.draft_name,
-                    target.display()
+                    target.display(),
+                    install_message
                 ));
             }
             Action::BatchExport { project_ids } => {
-                self.post_data::<serde_json::Value>(
+                self.post_data_with_timeout::<serde_json::Value>(
                     "/api/v1/exports/batch",
                     serde_json::json!({ "project_ids": project_ids }),
+                    EXPORT_TIMEOUT,
                 )?;
                 out.message = Some(format!("已提交 {} 个工程的批量导出", project_ids.len()));
             }
+            Action::OpenExportDirectory { path } => {
+                crate::system_files::open_directory(std::path::Path::new(path))?;
+                out.message = Some("已打开导出目录".into());
+            }
+            Action::RevealExportFile { path } => {
+                crate::system_files::reveal_file(std::path::Path::new(path))?;
+                out.message = Some("已在文件管理器中定位文件".into());
+            }
             Action::CreatePack { project_id } => {
-                self.post_data::<Pack>(
+                self.post_data_with_timeout::<Pack>(
                     &format!("/api/v1/projects/{project_id}/packs"),
                     serde_json::json!({}),
+                    EXPORT_TIMEOUT,
                 )?;
                 out.message = Some("工程包已生成".into());
             }
@@ -1242,13 +1371,51 @@ impl Client {
             } => {
                 // 同步等待模型回复，不能用普通接口的 15 秒超时，否则连接被掐断、
                 // 服务端也会随之中止本轮生成，界面看起来就是“发消息没有回应”。
-                self.request_with_timeout(
-                    reqwest::Method::POST,
+                let response: AgentChatResponse = self.post_data_with_timeout(
                     &format!("/api/v1/agent/sessions/{session_id}/messages"),
-                    Some(&serde_json::json!({ "content": content })),
-                    Some(AGENT_CHAT_TIMEOUT),
+                    serde_json::json!({ "content": content }),
+                    AGENT_CHAT_TIMEOUT,
                 )?;
-                out.message = Some("消息已发送".into());
+                out.agent_cancelled = response.messages.iter().any(|message| {
+                    message.role == "assistant" && message.content == "已暂停本次运行。"
+                });
+                out.message = Some(if out.agent_cancelled {
+                    "Agent 已暂停".into()
+                } else {
+                    "消息已发送".into()
+                });
+            }
+            Action::AnswerAgentUserAsk {
+                id,
+                selected,
+                cancelled,
+            } => {
+                let response: AgentUserAskAnswerResponse = self.post_data(
+                    &format!("/api/v1/agent/user-asks/{id}/answer"),
+                    serde_json::json!({
+                        "selected": selected.clone(),
+                        "cancelled": *cancelled,
+                    }),
+                )?;
+                if !response.accepted {
+                    return Err("该提问已失效，请刷新后重试".into());
+                }
+                out.message = Some(if *cancelled {
+                    "已取消本次提问".into()
+                } else {
+                    "已提交选择".into()
+                });
+            }
+            Action::CancelAgentChat { session_id } => {
+                let payload = self.request(
+                    reqwest::Method::POST,
+                    &format!("/api/v1/agent/sessions/{session_id}/cancel"),
+                    None,
+                )?;
+                let data = payload.get("data").cloned().unwrap_or_default();
+                let response: AgentCancelResponse = serde_json::from_value(data)
+                    .map_err(|error| format!("取消响应解析失败：{error}"))?;
+                out.cancel_accepted = Some(response.accepted);
             }
             Action::DeleteAgentSession { id } => {
                 self.request(
@@ -1914,6 +2081,47 @@ mod tests {
     }
 
     #[test]
+    fn export_survives_slow_render_request() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            // 普通接口的 15 秒超时在测试里按 30ms 模拟；真实日志里导出耗时约 36 秒。
+            std::thread::sleep(Duration::from_millis(120));
+            let body = r#"{"data":{}}"#;
+            write!(
+                stream,
+                "HTTP/1.1 201 Created\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .expect("write");
+            let _ = stream.flush();
+        });
+        let http = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_millis(30))
+            .build()
+            .expect("client");
+        let client = Client {
+            base: format!("http://{addr}"),
+            token: None,
+            http,
+        };
+        let out = client
+            .execute(&Action::CreateExport {
+                project_id: "p1".into(),
+                branch_id: None,
+            })
+            .expect("slow export should not be cut off");
+        assert_eq!(out.message.as_deref(), Some("导出任务已提交"));
+        server.join().expect("server");
+    }
+
+    #[test]
     fn platform_login_survives_browser_startup_time() {
         use std::io::{Read, Write};
         use std::net::TcpListener;
@@ -2128,7 +2336,7 @@ mod tests {
             .execute(&Action::CreateJob {
                 project_id: project_id.clone(),
                 kind: "text".into(),
-                prompt: "冒烟作业".into(),
+                input: serde_json::json!({ "prompt": "冒烟作业" }),
             })
             .expect("create job");
         assert!(job.message.is_some());

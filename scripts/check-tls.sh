@@ -6,11 +6,14 @@ cd "$(dirname "$0")/.."
 ROOT="$(pwd)"
 BIN="$ROOT/target/debug/sdwd"
 [ -x "$BIN" ] || cargo build -p sdwd
+TMP_ROOT="${SDW_CHECK_TMPDIR:-$ROOT/target/tmp}"
+mkdir -p "$TMP_ROOT"
+export TMPDIR="$TMP_ROOT" TEMP="$TMP_ROOT" TMP="$TMP_ROOT"
 
 command -v openssl >/dev/null || { echo "缺少 openssl" >&2; exit 1; }
 command -v curl >/dev/null || { echo "缺少 curl" >&2; exit 1; }
 
-TMP="$(mktemp -d)"
+TMP="$(mktemp -d "$TMP_ROOT/tls.XXXXXX")"
 PID=""
 cleanup() {
   if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then kill "$PID" 2>/dev/null || true; wait "$PID" 2>/dev/null || true; fi

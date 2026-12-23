@@ -11,6 +11,8 @@ pub struct PackResponse {
     pub size_bytes: u64,
     pub sha256: String,
     pub created_at: i64,
+    #[serde(default)]
+    pub file_path: Option<String>,
 }
 
 /// 导入 `.sdwpack` 的查询参数（包本体是原始 zip 字节）。

@@ -15,9 +15,11 @@ ROOT="$(pwd)"
 VERSION="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2 || echo 2.0.0-alpha.1)"
 
 APK=""
+APK_FROM_ARG=0
 URL=""
 SERIAL=""
 AVD="${SDW_AVD:-sdw-test}"
+AVD_HOME="${ANDROID_AVD_HOME:-$HOME/.android/avd}"
 PORT="${SDW_PORT:-8801}"
 TIMEOUT=120
 USE_EMULATOR=1
@@ -27,7 +29,7 @@ REINSTALL=1
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --apk) APK="$2"; shift 2 ;;
+    --apk) APK="$2"; APK_FROM_ARG=1; shift 2 ;;
     --url) URL="$2"; shift 2 ;;
     --serial) SERIAL="$2"; shift 2 ;;
     --avd) AVD="$2"; shift 2 ;;
@@ -64,7 +66,13 @@ exec > >(tee -a "$LOG") 2>&1
 
 # ---- APK ----
 if [ -z "$APK" ]; then
-  APK="$(ls -1 "$ROOT"/dist/android/SDWorkflow-"$VERSION"-debug.apk 2>/dev/null | head -1 || true)"
+  for mode in release debug; do
+    candidate="$ROOT/dist/android/SDWorkflow-${VERSION}-${mode}.apk"
+    if [ -f "$candidate" ]; then
+      APK="$candidate"
+      break
+    fi
+  done
 fi
 [ -n "$APK" ] && [ -f "$APK" ] || fail "没找到 APK，先跑 scripts/android/build-apk.sh"
 step "APK: $APK"
@@ -129,7 +137,7 @@ if [ -z "$SERIAL" ]; then
     fail "没有已连接的设备（先 adb connect / 打开 USB 调试，或去掉 --no-emulator）"
   fi
   [ -x "$EMULATOR" ] || fail "缺 emulator：$EMULATOR"
-  [ -d "$HOME/.android/avd/$AVD.avd" ] || fail "没有 AVD $AVD（sdkmanager + avdmanager 创建）"
+  [ -d "$AVD_HOME/$AVD.avd" ] || fail "没有 AVD $AVD（sdkmanager + avdmanager 创建）"
   step "启动模拟器 $AVD（无窗口）"
   "$EMULATOR" -avd "$AVD" -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect \
     >"$ART/emulator.log" 2>&1 &
@@ -137,6 +145,10 @@ if [ -z "$SERIAL" ]; then
   for _ in $(seq 1 300); do
     SERIAL="$(list_devices | head -1)"
     [ -n "$SERIAL" ] && break
+    if ! kill -0 "$EMULATOR_PID" 2>/dev/null; then
+      tail -20 "$ART/emulator.log" >&2 || true
+      fail "模拟器进程提前退出（看 $ART/emulator.log）"
+    fi
     sleep 1
   done
   [ -n "$SERIAL" ] || fail "模拟器 300 秒内没连上 adb"
@@ -152,10 +164,45 @@ done
 # 刚开机时系统还在应用显示/密度配置，会重建 Activity；等几秒再启动，日志才干净。
 sleep 3
 
+# ---- ABI 匹配 ----
+device_abis="$("$ADB" -s "$SERIAL" shell getprop ro.product.cpu.abilist 2>/dev/null | tr -d '\r\n')"
+device_abis="${device_abis//,/ }"
+apk_matches_device() {
+  local file="$1"
+  local abi
+  for abi in $device_abis; do
+    if unzip -Z1 "$file" 2>/dev/null | grep "^lib/$abi/" >/dev/null; then
+      return 0
+    fi
+  done
+  return 1
+}
+if [ -n "$device_abis" ] && ! apk_matches_device "$APK"; then
+  if [ "$APK_FROM_ARG" = 1 ]; then
+    fail "指定 APK 不含设备支持的 ABI（$device_abis）：$APK"
+  fi
+  selected=""
+  for mode in release debug; do
+    candidate="$ROOT/dist/android/SDWorkflow-${VERSION}-${mode}.apk"
+    if [ -f "$candidate" ] && apk_matches_device "$candidate"; then
+      selected="$candidate"
+      break
+    fi
+  done
+  [ -n "$selected" ] || fail "没有匹配设备 ABI（$device_abis）的 APK；请运行 scripts/android/build-apk.sh --debug 或指定 SDW_ANDROID_ABIS"
+  APK="$selected"
+  step "切换匹配 ABI 的 APK: $APK"
+fi
+
 # ---- 安装 ----
 if [ "$REINSTALL" = 1 ]; then
   step "安装 APK"
   install_out="$("$ADB" -s "$SERIAL" install -r -t "$APK" 2>&1)" || true
+  if ! grep -q 'Success' <<<"$install_out" && grep -q 'INSTALL_FAILED_UPDATE_INCOMPATIBLE' <<<"$install_out"; then
+    step "检测到旧 debug/不同签名包，卸载验收设备上的旧测试包后重装"
+    "$ADB" -s "$SERIAL" uninstall com.sdworkflow.app >/dev/null 2>&1 || true
+    install_out="$("$ADB" -s "$SERIAL" install -t "$APK" 2>&1)" || true
+  fi
   echo "$install_out"
   case "$install_out" in
     *Success*) ;;

@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use sdw_domain::events::EventTopic;
+use sdw_domain::ids::AgentSessionId;
 use sdw_domain::ids::{JobId, ProjectId};
 use sdw_domain::job::{Job, JobKind, JobState};
 
@@ -53,7 +54,8 @@ impl JobService {
     }
 
     pub fn create(&self, input: NewJob) -> Result<Job, AppError> {
-        let job = Job::new(JobId::new(), input.project_id, input.kind, input.input)?;
+        let input_value = prepare_job_input(input.kind, input.input)?;
+        let job = Job::new(JobId::new(), input.project_id, input.kind, input_value)?;
         self.repo.insert(&job)?;
         self.events
             .publish(EventTopic::Jobs, Some(job.project_id.to_string()));
@@ -181,10 +183,55 @@ impl JobService {
                 "只有失败的作业可以修改并重做",
             )));
         }
+        let changed = modified_input
+            .as_ref()
+            .is_some_and(|input| input != &original.input);
+        let mut input = modified_input.unwrap_or_else(|| original.input.clone());
+        let mut object = input.as_object().cloned().ok_or_else(|| {
+            AppError::Domain(sdw_domain::DomainError::validation(
+                "重做作业输入必须是 JSON 对象",
+            ))
+        })?;
+        if let Some(original_object) = original.input.as_object() {
+            if !object.contains_key("prompt_session_id") {
+                if let Some(session_id) = original_object.get("prompt_session_id") {
+                    object.insert("prompt_session_id".into(), session_id.clone());
+                } else {
+                    object.insert(
+                        "prompt_session_id".into(),
+                        serde_json::Value::String(AgentSessionId::new().to_string()),
+                    );
+                }
+            }
+        }
+        object.remove("revision_request");
+        if changed {
+            object.insert(
+                "revision_of".into(),
+                serde_json::Value::String(original.id.to_string()),
+            );
+            let original_prompt = original
+                .input
+                .get("prompt")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim);
+            let revised_prompt = object
+                .get("prompt")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|prompt| !prompt.is_empty() && Some(*prompt) != original_prompt);
+            if let Some(prompt) = revised_prompt {
+                object.insert(
+                    "revision_request".into(),
+                    serde_json::Value::String(prompt.to_string()),
+                );
+            }
+        }
+        input = serde_json::Value::Object(object);
         self.create(NewJob {
             project_id: original.project_id,
             kind: original.kind,
-            input: modified_input.unwrap_or(original.input),
+            input,
         })
     }
 
@@ -203,6 +250,24 @@ impl JobService {
         self.events
             .publish(EventTopic::Jobs, Some(job.project_id.to_string()));
     }
+}
+
+fn prepare_job_input(
+    kind: JobKind,
+    input: serde_json::Value,
+) -> Result<serde_json::Value, AppError> {
+    if !matches!(kind, JobKind::Image | JobKind::Video) {
+        return Ok(input);
+    }
+    let mut object = input.as_object().cloned().ok_or_else(|| {
+        AppError::Domain(sdw_domain::DomainError::validation(
+            "作业输入必须是 JSON 对象",
+        ))
+    })?;
+    object
+        .entry("prompt_session_id")
+        .or_insert_with(|| serde_json::Value::String(AgentSessionId::new().to_string()));
+    Ok(serde_json::Value::Object(object))
 }
 
 #[cfg(test)]
@@ -368,5 +433,58 @@ mod tests {
         assert_eq!(retried.input["prompt"], "fixed");
         assert_eq!(svc.get(job.id).unwrap().state, JobState::Failed);
         assert!(svc.retry(JobId::new(), None).is_err());
+    }
+
+    #[test]
+    fn retry_only_attaches_a_new_revision_when_the_prompt_changes() {
+        let (svc, _) = service();
+        let job = svc
+            .create(NewJob {
+                project_id: ProjectId::new(),
+                kind: JobKind::Image,
+                input: json!({"prompt": "原提示词", "seed": 1}),
+            })
+            .unwrap();
+        svc.claim(job.id).unwrap();
+        svc.fail(job.id, "boom").unwrap();
+
+        let seed_only = svc
+            .retry(job.id, Some(json!({"prompt": "原提示词", "seed": 2})))
+            .unwrap();
+        assert_eq!(
+            seed_only.input["prompt_session_id"],
+            job.input["prompt_session_id"]
+        );
+        assert_eq!(seed_only.input["revision_of"], job.id.to_string());
+        assert!(seed_only.input.get("revision_request").is_none());
+
+        svc.claim(seed_only.id).unwrap();
+        svc.fail(seed_only.id, "boom again").unwrap();
+        let revised = svc
+            .retry(
+                seed_only.id,
+                Some(json!({
+                    "prompt": "改版后的提示词",
+                    "seed": 2,
+                    "prompt_session_id": job.input["prompt_session_id"],
+                    "revision_request": "旧改版要求",
+                })),
+            )
+            .unwrap();
+        assert_eq!(revised.input["revision_request"], "改版后的提示词");
+        assert_eq!(revised.input["revision_of"], seed_only.id.to_string());
+        assert_eq!(
+            revised.input["prompt_session_id"],
+            job.input["prompt_session_id"]
+        );
+
+        svc.claim(revised.id).unwrap();
+        svc.fail(revised.id, "boom third").unwrap();
+        let plain_retry = svc.retry(revised.id, None).unwrap();
+        assert!(plain_retry.input.get("revision_request").is_none());
+        assert_eq!(
+            plain_retry.input["prompt_session_id"],
+            job.input["prompt_session_id"]
+        );
     }
 }

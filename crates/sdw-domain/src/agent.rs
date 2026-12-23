@@ -147,6 +147,8 @@ pub struct AgentIdentity {
 }
 
 pub const DEFAULT_IDENTITY: &str = "assistant";
+/// 内部提示词子会话的固定身份；这些会话不应出现在用户的 Agent 会话列表里。
+pub const PROMPT_REFINER_IDENTITY: &str = "prompt_refiner";
 
 pub const ASSISTANT_IDENTITY: AgentIdentity = AgentIdentity {
     id: "assistant",

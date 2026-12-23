@@ -30,7 +30,8 @@ Android 需要一个能连到桌面端的客户端。v1 的桌面壳、配对、
 - v2 暂不迁移 v1 的二维码/CA/TLS/P2P。手机端是一个最小 WebView 壳：
   输入局域网地址、保存、加载 `/ui/`、主框架失败回设置页。
 - 移除 v1 的 iroh/zxing/配对源码，避免 APK 依赖 v2 服务端没有的能力。
-- debug APK 直接用 Android debug key；release 走 `android/keystore.properties`。
+- debug APK 仅用于本地调试；交付默认 release，脚本自动生成本地自签 key，并复用
+  `android/keystore.properties`，构建后执行 16 KB 页对齐和重新签名。
 
 ### 验收（Windows 为历史方案，已废止）
 

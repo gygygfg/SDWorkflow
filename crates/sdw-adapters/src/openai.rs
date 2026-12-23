@@ -320,13 +320,16 @@ impl OpenAiGateway {
         route: &ModelRoute,
         request: &MediaRequest,
     ) -> Result<GeneratedMedia, GatewayError> {
-        let body = json!({
+        let mut body = json!({
             "model": route.model,
             "prompt": request.prompt,
             "n": 1,
             "size": request.size(),
             "response_format": "b64_json"
         });
+        if let Some(seed) = request.options.get("seed").and_then(Value::as_u64) {
+            body["seed"] = json!(seed);
+        }
         let (status, text) = self.post(route, "images/generations", &body).await?;
         if !(200..300).contains(&status) {
             return Err(GatewayError::Failed(format!(
@@ -368,6 +371,9 @@ impl OpenAiGateway {
             .text("size", format!("{}x{}", request.width, request.height))
             .text("response_format", "b64_json")
             .part("image", image_part);
+        if let Some(seed) = request.options.get("seed").and_then(Value::as_u64) {
+            form = form.text("seed", seed.to_string());
+        }
         if let Some(mask) = &request.mask {
             if !mask.mime.starts_with("image/") {
                 return Err(GatewayError::Failed(format!(
@@ -461,6 +467,9 @@ impl OpenAiGateway {
             "fps": request.fps,
             "response_format": "b64_json"
         });
+        if let Some(seed) = request.options.get("seed").and_then(Value::as_u64) {
+            body["seed"] = json!(seed);
+        }
         apply_first_frame(&mut body, route, request);
         let (status, text) = self.post(route, "videos/generations", &body).await?;
         if matches!(status, 404 | 405) {
@@ -506,6 +515,9 @@ impl OpenAiGateway {
             "size": request.size(),
             "seconds": request.duration_s.round().max(1.0) as u64
         });
+        if let Some(seed) = request.options.get("seed").and_then(Value::as_u64) {
+            body["seed"] = json!(seed);
+        }
         apply_first_frame(&mut body, route, request);
         let (status, text) = self.post(route, "videos", &body).await?;
         if !(200..300).contains(&status) {

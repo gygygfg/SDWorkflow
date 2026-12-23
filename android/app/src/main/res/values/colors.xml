@@ -2,9 +2,15 @@
 <resources>
     <color name="bg">#0f1117</color>
     <color name="panel">#151b24</color>
+    <color name="surface">#131a25</color>
+    <color name="surface_2">#182131</color>
+    <color name="field">#0c111a</color>
+    <color name="line">#263247</color>
     <color name="text">#dbe4f3</color>
     <color name="muted">#7f8ea3</color>
     <color name="accent">#7aa2f7</color>
+    <color name="accent_soft">#1b2b49</color>
+    <color name="accent_strong">#31558f</color>
     <color name="ok">#9ece6a</color>
     <color name="bad">#f7768e</color>
 </resources>

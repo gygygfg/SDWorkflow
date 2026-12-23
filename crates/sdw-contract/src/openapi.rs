@@ -163,6 +163,7 @@ use utoipa::OpenApi;
     crate::dto::AgentUserAskResponse,
     crate::dto::AgentUserAskAnswerRequest,
     crate::dto::AgentUserAskAnswerResponse,
+    crate::dto::AgentCancelResponse,
     sdw_domain::agent::ToolDecision,
     crate::dto::CostItemResponse,
     crate::dto::CostAskResponse,

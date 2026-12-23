@@ -102,6 +102,9 @@ impl ArkGateway {
         {
             body["generate_audio"] = json!(generate_audio);
         }
+        if let Some(seed) = request.options.get("seed").and_then(Value::as_u64) {
+            body["seed"] = json!(seed);
+        }
         body
     }
 
@@ -109,18 +112,20 @@ impl ArkGateway {
     pub async fn generate_image(
         &self,
         route: &ModelRoute,
-        prompt: &str,
-        size: &str,
+        request: &MediaRequest,
     ) -> Result<GeneratedMedia, GatewayError> {
         let key = Self::key(route)?;
         let base = route.base_url.trim_end_matches('/');
-        let body = json!({
+        let mut body = json!({
             "model": route.model,
-            "prompt": prompt,
-            "size": size,
+            "prompt": request.prompt,
+            "size": request.size(),
             "response_format": "url",
             "watermark": false
         });
+        if let Some(seed) = request.options.get("seed").and_then(Value::as_u64) {
+            body["seed"] = json!(seed);
+        }
         let response = self
             .http
             .post(format!("{base}/images/generations"))
@@ -396,9 +401,7 @@ impl ModelGateway for ArkGateway {
         request: &MediaRequest,
     ) -> Result<GeneratedMedia, GatewayError> {
         if request.kind == JobKind::Image {
-            return self
-                .generate_image(route, &request.prompt, &request.size())
-                .await;
+            return self.generate_image(route, request).await;
         }
         if request.kind != JobKind::Video {
             return Err(GatewayError::Unavailable(
@@ -662,8 +665,18 @@ mod tests {
             timeout_secs: 30,
             options: json!({}),
         };
+        let request = MediaRequest {
+            kind: JobKind::Image,
+            prompt: "雨夜城市".into(),
+            count: 1,
+            width: 1152,
+            height: 2048,
+            fps: 0,
+            duration_s: 0.0,
+            options: json!({}),
+        };
         let image = ArkGateway::new()
-            .generate_image(&route, "雨夜城市", "1152x2048")
+            .generate_image(&route, &request)
             .await
             .unwrap();
         assert_eq!(image.mime, "image/jpeg");

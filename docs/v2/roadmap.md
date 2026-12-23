@@ -122,7 +122,7 @@
 - [x] Windows Rune 原生桌面端 + NSIS 安装包（无 WebView/wry/tao 依赖）
 - [x] `SDWorkflow.exe` 先渲染完整启动骨架，再由后台线程连接/拉起 `sdwd.exe --service`
 - [x] 彻底移除 Windows WebView2 桌面壳、`sdwd --desktop`、`WebView2Loader.dll` 与 CDP 验收
-- [x] Android 局域网 WebView 客户端 + debug APK
+- [x] Android 局域网 WebView 客户端 + release 自签 APK + 16 KB 页对齐
 - [x] Android 模拟器自动验收（安装/启动/React 挂载/截图，已跑通）
 - [x] Windows Rune 原生 UI 验收（UIA：安装/启动/骨架/窗口/同源 API/功能与截图）
 - [x] 原生窗口上传、拖放与队列/时间轴/审阅/工作流全链路验收

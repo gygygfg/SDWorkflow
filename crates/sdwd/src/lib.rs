@@ -7,6 +7,7 @@ pub mod bootstrap;
 pub mod device_env;
 pub mod diagnostics;
 pub mod http;
+pub mod jianying_focus;
 pub mod log_upload;
 pub mod logging;
 pub mod p2p;

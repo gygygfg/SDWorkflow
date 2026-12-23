@@ -116,6 +116,73 @@ pub fn clip_label(clip: &Value) -> String {
     }
 }
 
+/// 时间轴上某个时刻实际可见的视觉片段；叠加轨优先级高于主轨。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimelineVisual {
+    pub clip_id: String,
+    pub asset_id: String,
+    pub source_ms: i64,
+}
+
+fn visual_from_clip(clip: &Value, at_ms: i64) -> Option<TimelineVisual> {
+    let clip_id = clip.get("id").and_then(Value::as_str)?.to_string();
+    let asset_id = clip
+        .get("asset_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())?
+        .to_string();
+    let start = clip_start(clip);
+    let source_in = clip
+        .get("source_in_ms")
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        .max(0);
+    let delta = (at_ms.max(start) - start) as f64;
+    let speed = clip_number(clip, "speed", 1.0).max(0.01);
+    let source_ms = source_in + (delta * speed).round().max(0.0) as i64;
+    Some(TimelineVisual {
+        clip_id,
+        asset_id,
+        source_ms,
+    })
+}
+
+/// 按播放头查找当前画面：隐藏/停用轨道与片段不参与，后面的叠加轨覆盖前面的轨道。
+pub fn visual_clip_at(doc: &Value, at_ms: i64) -> Option<TimelineVisual> {
+    for track in tracks(doc).iter().rev() {
+        if track_flag(track, "hidden") || track_kind(track) != "video" {
+            continue;
+        }
+        for clip in track
+            .get("clips")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if !clip_enabled(clip) || clip_duration(clip) <= 0 {
+                continue;
+            }
+            let start = clip_start(clip);
+            let end = start + clip_duration(clip);
+            if at_ms >= start && at_ms < end {
+                return visual_from_clip(clip, at_ms);
+            }
+        }
+    }
+    None
+}
+
+/// 用户明确点选某个片段时，预览该片段对应的画面（即使所在轨当前被隐藏）。
+pub fn visual_clip_for_id(doc: &Value, clip_id: &str, at_ms: i64) -> Option<TimelineVisual> {
+    let (track_index, _) = find_clip(doc, clip_id)?;
+    let track = tracks(doc).get(track_index)?;
+    if track_kind(track) != "video" {
+        return None;
+    }
+    let clip = clip_value(doc, clip_id)?;
+    visual_from_clip(&clip, at_ms)
+}
+
 pub fn find_clip(doc: &Value, clip_id: &str) -> Option<(usize, usize)> {
     for (ti, track) in tracks(doc).iter().enumerate() {
         if let Some(clips) = track.get("clips").and_then(Value::as_array) {
@@ -979,5 +1046,35 @@ mod tests {
         assert_eq!(snap_time(1450, &candidates, 120), 1500);
         assert_eq!(snap_time(0, &candidates, 120), 0);
         assert_eq!(snap_time(700, &candidates, 120), 700);
+    }
+
+    #[test]
+    fn visual_clip_lookup_respects_time_track_visibility_and_speed() {
+        let mut doc = sample_doc();
+        doc["tracks"][0]["clips"][0]["source_in_ms"] = json!(500);
+        doc["tracks"][0]["clips"][0]["speed"] = json!(2.0);
+        doc["tracks"][1]["clips"] = json!([
+            { "id": "overlay", "asset_id": "a2", "start_ms": 1000, "duration_ms": 1000, "source_in_ms": 200 }
+        ]);
+        let main = visual_clip_at(&doc, 1250).unwrap();
+        assert_eq!(main.clip_id, "overlay");
+        assert_eq!(main.asset_id, "a2");
+        assert_eq!(main.source_ms, 450);
+
+        let main_visible = visual_clip_at(&doc, 500).unwrap();
+        assert_eq!(main_visible.clip_id, "c1");
+        assert_eq!(main_visible.asset_id, "a1");
+        assert_eq!(main_visible.source_ms, 1500);
+        assert!(visual_clip_at(&doc, 4000).is_none());
+
+        set_track_flag(&mut doc, "v2", "hidden", true);
+        assert_eq!(visual_clip_at(&doc, 1250).unwrap().clip_id, "c1");
+        assert_eq!(
+            visual_clip_for_id(&doc, "overlay", 1250).unwrap().asset_id,
+            "a2"
+        );
+        set_track_flag(&mut doc, "v2", "hidden", false);
+        set_clip_enabled(&mut doc, "overlay", false);
+        assert_eq!(visual_clip_at(&doc, 1250).unwrap().clip_id, "c1");
     }
 }

@@ -254,6 +254,11 @@ pub struct PackEntry {
 }
 
 pub trait PackWriter: Send + Sync {
+    /// 本地文件系统实现返回包根目录，供桌面端定位已生成的 `.sdwpack`。
+    fn root(&self) -> Option<&Path> {
+        None
+    }
+
     fn write(
         &self,
         project_id: &ProjectId,
@@ -1244,6 +1249,19 @@ pub trait AgentRepo: Send + Sync {
         limit: usize,
         after: Option<&str>,
     ) -> RepoResult<Vec<AgentSession>>;
+    /// 用户可见会话。内部提示词子会话 (`prompt_refiner`) 必须隐藏。
+    fn list_visible_sessions(
+        &self,
+        project_id: Option<&ProjectId>,
+        limit: usize,
+        after: Option<&str>,
+    ) -> RepoResult<Vec<AgentSession>> {
+        Ok(self
+            .list_sessions(project_id, limit, after)?
+            .into_iter()
+            .filter(|session| session.identity != sdw_domain::agent::PROMPT_REFINER_IDENTITY)
+            .collect())
+    }
     fn append_message(&self, message: &AgentMessage) -> RepoResult<()>;
     fn messages(&self, session_id: &AgentSessionId, limit: usize) -> RepoResult<Vec<AgentMessage>>;
 }

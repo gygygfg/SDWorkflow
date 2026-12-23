@@ -14,9 +14,15 @@ test("mobile viewport keeps the topbar readable and inside the screen", async ({
 	const brand = await page.locator(".logo").boundingBox();
 	const nav = await page.locator(".views").boundingBox();
 	const firstButton = await page.locator(".view-tab").first().boundingBox();
+	const sidebarToggle = await page.getByTestId("sidebar-toggle").boundingBox();
+	const agentToggle = await page.getByTestId("agent-toggle").boundingBox();
+	const statusbar = await page.locator(".statusbar").boundingBox();
 	expect(brand).not.toBeNull();
 	expect(nav).not.toBeNull();
 	expect(firstButton).not.toBeNull();
+	expect(sidebarToggle).not.toBeNull();
+	expect(agentToggle).not.toBeNull();
+	expect(statusbar).not.toBeNull();
 
 	// 导航单独占一行，在品牌下方。
 	expect(must(nav).y).toBeGreaterThan(must(brand).y);
@@ -24,6 +30,13 @@ test("mobile viewport keeps the topbar readable and inside the screen", async ({
 	expect(must(firstButton).height).toBeLessThan(40);
 	expect(must(firstButton).width).toBeGreaterThan(40);
 	expect(must(nav).width).toBeGreaterThan(200);
+	// 手机端保留左栏和 Agent 的明确入口，底部状态栏不把页面撑出屏幕。
+	expect(must(sidebarToggle).width).toBeGreaterThanOrEqual(32);
+	expect(must(sidebarToggle).height).toBeGreaterThanOrEqual(32);
+	expect(must(agentToggle).width).toBeGreaterThanOrEqual(40);
+	expect(must(agentToggle).height).toBeGreaterThanOrEqual(32);
+	expect(must(statusbar).height).toBeLessThanOrEqual(40);
+	expect(must(statusbar).y + must(statusbar).height).toBeLessThanOrEqual(844);
 
 	const overflow = await page.evaluate(
 		() => document.documentElement.scrollWidth - window.innerWidth,

@@ -218,6 +218,52 @@ pub struct Job {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+pub struct CostItem {
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub quantity: f64,
+    #[serde(default)]
+    pub unit: String,
+    #[serde(default)]
+    pub unit_price: f64,
+    #[serde(default)]
+    pub subtotal: f64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct CostAsk {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub total: f64,
+    #[serde(default)]
+    pub currency: String,
+    #[serde(default)]
+    pub confidence: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub items: Vec<CostItem>,
+    #[serde(default)]
+    pub local_available: bool,
+    #[serde(default)]
+    pub local_reason: String,
+    #[serde(default)]
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct CostDecisionResponse {
+    #[serde(default)]
+    pub accepted: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct Episode {
     #[serde(default)]
     pub id: String,
@@ -515,6 +561,8 @@ pub struct Export {
     pub sha256: String,
     #[serde(default)]
     pub created_at: i64,
+    #[serde(default)]
+    pub file_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -523,6 +571,8 @@ pub struct JianYingExport {
     pub export: Export,
     #[serde(default)]
     pub draft_name: String,
+    #[serde(default)]
+    pub draft_dir: Option<String>,
     #[serde(default)]
     pub duration_ms: u64,
     #[serde(default)]
@@ -572,6 +622,10 @@ pub struct ExportCheck {
     #[serde(default)]
     pub warnings: Vec<ExportIssue>,
     #[serde(default)]
+    pub export_dir: Option<String>,
+    #[serde(default)]
+    pub export_total_bytes: u64,
+    #[serde(default)]
     pub timeline: Option<ExportTimelineSummary>,
 }
 
@@ -585,6 +639,8 @@ pub struct Pack {
     pub size_bytes: u64,
     #[serde(default)]
     pub created_at: i64,
+    #[serde(default)]
+    pub file_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -863,12 +919,76 @@ pub struct AgentProgressEvent {
     pub error: Option<String>,
 }
 
+#[derive(Clone, Debug)]
+pub enum AgentLiveEvent {
+    Progress(AgentProgressEvent),
+    UserAskChanged,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct AgentSessionDetail {
     #[serde(default)]
     pub session: AgentSession,
     #[serde(default)]
     pub messages: Vec<AgentMessage>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct AgentChatResponse {
+    #[serde(default)]
+    pub session: AgentSession,
+    #[serde(default)]
+    pub messages: Vec<AgentMessage>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct AgentUserAskOption {
+    #[serde(default)]
+    pub value: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub group: Option<String>,
+    #[serde(default)]
+    pub preview_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct AgentUserAsk {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub question: String,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default)]
+    pub options: Vec<AgentUserAskOption>,
+    #[serde(default)]
+    pub multiple: bool,
+    #[serde(default)]
+    pub allow_cancel: bool,
+    #[serde(default)]
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct AgentUserAskAnswerResponse {
+    #[serde(default)]
+    pub accepted: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct AgentCancelResponse {
+    #[serde(default)]
+    pub accepted: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

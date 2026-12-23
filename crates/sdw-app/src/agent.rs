@@ -3,11 +3,14 @@
 //! 安全边界与作业执行器一致：只允许 loopback 模型地址；云端调用必须先接入
 //! 花费确认网关。工具面由 `ToolExecutor` 注入，本层不关心具体工具实现。
 
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Instant;
 
 use async_trait::async_trait;
 use serde_json::json;
+use tokio::sync::watch;
 
 use sdw_domain::agent::{
     default_agent_identity, derived_title, AgentMessage, AgentSession, ToolSpec,
@@ -37,6 +40,7 @@ pub const ASK_USER_TOOL: &str = "ask_user";
 pub const CONTEXT_CHAR_BUDGET: usize = 24_000;
 const MAX_ASK_USER_OPTIONS: usize = 60;
 const MAX_ASK_USER_TEXT_CHARS: usize = 800;
+const AGENT_CANCELLED_MESSAGE: &str = "Agent 已暂停";
 
 /// 历史压缩：只压缩超过预算、即将被丢弃的旧轮次，最多读 12k 字符。
 const SUMMARY_MAX_CHARS: usize = 12_000;
@@ -90,6 +94,32 @@ impl ToolApprovalGate for AllowAllApprovals {
     }
 }
 
+#[derive(Clone)]
+struct CancelSignal {
+    rx: watch::Receiver<bool>,
+}
+
+impl CancelSignal {
+    fn is_cancelled(&self) -> bool {
+        *self.rx.borrow()
+    }
+}
+
+struct ActiveRunGuard {
+    runs: Arc<StdMutex<HashMap<AgentSessionId, watch::Sender<bool>>>>,
+    session_id: AgentSessionId,
+}
+
+impl Drop for ActiveRunGuard {
+    fn drop(&mut self) {
+        let mut runs = self
+            .runs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        runs.remove(&self.session_id);
+    }
+}
+
 pub struct AgentService {
     sessions: Arc<dyn AgentRepo>,
     projects: Arc<dyn ProjectRepo>,
@@ -101,6 +131,7 @@ pub struct AgentService {
     approval_policy: Arc<dyn ToolApprovalPolicy>,
     user_asks: Option<Arc<dyn UserAskGate>>,
     style_choices: Option<Arc<dyn StyleChoiceProvider>>,
+    runs: Arc<StdMutex<HashMap<AgentSessionId, watch::Sender<bool>>>>,
     events: SharedEventSink,
     error_logger: Option<Arc<dyn Fn(&str, serde_json::Value) + Send + Sync>>,
 }
@@ -126,6 +157,7 @@ impl AgentService {
             approval_policy: Arc::new(NoApprovalPolicy),
             user_asks: None,
             style_choices: None,
+            runs: Arc::new(StdMutex::new(HashMap::new())),
             events,
             error_logger: None,
         }
@@ -273,7 +305,7 @@ impl AgentService {
         let limit = clamp_limit(limit);
         let items = self
             .sessions
-            .list_sessions(Some(&project_id), limit + 1, cursor)?;
+            .list_visible_sessions(Some(&project_id), limit + 1, cursor)?;
         Ok(finish(items, limit, |s| s.id.to_string()))
     }
 
@@ -312,13 +344,63 @@ impl AgentService {
         specs
     }
 
+    fn begin_run(
+        &self,
+        session_id: AgentSessionId,
+    ) -> Result<(CancelSignal, ActiveRunGuard), AppError> {
+        let mut runs = self
+            .runs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if runs.contains_key(&session_id) {
+            return Err(AppError::conflict("该会话的 Agent 正在运行，请先暂停"));
+        }
+        let (tx, rx) = watch::channel(false);
+        runs.insert(session_id, tx);
+        Ok((
+            CancelSignal { rx },
+            ActiveRunGuard {
+                runs: self.runs.clone(),
+                session_id,
+            },
+        ))
+    }
+
+    /// 请求暂停指定会话当前运行的 Agent。返回 `false` 表示该会话没有正在运行的轮次。
+    pub fn cancel_chat(&self, session_id: AgentSessionId) -> bool {
+        let runs = self
+            .runs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(tx) = runs.get(&session_id) else {
+            return false;
+        };
+        tx.send(true).is_ok()
+    }
+
     /// 运行一轮对话：落库用户消息 → 反复调用模型/工具 → 落库最终回答。
     pub async fn chat(
         &self,
         session_id: AgentSessionId,
         content: &str,
     ) -> Result<ChatOutcome, AppError> {
-        self.chat_with_depth(session_id, content, 0).await
+        let (cancel, _guard) = self.begin_run(session_id)?;
+        let before_ids: HashSet<String> = self
+            .sessions
+            .messages(&session_id, HISTORY_LIMIT)?
+            .into_iter()
+            .map(|message| message.id.to_string())
+            .collect();
+        let outcome = self.chat_with_depth(session_id, content, 0, cancel).await;
+        if outcome.as_ref().is_err_and(is_agent_cancelled) {
+            let mut session = self.get_session(session_id)?;
+            session.touch();
+            self.sessions.update_session(&session)?;
+            let messages = self.record_cancelled_turn(&session, &before_ids)?;
+            self.publish(&session);
+            return Ok(ChatOutcome { session, messages });
+        }
+        outcome
     }
 
     fn chat_with_depth<'a>(
@@ -326,6 +408,7 @@ impl AgentService {
         session_id: AgentSessionId,
         content: &'a str,
         depth: usize,
+        cancel: CancelSignal,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<ChatOutcome, AppError>> + Send + 'a>,
     > {
@@ -338,13 +421,24 @@ impl AgentService {
             }
             let started = Instant::now();
             self.publish_progress(&session, "started", json!({ "step": 0 }));
-            let outcome = self.chat_inner(session.clone(), content, depth).await;
+            let outcome = self
+                .chat_inner(session.clone(), content, depth, cancel)
+                .await;
             let elapsed_ms = started.elapsed().as_millis() as u64;
             match &outcome {
                 Ok(_) => self.publish_progress(
                     &session,
                     "completed",
                     json!({ "ok": true, "elapsed_ms": elapsed_ms }),
+                ),
+                Err(error) if is_agent_cancelled(error) => self.publish_progress(
+                    &session,
+                    "cancelled",
+                    json!({
+                        "ok": false,
+                        "elapsed_ms": elapsed_ms,
+                        "error": AGENT_CANCELLED_MESSAGE,
+                    }),
                 ),
                 Err(error) => self.publish_progress(
                     &session,
@@ -365,6 +459,7 @@ impl AgentService {
         mut session: AgentSession,
         content: &str,
         depth: usize,
+        cancel: CancelSignal,
     ) -> Result<ChatOutcome, AppError> {
         let session_id = session.id;
         let user_message = AgentMessage::user(session_id, content)?;
@@ -402,6 +497,9 @@ impl AgentService {
         let mut round = 0u64;
 
         loop {
+            if cancel.is_cancelled() {
+                return Err(agent_cancelled_error());
+            }
             round += 1;
             if let Some(keep_from) = trim_plan(&history) {
                 let dropped: Vec<AgentMessage> = history.drain(0..keep_from).collect();
@@ -409,15 +507,24 @@ impl AgentService {
                 // 首次溢出时让模型把被丢弃的旧轮次压成摘要；失败就退回“已省略”提示。
                 if !compact_attempted {
                     compact_attempted = true;
-                    if let Ok(Some(text)) = self.summarize_history(&session, &route, &dropped).await
+                    if let Ok(Some(text)) = self
+                        .summarize_history(&session, &route, &dropped, &cancel)
+                        .await
                     {
                         compacted = Some(text);
                         omitted = 0;
                     }
                 }
             }
+            let project = match session.project_id {
+                Some(project_id) => self.projects.get(&project_id)?,
+                None => None,
+            };
             let mut prompt = Vec::with_capacity(history.len() + 3);
-            prompt.push(AgentMessage::system(session_id, system_prompt()));
+            prompt.push(AgentMessage::system(
+                session_id,
+                system_prompt(project.as_ref()),
+            ));
             if let Some(text) = &compacted {
                 prompt.push(AgentMessage::system(
                     session_id,
@@ -433,17 +540,18 @@ impl AgentService {
             prompt.extend(history.iter().cloned());
 
             let summary = format!("Agent 对话「{}」第 {} 轮模型调用", session.title, round);
-            let ticket = self
-                .costs
-                .authorize_text(
+            let ticket = race_cancel(
+                &cancel,
+                self.costs.authorize_text(
                     &route,
                     summary,
                     text_estimate_chars(&prompt),
                     MAX_OUTPUT_TOKENS,
                     format!("agent:{session_id}"),
                     session.project_id,
-                )
-                .await?;
+                ),
+            )
+            .await??;
 
             step += 1;
             self.publish_progress(
@@ -451,12 +559,16 @@ impl AgentService {
                 "thinking",
                 json!({ "step": step, "round": round }),
             );
-            let reply = self
-                .model
-                .chat(&route, &prompt, &tools, MAX_OUTPUT_TOKENS)
-                .await
-                .map_err(gateway_error)?;
+            let reply = race_cancel(
+                &cancel,
+                self.model.chat(&route, &prompt, &tools, MAX_OUTPUT_TOKENS),
+            )
+            .await?
+            .map_err(gateway_error)?;
             self.costs.settle(&ticket, reply.usage)?;
+            if cancel.is_cancelled() {
+                return Err(agent_cancelled_error());
+            }
 
             let content = reply.content.unwrap_or_default().trim().to_string();
             if reply.tool_calls.is_empty() {
@@ -491,7 +603,11 @@ impl AgentService {
                     }),
                 );
                 let tool_started = Instant::now();
-                let result = self.run_tool(&session, depth, &call).await;
+                let result = if cancel.is_cancelled() {
+                    cancelled_tool_result()
+                } else {
+                    self.run_tool(&session, depth, &call, &cancel).await
+                };
                 if let Some(guide) = result.get("guide") {
                     self.publish_ui_guide(&session, guide);
                 }
@@ -521,6 +637,9 @@ impl AgentService {
                 let text = serde_json::to_string(&result).unwrap_or_else(|_| "null".into());
                 let message = AgentMessage::tool(session_id, call.id, text)?;
                 self.append(&message, &mut history, &mut turn)?;
+                if cancel.is_cancelled() {
+                    continue;
+                }
                 if result
                     .get("stop")
                     .and_then(serde_json::Value::as_bool)
@@ -535,6 +654,9 @@ impl AgentService {
                     );
                 }
             }
+            if cancel.is_cancelled() {
+                return Err(agent_cancelled_error());
+            }
             if let Some(content) = stop_turn {
                 let message = AgentMessage::assistant(session_id, content, Vec::new())?;
                 self.append(&message, &mut history, &mut turn)?;
@@ -545,6 +667,39 @@ impl AgentService {
                 });
             }
         }
+    }
+
+    fn record_cancelled_turn(
+        &self,
+        session: &AgentSession,
+        before_ids: &HashSet<String>,
+    ) -> Result<Vec<AgentMessage>, AppError> {
+        let history = self.sessions.messages(&session.id, HISTORY_LIMIT)?;
+        let mut answered: HashSet<String> = history
+            .iter()
+            .filter(|message| message.role == sdw_domain::agent::AgentRole::Tool)
+            .filter_map(|message| message.tool_call_id.clone())
+            .collect();
+        for message in history.iter().filter(|message| {
+            !before_ids.contains(&message.id.to_string())
+                && message.role == sdw_domain::agent::AgentRole::Assistant
+        }) {
+            for call in &message.tool_calls {
+                if !answered.insert(call.id.clone()) {
+                    continue;
+                }
+                let result = cancelled_tool_result().to_string();
+                let message = AgentMessage::tool(session.id, call.id.clone(), result)?;
+                self.sessions.append_message(&message)?;
+            }
+        }
+        let message = AgentMessage::assistant(session.id, "已暂停本次运行。", Vec::new())?;
+        self.sessions.append_message(&message)?;
+        let current = self.sessions.messages(&session.id, HISTORY_LIMIT)?;
+        Ok(current
+            .into_iter()
+            .filter(|message| !before_ids.contains(&message.id.to_string()))
+            .collect())
     }
 
     fn append(
@@ -564,12 +719,18 @@ impl AgentService {
         session: &AgentSession,
         depth: usize,
         call: &sdw_domain::agent::ToolCall,
+        cancel: &CancelSignal,
     ) -> serde_json::Value {
         if call.name == ASK_USER_TOOL {
-            return self.run_ask_user_tool(session, &call.arguments).await;
+            return self
+                .run_ask_user_tool(session, &call.arguments, cancel)
+                .await;
         }
         if call.name == "job_create" {
-            if let Err(result) = self.ensure_generation_style(session, &call.arguments).await {
+            if let Err(result) = self
+                .ensure_generation_style(session, &call.arguments, cancel)
+                .await
+            {
                 return result;
             }
         }
@@ -585,7 +746,11 @@ impl AgentService {
                 arguments: call.arguments.clone(),
                 created_at: sdw_domain::time::now_ms(),
             };
-            if self.approvals.ask(ask).await == sdw_domain::agent::ToolDecision::Reject {
+            let decision = match race_cancel(cancel, self.approvals.ask(ask)).await {
+                Ok(decision) => decision,
+                Err(_) => return cancelled_tool_result(),
+            };
+            if decision == sdw_domain::agent::ToolDecision::Reject {
                 return json!({
                     "error": format!("用户拒绝了这个工具调用：{}", call.name),
                     "tool": call.name,
@@ -594,11 +759,18 @@ impl AgentService {
             }
         }
         if call.name == SUBAGENT_TOOL {
-            match self.run_subtask(session, depth, &call.arguments).await {
+            match self
+                .run_subtask(session, depth, &call.arguments, cancel)
+                .await
+            {
                 Ok(value) => value,
+                Err(error) if is_agent_cancelled(&error) => cancelled_tool_result(),
                 Err(error) => json!({ "error": error.to_string() }),
             }
         } else {
+            if cancel.is_cancelled() {
+                return cancelled_tool_result();
+            }
             let Some(project_id) = session.project_id else {
                 return json!({ "error": "该会话未绑定工程，无法执行工具" });
             };
@@ -612,6 +784,7 @@ impl AgentService {
         &self,
         session: &AgentSession,
         arguments: &serde_json::Value,
+        cancel: &CancelSignal,
     ) -> serde_json::Value {
         let Some(gate) = &self.user_asks else {
             return json!({
@@ -635,7 +808,10 @@ impl AgentService {
             allow_cancel: parsed.allow_cancel,
             created_at: sdw_domain::time::now_ms(),
         };
-        let answer = gate.ask(ask).await;
+        let answer = match race_cancel(cancel, gate.ask(ask)).await {
+            Ok(answer) => answer,
+            Err(_) => return cancelled_tool_result(),
+        };
         if answer.cancelled || answer.selected.is_empty() {
             return json!({
                 "question": parsed.question,
@@ -669,6 +845,7 @@ impl AgentService {
         &self,
         session: &AgentSession,
         arguments: &serde_json::Value,
+        cancel: &CancelSignal,
     ) -> Result<(), serde_json::Value> {
         let kind = arguments.get("kind").and_then(serde_json::Value::as_str);
         if !matches!(kind, Some("image" | "video")) {
@@ -714,8 +891,9 @@ impl AgentService {
                 "requires_style": true,
             }));
         }
-        let answer = gate
-            .ask(UserAsk {
+        let answer = race_cancel(
+            cancel,
+            gate.ask(UserAsk {
                 id: String::new(),
                 session_id: session.id,
                 project_id: Some(project_id),
@@ -728,8 +906,10 @@ impl AgentService {
                 multiple: false,
                 allow_cancel: true,
                 created_at: sdw_domain::time::now_ms(),
-            })
-            .await;
+            }),
+        )
+        .await
+        .map_err(|_| cancelled_tool_result())?;
         let Some(style_id) = answer
             .selected
             .first()
@@ -809,6 +989,7 @@ impl AgentService {
         parent: &AgentSession,
         depth: usize,
         arguments: &serde_json::Value,
+        cancel: &CancelSignal,
     ) -> Result<serde_json::Value, AppError> {
         if depth + 1 >= MAX_SUBAGENT_DEPTH {
             return Err(AppError::Domain(sdw_domain::DomainError::validation(
@@ -837,7 +1018,9 @@ impl AgentService {
             project_id: parent.project_id,
             title: Some(title),
         })?;
-        let outcome = self.chat_with_depth(child.id, prompt, depth + 1).await?;
+        let outcome = self
+            .chat_with_depth(child.id, prompt, depth + 1, cancel.clone())
+            .await?;
         let text = outcome
             .messages
             .iter()
@@ -858,6 +1041,7 @@ impl AgentService {
         session: &AgentSession,
         route: &crate::ports::ModelRoute,
         dropped: &[AgentMessage],
+        cancel: &CancelSignal,
     ) -> Result<Option<String>, AppError> {
         let transcript = transcript_for_summary(dropped);
         if transcript.chars().count() < SUMMARY_MIN_CHARS {
@@ -871,22 +1055,25 @@ impl AgentService {
             ),
             AgentMessage::user(session.id, transcript)?,
         ];
-        let ticket = self
-            .costs
-            .authorize_text(
+        let ticket = race_cancel(
+            cancel,
+            self.costs.authorize_text(
                 route,
                 format!("Agent 对话「{}」历史摘要", session.title),
                 text_estimate_chars(&messages),
                 SUMMARY_OUTPUT_TOKENS,
                 format!("agent:{}:summary", session.id),
                 session.project_id,
-            )
-            .await?;
-        let reply = self
-            .model
-            .chat(route, &messages, &[], SUMMARY_OUTPUT_TOKENS)
-            .await
-            .map_err(gateway_error)?;
+            ),
+        )
+        .await??;
+        let reply = race_cancel(
+            cancel,
+            self.model
+                .chat(route, &messages, &[], SUMMARY_OUTPUT_TOKENS),
+        )
+        .await?
+        .map_err(gateway_error)?;
         self.costs.settle(&ticket, reply.usage)?;
         Ok(reply
             .content
@@ -1220,9 +1407,88 @@ fn subagent_spec() -> Result<ToolSpec, AppError> {
     .map_err(AppError::Domain)
 }
 
-fn system_prompt() -> String {
+fn agent_cancelled_error() -> AppError {
+    AppError::conflict(AGENT_CANCELLED_MESSAGE)
+}
+
+fn is_agent_cancelled(error: &AppError) -> bool {
+    matches!(error, AppError::Conflict(message) if message == AGENT_CANCELLED_MESSAGE)
+}
+
+fn cancelled_tool_result() -> serde_json::Value {
+    json!({
+        "cancelled": true,
+        "message": "用户已暂停 Agent 运行",
+    })
+}
+
+async fn race_cancel<T>(
+    cancel: &CancelSignal,
+    future: impl Future<Output = T>,
+) -> Result<T, AppError> {
+    if cancel.is_cancelled() {
+        return Err(agent_cancelled_error());
+    }
+    let rx = cancel.rx.clone();
+    tokio::select! {
+        biased;
+        _ = wait_for_cancel(rx) => Err(agent_cancelled_error()),
+        output = future => Ok(output),
+    }
+}
+
+async fn wait_for_cancel(mut rx: watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+fn env_value(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let mut out = String::with_capacity(trimmed.len());
+    for ch in trimmed.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn project_environment_prompt(project: &sdw_domain::project::Project) -> String {
+    let mut out = String::from(
+        "当前项目环境变量（每轮从项目设定实时读取，修改后立即生效；空值表示未设置）：\n",
+    );
+    out.push_str("PROJECT_NAME=");
+    out.push_str(&env_value(&project.name));
+    out.push('\n');
+    for (key, value) in project.creative.environment_variables() {
+        out.push_str(key);
+        out.push('=');
+        out.push_str(&env_value(&value));
+        out.push('\n');
+    }
+    out
+}
+
+fn system_prompt(project: Option<&sdw_domain::project::Project>) -> String {
     let profile = default_agent_identity();
-    format!("{}\n\n{SHARED_RULES}\n\n工具已自动限定在用户当前打开的工程内；不要索要、猜测或输出工程 ID。", profile.prompt)
+    let environment = project
+        .map(project_environment_prompt)
+        .unwrap_or_else(|| "当前项目环境变量：未绑定工程。".to_string());
+    format!(
+        "{}\n\n{SHARED_RULES}\n\n{environment}\n工具已自动限定在用户当前打开的工程内；\
+         项目环境变量只代表当前工程，不要索要、猜测或输出工程 ID。",
+        profile.prompt
+    )
 }
 
 fn gateway_error(error: GatewayError) -> AppError {
@@ -1428,6 +1694,24 @@ mod tests {
         }
     }
 
+    struct HangingModel {
+        started: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl AgentModel for HangingModel {
+        async fn chat(
+            &self,
+            _route: &ModelRoute,
+            _messages: &[AgentMessage],
+            _tools: &[ToolSpec],
+            _max_output_tokens: u64,
+        ) -> Result<AgentReply, GatewayError> {
+            self.started.notify_one();
+            std::future::pending::<Result<AgentReply, GatewayError>>().await
+        }
+    }
+
     struct Tools {
         calls: Mutex<Vec<(String, Value)>>,
         result: Result<Value, String>,
@@ -1587,6 +1871,7 @@ mod tests {
     struct Fixture {
         svc: AgentService,
         sessions: Arc<Sessions>,
+        projects: Arc<Projects>,
         model: Arc<ScriptedModel>,
         tools: Arc<Tools>,
         gate: Arc<Gate>,
@@ -1675,6 +1960,7 @@ mod tests {
         Fixture {
             svc,
             sessions,
+            projects,
             model,
             tools,
             gate,
@@ -1747,11 +2033,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn existing_session_reads_updated_project_environment_each_turn() {
+        let f = fixture(
+            None,
+            vec![reply(Some("第一轮"), vec![]), reply(Some("第二轮"), vec![])],
+            Tools::ok(json!({})),
+            Ok(Some(route())),
+        );
+        let session = f
+            .svc
+            .list_sessions(Some(f.project_id), 10, None)
+            .unwrap()
+            .items[0]
+            .id;
+
+        let mut project = f.projects.get(&f.project_id).unwrap().unwrap();
+        let mut creative = project.creative.clone();
+        creative.genre = "悬疑".into();
+        creative.logline = "雨夜里的最后一班地铁".into();
+        creative.scenes = vec!["雨夜天台".into(), "旧仓库".into()];
+        project.update_creative(creative).unwrap();
+        f.projects.update(&project).unwrap();
+
+        f.svc.chat(session, "先读当前设定").await.unwrap();
+        {
+            let seen = f.model.seen.lock().unwrap();
+            let system = &seen[0][0].content;
+            assert!(system.contains("PROJECT_GENRE=悬疑"));
+            assert!(system.contains("PROJECT_LOGLINE=雨夜里的最后一班地铁"));
+            assert!(system.contains("PROJECT_SCENES=雨夜天台,旧仓库"));
+            assert!(!system.contains("PROJECT_ID="));
+        }
+
+        let mut project = f.projects.get(&f.project_id).unwrap().unwrap();
+        let mut creative = project.creative.clone();
+        creative.genre = "科幻".into();
+        creative.logline = "星港失联".into();
+        creative.premise = "第一行\n第二行".into();
+        creative.scenes = vec!["星港".into()];
+        project.update_creative(creative).unwrap();
+        f.projects.update(&project).unwrap();
+
+        f.svc.chat(session, "再用新设定").await.unwrap();
+        let seen = f.model.seen.lock().unwrap();
+        let system = &seen[1][0].content;
+        assert!(system.contains("PROJECT_GENRE=科幻"));
+        assert!(system.contains("PROJECT_LOGLINE=星港失联"));
+        assert!(system.contains("PROJECT_PREMISE=第一行\\n第二行"));
+        assert!(system.contains("PROJECT_SCENES=星港"));
+        assert!(!system.contains("PROJECT_GENRE=悬疑"));
+    }
+
+    #[tokio::test]
     async fn tool_error_is_fed_back_instead_of_aborting() {
         let call = ToolCall::new("call-1", "project_list", json!({})).unwrap();
         let Fixture {
             svc,
             sessions,
+            projects: _,
             model,
             tools,
             events,
@@ -1845,6 +2184,75 @@ mod tests {
             f.svc.chat(session, "hi").await.unwrap_err(),
             AppError::Unavailable(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn cancel_chat_interrupts_model_wait_and_records_pause() {
+        let sessions = Arc::new(Sessions::default());
+        let projects = Arc::new(Projects::default());
+        let project = Project::new(ProjectId::new(), "暂停测试", "/tmp/pause-test").unwrap();
+        ProjectRepo::insert(projects.as_ref(), &project).unwrap();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let events = Arc::new(Events::default());
+        let costs = Arc::new(CostService::new(
+            Arc::new(FixedEstimator {
+                total: 0.0,
+                threshold: 1.0,
+            }),
+            Arc::new(Gate {
+                decision: Mutex::new(CostDecision::Approve),
+                asks: Mutex::new(Vec::new()),
+            }),
+            empty_ledger(),
+            BudgetPolicy::default(),
+        ));
+        let svc = Arc::new(AgentService::new(
+            sessions.clone(),
+            projects,
+            Arc::new(Routes {
+                route: Ok(Some(route())),
+            }),
+            Arc::new(HangingModel {
+                started: started.clone(),
+            }),
+            Arc::new(Tools::ok(json!({}))),
+            costs,
+            events.clone(),
+        ));
+        let session = svc
+            .create_session(NewAgentSession {
+                project_id: Some(project.id),
+                title: None,
+            })
+            .unwrap();
+        let task = {
+            let svc = svc.clone();
+            tokio::spawn(async move { svc.chat(session.id, "先想一下").await })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(2), started.notified())
+            .await
+            .expect("model should start");
+        assert!(svc.cancel_chat(session.id));
+
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .expect("chat should stop promptly")
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome.messages.last().unwrap().content, "已暂停本次运行。");
+        assert_eq!(outcome.messages[0].role.as_str(), "user");
+        assert_eq!(
+            sessions.messages.lock().unwrap().last().unwrap().content,
+            "已暂停本次运行。"
+        );
+        let progress = events.progress.lock().unwrap();
+        assert!(progress
+            .iter()
+            .any(|event| event.get("phase").and_then(Value::as_str) == Some("cancelled")));
+        assert!(!progress
+            .iter()
+            .any(|event| event.get("phase").and_then(Value::as_str) == Some("failed")));
+        assert!(!svc.cancel_chat(session.id));
     }
 
     #[test]

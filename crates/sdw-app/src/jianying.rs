@@ -1,4 +1,5 @@
-//! 剪映草稿生成：把时间轴映射成 `draft_content.json` + `draft_meta_info.json` + 媒体包。
+//! 剪映草稿生成：把时间轴映射成 `draft_info.json` / `draft_content.json`
+//! + `draft_meta_info.json` + 媒体包。
 //!
 //! 这里只生成数据与 ZIP，不直接读写文件系统。媒体文件的最终绝对路径由调用方
 //! 通过 `JianYingSource::media_path` 注入，这样同一台机器上的剪映可以直接打开。
@@ -52,6 +53,63 @@ fn next_id() -> String {
 
 fn draft_id() -> String {
     Uuid::new_v4().hyphenated().to_string().to_uppercase()
+}
+
+fn draft_material_records(document: &Value, now_us: u64) -> Vec<Value> {
+    let mut records = Vec::new();
+    for (kind, is_audio) in [("videos", false), ("audios", true)] {
+        let Some(materials) = document
+            .pointer(&format!("/materials/{kind}"))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        for material in materials {
+            let Some(path) = material.get("path").and_then(Value::as_str) else {
+                continue;
+            };
+            if path.trim().is_empty() {
+                continue;
+            }
+            let name = material
+                .get(if is_audio { "name" } else { "material_name" })
+                .and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+                .or_else(|| {
+                    std::path::Path::new(path)
+                        .file_name()
+                        .and_then(|value| value.to_str())
+                })
+                .unwrap_or(path);
+            let media_type = if is_audio {
+                "music"
+            } else {
+                material
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("video")
+            };
+            let now_secs = now_us / 1_000_000;
+            records.push(json!({
+                "create_time": now_secs,
+                "duration": material.get("duration").and_then(Value::as_u64).unwrap_or(0),
+                "extra_info": name,
+                "file_Path": path,
+                "height": material.get("height").and_then(Value::as_u64).unwrap_or(0),
+                "id": Uuid::new_v4().hyphenated().to_string(),
+                "import_time": now_secs,
+                "import_time_ms": now_us,
+                "item_source": 1,
+                "md5": "",
+                "metetype": media_type,
+                "roughcut_time_range": { "duration": -1, "start": -1 },
+                "sub_time_range": { "duration": -1, "start": -1 },
+                "type": 0,
+                "width": material.get("width").and_then(Value::as_u64).unwrap_or(0),
+            }));
+        }
+    }
+    records
 }
 
 pub fn sanitize_draft_name(project_name: &str, short_id: &str) -> String {
@@ -265,6 +323,7 @@ fn add_video_material(
             .max(1)
             .saturating_mul(1000)
     };
+    let local_material_id = id.clone();
     materials.push(json!({
         "audio_fade": null,
         "category_id": "",
@@ -285,7 +344,7 @@ fn add_video_material(
         "duration": duration_us,
         "height": timeline.height,
         "id": id,
-        "local_material_id": "",
+        "local_material_id": local_material_id,
         "material_id": id,
         "material_name": source.file_name,
         "media_path": "",
@@ -643,6 +702,9 @@ pub fn build_draft(
         ));
     }
 
+    let draft_id = draft_id();
+    let now_secs = sdw_domain::time::now_ms().max(0) as u64 / 1000;
+    let now_us = now_secs.saturating_mul(1_000_000);
     let mut draft_content: Value = serde_json::from_str(DRAFT_CONTENT_TEMPLATE)
         .map_err(|error| AppError::internal(format!("内置剪映草稿模板损坏: {error}")))?;
     let platform_os = current_os();
@@ -671,9 +733,11 @@ pub fn build_draft(
     );
     object.insert("duration".into(), json!(duration_us));
     object.insert("fps".into(), json!(timeline.fps as f64));
-    object.insert("id".into(), json!(draft_id()));
+    object.insert("create_time".into(), json!(now_secs));
+    object.insert("id".into(), json!(&draft_id));
     object.insert("name".into(), json!(draft_name));
     object.insert("tracks".into(), Value::Array(tracks));
+    object.insert("update_time".into(), json!(now_secs));
     if let Some(materials) = object.get_mut("materials").and_then(Value::as_object_mut) {
         materials.insert("videos".into(), Value::Array(materials_videos));
         materials.insert("audios".into(), Value::Array(materials_audios));
@@ -682,19 +746,70 @@ pub fn build_draft(
         materials.insert("audio_fades".into(), Value::Array(materials_audio_fades));
     }
 
+    let total_material_bytes = sources
+        .values()
+        .map(|source| source.bytes.len() as u64)
+        .sum::<u64>();
+    let material_records = draft_material_records(&draft_content, now_us);
     let mut draft_meta_info: Value = serde_json::from_str(DRAFT_META_TEMPLATE)
         .map_err(|error| AppError::internal(format!("内置剪映草稿元信息模板损坏: {error}")))?;
     if let Some(meta) = draft_meta_info.as_object_mut() {
-        meta.insert("draft_fold_path".into(), json!(draft_dir.unwrap_or("")));
-        meta.insert("draft_id".into(), json!(draft_id()));
+        let draft_dir = draft_dir.unwrap_or("");
+        let draft_document = if cfg!(target_os = "windows") {
+            "draft_content.json"
+        } else {
+            "draft_info.json"
+        };
+        meta.insert("draft_fold_path".into(), json!(draft_dir));
+        meta.insert("draft_id".into(), json!(&draft_id));
+        meta.insert(
+            "draft_json_file".into(),
+            json!(if draft_dir.is_empty() {
+                String::new()
+            } else {
+                format!("{draft_dir}/{draft_document}")
+            }),
+        );
         meta.insert("draft_name".into(), json!(draft_name));
+        meta.insert(
+            "draft_root_path".into(),
+            json!(std::path::Path::new(draft_dir)
+                .parent()
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_default()),
+        );
+        meta.insert(
+            "draft_timeline_materials_size".into(),
+            json!(total_material_bytes),
+        );
+        meta.insert("streaming_edit_draft_ready".into(), json!(true));
+        meta.insert("tm_draft_create".into(), json!(now_us));
+        meta.insert("tm_draft_modified".into(), json!(now_us));
         meta.insert("tm_duration".into(), json!(duration_us));
+        if let Some(groups) = meta
+            .get_mut("draft_materials")
+            .and_then(Value::as_array_mut)
+        {
+            if let Some(group) = groups
+                .iter_mut()
+                .find(|group| group.get("type").and_then(Value::as_u64) == Some(0))
+            {
+                group["value"] = Value::Array(material_records);
+            } else {
+                groups.insert(0, json!({ "type": 0, "value": material_records }));
+            }
+        } else {
+            meta.insert(
+                "draft_materials".into(),
+                json!([{ "type": 0, "value": material_records }]),
+            );
+        }
     }
 
     let duration_ms = duration_us / 1000;
     let readme = format!(
         "SDWorkflow → 剪映草稿包\n\n\
-1. 解压整个文件夹（不要只拖出 draft_content.json），保持 media/ 与草稿文件在同一目录。\n\
+1. 解压整个文件夹（不要只拖出草稿 JSON），保持 media/ 与草稿文件在同一目录。\n\
 2. 把解压后的草稿文件夹复制到剪映的草稿位置：\n\
    Windows 默认：%LOCALAPPDATA%\\JianyingPro\\User Data\\Projects\\com.lveditor.draft\n\
    macOS 默认：~/Movies/JianyingPro/User Data/Projects/com.lveditor.draft\n\
@@ -771,12 +886,9 @@ pub fn package_zip(bundle: &JianYingBundle) -> Result<Vec<u8>, AppError> {
         let folder = &bundle.draft_name;
         let content = serde_json::to_vec_pretty(&bundle.draft_content)
             .map_err(|error| AppError::internal(error.to_string()))?;
-        write_zip_file(
-            &mut zip,
-            &format!("{folder}/draft_content.json"),
-            &content,
-            options,
-        )?;
+        for name in ["draft_info.json", "draft_content.json"] {
+            write_zip_file(&mut zip, &format!("{folder}/{name}"), &content, options)?;
+        }
         let meta = serde_json::to_vec_pretty(&bundle.draft_meta_info)
             .map_err(|error| AppError::internal(error.to_string()))?;
         write_zip_file(
@@ -922,6 +1034,24 @@ mod tests {
             .unwrap();
         assert_eq!(videos.len(), 2);
         assert_eq!(videos[1]["type"], "photo");
+        assert!(videos
+            .iter()
+            .all(|video| !video["local_material_id"].as_str().unwrap_or("").is_empty()));
+        assert_eq!(
+            bundle.draft_content["id"],
+            bundle.draft_meta_info["draft_id"]
+        );
+        let media_pool = bundle.draft_meta_info["draft_materials"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|group| group["type"] == 0)
+            .and_then(|group| group["value"].as_array())
+            .unwrap();
+        assert_eq!(media_pool.len(), 3);
+        assert_eq!(media_pool[0]["metetype"], "video");
+        assert_eq!(media_pool[1]["metetype"], "photo");
+        assert_eq!(media_pool[2]["metetype"], "music");
         let overlay_segment = &bundle.draft_content["tracks"][1]["segments"][0];
         assert_eq!(overlay_segment["clip"]["scale"]["x"], 0.5);
         assert_eq!(overlay_segment["clip"]["transform"]["x"], 0.5);
@@ -941,6 +1071,7 @@ mod tests {
             .map(|index| archive.by_index(index).unwrap().name().to_string())
             .collect::<Vec<_>>();
         assert!(names.contains(&"demo_1234/draft_content.json".to_string()));
+        assert!(names.contains(&"demo_1234/draft_info.json".to_string()));
         assert!(names.contains(&"demo_1234/media/main.mp4".to_string()));
         assert!(names.contains(&"demo_1234/README.txt".to_string()));
     }

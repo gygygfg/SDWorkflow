@@ -276,6 +276,16 @@ impl PackService {
             .ok_or_else(|| AppError::not_found(format!("打包记录 {id} 不存在")))
     }
 
+    pub fn file_path_for(&self, record: &PackRecord) -> Option<String> {
+        self.writer.root().map(|root| {
+            let path = root.join(&record.rel_path);
+            std::path::absolute(&path)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .into_owned()
+        })
+    }
+
     pub fn file(&self, id: &str) -> Result<PackFile, AppError> {
         let record = self.get(id)?;
         let bytes = self

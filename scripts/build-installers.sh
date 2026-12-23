@@ -3,7 +3,8 @@
 #
 #   scripts/build-installers.sh
 #   scripts/build-installers.sh --windows-only
-#   scripts/build-installers.sh --android-only --android-release
+#   scripts/build-installers.sh --android-only
+#   scripts/build-installers.sh --android-only --android-debug
 #   scripts/build-installers.sh --skip-ui
 #   scripts/build-installers.sh --no-publish
 #   scripts/build-installers.sh --notes "本次更新内容"
@@ -20,7 +21,8 @@ usage() {
   --windows-only      只打 Windows 安装包
   --android-only      只打 Android APK（不发布）
   --skip-ui           复用 ui/dist，不重建前端
-  --android-release   构建 Android release APK
+  --android-release   构建 Android release APK（默认）
+  --android-debug     仅构建 Android debug APK（不用于交付）
   --install           构建后安装 Android APK
   --no-publish        只打包，不自动发布更新
   --notes TEXT        发布说明（默认「自动构建发布 <版本>」，也可用 SDW_UPDATE_NOTES）
@@ -51,7 +53,7 @@ VERSION="$SDW_VERSION"
 DO_WINDOWS=1
 DO_ANDROID=1
 SKIP_UI=0
-ANDROID_RELEASE=0
+ANDROID_DEBUG=0
 INSTALL=0
 AUTO_PUBLISH=1
 NOTES="${SDW_UPDATE_NOTES:-}"
@@ -60,7 +62,8 @@ while [ $# -gt 0 ]; do
     --windows-only) DO_ANDROID=0; shift ;;
     --android-only) DO_WINDOWS=0; shift ;;
     --skip-ui) SKIP_UI=1; shift ;;
-    --android-release) ANDROID_RELEASE=1; shift ;;
+    --android-release) ANDROID_DEBUG=0; shift ;;
+    --android-debug) ANDROID_DEBUG=1; shift ;;
     --install) INSTALL=1; shift ;;
     --no-publish) AUTO_PUBLISH=0; shift ;;
     --notes)
@@ -77,6 +80,14 @@ if [ -n "${SDW_REHEARSAL:-}" ] || [ -n "${SDW_STUB_RENDER:-}" ]; then
 fi
 if [ -n "${SDW_UPDATE_ALLOW_UNSIGNED:-}" ]; then
   echo "拒绝打包：检测到 SDW_UPDATE_ALLOW_UNSIGNED。" >&2
+  exit 3
+fi
+
+# 一键安装包默认只交付生产构建，不带 Rune headless inspect 等测试/开发工具。
+if [ "$DO_WINDOWS" = 1 ] && ! grep -Fq \
+  'cargo build -p sdw-desktop --release --target x86_64-pc-windows-gnu --no-default-features' \
+  "$ROOT/scripts/windows/build-windows.sh"; then
+  echo "拒绝打包：Windows 构建没有关闭 Rune inspect/测试工具链。" >&2
   exit 3
 fi
 
@@ -152,17 +163,17 @@ if [ "$DO_ANDROID" = 1 ]; then
   echo
   echo "== 2/2 Android APK（$BASE_VERSION） =="
   ARGS=()
-  if [ "$ANDROID_RELEASE" = 1 ]; then
-    ARGS+=(--release)
-  else
+  if [ "$ANDROID_DEBUG" = 1 ]; then
     ARGS+=(--debug)
+  else
+    ARGS+=(--release)
   fi
   [ "$INSTALL" = 1 ] && ARGS+=(--install)
   scripts/android/build-apk.sh "${ARGS[@]}"
-  if [ "$ANDROID_RELEASE" = 1 ]; then
-    BUILT_APK="$(ls -1 "$ROOT"/dist/android/SDWorkflow-"${BASE_VERSION}"-release*.apk 2>/dev/null | head -1 || true)"
-  else
+  if [ "$ANDROID_DEBUG" = 1 ]; then
     BUILT_APK="$ROOT/dist/android/SDWorkflow-${BASE_VERSION}-debug.apk"
+  else
+    BUILT_APK="$ROOT/dist/android/SDWorkflow-${BASE_VERSION}-release.apk"
   fi
   [ -n "$BUILT_APK" ] && [ -f "$BUILT_APK" ] || { echo "没找到 Android APK" >&2; exit 1; }
   # 交付产物固定文件名，debug/release 由 BUILD.txt 的 android_mode 区分。
@@ -186,8 +197,11 @@ echo "== 汇总 =="
   if [ -n "$(git status --porcelain 2>/dev/null)" ]; then echo "git_dirty: true"; else echo "git_dirty: false"; fi
   echo "windows_setup: $(basename "${WINDOWS_SETUP:--}" 2>/dev/null || echo -)"
   echo "android_apk: $(basename "${ANDROID_APK:--}" 2>/dev/null || echo -)"
+  if [ "$DO_WINDOWS" = 1 ]; then
+    echo "windows_test_tools: excluded"
+  fi
   if [ "$DO_ANDROID" = 1 ]; then
-    if [ "$ANDROID_RELEASE" = 1 ]; then echo "android_mode: release"; else echo "android_mode: debug"; fi
+    if [ "$ANDROID_DEBUG" = 1 ]; then echo "android_mode: debug"; else echo "android_mode: release"; fi
   fi
 } > "$OUT_STAGE/BUILD.txt"
 

@@ -231,6 +231,7 @@ pub fn router() -> Router<Arc<AppState>> {
             "/agent/sessions/:id/messages",
             get(agent::messages).post(agent::chat),
         )
+        .route("/agent/sessions/:id/cancel", post(agent::cancel_chat))
         .route("/agent/tools", get(agent::tools))
         .route(
             "/agent/tool-approvals/pending",

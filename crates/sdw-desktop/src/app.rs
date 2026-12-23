@@ -4,15 +4,20 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rune::{AppSpec, CloseResponse, Key, KeyEvent, Latest, Pixels, TextEdit, Tx, Waker};
+use rune::{
+    AppSpec, CloseResponse, Key, KeyEvent, Latest, Pixels, TextEdit, Tx, Waker, WindowPlacement,
+};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::api::{Action, ActionResult, Client, FetchRequest, Snapshot};
+use crate::job_fields;
 use crate::model::*;
 use crate::photo::{Adjust, PhotoDoc};
 use crate::scene3d;
 use crate::timeline;
 use crate::ui::view;
+use crate::video_preview::{PreparedVideo, VideoPreview};
 use crate::workflow;
 
 pub const STYLE_FAMILIES: [(&str, &str); 9] = [
@@ -26,6 +31,98 @@ pub const STYLE_FAMILIES: [(&str, &str); 9] = [
     ("graphic", "极简图形信息"),
     ("experimental", "混合实验先锋"),
 ];
+
+pub const JOB_KINDS: [&str; 6] = ["text", "image", "video", "audio", "asr", "vision"];
+pub const AGENT_INPUT_MAX_CHARS: usize = 8_000;
+pub const APP_INSTANCE_ID: &str = "com.sdworkflow.desktop";
+const WINDOW_STATE_KEY: &str = "window.state";
+const WINDOW_STATE_DEBOUNCE_SECS: f64 = 0.4;
+const THUMBNAIL_STAGGER_SECS: f64 = 0.12;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedWindowState {
+    pub position: (i32, i32),
+    pub content_position: (i32, i32),
+    pub content_size: (u32, u32),
+    pub scale: f64,
+    pub maximized: bool,
+    pub full_screen: bool,
+    pub restore: Option<((i32, i32), (u32, u32))>,
+    pub display: Option<((i32, i32), (u32, u32))>,
+    pub work_area: Option<((i32, i32), (u32, u32))>,
+}
+
+impl From<WindowPlacement> for SavedWindowState {
+    fn from(placement: WindowPlacement) -> Self {
+        Self {
+            position: placement.position,
+            content_position: placement.content_position,
+            content_size: placement.content_size,
+            scale: placement.scale,
+            maximized: placement.maximized,
+            full_screen: placement.full_screen,
+            restore: placement.restore,
+            display: placement.display,
+            work_area: placement.work_area,
+        }
+    }
+}
+
+impl SavedWindowState {
+    pub fn into_placement(self) -> Option<WindowPlacement> {
+        let effective_size = self
+            .restore
+            .map(|(_, size)| size)
+            .unwrap_or(self.content_size);
+        if effective_size.0 == 0 || effective_size.1 == 0 {
+            return None;
+        }
+        let scale = if self.scale.is_finite() && self.scale > 0.0 {
+            self.scale
+        } else {
+            1.0
+        };
+        Some(WindowPlacement {
+            position: self.position,
+            content_position: self.content_position,
+            content_size: self.content_size,
+            scale,
+            maximized: self.maximized,
+            minimized: false,
+            full_screen: self.full_screen,
+            restore: self.restore,
+            display: self.display,
+            work_area: self.work_area,
+        })
+    }
+}
+
+pub fn load_window_placement() -> Option<WindowPlacement> {
+    let prefs = rune::prefs::Prefs::open(APP_INSTANCE_ID);
+    let saved: SavedWindowState = prefs.get(WINDOW_STATE_KEY)?;
+    saved.into_placement()
+}
+
+pub fn save_window_placement(placement: WindowPlacement) {
+    let mut prefs = rune::prefs::Prefs::open(APP_INSTANCE_ID);
+    let saved = SavedWindowState::from(placement);
+    if let Err(error) = prefs.set(WINDOW_STATE_KEY, &saved) {
+        eprintln!("保存窗口状态失败: {error}");
+    }
+}
+
+pub fn on_window_placement(state: &mut State, placement: WindowPlacement, tx: &mut Tx) -> bool {
+    state.window_placement = Some(placement);
+    tx.wake_after(Duration::from_secs_f64(WINDOW_STATE_DEBOUNCE_SECS));
+    false
+}
+
+pub fn flush_window_placement(state: &mut State) {
+    if let Some(placement) = state.window_placement.take() {
+        save_window_placement(placement);
+    }
+    state.window_placement_flush_at = None;
+}
 
 pub fn canonical_style_family(raw: &str) -> &'static str {
     let normalized = raw.trim().to_ascii_lowercase().replace(['-', ' '], "_");
@@ -533,6 +630,11 @@ pub struct ThumbFetch {
     pub rgba: Vec<u8>,
 }
 
+pub struct VideoFetch {
+    pub asset_id: String,
+    pub prepared: PreparedVideo,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TimelineDragMode {
     Move,
@@ -578,6 +680,7 @@ pub struct AgentRunStep {
 pub struct AgentRunTrace {
     pub active: bool,
     pub ok: Option<bool>,
+    pub cancelled: bool,
     pub steps: Vec<AgentRunStep>,
     pub started_at_ms: i64,
     pub final_elapsed_ms: Option<u64>,
@@ -605,6 +708,8 @@ pub struct State {
     pub service_error: Option<String>,
     service_boot_rx: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
     service_waker: Option<Waker>,
+    pub window_placement: Option<WindowPlacement>,
+    pub(crate) window_placement_flush_at: Option<f64>,
     pub tab: Tab,
     pub project_id: Option<String>,
     pub health: Option<Health>,
@@ -620,6 +725,7 @@ pub struct State {
     pub thumb_failed: HashSet<String>,
     pub thumb_current: Option<String>,
     pub thumb_loader: Latest<Result<ThumbFetch, String>>,
+    pub thumb_next_at: Option<f64>,
     pub blockout: Option<BlockoutResponse>,
     pub packs: Vec<Pack>,
     pub exports: Vec<Export>,
@@ -738,6 +844,8 @@ pub struct State {
     pub agent_session_id: Option<String>,
     pub agent_sessions_open: bool,
     pub agent_detail: Option<AgentSessionDetail>,
+    pub cost_pending: Option<CostAsk>,
+    pub cost_confirmation_enabled: bool,
     pub errors: Vec<String>,
 
     // UI 状态
@@ -753,12 +861,31 @@ pub struct State {
     pub review_note: TextEdit,
     pub review_picked: Vec<String>,
     pub review_detail_id: Option<String>,
+    pub review_rework_ids: Vec<String>,
+    pub review_rework_note: TextEdit,
+    pub review_preview_id: Option<String>,
+    pub review_preview_doc: Option<PhotoDoc>,
+    pub review_preview_requested: Option<String>,
+    pub review_preview_loading: bool,
+    pub review_preview_error: Option<String>,
+    pub review_video: Option<VideoPreview>,
+    pub review_video_requested: Option<String>,
     pub job_filter: usize,
     pub job_selected: Option<String>,
     pub job_kind: usize,
     pub job_prompt: TextEdit,
+    pub job_width: TextEdit,
+    pub job_height: TextEdit,
+    pub job_count: TextEdit,
+    pub job_duration_s: TextEdit,
+    pub job_fps: TextEdit,
+    pub job_seed: TextEdit,
+    pub job_ai_refine: bool,
+    pub job_ai_refine_rounds: u32,
+    pub job_first_frame_id: Option<String>,
     pub job_retry_open: bool,
-    pub job_retry_input: TextEdit,
+    pub job_retry_original: Option<Value>,
+    pub job_retry_fields: HashMap<String, TextEdit>,
     pub retrying_job_id: Option<String>,
     pub episode_editor_open: bool,
     pub episode_selected: Option<String>,
@@ -792,8 +919,13 @@ pub struct State {
     pub agent_tool_expanded: HashSet<String>,
     pub agent_tool_detail_expanded: HashSet<String>,
     pub agent_pending_user: Option<AgentPendingUser>,
+    pub agent_user_ask: Option<AgentUserAsk>,
+    pub agent_ask_selected: HashSet<String>,
+    pub agent_ask_submitting: bool,
+    pub agent_auto_send: bool,
+    pub agent_cancelling: bool,
     pub agent_drag_over: bool,
-    pub agent_progress_rx: Option<std::sync::mpsc::Receiver<AgentProgressEvent>>,
+    pub agent_live_rx: Option<std::sync::mpsc::Receiver<AgentLiveEvent>>,
     pub project_menu_open: bool,
     pub delete_confirm: Option<String>,
     pub loading: bool,
@@ -805,8 +937,14 @@ pub struct State {
     pub action_error: Option<String>,
     pub refresh: Latest<Result<Snapshot, String>>,
     pub action_loader: Latest<Result<ActionResult, String>>,
+    pub agent_ask_loader: Latest<Result<ActionResult, String>>,
+    pub agent_cancel_loader: Latest<Result<ActionResult, String>>,
     pub photo_loader: Latest<Result<PhotoFetch, String>>,
+    pub review_preview_loader: Latest<Result<PhotoFetch, String>>,
+    pub editor_video_loader: Latest<Result<VideoFetch, String>>,
+    pub review_video_loader: Latest<Result<VideoFetch, String>>,
     next_refresh_at: f64,
+    video_tick_at: f64,
 
     // 原生编辑器：P 图
     pub editor_view: EditorView,
@@ -822,6 +960,13 @@ pub struct State {
     pub photo_loading: bool,
     pub photo_error: Option<String>,
     pub photo_message: Option<String>,
+    pub editor_video: Option<VideoPreview>,
+    pub editor_video_asset_id: Option<String>,
+    pub editor_video_requested: Option<String>,
+    pub editor_video_seek_ms: Option<u64>,
+    editor_video_autoplay: bool,
+    pub editor_video_loading: bool,
+    pub editor_video_error: Option<String>,
 
     // 原生编辑器：时间轴
     pub timeline_doc: Option<Value>,
@@ -836,10 +981,15 @@ pub struct State {
     pub timeline_clipboard: Option<(String, Value)>,
     pub selected_clip_id: Option<String>,
     pub playhead_ms: i64,
+    pub timeline_playing: bool,
+    pub timeline_preview_gap: bool,
+    timeline_preview_clip_id: Option<String>,
+    timeline_play_last_tick: Option<f64>,
     pub timeline_zoom: f32,
     pub subtitle_input: TextEdit,
     pub timeline_message: Option<String>,
     pub timeline_drag: Option<TimelineDrag>,
+    pub timeline_drag_over: bool,
     pub clip_text_edit: TextEdit,
     pub photo_last_point: Option<[f32; 2]>,
     pub photo_shape_start: Option<[f32; 2]>,
@@ -925,6 +1075,8 @@ impl State {
             service_error: None,
             service_boot_rx: None,
             service_waker: None,
+            window_placement: None,
+            window_placement_flush_at: None,
             tab: Tab::Editor,
             project_id: None,
             health: None,
@@ -940,6 +1092,7 @@ impl State {
             thumb_failed: HashSet::new(),
             thumb_current: None,
             thumb_loader: Latest::default(),
+            thumb_next_at: None,
             blockout: None,
             packs: Vec::new(),
             exports: Vec::new(),
@@ -1058,6 +1211,8 @@ impl State {
             agent_session_id: None,
             agent_sessions_open: false,
             agent_detail: None,
+            cost_pending: None,
+            cost_confirmation_enabled: true,
             errors: Vec::new(),
             create_name: TextEdit::default(),
             create_root: TextEdit::new(""),
@@ -1071,12 +1226,31 @@ impl State {
             review_note: TextEdit::default(),
             review_picked: Vec::new(),
             review_detail_id: None,
+            review_rework_ids: Vec::new(),
+            review_rework_note: TextEdit::default(),
+            review_preview_id: None,
+            review_preview_doc: None,
+            review_preview_requested: None,
+            review_preview_loading: false,
+            review_preview_error: None,
+            review_video: None,
+            review_video_requested: None,
             job_filter: 0,
             job_selected: None,
             job_kind: 0,
             job_prompt: TextEdit::default(),
+            job_width: TextEdit::new("1024"),
+            job_height: TextEdit::new("1024"),
+            job_count: TextEdit::new("1"),
+            job_duration_s: TextEdit::new("6"),
+            job_fps: TextEdit::new("24"),
+            job_seed: TextEdit::default(),
+            job_ai_refine: true,
+            job_ai_refine_rounds: 2,
+            job_first_frame_id: None,
             job_retry_open: false,
-            job_retry_input: TextEdit::default(),
+            job_retry_original: None,
+            job_retry_fields: HashMap::new(),
             retrying_job_id: None,
             episode_editor_open: false,
             episode_selected: None,
@@ -1110,8 +1284,13 @@ impl State {
             agent_tool_expanded: HashSet::new(),
             agent_tool_detail_expanded: HashSet::new(),
             agent_pending_user: None,
+            agent_user_ask: None,
+            agent_ask_selected: HashSet::new(),
+            agent_ask_submitting: false,
+            agent_auto_send: false,
+            agent_cancelling: false,
             agent_drag_over: false,
-            agent_progress_rx: None,
+            agent_live_rx: None,
             project_menu_open: false,
             delete_confirm: None,
             loading: false,
@@ -1123,8 +1302,14 @@ impl State {
             action_error: None,
             refresh: Latest::default(),
             action_loader: Latest::default(),
+            agent_ask_loader: Latest::default(),
+            agent_cancel_loader: Latest::default(),
             photo_loader: Latest::default(),
+            review_preview_loader: Latest::default(),
+            editor_video_loader: Latest::default(),
+            review_video_loader: Latest::default(),
             next_refresh_at: f64::INFINITY,
+            video_tick_at: f64::INFINITY,
             editor_view: EditorView::Timeline,
             photo_tool: PhotoTool::Brush,
             photo_color: 0,
@@ -1138,6 +1323,13 @@ impl State {
             photo_loading: false,
             photo_error: None,
             photo_message: None,
+            editor_video: None,
+            editor_video_asset_id: None,
+            editor_video_requested: None,
+            editor_video_seek_ms: None,
+            editor_video_autoplay: false,
+            editor_video_loading: false,
+            editor_video_error: None,
             timeline_doc: None,
             timeline_dirty: false,
             timeline_autosave_at: None,
@@ -1150,10 +1342,15 @@ impl State {
             timeline_clipboard: None,
             selected_clip_id: None,
             playhead_ms: 0,
+            timeline_playing: false,
+            timeline_preview_gap: false,
+            timeline_preview_clip_id: None,
+            timeline_play_last_tick: None,
             timeline_zoom: 1.0,
             subtitle_input: TextEdit::default(),
             timeline_message: None,
             timeline_drag: None,
+            timeline_drag_over: false,
             clip_text_edit: TextEdit::default(),
             photo_last_point: None,
             photo_shape_start: None,
@@ -1219,6 +1416,11 @@ impl State {
             adobe_branch_name: TextEdit::default(),
             adobe_import_result: None,
         }
+    }
+
+    pub fn with_service_waker(mut self, waker: Waker) -> Self {
+        self.service_waker = Some(waker);
+        self
     }
 
     pub fn project(&self) -> Option<&Project> {
@@ -1354,6 +1556,13 @@ impl State {
         if self.tab == Tab::Blockout {
             self.stop_blockout_playback();
         }
+        if tab != Tab::Editor {
+            self.stop_timeline_playback();
+            self.stop_editor_video();
+        }
+        if tab != Tab::Review {
+            self.close_review_preview();
+        }
         self.agent_sessions_open = false;
         self.tab = tab;
         self.action_error = None;
@@ -1377,6 +1586,9 @@ impl State {
     }
 
     fn reset_project_editors(&mut self) {
+        self.stop_timeline_playback();
+        self.stop_editor_video();
+        self.close_review_preview();
         self.timeline_doc = None;
         self.timeline_dirty = false;
         self.timeline_autosave_at = None;
@@ -1389,8 +1601,11 @@ impl State {
         self.timeline_clipboard = None;
         self.selected_clip_id = None;
         self.playhead_ms = 0;
+        self.timeline_preview_gap = false;
+        self.timeline_preview_clip_id = None;
         self.timeline_message = None;
         self.timeline_drag = None;
+        self.timeline_drag_over = false;
         self.clip_text_edit = TextEdit::default();
         self.photo_last_point = None;
         self.photo_shape_start = None;
@@ -1432,6 +1647,13 @@ impl State {
         self.photo_error = None;
         self.photo_message = None;
         self.photo_picked_color = None;
+        self.review_preview_id = None;
+        self.review_preview_doc = None;
+        self.review_preview_requested = None;
+        self.review_preview_loading = false;
+        self.review_preview_error = None;
+        self.review_rework_ids.clear();
+        self.review_rework_note = TextEdit::default();
         self.publish_asset_id = None;
         self.publish_cover_id = None;
         self.publish_title = TextEdit::default();
@@ -1509,7 +1731,9 @@ impl State {
         self.resource_picker_query = TextEdit::default();
         self.workflow_editor_open = false;
         self.job_retry_open = false;
-        self.job_retry_input = TextEdit::default();
+        self.job_retry_original = None;
+        self.job_retry_fields.clear();
+        self.job_first_frame_id = None;
         self.retrying_job_id = None;
         self.episode_selected = None;
         self.episode_number = TextEdit::default();
@@ -1522,6 +1746,7 @@ impl State {
         self.agent_sessions_open = false;
         self.agent_detail = None;
         self.agent_pending_user = None;
+        self.agent_auto_send = false;
         self.agent_run = None;
         self.agent_run_expanded = false;
         self.agent_tool_expanded.clear();
@@ -1562,10 +1787,7 @@ impl State {
     }
 
     pub fn queue_next_thumbnail(&mut self) {
-        if !self.live {
-            return;
-        }
-        if self.thumb_current.is_some() {
+        if !self.live || self.thumb_current.is_some() || self.thumb_next_at.is_some() {
             return;
         }
         let mut candidates: Vec<(String, Option<String>)> = Vec::new();
@@ -1615,48 +1837,67 @@ impl State {
                 }
             }
         }
-        for card in self.characters.iter().chain(self.global_characters.iter()) {
-            let asset_id = card
-                .thumbnail_asset_id
-                .clone()
-                .or_else(|| {
-                    card.turnaround_asset_ids
-                        .iter()
-                        .find(|id| !id.is_empty())
-                        .cloned()
-                })
-                .or_else(|| card.ref_asset_ids.first().cloned());
-            if let Some(asset_id) = asset_id
-                && seen.insert(asset_id.clone())
+        if matches!(self.tab, Tab::Review | Tab::Editor) {
+            for asset in self
+                .assets
+                .iter()
+                .filter(|asset| matches!(asset.kind.as_str(), "image" | "video"))
             {
-                candidates.push((asset_id, None));
-            } else if card.has_thumbnail {
-                let key = Self::character_thumbnail_key(&card.id);
-                if seen.insert(key.clone()) {
-                    candidates.push((key, Some(format!("character:{}", card.id))));
+                if seen.insert(asset.id.clone()) {
+                    candidates.push((asset.id.clone(), None));
                 }
             }
         }
-        for card in self.styles.iter().chain(self.global_styles.iter()) {
-            if let Some(asset_id) = card
-                .get("thumbnail_asset_id")
-                .and_then(Value::as_str)
-                .filter(|id| !id.is_empty())
-            {
-                if seen.insert(asset_id.to_string()) {
-                    candidates.push((asset_id.to_string(), None));
+        let cards_visible = self.character_editor_open
+            || (self.tab == Tab::Config && self.config_cat == ConfigCat::Characters);
+        if cards_visible {
+            for card in self.characters.iter().chain(self.global_characters.iter()) {
+                let asset_id = card
+                    .thumbnail_asset_id
+                    .clone()
+                    .or_else(|| {
+                        card.turnaround_asset_ids
+                            .iter()
+                            .find(|id| !id.is_empty())
+                            .cloned()
+                    })
+                    .or_else(|| card.ref_asset_ids.first().cloned());
+                if let Some(asset_id) = asset_id
+                    && seen.insert(asset_id.clone())
+                {
+                    candidates.push((asset_id, None));
+                } else if card.has_thumbnail {
+                    let key = Self::character_thumbnail_key(&card.id);
+                    if seen.insert(key.clone()) {
+                        candidates.push((key, Some(format!("character:{}", card.id))));
+                    }
                 }
-                continue;
             }
-            if card
-                .get("has_frame")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-                && let Some(style_id) = card.get("id").and_then(Value::as_str)
-            {
-                let key = Self::style_frame_key(style_id);
-                if seen.insert(key.clone()) {
-                    candidates.push((key, Some(format!("style:{style_id}"))));
+        }
+        let styles_visible = self.style_editor_open
+            || (self.tab == Tab::Config && self.config_cat == ConfigCat::Styles);
+        if styles_visible {
+            for card in self.styles.iter().chain(self.global_styles.iter()) {
+                if let Some(asset_id) = card
+                    .get("thumbnail_asset_id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                {
+                    if seen.insert(asset_id.to_string()) {
+                        candidates.push((asset_id.to_string(), None));
+                    }
+                    continue;
+                }
+                if card
+                    .get("has_frame")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    && let Some(style_id) = card.get("id").and_then(Value::as_str)
+                {
+                    let key = Self::style_frame_key(style_id);
+                    if seen.insert(key.clone()) {
+                        candidates.push((key, Some(format!("style:{style_id}"))));
+                    }
                 }
             }
         }
@@ -1691,6 +1932,298 @@ impl State {
             });
             break;
         }
+    }
+
+    pub fn open_review_preview(&mut self, asset_id: String, title: String, psd_preview: bool) {
+        let is_video = self
+            .assets
+            .iter()
+            .any(|asset| asset.id == asset_id && asset.kind == "video");
+        if self.review_preview_id.as_deref() == Some(asset_id.as_str()) {
+            let ready = if is_video {
+                self.review_preview_loading || self.review_video.is_some()
+            } else {
+                self.review_preview_loading
+                    || self
+                        .review_preview_doc
+                        .as_ref()
+                        .is_some_and(|doc| doc.asset_id == asset_id)
+            };
+            if ready {
+                return;
+            }
+        }
+        self.close_review_preview();
+        self.review_preview_id = Some(asset_id.clone());
+        self.review_preview_error = None;
+        self.review_preview_doc = None;
+        self.review_preview_loading = false;
+        self.review_preview_requested = None;
+        if is_video {
+            let Some(asset) = self
+                .assets
+                .iter()
+                .find(|asset| asset.id == asset_id)
+                .cloned()
+            else {
+                return;
+            };
+            if !self.live {
+                self.review_preview_error = Some("测试状态：视频预览未发送到服务".into());
+                return;
+            }
+            self.review_video_requested = Some(asset.id.clone());
+            self.review_preview_loading = true;
+            let client = self.client.clone();
+            let requested = asset.id.clone();
+            let fetch_id = asset.id.clone();
+            let rel_path = asset.rel_path.clone();
+            self.review_video_loader.request(asset.id, move |_| {
+                let bytes = client.fetch_asset_file_bytes(&fetch_id)?;
+                let (_, ext) = video_mime_ext(&rel_path);
+                let prepared = PreparedVideo::prepare(bytes, &ext)?;
+                Ok(VideoFetch {
+                    asset_id: requested,
+                    prepared,
+                })
+            });
+            return;
+        }
+        if !self.live {
+            return;
+        }
+        self.review_preview_requested = Some(asset_id.clone());
+        self.review_preview_loading = true;
+        let client = self.client.clone();
+        let requested = asset_id.clone();
+        self.review_preview_loader.request(asset_id, move |id| {
+            let bytes = client.fetch_image_bytes(&id, psd_preview)?;
+            let (width, height, rgba) =
+                crate::photo::decode_rgba(&bytes, crate::photo::PHOTO_MAX_SIDE)?;
+            Ok(PhotoFetch {
+                asset_id: requested,
+                title,
+                width,
+                height,
+                rgba,
+            })
+        });
+    }
+
+    pub fn open_review_rework(&mut self, asset_id: String) {
+        self.review_rework_ids = vec![asset_id];
+        self.review_rework_note = TextEdit::new(self.review_note.text.trim());
+        self.toast = None;
+    }
+
+    pub fn open_review_batch_rework(&mut self) {
+        if self.review_picked.is_empty() {
+            return;
+        }
+        self.review_rework_ids = self.review_picked.clone();
+        self.review_rework_note = TextEdit::new(self.review_note.text.trim());
+        self.toast = None;
+    }
+
+    pub fn close_review_rework(&mut self) {
+        self.review_rework_ids.clear();
+        self.review_rework_note = TextEdit::default();
+    }
+
+    pub fn close_review_preview(&mut self) {
+        self.review_video = None;
+        self.review_preview_id = None;
+        self.review_preview_requested = None;
+        self.review_video_requested = None;
+        self.review_preview_loading = false;
+        self.review_preview_error = None;
+    }
+
+    pub fn toggle_review_video(&mut self) {
+        if self
+            .review_video
+            .as_ref()
+            .is_some_and(VideoPreview::is_failed)
+        {
+            if let Some(id) = self.review_preview_id.clone() {
+                self.close_review_preview();
+                self.open_review_preview(id, String::new(), false);
+            }
+            return;
+        }
+        if let Some(video) = &self.review_video {
+            video.toggle();
+            return;
+        }
+        let Some(id) = self.review_preview_id.clone() else {
+            return;
+        };
+        if self
+            .assets
+            .iter()
+            .any(|asset| asset.id == id && asset.kind == "video")
+        {
+            self.review_preview_error = None;
+            self.open_review_preview(id, String::new(), false);
+        }
+    }
+
+    pub fn select_editor_asset(&mut self, id: String, title: String, psd_preview: bool) {
+        self.pause_timeline_playback();
+        self.timeline_preview_gap = false;
+        self.timeline_preview_clip_id = None;
+        if self.selected_asset_id.as_deref() != Some(id.as_str()) {
+            self.stop_editor_video();
+        }
+        self.selected_asset_id = Some(id.clone());
+        let photo_capable = self
+            .assets
+            .iter()
+            .find(|asset| asset.id == id)
+            .is_some_and(|asset| asset.kind == "image" || psd_preview);
+        if self.editor_view == EditorView::Photo && photo_capable {
+            self.start_photo_load(id, title, psd_preview);
+        }
+    }
+
+    pub fn open_editor_video(&mut self, asset_id: String) {
+        if self.editor_video.is_some()
+            && self.editor_video_asset_id.as_deref() == Some(asset_id.as_str())
+        {
+            self.selected_asset_id = Some(asset_id);
+            self.toggle_editor_video();
+            return;
+        }
+        self.open_editor_video_inner(asset_id, None, true);
+    }
+
+    fn open_editor_video_inner(&mut self, asset_id: String, seek_ms: Option<u64>, autoplay: bool) {
+        let Some(asset) = self
+            .assets
+            .iter()
+            .find(|asset| asset.id == asset_id && asset.kind == "video")
+            .cloned()
+        else {
+            self.editor_video_error = Some("只有视频素材可以播放预览".into());
+            return;
+        };
+        if self.editor_video.is_some()
+            && self.editor_video_asset_id.as_deref() == Some(asset.id.as_str())
+        {
+            self.selected_asset_id = Some(asset.id.clone());
+            self.editor_video_error = None;
+            if let Some(video) = &self.editor_video {
+                let result = match seek_ms {
+                    Some(seek_ms) => video
+                        .seek_ms(seek_ms)
+                        .and_then(|()| if autoplay { video.play() } else { Ok(()) }),
+                    None if autoplay => video.play(),
+                    None => Ok(()),
+                };
+                if let Err(error) = result {
+                    self.editor_video_error = Some(format!("视频播放失败：{error}"));
+                }
+            }
+            return;
+        }
+        if self.editor_video_requested.as_deref() == Some(asset.id.as_str()) {
+            self.selected_asset_id = Some(asset.id.clone());
+            if let Some(seek_ms) = seek_ms {
+                self.editor_video_seek_ms = Some(seek_ms);
+            }
+            self.editor_video_autoplay = autoplay;
+            return;
+        }
+        self.stop_editor_video();
+        self.selected_asset_id = Some(asset.id.clone());
+        self.editor_video_asset_id = Some(asset.id.clone());
+        self.editor_video_seek_ms = seek_ms;
+        self.editor_video_autoplay = autoplay;
+        if !self.live {
+            self.editor_video_error = Some("测试状态：视频预览未发送到服务".into());
+            return;
+        }
+        self.editor_video_requested = Some(asset.id.clone());
+        self.editor_video_loading = true;
+        let client = self.client.clone();
+        let requested = asset.id.clone();
+        let fetch_id = asset.id.clone();
+        let rel_path = asset.rel_path.clone();
+        self.editor_video_loader.request(asset.id, move |_| {
+            let bytes = client.fetch_asset_file_bytes(&fetch_id)?;
+            let (_, ext) = video_mime_ext(&rel_path);
+            let prepared = PreparedVideo::prepare(bytes, &ext)?;
+            Ok(VideoFetch {
+                asset_id: requested,
+                prepared,
+            })
+        });
+    }
+
+    fn scrub_editor_video_to(&mut self, asset_id: String, seek_ms: u64) {
+        if self.editor_video.is_some()
+            && self.editor_video_asset_id.as_deref() == Some(asset_id.as_str())
+        {
+            self.selected_asset_id = Some(asset_id);
+            self.editor_video_error = None;
+            if let Some(video) = &self.editor_video
+                && let Err(error) = video.scrub_ms(seek_ms)
+            {
+                self.editor_video_error = Some(format!("视频定位失败：{error}"));
+            }
+            return;
+        }
+        if self.editor_video_requested.as_deref() == Some(asset_id.as_str()) {
+            self.selected_asset_id = Some(asset_id);
+            self.editor_video_seek_ms = Some(seek_ms);
+            self.editor_video_autoplay = false;
+            return;
+        }
+        self.open_editor_video_inner(asset_id, Some(seek_ms), false);
+    }
+
+    pub fn stop_editor_video(&mut self) {
+        self.editor_video = None;
+        self.editor_video_asset_id = None;
+        self.editor_video_requested = None;
+        self.editor_video_seek_ms = None;
+        self.editor_video_autoplay = false;
+        self.editor_video_loading = false;
+        self.editor_video_error = None;
+    }
+
+    pub fn toggle_editor_video(&mut self) {
+        if self
+            .editor_video
+            .as_ref()
+            .is_some_and(VideoPreview::is_failed)
+        {
+            if let Some(id) = self.editor_video_asset_id.clone() {
+                self.stop_editor_video();
+                self.selected_asset_id = Some(id.clone());
+                self.open_editor_video(id);
+            }
+            return;
+        }
+        if self.timeline_playing {
+            self.toggle_timeline_playback();
+            return;
+        }
+        if let Some(video) = &self.editor_video {
+            video.toggle();
+            return;
+        }
+        if let Some(id) = self.selected_asset_id.clone() {
+            self.open_editor_video(id);
+        }
+    }
+
+    fn video_preview(&self, fetch: VideoFetch) -> VideoPreview {
+        let waker = self
+            .service_waker
+            .clone()
+            .unwrap_or_else(|| std::sync::Arc::new(|| {}));
+        fetch.prepared.into_preview(waker, !rune::is_headless())
     }
 
     pub fn start_photo_load(&mut self, asset_id: String, title: String, psd_preview: bool) {
@@ -1888,6 +2421,7 @@ impl State {
     }
 
     pub fn push_timeline_undo(&mut self) {
+        self.pause_timeline_playback();
         if let Some(doc) = self.timeline_doc.clone() {
             self.timeline_undo.push(doc);
             if self.timeline_undo.len() > 30 {
@@ -1898,6 +2432,7 @@ impl State {
     }
 
     pub fn undo_timeline(&mut self) {
+        self.pause_timeline_playback();
         if let Some(prev) = self.timeline_undo.pop() {
             if let Some(cur) = self.timeline_doc.replace(prev) {
                 self.timeline_redo.push(cur);
@@ -1908,6 +2443,7 @@ impl State {
     }
 
     pub fn redo_timeline(&mut self) {
+        self.pause_timeline_playback();
         if let Some(next) = self.timeline_redo.pop() {
             if let Some(cur) = self.timeline_doc.replace(next) {
                 self.timeline_undo.push(cur);
@@ -1946,6 +2482,7 @@ impl State {
     }
 
     pub fn select_clip(&mut self, id: Option<String>) {
+        self.pause_timeline_playback();
         self.clip_text_edit = id
             .as_ref()
             .and_then(|cid| {
@@ -1959,7 +2496,223 @@ impl State {
                 TextEdit::new(if !text.is_empty() { text } else { label })
             })
             .unwrap_or_default();
-        self.selected_clip_id = id;
+        self.selected_clip_id = id.clone();
+        if let Some(clip_id) = id {
+            let at_ms = self.playhead_ms;
+            let visual = self
+                .timeline_doc
+                .as_ref()
+                .and_then(|doc| timeline::visual_clip_for_id(doc, &clip_id, at_ms));
+            if let Some(visual) = visual {
+                self.timeline_preview_gap = false;
+                self.timeline_preview_clip_id = Some(visual.clip_id.clone());
+                self.preview_timeline_visual(visual, true);
+            }
+        }
+    }
+
+    pub fn set_timeline_playhead(&mut self, at_ms: i64) {
+        self.pause_timeline_playback();
+        let max_ms = self
+            .timeline_doc
+            .as_ref()
+            .map(timeline::duration_ms)
+            .unwrap_or(0);
+        self.playhead_ms = at_ms.clamp(0, max_ms);
+        self.sync_timeline_preview(true);
+    }
+
+    pub fn toggle_timeline_playback(&mut self) {
+        if self.timeline_playing {
+            self.pause_timeline_playback();
+            return;
+        }
+        if self.tab != Tab::Editor || self.editor_view != EditorView::Timeline {
+            return;
+        }
+        let duration = self
+            .timeline_doc
+            .as_ref()
+            .map(timeline::duration_ms)
+            .unwrap_or(0);
+        if duration <= 0 || self.playhead_ms >= duration {
+            self.timeline_message = Some("时间指针已在末尾".into());
+            return;
+        }
+        self.timeline_playing = true;
+        self.timeline_play_last_tick = None;
+        self.sync_timeline_preview(true);
+    }
+
+    pub(crate) fn pause_timeline_playback(&mut self) {
+        self.timeline_playing = false;
+        self.timeline_play_last_tick = None;
+        self.editor_video_autoplay = false;
+        if let Some(video) = &self.editor_video {
+            video.pause();
+        }
+    }
+
+    fn stop_timeline_playback(&mut self) {
+        self.pause_timeline_playback();
+    }
+
+    fn advance_timeline_playback(&mut self, now: f64) -> bool {
+        if !self.timeline_playing {
+            return false;
+        }
+        if self.tab != Tab::Editor || self.editor_view != EditorView::Timeline {
+            self.stop_timeline_playback();
+            return true;
+        }
+        let duration = self
+            .timeline_doc
+            .as_ref()
+            .map(timeline::duration_ms)
+            .unwrap_or(0);
+        if duration <= 0 || self.playhead_ms >= duration {
+            self.playhead_ms = duration.max(0);
+            self.stop_timeline_playback();
+            self.sync_timeline_preview(true);
+            return true;
+        }
+        if self.editor_video_loading || self.editor_video_requested.is_some() {
+            self.timeline_play_last_tick = Some(now);
+            return false;
+        }
+        let Some(previous) = self.timeline_play_last_tick.replace(now) else {
+            return false;
+        };
+        let elapsed = (now - previous).clamp(0.0, 1.0);
+        if elapsed <= 0.0 {
+            return false;
+        }
+        let next = self
+            .playhead_ms
+            .saturating_add((elapsed * 1000.0).round() as i64);
+        if next >= duration {
+            self.playhead_ms = duration;
+            self.stop_timeline_playback();
+            self.sync_timeline_preview(true);
+            return true;
+        }
+        self.playhead_ms = next;
+        self.sync_timeline_preview(false);
+        true
+    }
+
+    fn sync_timeline_preview(&mut self, force_seek: bool) {
+        let visual = self
+            .timeline_doc
+            .as_ref()
+            .and_then(|doc| timeline::visual_clip_at(doc, self.playhead_ms));
+        let Some(visual) = visual else {
+            self.timeline_preview_gap = true;
+            self.timeline_preview_clip_id = None;
+            self.stop_editor_video();
+            return;
+        };
+        let Some(kind) = self
+            .assets
+            .iter()
+            .find(|asset| asset.id == visual.asset_id)
+            .map(|asset| asset.kind.clone())
+        else {
+            self.timeline_preview_gap = true;
+            self.timeline_preview_clip_id = None;
+            self.stop_editor_video();
+            return;
+        };
+        let same_clip = self.timeline_preview_clip_id.as_deref() == Some(visual.clip_id.as_str());
+        let force_seek = force_seek || !same_clip;
+        self.timeline_preview_gap = false;
+        self.timeline_preview_clip_id = Some(visual.clip_id.clone());
+        match kind.as_str() {
+            "image" => {
+                if !same_clip || self.editor_video.is_some() {
+                    self.stop_editor_video();
+                }
+                self.selected_asset_id = Some(visual.asset_id);
+            }
+            "video" => {
+                self.selected_asset_id = Some(visual.asset_id.clone());
+                if same_clip && !force_seek {
+                    if self.timeline_playing {
+                        let failed = self
+                            .editor_video
+                            .as_ref()
+                            .is_some_and(VideoPreview::is_failed);
+                        if failed {
+                            self.stop_editor_video();
+                            self.open_editor_video_inner(
+                                visual.asset_id,
+                                Some(visual.source_ms.max(0) as u64),
+                                true,
+                            );
+                        } else if let Some(video) = &self.editor_video
+                            && !video.is_playing()
+                        {
+                            let _ = video.play();
+                        }
+                    }
+                    return;
+                }
+                if self.timeline_playing {
+                    self.open_editor_video_inner(
+                        visual.asset_id,
+                        Some(visual.source_ms.max(0) as u64),
+                        true,
+                    );
+                } else {
+                    self.scrub_editor_video_to(visual.asset_id, visual.source_ms.max(0) as u64);
+                }
+            }
+            _ => {
+                self.timeline_preview_gap = true;
+                self.timeline_preview_clip_id = None;
+                self.stop_editor_video();
+            }
+        }
+    }
+
+    fn preview_timeline_visual(&mut self, visual: timeline::TimelineVisual, force_seek: bool) {
+        if self.timeline_playing {
+            self.open_editor_video_inner(
+                visual.asset_id,
+                Some(visual.source_ms.max(0) as u64),
+                true,
+            );
+        } else {
+            self.preview_timeline_visual_inner(visual, force_seek);
+        }
+    }
+
+    fn preview_timeline_visual_inner(
+        &mut self,
+        visual: timeline::TimelineVisual,
+        force_seek: bool,
+    ) {
+        let Some(kind) = self
+            .assets
+            .iter()
+            .find(|asset| asset.id == visual.asset_id)
+            .map(|asset| asset.kind.clone())
+        else {
+            return;
+        };
+        match kind.as_str() {
+            "image" => {
+                self.stop_editor_video();
+                self.selected_asset_id = Some(visual.asset_id);
+            }
+            "video" if force_seek => {
+                self.scrub_editor_video_to(visual.asset_id, visual.source_ms.max(0) as u64);
+            }
+            "video" => {
+                self.selected_asset_id = Some(visual.asset_id);
+            }
+            _ => {}
+        }
     }
 
     pub fn apply_clip_text(&mut self) {
@@ -2023,27 +2776,52 @@ impl State {
         let Some(asset) = self.selected_asset().cloned() else {
             return;
         };
+        self.add_asset_to_timeline_by_id(&asset.id, None);
+    }
+
+    /// 把素材加入时间轴；时间轴不存在时自动创建，已有片段时按重叠检查合并到末尾。
+    pub fn add_asset_to_timeline_by_id(&mut self, asset_id: &str, at_ms: Option<i64>) -> bool {
+        self.timeline_drag_over = false;
+        let Some(asset) = self
+            .assets
+            .iter()
+            .find(|asset| asset.id == asset_id)
+            .cloned()
+        else {
+            self.timeline_message = Some("素材已不存在，无法加入时间轴".into());
+            return false;
+        };
         if !matches!(asset.kind.as_str(), "image" | "video" | "audio") {
             self.timeline_message = Some("只有图片/视频/音频素材可以加入时间轴".into());
-            return;
+            return false;
         }
-        self.push_timeline_undo();
-        let at = self.playhead_ms;
-        let result = self.timeline_doc.as_mut().map(|doc| {
-            timeline::add_asset_clip(doc, &asset.id, &asset.kind, asset.file_name(), at)
-        });
-        match result {
-            Some(Ok(id)) => {
+        let had_timeline = self.timeline_doc.is_some();
+        if had_timeline {
+            self.push_timeline_undo();
+        } else {
+            self.timeline_redo.clear();
+        }
+        let mut doc = self.timeline_doc.clone().unwrap_or_else(|| json!({}));
+        timeline::normalize(&mut doc);
+        let at = at_ms.unwrap_or(self.playhead_ms).max(0);
+        match timeline::add_asset_clip(&mut doc, &asset.id, &asset.kind, asset.file_name(), at) {
+            Ok(id) => {
+                self.timeline_doc = Some(doc);
                 self.timeline_dirty = true;
-                self.timeline_message = Some("已加入时间轴（未保存）".into());
+                self.timeline_message = Some(if had_timeline {
+                    "已合并到时间轴（未保存）".into()
+                } else {
+                    "已自动创建时间轴并加入素材（未保存）".into()
+                });
                 self.select_clip(Some(id));
+                true
             }
-            Some(Err(err)) => {
-                self.timeline_undo.pop();
+            Err(err) => {
+                if had_timeline {
+                    self.timeline_undo.pop();
+                }
                 self.timeline_message = Some(err);
-            }
-            None => {
-                self.timeline_undo.pop();
+                false
             }
         }
     }
@@ -2867,20 +3645,32 @@ impl State {
         self.agent_tool_expanded.clear();
         self.agent_tool_detail_expanded.clear();
         self.agent_pending_user = None;
+        self.agent_user_ask = None;
+        self.agent_ask_selected.clear();
+        self.agent_ask_submitting = false;
         self.agent_drag_over = false;
         self.start_refresh();
     }
 
     pub fn insert_agent_asset_ref(&mut self, asset: &AssetDragPayload) {
         let reference = format!("[素材: {} ({})]", asset.name, asset.id);
-        if !self.agent_input.text.is_empty()
+        let needs_space = !self.agent_input.text.is_empty()
             && !self
                 .agent_input
                 .text
                 .chars()
                 .last()
-                .is_some_and(char::is_whitespace)
-        {
+                .is_some_and(char::is_whitespace);
+        let projected = self.agent_input.text.chars().count()
+            + usize::from(needs_space)
+            + reference.chars().count();
+        if projected > AGENT_INPUT_MAX_CHARS {
+            self.toast = Some(format!(
+                "Agent 输入最多 {AGENT_INPUT_MAX_CHARS} 个字符，素材引用未插入"
+            ));
+            return;
+        }
+        if needs_space {
             self.agent_input.set_caret(self.agent_input.text.len());
             self.agent_input.insert(" ");
         }
@@ -2889,8 +3679,114 @@ impl State {
         self.agent_drag_over = false;
     }
 
+    pub fn choose_agent_ask_option(&mut self, value: String) {
+        let Some(ask) = self.agent_user_ask.as_ref() else {
+            return;
+        };
+        if ask.multiple {
+            if !self.agent_ask_selected.insert(value.clone()) {
+                self.agent_ask_selected.remove(&value);
+            }
+        } else {
+            self.agent_ask_selected.clear();
+            self.agent_ask_selected.insert(value);
+            self.submit_agent_ask(false);
+        }
+    }
+
+    pub fn submit_agent_ask(&mut self, cancelled: bool) {
+        if self.agent_ask_submitting {
+            return;
+        }
+        let Some(ask) = self.agent_user_ask.clone() else {
+            return;
+        };
+        let selected: Vec<String> = if cancelled {
+            Vec::new()
+        } else {
+            self.agent_ask_selected.iter().cloned().collect()
+        };
+        if !cancelled {
+            if selected.is_empty() {
+                self.toast = Some("请先选择一个选项".into());
+                return;
+            }
+            if !ask.multiple && selected.len() != 1 {
+                self.toast = Some("这个提问只能选择一个选项".into());
+                return;
+            }
+        }
+        if !self.live {
+            self.toast = Some("测试状态：动作未发送到服务".into());
+            return;
+        }
+        self.agent_ask_submitting = true;
+        let client = self.client.clone();
+        let action = Action::AnswerAgentUserAsk {
+            id: ask.id,
+            selected,
+            cancelled,
+        };
+        self.agent_ask_loader
+            .request(action, move |action| client.execute(&action));
+    }
+
+    pub fn cancel_agent_run(&mut self) {
+        let running = self.agent_sending || self.agent_run.as_ref().is_some_and(|run| run.active);
+        if !running || self.agent_cancelling {
+            return;
+        }
+        let Some(session_id) = self.agent_session_id.clone() else {
+            if self.agent_auto_send {
+                self.agent_auto_send = false;
+                self.agent_pending_user = None;
+                self.mark_agent_run_cancelled();
+                self.toast = Some("Agent 已暂停".into());
+            }
+            return;
+        };
+        if !self.live {
+            self.toast = Some("测试状态：动作未发送到服务".into());
+            return;
+        }
+        self.agent_cancelling = true;
+        let client = self.client.clone();
+        let action = Action::CancelAgentChat { session_id };
+        self.agent_cancel_loader
+            .request(action, move |action| client.execute(&action));
+    }
+
+    pub fn mark_agent_run_cancelled(&mut self) {
+        if let Some(run) = &mut self.agent_run
+            && run.active
+        {
+            let elapsed = run.elapsed_ms();
+            run.active = false;
+            run.ok = Some(false);
+            run.cancelled = true;
+            run.final_elapsed_ms = Some(elapsed);
+            run.error = None;
+            for item in &mut run.steps {
+                if item.status == "running" {
+                    item.status = "cancelled".into();
+                }
+            }
+        }
+        self.agent_user_ask = None;
+        self.agent_ask_selected.clear();
+        self.agent_ask_submitting = false;
+        self.agent_cancelling = false;
+    }
+
     pub fn apply_agent_progress(&mut self, event: AgentProgressEvent) {
         if self.agent_session_id.as_deref() != Some(event.session_id.as_str()) {
+            return;
+        }
+        if event.phase == "cancelled" {
+            self.mark_agent_run_cancelled();
+            if let Some(run) = &mut self.agent_run {
+                run.final_elapsed_ms = event.elapsed_ms;
+            }
             return;
         }
         let run = self.agent_run.get_or_insert_with(AgentRunTrace::default);
@@ -3019,6 +3915,12 @@ impl State {
                 }
             }
             _ => {}
+        }
+        if matches!(event.phase.as_str(), "completed" | "failed") {
+            self.agent_user_ask = None;
+            self.agent_ask_selected.clear();
+            self.agent_ask_submitting = false;
+            self.agent_cancelling = false;
         }
     }
 
@@ -3308,14 +4210,105 @@ impl State {
 
     pub fn select_job(&mut self, id: String) {
         self.job_retry_open = false;
-        self.job_retry_input = TextEdit::new(
-            self.jobs
-                .iter()
-                .find(|job| job.id == id)
-                .map(|job| workflow::pretty_json(&job.input))
-                .unwrap_or_else(|| "{}".into()),
-        );
+        self.job_retry_fields.clear();
+        self.job_retry_original = self
+            .jobs
+            .iter()
+            .find(|job| job.id == id)
+            .map(|job| job.input.clone());
+        if let Some(job) = self.jobs.iter().find(|job| job.id == id) {
+            for field in job_fields::retry_fields(&job.kind, &job.input) {
+                self.job_retry_fields
+                    .insert(field.path, TextEdit::new(field.value));
+            }
+        }
         self.job_selected = Some(id);
+    }
+
+    pub fn submit_new_job(&mut self) {
+        if self.action_pending {
+            return;
+        }
+        let Some(project_id) = self.project_id.clone() else {
+            self.action_error = Some("先在文件 / 剪辑页选择工程".into());
+            return;
+        };
+        let prompt = self.job_prompt.text.trim().to_owned();
+        if prompt.is_empty() {
+            return;
+        }
+        let kind = JOB_KINDS[self.job_kind.min(JOB_KINDS.len() - 1)].to_string();
+        let mut input = json!({
+            "prompt": prompt,
+            "description": prompt,
+        });
+        if matches!(kind.as_str(), "image" | "video") {
+            let width = match parse_u32_range(&self.job_width.text, "宽度", 1, 8192) {
+                Ok(value) => value,
+                Err(error) => {
+                    self.action_error = Some(error);
+                    return;
+                }
+            };
+            let height = match parse_u32_range(&self.job_height.text, "高度", 1, 8192) {
+                Ok(value) => value,
+                Err(error) => {
+                    self.action_error = Some(error);
+                    return;
+                }
+            };
+            let count = match parse_u32_range(&self.job_count.text, "生成数量", 1, 64) {
+                Ok(value) => value,
+                Err(error) => {
+                    self.action_error = Some(error);
+                    return;
+                }
+            };
+            input["width"] = json!(width);
+            input["height"] = json!(height);
+            input["count"] = json!(count);
+            input["ai_refine"] = json!(self.job_ai_refine);
+            input["ai_refine_rounds"] = json!(self.job_ai_refine_rounds.clamp(1, 3));
+            if !self.job_seed.text.trim().is_empty() {
+                let seed = match parse_u64_range(&self.job_seed.text, "种子", 0, u64::MAX) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        self.action_error = Some(error);
+                        return;
+                    }
+                };
+                input["seed"] = json!(seed);
+            }
+            if kind == "video" {
+                let duration = match parse_f64_range(&self.job_duration_s.text, "时长", 0.1, 60.0)
+                {
+                    Ok(value) => value,
+                    Err(error) => {
+                        self.action_error = Some(error);
+                        return;
+                    }
+                };
+                let fps = match parse_u32_range(&self.job_fps.text, "帧率", 1, 120) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        self.action_error = Some(error);
+                        return;
+                    }
+                };
+                input["duration_s"] = json!(duration);
+                input["fps"] = json!(fps);
+                if let Some(first_frame) = self.job_first_frame_id.clone() {
+                    input["first_frame_asset_id"] = json!(first_frame);
+                }
+            }
+        }
+        self.action_error = None;
+        self.job_prompt.replace_text("");
+        self.request_action(Action::CreateJob {
+            project_id,
+            kind,
+            input,
+        });
     }
 
     pub fn submit_job_retry(&mut self, modified: bool) {
@@ -3334,9 +4327,24 @@ impl State {
             return;
         }
         let input = if modified {
-            match parse_json_object(&self.job_retry_input.text, "重做输入") {
+            let original = self
+                .job_retry_original
+                .clone()
+                .unwrap_or_else(|| job.input.clone());
+            let mut fields = job_fields::retry_fields(&job.kind, &original);
+            for field in &mut fields {
+                if let Some(edit) = self.job_retry_fields.get(&field.path) {
+                    field.value = edit.text.clone();
+                }
+            }
+            match job_fields::restore_fields(&original, &fields) {
                 Ok(value) => {
-                    self.job_retry_input = TextEdit::new(workflow::pretty_json(&value));
+                    self.job_retry_original = Some(value.clone());
+                    for field in job_fields::retry_fields(&job.kind, &value) {
+                        self.job_retry_fields
+                            .entry(field.path)
+                            .or_insert_with(|| TextEdit::new(field.value));
+                    }
                     Some(value)
                 }
                 Err(error) => {
@@ -4203,19 +5211,19 @@ impl State {
     }
 
     fn start_agent_progress_stream(&mut self) {
-        if !self.live || self.agent_progress_rx.is_some() {
+        if !self.live || self.agent_live_rx.is_some() {
             return;
         }
         let Some(waker) = self.service_waker.clone() else {
             return;
         };
         let (tx, rx) = std::sync::mpsc::channel();
-        self.agent_progress_rx = Some(rx);
+        self.agent_live_rx = Some(rx);
         let client = self.client.clone();
         let wake = move || waker();
         std::thread::spawn(move || {
             loop {
-                if !client.stream_agent_progress(&tx, &wake) {
+                if !client.stream_agent_events(&tx, &wake) {
                     break;
                 }
                 std::thread::sleep(Duration::from_secs(2));
@@ -4269,6 +5277,14 @@ impl State {
         self.save_layout();
     }
 
+    pub fn save_cost_confirmation(&mut self, enabled: bool) {
+        if self.action_pending {
+            return;
+        }
+        self.cost_confirmation_enabled = enabled;
+        self.request_action(Action::SaveCostConfirmation { enabled });
+    }
+
     pub fn save_close_behavior(&mut self, tray: bool) {
         self.request_action(Action::SaveCloseBehavior { tray });
     }
@@ -4288,6 +5304,9 @@ impl State {
     fn begin_action(&mut self, action: &Action) {
         self.action_pending = true;
         self.agent_sending = matches!(action, Action::SendAgentMessage { .. });
+        if self.agent_sending {
+            self.agent_cancelling = false;
+        }
         self.retrying_job_id = match action {
             Action::RetryJob { id, .. } => Some(id.clone()),
             _ => None,
@@ -4299,6 +5318,7 @@ impl State {
     fn finish_action(&mut self) {
         self.action_pending = false;
         self.agent_sending = false;
+        self.agent_cancelling = false;
         self.retrying_job_id = None;
         self.update_checking = false;
         self.update_applying = false;
@@ -4313,6 +5333,14 @@ impl State {
             self.reset_project_editors();
         }
         self.assets = snap.assets;
+        if self.job_first_frame_id.as_ref().is_some_and(|id| {
+            !self
+                .assets
+                .iter()
+                .any(|asset| &asset.id == id && asset.kind == "image")
+        }) {
+            self.job_first_frame_id = None;
+        }
         self.review_summary = snap.review_summary.unwrap_or_default();
         self.branches = snap.branches;
         self.timeline = snap.timeline;
@@ -4333,6 +5361,8 @@ impl State {
         {
             self.job_selected = None;
             self.job_retry_open = false;
+            self.job_retry_original = None;
+            self.job_retry_fields.clear();
         }
         self.blockout = snap.blockout;
         self.packs = snap.packs;
@@ -4413,14 +5443,38 @@ impl State {
         self.agent_sessions = snap.agent_sessions;
         let prev_session = self.agent_session_id.clone();
         self.agent_session_id = snap.agent_session_id;
-        if prev_session != self.agent_session_id {
+        if prev_session != self.agent_session_id && !self.agent_auto_send {
             self.agent_run = None;
             self.agent_run_expanded = false;
             self.agent_tool_expanded.clear();
             self.agent_tool_detail_expanded.clear();
+            self.agent_user_ask = None;
+            self.agent_ask_selected.clear();
+            self.agent_ask_submitting = false;
+            self.agent_cancelling = false;
             self.agent_drag_over = false;
         }
         self.agent_detail = snap.agent_detail;
+        let previous_ask_id = self.agent_user_ask.as_ref().map(|ask| ask.id.clone());
+        let next_ask_id = snap.agent_user_ask.as_ref().map(|ask| ask.id.clone());
+        if previous_ask_id != next_ask_id {
+            self.agent_ask_selected.clear();
+        }
+        self.agent_user_ask = snap.agent_user_ask;
+        if let Some(ask) = &self.agent_user_ask {
+            let values: HashSet<&str> = ask
+                .options
+                .iter()
+                .map(|option| option.value.as_str())
+                .collect();
+            self.agent_ask_selected
+                .retain(|value| values.contains(value.as_str()));
+        } else {
+            self.agent_ask_selected.clear();
+            self.agent_ask_submitting = false;
+        }
+        self.cost_pending = snap.cost_pending;
+        self.cost_confirmation_enabled = snap.cost_confirmation_enabled;
         let clear_pending = self.agent_pending_user.as_ref().is_some_and(|pending| {
             if self.agent_session_id.as_deref() != Some(pending.session_id.as_str()) {
                 return false;
@@ -4558,6 +5612,11 @@ impl State {
         {
             self.review_detail_id = None;
         }
+        if let Some(id) = &self.review_preview_id
+            && !self.assets.iter().any(|a| &a.id == id)
+        {
+            self.close_review_preview();
+        }
         if !self.export_picked_init {
             if let Some(pid) = &self.project_id {
                 self.export_picked = vec![pid.clone()];
@@ -4672,6 +5731,8 @@ impl State {
             export_message,
             log_upload_settings,
             desktop_config,
+            cancel_accepted: _,
+            agent_cancelled,
         } = outcome;
         if let Some(doc) = timeline_raw_doc {
             let mut raw = doc;
@@ -4791,6 +5852,9 @@ impl State {
             self.selected_asset_id = Some(id);
             self.photo_message = Some("已保存为新素材".into());
         }
+        if agent_cancelled {
+            self.mark_agent_run_cancelled();
+        }
         if let Some(msg) = message {
             if msg == "消息已发送" {
                 if let Some(run) = &mut self.agent_run {
@@ -4885,7 +5949,7 @@ impl State {
             self.reset_project_editors();
         }
         if let Some(id) = created_session_id {
-            if self.agent_session_id.as_deref() != Some(id.as_str()) {
+            if self.agent_session_id.as_deref() != Some(id.as_str()) && !self.agent_auto_send {
                 self.agent_run = None;
                 self.agent_run_expanded = false;
                 self.agent_tool_expanded.clear();
@@ -4899,9 +5963,46 @@ impl State {
             self.source_search = Some(search);
         }
         self.finish_action();
+        if self.agent_auto_send {
+            self.agent_auto_send = false;
+            if let (Some(session_id), Some(pending)) = (
+                self.agent_session_id.clone(),
+                self.agent_pending_user.clone(),
+            ) {
+                let content = pending.content.clone();
+                self.agent_pending_user = Some(AgentPendingUser {
+                    session_id: session_id.clone(),
+                    content: content.clone(),
+                    created_at: pending.created_at,
+                });
+                self.request_action(Action::SendAgentMessage {
+                    session_id,
+                    content,
+                });
+            } else {
+                self.agent_pending_user = None;
+            }
+        }
         self.start_refresh();
         self.queue_next_thumbnail();
     }
+}
+
+fn video_mime_ext(rel_path: &str) -> (String, String) {
+    let ext = rel_path
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.trim().to_ascii_lowercase())
+        .filter(|ext| !ext.is_empty())
+        .unwrap_or_else(|| "mp4".into());
+    let mime = match ext.as_str() {
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "mkv" => "video/x-matroska",
+        "avi" => "video/x-msvideo",
+        "m4v" => "video/x-m4v",
+        _ => "video/mp4",
+    };
+    (mime.to_string(), ext)
 }
 
 fn epoch_ms() -> i64 {
@@ -4985,6 +6086,39 @@ fn json_u32(value: &Value, parent: Option<&str>, key: &str) -> u32 {
         .unwrap_or(0)
 }
 
+fn parse_u32_range(raw: &str, label: &str, min: u32, max: u32) -> Result<u32, String> {
+    let value = raw
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| format!("{label}必须是 {min}–{max} 的整数"))?;
+    if !(min..=max).contains(&value) {
+        return Err(format!("{label}必须在 {min}–{max} 之间"));
+    }
+    Ok(value)
+}
+
+fn parse_u64_range(raw: &str, label: &str, min: u64, max: u64) -> Result<u64, String> {
+    let value = raw
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| format!("{label}必须是 {min}–{max} 的整数"))?;
+    if !(min..=max).contains(&value) {
+        return Err(format!("{label}必须在 {min}–{max} 之间"));
+    }
+    Ok(value)
+}
+
+fn parse_f64_range(raw: &str, label: &str, min: f64, max: f64) -> Result<f64, String> {
+    let value = raw
+        .trim()
+        .parse::<f64>()
+        .map_err(|_| format!("{label}必须是数字"))?;
+    if !value.is_finite() || !(min..=max).contains(&value) {
+        return Err(format!("{label}必须在 {min}–{max} 之间"));
+    }
+    Ok(value)
+}
+
 fn parse_json_object(raw: &str, label: &str) -> Result<Value, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -4999,9 +6133,15 @@ fn parse_json_object(raw: &str, label: &str) -> Result<Value, String> {
 }
 
 pub fn setup(state: &mut State, waker: Waker) {
+    let waker = state.service_waker.clone().unwrap_or(waker);
     state.refresh.set_waker(waker.clone());
     state.action_loader.set_waker(waker.clone());
+    state.agent_ask_loader.set_waker(waker.clone());
+    state.agent_cancel_loader.set_waker(waker.clone());
     state.photo_loader.set_waker(waker.clone());
+    state.review_preview_loader.set_waker(waker.clone());
+    state.editor_video_loader.set_waker(waker.clone());
+    state.review_video_loader.set_waker(waker.clone());
     state.thumb_loader.set_waker(waker.clone());
     state.service_waker = Some(waker.clone());
     state.begin_service_boot(waker);
@@ -5096,13 +6236,16 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     if let Some(result) = boot_result {
         changed |= state.finish_service_boot(result);
     }
-    let progress_events: Vec<AgentProgressEvent> = state
-        .agent_progress_rx
+    let live_events: Vec<AgentLiveEvent> = state
+        .agent_live_rx
         .as_ref()
         .map(|rx| rx.try_iter().collect())
         .unwrap_or_default();
-    for event in progress_events {
-        state.apply_agent_progress(event);
+    for event in live_events {
+        match event {
+            AgentLiveEvent::Progress(event) => state.apply_agent_progress(event),
+            AgentLiveEvent::UserAskChanged => state.start_refresh(),
+        }
         changed = true;
     }
     if let Some(result) = state.photo_loader.take() {
@@ -5131,6 +6274,134 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         }
         changed = true;
     }
+    if let Some(result) = state.review_preview_loader.take() {
+        state.review_preview_loading = false;
+        let current = state.review_preview_requested.clone();
+        match result {
+            Ok(fetch) => {
+                if current.as_deref() == Some(fetch.asset_id.as_str())
+                    && state.review_preview_id.as_deref() == Some(fetch.asset_id.as_str())
+                {
+                    state.review_preview_doc = Some(PhotoDoc::from_rgba(
+                        fetch.asset_id,
+                        fetch.title,
+                        fetch.width,
+                        fetch.height,
+                        fetch.rgba,
+                    ));
+                    state.review_preview_error = None;
+                }
+            }
+            Err(error) => {
+                if current.is_some() && state.review_preview_id.is_some() {
+                    state.review_preview_error = Some(error);
+                }
+            }
+        }
+        changed = true;
+    }
+    if let Some(result) = state.editor_video_loader.take() {
+        state.editor_video_loading = false;
+        let current = state.editor_video_requested.take();
+        match result {
+            Ok(fetch) => {
+                let seek_ms = state.editor_video_seek_ms.take();
+                let autoplay = state.editor_video_autoplay;
+                let still_wanted = current.as_deref() == Some(fetch.asset_id.as_str())
+                    && state.editor_video_asset_id.as_deref() == Some(fetch.asset_id.as_str())
+                    && state.selected_asset_id.as_deref() == Some(fetch.asset_id.as_str())
+                    && state.tab == Tab::Editor
+                    && state.editor_view == EditorView::Timeline;
+                if still_wanted {
+                    let preview = state.video_preview(fetch);
+                    let prepared = match seek_ms {
+                        Some(ms) if autoplay => preview.seek_ms(ms).and_then(|()| preview.play()),
+                        Some(ms) => preview.scrub_ms(ms),
+                        None if autoplay => preview.play(),
+                        None => Ok(()),
+                    };
+                    match prepared {
+                        Ok(()) => {
+                            state.editor_video = Some(preview);
+                            state.editor_video_error = None;
+                            state.video_tick_at = 0.0;
+                            if state.timeline_playing {
+                                state.timeline_play_last_tick = None;
+                            }
+                        }
+                        Err(error) => {
+                            drop(preview);
+                            state.editor_video_error = Some(error);
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                if current.is_some() && current.as_deref() == state.editor_video_asset_id.as_deref()
+                {
+                    state.editor_video_error = Some(error);
+                }
+            }
+        }
+        changed = true;
+    }
+    if let Some(result) = state.review_video_loader.take() {
+        state.review_preview_loading = false;
+        let current = state.review_video_requested.take();
+        match result {
+            Ok(fetch) => {
+                if current.as_deref() == Some(fetch.asset_id.as_str())
+                    && state.review_preview_id.as_deref() == Some(fetch.asset_id.as_str())
+                {
+                    let preview = state.video_preview(fetch);
+                    match preview.play() {
+                        Ok(()) => {
+                            state.review_video = Some(preview);
+                            state.review_preview_error = None;
+                            state.video_tick_at = 0.0;
+                        }
+                        Err(error) => {
+                            drop(preview);
+                            state.review_preview_error = Some(error);
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                if current.is_some() && state.review_preview_id.is_some() {
+                    state.review_preview_error = Some(error);
+                }
+            }
+        }
+        changed = true;
+    }
+    let editor_video_stale = (state.editor_video.is_some()
+        || state.editor_video_requested.is_some())
+        && (state.tab != Tab::Editor
+            || state.editor_view != EditorView::Timeline
+            || state.editor_video_asset_id != state.selected_asset_id);
+    if editor_video_stale {
+        state.stop_editor_video();
+        changed = true;
+    }
+    if state.review_preview_id.is_none() && state.review_video.is_some() {
+        state.review_video = None;
+        changed = true;
+    }
+    if state
+        .editor_video
+        .as_ref()
+        .is_some_and(VideoPreview::take_dirty)
+    {
+        changed = true;
+    }
+    if state
+        .review_video
+        .as_ref()
+        .is_some_and(VideoPreview::take_dirty)
+    {
+        changed = true;
+    }
     if let Some(result) = state.thumb_loader.take() {
         let requested = state.thumb_current.take();
         match result {
@@ -5147,7 +6418,7 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                 }
             }
         }
-        state.queue_next_thumbnail();
+        state.thumb_next_at = Some(now + THUMBNAIL_STAGGER_SECS);
         changed = true;
     }
     if let Some(result) = state.refresh.take() {
@@ -5158,15 +6429,29 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                 state.action_error = Some(err);
             }
         }
-        state.next_refresh_at = now + 8.0;
-        tx.wake_after(Duration::from_secs_f64(8.0));
+        let refresh_secs = if state.cost_pending.is_some()
+            || state.agent_sending
+            || state.agent_user_ask.is_some()
+            || state.agent_cancelling
+        {
+            1.5
+        } else {
+            8.0
+        };
+        state.next_refresh_at = now + refresh_secs;
+        tx.wake_after(Duration::from_secs_f64(refresh_secs));
         changed = true;
     }
     if let Some(result) = state.action_loader.take() {
         match result {
             Ok(outcome) => state.apply_action_result(outcome),
             Err(err) => {
+                let agent_action_failed = state.agent_auto_send || state.agent_sending;
                 state.finish_action();
+                if agent_action_failed {
+                    state.agent_auto_send = false;
+                    state.agent_pending_user = None;
+                }
                 if let Some(failed) = state.timeline_save_submitted.take() {
                     state.timeline_last_failed_save = Some(failed);
                 }
@@ -5204,6 +6489,44 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
             }
         }
         changed = true;
+    }
+    if let Some(result) = state.agent_ask_loader.take() {
+        state.agent_ask_submitting = false;
+        match result {
+            Ok(outcome) => {
+                state.agent_user_ask = None;
+                state.agent_ask_selected.clear();
+                if let Some(message) = outcome.message {
+                    state.toast = Some(message);
+                }
+            }
+            Err(error) => state.action_error = Some(error),
+        }
+        state.start_refresh();
+        changed = true;
+    }
+    if let Some(result) = state.agent_cancel_loader.take() {
+        match result {
+            Ok(outcome) => {
+                if outcome.cancel_accepted == Some(false) {
+                    state.mark_agent_run_cancelled();
+                }
+            }
+            Err(error) => {
+                state.agent_cancelling = false;
+                state.action_error = Some(error);
+            }
+        }
+        changed = true;
+    }
+    if state.advance_timeline_playback(now) {
+        changed = true;
+    }
+    if state.timeline_playing
+        && !state.editor_video_loading
+        && state.editor_video_requested.is_none()
+    {
+        tx.wake_after(Duration::from_millis(33));
     }
     if state.blockout_playing {
         if state.tab != Tab::Blockout {
@@ -5258,9 +6581,62 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         }
     }
     if state.live && !state.loading && now >= state.next_refresh_at {
-        state.next_refresh_at = now + 8.0;
+        let refresh_secs = if state.cost_pending.is_some()
+            || state.agent_sending
+            || state.agent_user_ask.is_some()
+            || state.agent_cancelling
+        {
+            1.5
+        } else {
+            8.0
+        };
+        state.next_refresh_at = now + refresh_secs;
         state.start_refresh();
         changed = true;
+    }
+    if let Some(deadline) = state.thumb_next_at {
+        if now >= deadline {
+            state.thumb_next_at = None;
+            state.queue_next_thumbnail();
+        } else {
+            tx.wake_after(Duration::from_secs_f64((deadline - now).max(0.01)));
+        }
+    }
+    let video_playing = state
+        .editor_video
+        .as_ref()
+        .is_some_and(VideoPreview::is_playing)
+        || state
+            .review_video
+            .as_ref()
+            .is_some_and(VideoPreview::is_playing);
+    if video_playing {
+        if !state.video_tick_at.is_finite() || now >= state.video_tick_at {
+            state.video_tick_at = now + 0.25;
+            changed = true;
+        }
+        tx.wake_after(Duration::from_secs_f64(
+            (state.video_tick_at - now).max(0.01),
+        ));
+    } else {
+        state.video_tick_at = f64::INFINITY;
+    }
+    if let Some(placement) = state.window_placement {
+        match state.window_placement_flush_at {
+            Some(deadline) if now >= deadline => {
+                save_window_placement(placement);
+                state.window_placement = None;
+                state.window_placement_flush_at = None;
+            }
+            Some(deadline) => {
+                tx.wake_after(Duration::from_secs_f64((deadline - now).max(0.01)));
+            }
+            None => {
+                let deadline = now + WINDOW_STATE_DEBOUNCE_SECS;
+                state.window_placement_flush_at = Some(deadline);
+                tx.wake_after(Duration::from_secs_f64(WINDOW_STATE_DEBOUNCE_SECS));
+            }
+        }
     }
     if changed {
         tx.instant();
@@ -5287,6 +6663,14 @@ pub fn on_key(state: &mut State, event: &KeyEvent, _tx: &mut Tx) -> bool {
             || state.episode_editor_open
         {
             state.close_making_dialogs();
+            return true;
+        }
+        if state.review_preview_id.is_some() {
+            state.close_review_preview();
+            return true;
+        }
+        if !state.review_rework_ids.is_empty() {
+            state.close_review_rework();
             return true;
         }
         if state.review_detail_id.is_some() {
@@ -5411,20 +6795,23 @@ pub fn on_key(state: &mut State, event: &KeyEvent, _tx: &mut Tx) -> bool {
                                 .as_ref()
                                 .map(timeline::duration_ms)
                                 .unwrap_or(0);
-                            state.playhead_ms = (state.playhead_ms + direction * 100).clamp(0, max);
+                            state.set_timeline_playhead(
+                                (state.playhead_ms + direction * 100).clamp(0, max),
+                            );
                         }
                         return true;
                     }
                     Key::Home => {
-                        state.playhead_ms = 0;
+                        state.set_timeline_playhead(0);
                         return true;
                     }
                     Key::End => {
-                        state.playhead_ms = state
+                        let end = state
                             .timeline_doc
                             .as_ref()
                             .map(timeline::duration_ms)
                             .unwrap_or(0);
+                        state.set_timeline_playhead(end);
                         return true;
                     }
                     _ => {}
@@ -5458,6 +6845,9 @@ pub fn close_to_tray(s: &State) -> bool {
 }
 
 pub fn close_request(s: &mut State, tx: &mut Tx) -> CloseResponse {
+    flush_window_placement(s);
+    s.stop_editor_video();
+    s.close_review_preview();
     if !close_to_tray(s) {
         tx.quit();
     }
@@ -5532,6 +6922,134 @@ pub fn app_spec() -> AppSpec<State> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn setup_prefers_injected_app_waker() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let injected_hits = Arc::new(AtomicUsize::new(0));
+        let fallback_hits = Arc::new(AtomicUsize::new(0));
+        let injected_counter = Arc::clone(&injected_hits);
+        let fallback_counter = Arc::clone(&fallback_hits);
+        let mut state = State::new().with_service_waker(Arc::new(move || {
+            injected_counter.fetch_add(1, Ordering::Relaxed);
+        }));
+        state.live = false;
+        setup(
+            &mut state,
+            Arc::new(move || {
+                fallback_counter.fetch_add(1, Ordering::Relaxed);
+            }),
+        );
+        (state.service_waker.as_ref().expect("service waker"))();
+        assert_eq!(injected_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(fallback_hits.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn saved_window_state_roundtrips_position_size_and_maximized() {
+        let placement = WindowPlacement {
+            position: (120, 80),
+            content_position: (128, 112),
+            content_size: (1440, 900),
+            scale: 1.25,
+            maximized: true,
+            minimized: true,
+            full_screen: false,
+            restore: Some(((120, 80), (1280, 800))),
+            display: Some(((0, 0), (2560, 1440))),
+            work_area: Some(((0, 40), (2560, 1360))),
+        };
+        let saved = SavedWindowState::from(placement);
+        let encoded = serde_json::to_vec(&saved).unwrap();
+        let decoded: SavedWindowState = serde_json::from_slice(&encoded).unwrap();
+        let restored = decoded.into_placement().expect("有效窗口状态");
+        assert_eq!(restored.position, placement.position);
+        assert_eq!(restored.content_position, placement.content_position);
+        assert_eq!(restored.content_size, placement.content_size);
+        assert_eq!(restored.scale, placement.scale);
+        assert!(restored.maximized);
+        assert!(!restored.minimized, "重新打开时不应保持最小化");
+        assert_eq!(restored.restore, placement.restore);
+        assert_eq!(restored.display, placement.display);
+        assert_eq!(restored.work_area, placement.work_area);
+
+        let mut invalid = SavedWindowState::from(placement);
+        invalid.content_size = (0, 0);
+        invalid.restore = None;
+        assert!(invalid.into_placement().is_none());
+        let mut bad_scale = SavedWindowState::from(placement);
+        bad_scale.scale = 0.0;
+        assert_eq!(bad_scale.into_placement().unwrap().scale, 1.0);
+    }
+
+    #[test]
+    fn video_mime_ext_uses_container_extension() {
+        assert_eq!(
+            video_mime_ext("clips/demo.mov"),
+            ("video/quicktime".into(), "mov".into())
+        );
+        assert_eq!(
+            video_mime_ext("clips/demo.webm"),
+            ("video/webm".into(), "webm".into())
+        );
+        assert_eq!(
+            video_mime_ext("clips/no-extension"),
+            ("video/mp4".into(), "mp4".into())
+        );
+    }
+
+    #[test]
+    fn timeline_playback_advances_from_playhead_and_crosses_gaps() {
+        let mut s = fixture();
+        s.tab = Tab::Editor;
+        s.timeline_doc = Some(json!({
+            "fps": 30,
+            "width": 1920,
+            "height": 1080,
+            "tracks": [{
+                "id": "v1",
+                "kind": "video",
+                "clips": [
+                    {
+                        "id": "c1",
+                        "asset_id": "a1",
+                        "start_ms": 0,
+                        "duration_ms": 600,
+                        "enabled": true
+                    },
+                    {
+                        "id": "c2",
+                        "asset_id": "a3",
+                        "start_ms": 1000,
+                        "duration_ms": 600,
+                        "enabled": true
+                    }
+                ]
+            }]
+        }));
+        s.set_timeline_playhead(500);
+        s.toggle_timeline_playback();
+        assert!(s.timeline_playing);
+        assert!(!s.timeline_preview_gap);
+        assert_eq!(s.selected_asset_id.as_deref(), Some("a1"));
+
+        assert!(!s.advance_timeline_playback(10.0));
+        assert!(s.advance_timeline_playback(10.2));
+        assert_eq!(s.playhead_ms, 700);
+        assert!(s.timeline_preview_gap, "播放进入空缺时应显示空白");
+
+        assert!(s.advance_timeline_playback(10.5));
+        assert_eq!(s.playhead_ms, 1000);
+        assert!(!s.timeline_preview_gap);
+        assert_eq!(s.selected_asset_id.as_deref(), Some("a3"));
+
+        assert!(s.advance_timeline_playback(11.1));
+        assert_eq!(s.playhead_ms, 1600);
+        assert!(!s.timeline_playing);
+        assert!(s.timeline_preview_gap);
+    }
 
     fn asset(id: &str, kind: &str, review: &str, quality: &str) -> Asset {
         Asset {
@@ -5762,23 +7280,40 @@ pub(crate) mod tests {
         }];
         s.select_job("j-failed".into());
         assert_eq!(s.job_selected.as_deref(), Some("j-failed"));
-        assert!(s.job_retry_input.text.contains("原参数"));
+        assert_eq!(
+            s.job_retry_fields
+                .get("prompt")
+                .map(|edit| edit.text.as_str()),
+            Some("原参数")
+        );
+        assert!(s.job_retry_fields.contains_key("width"));
 
         s.job_retry_open = true;
-        s.job_retry_input.replace_text("{broken");
+        s.job_retry_fields
+            .get_mut("width")
+            .unwrap()
+            .replace_text("not-a-number");
         s.submit_job_retry(true);
         assert!(
             s.action_error
                 .as_deref()
-                .is_some_and(|error| error.contains("JSON"))
+                .is_some_and(|error| error.contains("数字"))
         );
 
         s.action_error = None;
-        s.job_retry_input
-            .replace_text(r#"{"prompt":"修改后的参数"}"#);
+        s.job_retry_fields
+            .get_mut("prompt")
+            .unwrap()
+            .replace_text("修改后的参数");
+        s.job_retry_fields
+            .get_mut("width")
+            .unwrap()
+            .replace_text("768");
         s.submit_job_retry(true);
         assert!(s.action_error.is_none());
-        assert!(s.job_retry_input.text.contains("修改后的参数"));
+        let repaired = s.job_retry_original.as_ref().unwrap();
+        assert_eq!(repaired["prompt"], "修改后的参数");
+        assert_eq!(repaired["width"], 768);
     }
 
     pub fn fixture() -> State {
@@ -5936,6 +7471,7 @@ pub(crate) mod tests {
             size_bytes: 10 * 1024 * 1024,
             sha256: "abc".into(),
             created_at: 1,
+            file_path: Some("/tmp/exports/e1.mp4".into()),
         }];
         s.export_check = Some(ExportCheck {
             ok: true,
@@ -5943,6 +7479,8 @@ pub(crate) mod tests {
             subtitle_font: true,
             blockers: Vec::new(),
             warnings: Vec::new(),
+            export_dir: Some("/tmp/exports".into()),
+            export_total_bytes: 10 * 1024 * 1024,
             timeline: Some(ExportTimelineSummary {
                 fps: 30,
                 width: 1920,

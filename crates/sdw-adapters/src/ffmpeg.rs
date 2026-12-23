@@ -5,6 +5,7 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use sha2::{Digest, Sha256};
 
@@ -18,6 +19,124 @@ use sdw_domain::asset::AssetKind;
 pub struct FfmpegComposer {
     root: PathBuf,
     ffmpeg_available: std::sync::OnceLock<bool>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EncoderBackend {
+    Nvenc,
+    Qsv,
+    Amf,
+    VideoToolbox,
+    Software,
+}
+
+impl EncoderBackend {
+    const HARDWARE: [Self; 4] = [Self::Nvenc, Self::Qsv, Self::Amf, Self::VideoToolbox];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Nvenc => "h264_nvenc",
+            Self::Qsv => "h264_qsv",
+            Self::Amf => "h264_amf",
+            Self::VideoToolbox => "h264_videotoolbox",
+            Self::Software => "libx264",
+        }
+    }
+
+    fn encode_args(self) -> &'static [&'static str] {
+        match self {
+            Self::Nvenc => &[
+                "-c:v",
+                "h264_nvenc",
+                "-preset",
+                "p4",
+                "-tune",
+                "hq",
+                "-rc",
+                "vbr",
+                "-cq",
+                "23",
+                "-b:v",
+                "0",
+                "-pix_fmt",
+                "yuv420p",
+            ],
+            Self::Qsv => &[
+                "-c:v",
+                "h264_qsv",
+                "-preset",
+                "medium",
+                "-global_quality",
+                "23",
+            ],
+            Self::Amf => &[
+                "-c:v", "h264_amf", "-quality", "balanced", "-rc", "cqp", "-qp_i", "23", "-qp_p",
+                "23",
+            ],
+            Self::VideoToolbox => &["-c:v", "h264_videotoolbox", "-b:v", "8000k"],
+            Self::Software => &[
+                "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+            ],
+        }
+    }
+
+    fn decode_args(self) -> &'static [&'static str] {
+        match self {
+            Self::Nvenc => &["-hwaccel", "cuda"],
+            Self::Qsv => &["-hwaccel", "qsv"],
+            Self::Amf => &["-hwaccel", "d3d11va"],
+            Self::VideoToolbox => &["-hwaccel", "videotoolbox"],
+            Self::Software => &[],
+        }
+    }
+
+    fn is_hardware(self) -> bool {
+        self != Self::Software
+    }
+}
+
+static SELECTED_ENCODER: OnceLock<EncoderBackend> = OnceLock::new();
+
+fn selected_encoder() -> EncoderBackend {
+    *SELECTED_ENCODER.get_or_init(|| {
+        let encoders = ffmpeg_capabilities("-encoders");
+        for backend in EncoderBackend::HARDWARE {
+            if encoders.contains(backend.name()) && probe_encoder(backend) {
+                return backend;
+            }
+        }
+        EncoderBackend::Software
+    })
+}
+
+fn ffmpeg_capabilities(flag: &str) -> String {
+    hidden_command("ffmpeg")
+        .args(["-hide_banner", flag])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+        .unwrap_or_default()
+}
+
+fn probe_encoder(backend: EncoderBackend) -> bool {
+    hidden_command("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=640x360:r=24",
+            "-frames:v",
+            "1",
+        ])
+        .args(backend.encode_args())
+        .args(["-f", "null", "-"])
+        .output()
+        .is_ok_and(|output| output.status.success())
 }
 
 impl FfmpegComposer {
@@ -50,8 +169,22 @@ impl VideoComposer for FfmpegComposer {
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
         }
-        let (args, temp_files) = build_args(&self.root, spec, &target)?;
-        let result = run_ffmpeg(&args);
+        let backend = selected_encoder();
+        let (args, temp_files) =
+            build_args_with_encoder(&self.root, spec, &target, backend, backend.is_hardware())?;
+        let mut result = run_ffmpeg(&args);
+        if result.is_err() && backend.is_hardware() {
+            let software = EncoderBackend::Software;
+            let (fallback, _) =
+                build_args_with_encoder(&self.root, spec, &target, software, false)?;
+            let hardware_error = result.err().unwrap_or_default();
+            result = run_ffmpeg(&fallback).map_err(|software_error| {
+                format!(
+                    "{} 硬件编码失败：{hardware_error}；软件回退也失败：{software_error}",
+                    backend.name()
+                )
+            });
+        }
         for file in temp_files {
             let _ = std::fs::remove_file(file);
         }
@@ -154,31 +287,60 @@ fn compose_frames_in(
         w = spec.width,
         h = spec.height,
     );
-    let args = vec![
-        "-hide_banner".to_string(),
-        "-loglevel".to_string(),
-        "error".to_string(),
-        "-y".to_string(),
-        "-framerate".to_string(),
-        spec.fps.to_string(),
-        "-i".to_string(),
-        dir.join(format!("%04d.{extension}"))
-            .to_string_lossy()
-            .to_string(),
-        "-vf".to_string(),
-        filter,
-        "-c:v".to_string(),
-        "libx264".to_string(),
-        "-preset".to_string(),
-        "veryfast".to_string(),
-        "-pix_fmt".to_string(),
-        "yuv420p".to_string(),
-        "-movflags".to_string(),
-        "+faststart".to_string(),
-        output.to_string_lossy().to_string(),
-    ];
-    run_ffmpeg(&args)?;
+    let input = dir
+        .join(format!("%04d.{extension}"))
+        .to_string_lossy()
+        .to_string();
+    let backend = selected_encoder();
+    let args = build_sequence_args(&input, &filter, &output, spec.fps, backend);
+    let result = run_ffmpeg(&args);
+    if result.is_err() && backend.is_hardware() {
+        let software = EncoderBackend::Software;
+        let fallback = build_sequence_args(&input, &filter, &output, spec.fps, software);
+        let hardware_error = result.err().unwrap_or_default();
+        run_ffmpeg(&fallback).map_err(|software_error| {
+            format!(
+                "{} 硬件编码失败：{hardware_error}；软件回退也失败：{software_error}",
+                backend.name()
+            )
+        })?;
+    } else {
+        result?;
+    }
     std::fs::read(&output).map_err(|e| format!("{}: {e}", output.display()))
+}
+
+fn build_sequence_args(
+    input: &str,
+    filter: &str,
+    output: &Path,
+    fps: u32,
+    backend: EncoderBackend,
+) -> Vec<String> {
+    let mut args = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-y".into(),
+        "-framerate".into(),
+        fps.to_string(),
+        "-i".into(),
+        input.to_string(),
+        "-vf".into(),
+        filter.to_string(),
+    ];
+    args.extend(
+        backend
+            .encode_args()
+            .iter()
+            .map(|value| (*value).to_string()),
+    );
+    args.extend([
+        "-movflags".into(),
+        "+faststart".into(),
+        output.to_string_lossy().to_string(),
+    ]);
+    args
 }
 
 fn run_ffmpeg(args: &[String]) -> Result<(), String> {
@@ -262,10 +424,21 @@ impl TimelineMap {
     }
 }
 
+#[cfg(test)]
 fn build_args(
     root: &Path,
     spec: &ComposeSpec,
     target: &Path,
+) -> Result<(Vec<String>, Vec<PathBuf>), String> {
+    build_args_with_encoder(root, spec, target, EncoderBackend::Software, false)
+}
+
+fn build_args_with_encoder(
+    root: &Path,
+    spec: &ComposeSpec,
+    target: &Path,
+    backend: EncoderBackend,
+    hardware_decode: bool,
 ) -> Result<(Vec<String>, Vec<PathBuf>), String> {
     let mut ordered = spec.clone();
     ordered.clips.sort_by_key(|clip| clip.start_ms);
@@ -303,6 +476,13 @@ fn build_args(
                 "-framerate".to_string(),
                 spec.fps.to_string(),
             ]);
+        } else if clip.kind == AssetKind::Video && hardware_decode {
+            args.extend(
+                backend
+                    .decode_args()
+                    .iter()
+                    .map(|value| (*value).to_string()),
+            );
         }
         if clip.source_in_ms > 0 {
             args.extend(["-ss".to_string(), ms_to_secs(clip.source_in_ms)]);
@@ -323,6 +503,13 @@ fn build_args(
                 "-framerate".to_string(),
                 spec.fps.to_string(),
             ]);
+        } else if overlay.kind == AssetKind::Video && hardware_decode {
+            args.extend(
+                backend
+                    .decode_args()
+                    .iter()
+                    .map(|value| (*value).to_string()),
+            );
         }
         let source_ms = source_duration_ms(overlay.kind, overlay.duration_ms, overlay.speed);
         if overlay.source_in_ms > 0 {
@@ -497,15 +684,14 @@ fn build_args(
     } else {
         args.push("-an".into());
     }
+    args.extend(["-t".into(), ms_to_secs(map.total_ms.max(1))]);
+    args.extend(
+        backend
+            .encode_args()
+            .iter()
+            .map(|value| (*value).to_string()),
+    );
     args.extend([
-        "-t".into(),
-        ms_to_secs(map.total_ms.max(1)),
-        "-c:v".into(),
-        "libx264".into(),
-        "-preset".into(),
-        "veryfast".into(),
-        "-pix_fmt".into(),
-        "yuv420p".into(),
         "-movflags".into(),
         "+faststart".into(),
         target.to_string_lossy().to_string(),
@@ -851,6 +1037,15 @@ mod tests {
         assert!(joined.contains("-map [v0]"));
         assert!(joined.contains("libx264"));
         assert!(joined.ends_with("out.mp4"));
+    }
+
+    #[test]
+    fn hardware_backends_prefer_nvidia_and_keep_software_fallback() {
+        assert!(EncoderBackend::Nvenc.encode_args().contains(&"h264_nvenc"));
+        assert!(EncoderBackend::Nvenc.decode_args().contains(&"cuda"));
+        assert!(EncoderBackend::Qsv.encode_args().contains(&"h264_qsv"));
+        assert!(EncoderBackend::Software.encode_args().contains(&"libx264"));
+        assert!(EncoderBackend::Software.decode_args().is_empty());
     }
 
     #[test]

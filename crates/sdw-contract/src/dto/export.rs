@@ -16,6 +16,9 @@ pub struct ExportResponse {
     pub size_bytes: u64,
     pub sha256: String,
     pub created_at: i64,
+    /// 本机导出文件的绝对路径；远程/内存合成器为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -56,6 +59,12 @@ pub struct ExportCheckResponse {
     pub timeline: Option<ExportTimelineSummaryResponse>,
     pub ffmpeg: bool,
     pub subtitle_font: bool,
+    /// 导出根目录的绝对路径。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export_dir: Option<String>,
+    /// 导出目录当前占用字节数。
+    #[serde(default)]
+    pub export_total_bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -85,6 +94,8 @@ pub struct BatchExportResponse {
 pub struct JianYingExportResponse {
     pub export: ExportResponse,
     pub draft_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_dir: Option<String>,
     pub duration_ms: u64,
     pub clip_count: usize,
     pub warnings: Vec<String>,

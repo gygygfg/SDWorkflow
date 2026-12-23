@@ -1,19 +1,28 @@
 //! 提示词编译与 AI 循环细化用例。纯函数在 domain，这里只提供应用层入口。
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-use sdw_domain::ids::ProjectId;
+use serde::Deserialize;
+
+use sdw_domain::agent::{AgentMessage, AgentSession, PROMPT_REFINER_IDENTITY};
+use sdw_domain::ids::{AgentSessionId, ProjectId};
 use sdw_domain::job::JobKind;
 use sdw_domain::prompt::{compile, render_project_context, PromptPlan, PromptRequest};
 
 use crate::cost::CostService;
 use crate::error::AppError;
-use crate::ports::{GatewayError, ModelGateway, ModelRouteResolver, UsageStats};
+use crate::ports::{AgentRepo, GatewayError, ModelGateway, ModelRouteResolver, UsageStats};
 
 pub const DEFAULT_PROMPT_REFINE_ROUNDS: u32 = 2;
 pub const MAX_PROMPT_REFINE_ROUNDS: u32 = 3;
 pub const PROMPT_REFINE_OUTPUT_TOKENS: u64 = 1_600;
 pub const MAX_REFINED_PROMPT_CHARS: usize = 6_000;
+/// 媒体模型提示词的硬约束：最终提交给模型的提示词必须**大于**该长度。
+pub const PROMPT_MIN_CHARS_EXCLUSIVE: usize = 200;
+const PROMPT_HARD_MAX_ROUNDS: u32 = 8;
+const PROMPT_SESSION_MESSAGE_LIMIT: usize = 40;
+const PROMPT_SESSION_MESSAGE_CHARS: usize = 1_600;
+const PROMPT_SESSION_TRANSCRIPT_CHARS: usize = 12_000;
 
 #[derive(Default)]
 pub struct PromptService;
@@ -35,18 +44,115 @@ pub struct PromptRefineRound {
     pub output: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptTarget {
+    pub kind: JobKind,
+    pub provider: String,
+    pub model: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PromptSkill {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub source_kind: String,
+    #[serde(default)]
+    pub source_urls: Vec<String>,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub providers: Vec<String>,
+    #[serde(default)]
+    pub models: Vec<String>,
+    #[serde(default)]
+    pub kinds: Vec<String>,
+    #[serde(default)]
+    pub recommended_max_chars: usize,
+    #[serde(default)]
+    pub instructions: String,
+    #[serde(default)]
+    pub template: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct PromptSkillCatalog {
+    #[serde(default)]
+    hard_min_chars: usize,
+    #[serde(default)]
+    skills: Vec<PromptSkill>,
+}
+
+static PROMPT_SKILLS: OnceLock<PromptSkillCatalog> = OnceLock::new();
+
+const PROMPT_SKILL_CATALOG: &str = include_str!("../../../config/prompt-skills/catalog.yaml");
+
+fn prompt_skill_catalog() -> &'static PromptSkillCatalog {
+    PROMPT_SKILLS.get_or_init(|| {
+        serde_yaml::from_str(PROMPT_SKILL_CATALOG)
+            .expect("config/prompt-skills/catalog.yaml 必须是合法 YAML")
+    })
+}
+
+/// 当前编入二进制的模型提示词 skills；任务详情会显示选中的 skill id 与来源。
+pub fn prompt_skills() -> &'static [PromptSkill] {
+    &prompt_skill_catalog().skills
+}
+
+/// 按实际调用的 provider / model / 作业类型选择最匹配的提示词 skill。
+pub fn select_prompt_skill(target: Option<&PromptTarget>) -> Option<&'static PromptSkill> {
+    let skills = prompt_skills();
+    let Some(target) = target else {
+        return skills.iter().find(|skill| skill.id == "generic-media");
+    };
+    let model = target.model.to_ascii_lowercase();
+    let kind = target.kind.as_str();
+    skills
+        .iter()
+        .filter(|skill| skill.kinds.is_empty() || skill.kinds.iter().any(|item| item == kind))
+        .filter(|skill| {
+            skill.providers.is_empty()
+                || skill
+                    .providers
+                    .iter()
+                    .any(|item| item.eq_ignore_ascii_case(&target.provider))
+        })
+        .filter(|skill| {
+            skill.models.is_empty()
+                || skill
+                    .models
+                    .iter()
+                    .any(|pattern| model.contains(&pattern.to_ascii_lowercase()))
+        })
+        .max_by_key(|skill| {
+            let provider_score = if skill.providers.is_empty() { 0 } else { 8 };
+            let model_score = if skill.models.is_empty() { 0 } else { 4 };
+            let kind_score = if skill.kinds.is_empty() { 0 } else { 2 };
+            let model_specificity = skill.models.iter().map(String::len).max().unwrap_or(0);
+            provider_score + model_score + kind_score + model_specificity
+        })
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct PromptRefineOutcome {
     pub prompt: String,
     pub rounds: Vec<PromptRefineRound>,
     pub model: String,
     pub usage: UsageStats,
+    pub skill_id: Option<String>,
+    pub skill_title: Option<String>,
+    pub skill_source_kind: Option<String>,
+    pub skill_source_url: Option<String>,
+    pub session_id: Option<String>,
+    pub min_chars: usize,
 }
 
+#[derive(Clone)]
 pub struct PromptRefiner {
     routes: Arc<dyn ModelRouteResolver>,
     gateway: Arc<dyn ModelGateway>,
     costs: Arc<CostService>,
+    sessions: Option<Arc<dyn AgentRepo>>,
 }
 
 impl PromptRefiner {
@@ -59,7 +165,14 @@ impl PromptRefiner {
             routes,
             gateway,
             costs,
+            sessions: None,
         }
+    }
+
+    /// 装配会话仓储后，每个任务会拥有独立、无工具的提示词子会话。
+    pub fn with_sessions(mut self, sessions: Arc<dyn AgentRepo>) -> Self {
+        self.sessions = Some(sessions);
+        self
     }
 
     pub async fn refine(
@@ -70,19 +183,58 @@ impl PromptRefiner {
         rounds: u32,
         subject: &str,
     ) -> Result<PromptRefineOutcome, AppError> {
+        self.refine_for_target(
+            project_id,
+            base_prompt,
+            context,
+            rounds,
+            subject,
+            None,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// 任务级提示词细化：
+    /// - 绑定任务专属 `prompt_session_id`，多轮改版沿用同一上下文；
+    /// - 子会话没有工具，只做提示词编辑；
+    /// - 自动循环直到最终提示词满足「>200 字符」硬约束。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn refine_for_target(
+        &self,
+        project_id: ProjectId,
+        base_prompt: &str,
+        context: Option<&str>,
+        rounds: u32,
+        subject: &str,
+        target: Option<PromptTarget>,
+        session_id: Option<AgentSessionId>,
+        revision_request: Option<&str>,
+    ) -> Result<PromptRefineOutcome, AppError> {
         let base = base_prompt.trim().to_string();
         if base.is_empty() {
             return Err(AppError::Domain(sdw_domain::DomainError::validation(
                 "待细化的提示词不能为空",
             )));
         }
-        let rounds = rounds.min(MAX_PROMPT_REFINE_ROUNDS);
+        let skill = select_prompt_skill(target.as_ref());
+        let minimum_chars = prompt_skill_catalog()
+            .hard_min_chars
+            .max(PROMPT_MIN_CHARS_EXCLUSIVE);
+        let skill_fields = prompt_skill_fields(skill);
         if rounds == 0 {
             return Ok(PromptRefineOutcome {
                 prompt: base,
                 rounds: Vec::new(),
                 model: "none".into(),
                 usage: UsageStats::default(),
+                skill_id: skill_fields.0,
+                skill_title: skill_fields.1,
+                skill_source_kind: skill_fields.2,
+                skill_source_url: skill_fields.3,
+                session_id: session_id.map(|id| id.to_string()),
+                min_chars: minimum_chars,
             });
         }
         let route = self
@@ -91,17 +243,58 @@ impl PromptRefiner {
             .map_err(AppError::internal)?
             .ok_or_else(|| AppError::unavailable("未配置 models/text，无法让 AI 循环细化提示词"))?;
 
-        let mut current = base;
-        let mut history = Vec::with_capacity(rounds as usize);
+        let mut current = base.clone();
+        let mut history = Vec::new();
         let mut total_usage = UsageStats::default();
-        for round in 1..=rounds {
-            let focus = refine_focus(round, rounds).to_string();
-            let prompt = build_refine_prompt(&current, context, &focus, round, rounds);
+        let requested_rounds = rounds.clamp(1, PROMPT_HARD_MAX_ROUNDS);
+        let mut transcript = self.load_prompt_session(project_id, session_id, subject)?;
+        if transcript.is_empty() {
+            let message = AgentMessage::user(
+                session_id.unwrap_or_default(),
+                format!("任务提示词：\n{base}"),
+            )?;
+            self.append_prompt_message(session_id, &message)?;
+            transcript.push(message);
+        }
+        let revision = revision_request
+            .map(str::trim)
+            .filter(|text| !text.is_empty());
+        if let Some(revision) = revision {
+            let message = AgentMessage::user(
+                session_id.unwrap_or_default(),
+                format!("用户提出新的改版要求：\n{revision}"),
+            )?;
+            self.append_prompt_message(session_id, &message)?;
+            transcript.push(message);
+        }
+
+        let mut round = 0u32;
+        loop {
+            round += 1;
+            let needs_hard_constraint = current.chars().count() <= minimum_chars;
+            if round > requested_rounds && !needs_hard_constraint {
+                break;
+            }
+            if round > PROMPT_HARD_MAX_ROUNDS {
+                break;
+            }
+            let focus = refine_focus(round, requested_rounds);
+            let prompt = build_refine_prompt(
+                &current,
+                context,
+                &focus,
+                round,
+                requested_rounds,
+                target.as_ref(),
+                skill,
+                minimum_chars,
+                &transcript,
+            );
             let ticket = self
                 .costs
                 .authorize_text(
                     &route,
-                    format!("提示词细化（第 {round}/{rounds} 轮）"),
+                    format!("提示词细化（第 {round}/{requested_rounds} 轮）"),
                     prompt.chars().count(),
                     PROMPT_REFINE_OUTPUT_TOKENS,
                     subject.to_string(),
@@ -127,7 +320,11 @@ impl PromptRefiner {
 
             let output = clean_refined_prompt(&raw);
             if !output.is_empty() {
-                current = output.clone();
+                let current_chars = current.chars().count();
+                let output_chars = output.chars().count();
+                if output_chars > minimum_chars || current_chars <= minimum_chars {
+                    current = output.clone();
+                }
             }
             history.push(PromptRefineRound {
                 round,
@@ -139,51 +336,212 @@ impl PromptRefiner {
                 },
             });
         }
+        let final_chars = current.chars().count();
+        if final_chars <= minimum_chars {
+            return Err(AppError::Domain(sdw_domain::DomainError::validation(
+                format!(
+                    "提示词细化 {round} 轮后仍只有 {final_chars} 字符，未满足“大于 {minimum_chars} 字符”的硬约束"
+                ),
+            )));
+        }
+        let assistant_message =
+            AgentMessage::assistant(session_id.unwrap_or_default(), current.clone(), Vec::new())?;
+        self.append_prompt_message(session_id, &assistant_message)?;
         Ok(PromptRefineOutcome {
             prompt: current,
             rounds: history,
             model: route.model,
             usage: total_usage,
+            skill_id: skill_fields.0,
+            skill_title: skill_fields.1,
+            skill_source_kind: skill_fields.2,
+            skill_source_url: skill_fields.3,
+            session_id: session_id.map(|id| id.to_string()),
+            min_chars: minimum_chars,
         })
     }
+
+    fn load_prompt_session(
+        &self,
+        project_id: ProjectId,
+        session_id: Option<AgentSessionId>,
+        subject: &str,
+    ) -> Result<Vec<AgentMessage>, AppError> {
+        let Some((sessions, session_id)) = self.sessions.as_ref().zip(session_id) else {
+            return Ok(Vec::new());
+        };
+        if let Some(existing) = sessions
+            .get_session(&session_id)
+            .map_err(|error| AppError::internal(format!("读取提示词子会话失败: {error}")))?
+        {
+            if existing.identity != PROMPT_REFINER_IDENTITY {
+                return Err(AppError::Domain(sdw_domain::DomainError::validation(
+                    "提示词子会话标识与普通 Agent 会话冲突",
+                )));
+            }
+            if existing.project_id != Some(project_id) {
+                return Err(AppError::Domain(sdw_domain::DomainError::validation(
+                    "提示词子会话不能跨工程复用",
+                )));
+            }
+        } else {
+            let title = format!(
+                "提示词子会话 · {}",
+                subject.chars().take(48).collect::<String>()
+            );
+            let mut session =
+                AgentSession::new(session_id, Some(project_id), Some(title.as_str()))?;
+            session.identity = PROMPT_REFINER_IDENTITY.to_string();
+            sessions
+                .insert_session(&session)
+                .map_err(|error| AppError::internal(format!("创建提示词子会话失败: {error}")))?;
+        }
+        sessions
+            .messages(&session_id, PROMPT_SESSION_MESSAGE_LIMIT)
+            .map_err(|error| AppError::internal(format!("读取提示词子会话消息失败: {error}")))
+    }
+
+    fn append_prompt_message(
+        &self,
+        session_id: Option<AgentSessionId>,
+        message: &AgentMessage,
+    ) -> Result<(), AppError> {
+        let Some((sessions, _)) = self.sessions.as_ref().zip(session_id) else {
+            return Ok(());
+        };
+        sessions
+            .append_message(message)
+            .map_err(|error| AppError::internal(format!("写入提示词子会话失败: {error}")))
+    }
 }
 
-fn refine_focus(round: u32, rounds: u32) -> &'static str {
+fn refine_focus(round: u32, rounds: u32) -> String {
     if rounds == 1 {
-        return "补全主体动作、环境层次、道具、服装、光线、色彩、材质、情绪与镜头构图，并严格保持项目设定一致。";
+        return "补全主体动作、环境层次、道具、服装、光线、色彩、材质、情绪与镜头构图，并严格保持项目设定一致；最终正文必须超过 200 个字符。".into();
     }
     match round {
-        1 => "第一轮：补全主体动作、环境层次、道具、服装、光线、色彩、材质、情绪与镜头构图；把空泛词改写成可绘制的具体视觉细节。",
-        2 => "第二轮：审阅上一轮，继续补充微表情、空间纵深、镜头运动、声音暗示、连续性与角色一致性锚点，删除重复、冲突和空泛描述。",
-        _ => "第三轮：从导演与美术指导视角最终审校，确认主体、角色、场景、画风、光线和镜头高度一致，输出可直接用于图像或视频模型的最终提示词。",
+        1 => "第一轮：补全主体动作、环境层次、道具、服装、光线、色彩、材质、情绪与镜头构图；把空泛词改写成可绘制的具体视觉细节。".into(),
+        2 => "第二轮：审阅上一轮，继续补充微表情、空间纵深、镜头运动、声音暗示、连续性与角色一致性锚点，删除重复、冲突和空泛描述。".into(),
+        _ if round <= rounds => "审校轮：从导演与美术指导视角确认主体、角色、场景、画风、光线和镜头高度一致，删除重复与冲突，输出可直接提交给目标模型的最终提示词。".into(),
+        _ => format!(
+            "硬约束补充轮（当前仍不足 {PROMPT_MIN_CHARS_EXCLUSIVE} 字符）：保留原始意图和已确认设定，补充真正可见的细节，不要靠重复字词凑长度；最终必须超过 {PROMPT_MIN_CHARS_EXCLUSIVE} 个字符。"
+        ),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_refine_prompt(
     current: &str,
     context: Option<&str>,
     focus: &str,
     round: u32,
     rounds: u32,
+    target: Option<&PromptTarget>,
+    skill: Option<&PromptSkill>,
+    minimum_chars: usize,
+    transcript: &[AgentMessage],
 ) -> String {
     let context = context.map(str::trim).filter(|text| !text.is_empty());
     let mut prompt = String::new();
-    prompt.push_str("你是 SDWorkflow 的视觉导演与提示词编辑。请对当前提示词做迭代细化，使画面信息更具体、更可绘制，但不要改变用户的核心意图。\n");
+    prompt.push_str(
+        "你是 SDWorkflow 的任务级提示词子会话。这个子会话没有工具，只负责把当前任务的提示词改到可直接提交给媒体模型；不要请求工具，也不要改变用户核心意图。\n",
+    );
     prompt.push_str(&format!(
-        "这是第 {round}/{rounds} 轮。\n本轮目标：{focus}\n"
+        "这是第 {round}/{rounds} 轮，至少需要超过 {minimum_chars} 个字符。\n本轮目标：{focus}\n"
     ));
     prompt.push_str(
-        "要求：保留人物、场景、画风、时代、镜头与限制条件；优先补充可见细节而不是形容词堆砌；不要出现文字、字幕、水印或画面外解释；只输出最终提示词正文，不要标题、编号、Markdown 或引号。\n",
+        "硬约束：最终提示词必须大于 200 个字符；保留人物、场景、画风、时代、镜头与限制条件；优先补充可见细节而不是形容词堆砌；不要靠重复字词凑长度；只输出最终提示词正文，不要标题、编号、Markdown、JSON 或引号。\n",
     );
+    if let Some(target) = target {
+        prompt.push_str(&format!(
+            "\n【目标模型】\n类型：{}\n渠道：{}\n模型：{}\n",
+            target.kind.as_str(),
+            target.provider,
+            target.model
+        ));
+    }
+    if let Some(skill) = skill {
+        prompt.push_str(&format!(
+            "\n【模型提示词 skill：{} / {}】\n来源：{}（{}）\n",
+            skill.id,
+            skill.title,
+            skill.source_kind,
+            skill.source_urls.join(" , ")
+        ));
+        if skill.recommended_max_chars > 0 {
+            prompt.push_str(&format!(
+                "建议上限：约 {} 字符；系统硬约束仍以“大于 {} 字符”为准。\n",
+                skill.recommended_max_chars, minimum_chars
+            ));
+        }
+        if !skill.instructions.trim().is_empty() {
+            prompt.push_str("\n【执行规范】\n");
+            prompt.push_str(skill.instructions.trim());
+            prompt.push('\n');
+        }
+        if !skill.template.trim().is_empty() {
+            prompt.push_str("\n【推荐结构】\n");
+            prompt.push_str(skill.template.trim());
+            prompt.push('\n');
+        }
+    }
     if let Some(context) = context {
         prompt.push_str("\n【项目创作设定】\n");
         prompt.push_str(context);
+        prompt.push('\n');
+    }
+    let transcript = render_session_transcript(transcript);
+    if !transcript.is_empty() {
+        prompt.push_str("\n【该任务专属子会话历史】\n");
+        prompt.push_str(&transcript);
         prompt.push('\n');
     }
     prompt.push_str("\n【当前提示词】\n");
     prompt.push_str(current.trim());
     prompt.push('\n');
     prompt
+}
+
+fn render_session_transcript(messages: &[AgentMessage]) -> String {
+    let mut lines = Vec::new();
+    for message in messages {
+        let content = message.content.trim();
+        if content.is_empty() {
+            continue;
+        }
+        let role = match message.role {
+            sdw_domain::agent::AgentRole::System => "系统",
+            sdw_domain::agent::AgentRole::User => "任务要求",
+            sdw_domain::agent::AgentRole::Assistant => "上一版",
+            sdw_domain::agent::AgentRole::Tool => "工具结果",
+        };
+        let clipped: String = content.chars().take(PROMPT_SESSION_MESSAGE_CHARS).collect();
+        lines.push(format!("[{role}]\n{clipped}"));
+    }
+    while lines.len() > 1 {
+        let joined = lines.join("\n\n");
+        if joined.chars().count() <= PROMPT_SESSION_TRANSCRIPT_CHARS {
+            return joined;
+        }
+        lines.remove(0);
+    }
+    lines.join("\n\n")
+}
+
+fn prompt_skill_fields(
+    skill: Option<&PromptSkill>,
+) -> (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+) {
+    (
+        skill.map(|item| item.id.clone()),
+        skill.map(|item| item.title.clone()),
+        skill.map(|item| item.source_kind.clone()),
+        skill.and_then(|item| item.source_urls.first().cloned()),
+    )
 }
 
 fn clean_refined_prompt(raw: &str) -> String {
@@ -221,8 +579,12 @@ fn gateway_error(error: GatewayError) -> AppError {
 
 #[cfg(test)]
 mod refine_tests {
+    use std::collections::{HashMap, VecDeque};
+    use std::sync::Mutex;
+
     use super::*;
     use crate::ports::ModelRoute;
+    use crate::ports::RepoResult;
 
     #[test]
     fn cleaned_output_strips_fence_and_label() {
@@ -327,6 +689,484 @@ mod refine_tests {
             .unwrap();
         assert_eq!(outcome.prompt, "原始提示词");
         assert!(outcome.rounds.is_empty());
+    }
+
+    struct TextRoute;
+
+    impl ModelRouteResolver for TextRoute {
+        fn resolve(
+            &self,
+            _project_id: ProjectId,
+            kind: JobKind,
+        ) -> Result<Option<ModelRoute>, String> {
+            Ok((kind == JobKind::Text).then(|| ModelRoute {
+                provider: "deepseek".into(),
+                base_url: "http://127.0.0.1:8080/v1".into(),
+                model: "deepseek-chat".into(),
+                api_key_env: None,
+                timeout_secs: 30,
+                options: serde_json::json!({}),
+            }))
+        }
+    }
+
+    struct SequenceGateway {
+        replies: Mutex<VecDeque<String>>,
+        prompts: Mutex<Vec<String>>,
+    }
+
+    impl SequenceGateway {
+        fn new(replies: impl IntoIterator<Item = String>) -> Self {
+            Self {
+                replies: Mutex::new(replies.into_iter().collect()),
+                prompts: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ModelGateway for SequenceGateway {
+        async fn chat(
+            &self,
+            _route: &ModelRoute,
+            prompt: &str,
+            _max_tokens: u64,
+        ) -> Result<String, GatewayError> {
+            self.prompts.lock().unwrap().push(prompt.to_string());
+            Ok(self
+                .replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| "雨夜霓虹细节补充".repeat(20)))
+        }
+
+        async fn media(
+            &self,
+            _route: &ModelRoute,
+            _request: &crate::ports::MediaRequest,
+        ) -> Result<crate::ports::GeneratedMedia, GatewayError> {
+            Err(GatewayError::Failed("测试只调用文本模型".into()))
+        }
+    }
+
+    struct FreeEstimator;
+
+    impl crate::ports::CostEstimator for FreeEstimator {
+        fn estimate_text(
+            &self,
+            _route: &ModelRoute,
+            _prompt_chars: usize,
+            _max_output_tokens: u64,
+        ) -> sdw_domain::cost::CostEstimate {
+            sdw_domain::cost::CostEstimate::free("test")
+        }
+
+        fn estimate_media(
+            &self,
+            _route: &ModelRoute,
+            _input: crate::ports::MediaCostInput,
+        ) -> sdw_domain::cost::CostEstimate {
+            sdw_domain::cost::CostEstimate::free("test")
+        }
+
+        fn threshold_cny(&self) -> f64 {
+            1.0
+        }
+    }
+
+    struct ApproveGate;
+
+    #[async_trait::async_trait]
+    impl crate::ports::CostGate for ApproveGate {
+        async fn ask(
+            &self,
+            _summary: String,
+            _estimate: sdw_domain::cost::CostEstimate,
+            _local_available: bool,
+            _local_reason: String,
+        ) -> sdw_domain::cost::CostDecision {
+            sdw_domain::cost::CostDecision::Approve
+        }
+
+        async fn pending(&self) -> Option<crate::ports::CostAsk> {
+            None
+        }
+
+        async fn answer(&self, _id: &str, _decision: sdw_domain::cost::CostDecision) -> bool {
+            false
+        }
+    }
+
+    struct ZeroLedger;
+
+    impl crate::ports::CostLedger for ZeroLedger {
+        fn record(&self, _usage: &crate::ports::CostUsage) -> RepoResult<()> {
+            Ok(())
+        }
+
+        fn month_total(&self, _currency: &str) -> RepoResult<f64> {
+            Ok(0.0)
+        }
+    }
+
+    fn test_costs() -> Arc<CostService> {
+        Arc::new(CostService::new(
+            Arc::new(FreeEstimator),
+            Arc::new(ApproveGate),
+            Arc::new(ZeroLedger),
+            crate::cost::BudgetPolicy::default(),
+        ))
+    }
+
+    #[derive(Default)]
+    struct SessionStore {
+        sessions: Mutex<HashMap<String, AgentSession>>,
+        messages: Mutex<Vec<AgentMessage>>,
+    }
+
+    impl AgentRepo for SessionStore {
+        fn insert_session(&self, session: &AgentSession) -> RepoResult<()> {
+            self.sessions
+                .lock()
+                .unwrap()
+                .insert(session.id.to_string(), session.clone());
+            Ok(())
+        }
+
+        fn update_session(&self, session: &AgentSession) -> RepoResult<()> {
+            self.insert_session(session)
+        }
+
+        fn delete_session(&self, id: &AgentSessionId) -> RepoResult<bool> {
+            Ok(self
+                .sessions
+                .lock()
+                .unwrap()
+                .remove(&id.to_string())
+                .is_some())
+        }
+
+        fn get_session(&self, id: &AgentSessionId) -> RepoResult<Option<AgentSession>> {
+            Ok(self.sessions.lock().unwrap().get(&id.to_string()).cloned())
+        }
+
+        fn list_sessions(
+            &self,
+            project_id: Option<&ProjectId>,
+            _limit: usize,
+            _after: Option<&str>,
+        ) -> RepoResult<Vec<AgentSession>> {
+            Ok(self
+                .sessions
+                .lock()
+                .unwrap()
+                .values()
+                .filter(|session| project_id.is_none() || session.project_id.as_ref() == project_id)
+                .cloned()
+                .collect())
+        }
+
+        fn append_message(&self, message: &AgentMessage) -> RepoResult<()> {
+            self.messages.lock().unwrap().push(message.clone());
+            Ok(())
+        }
+
+        fn messages(
+            &self,
+            session_id: &AgentSessionId,
+            limit: usize,
+        ) -> RepoResult<Vec<AgentMessage>> {
+            let mut rows: Vec<AgentMessage> = self
+                .messages
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|message| &message.session_id == session_id)
+                .cloned()
+                .collect();
+            if rows.len() > limit {
+                rows = rows.split_off(rows.len() - limit);
+            }
+            Ok(rows)
+        }
+    }
+
+    fn prompt_skill_target(kind: JobKind, provider: &str, model: &str) -> PromptTarget {
+        PromptTarget {
+            kind,
+            provider: provider.into(),
+            model: model.into(),
+        }
+    }
+
+    #[test]
+    fn catalog_skills_keep_traceable_sources_and_select_by_model() {
+        assert!(prompt_skills().len() >= 7);
+        for skill in prompt_skills() {
+            if skill.id != "generic-media" {
+                assert!(!skill.source_kind.trim().is_empty(), "{}", skill.id);
+                assert!(!skill.source_urls.is_empty(), "{}", skill.id);
+                assert!(
+                    skill
+                        .source_urls
+                        .iter()
+                        .all(|url| url.starts_with("https://")),
+                    "{}",
+                    skill.id
+                );
+            }
+        }
+        let cases = [
+            (
+                JobKind::Image,
+                "ark",
+                "doubao-seedream-5-0-pro-260628",
+                "volcengine-seedream",
+            ),
+            (
+                JobKind::Video,
+                "ark",
+                "doubao-seedance-2-0-fast-260128",
+                "volcengine-seedance",
+            ),
+            (JobKind::Video, "minimax", "MiniMax-H3", "minimax-h3"),
+            (
+                JobKind::Video,
+                "comfyui",
+                "minimax-h3-fl2va-pruned-int8",
+                "minimax-h3",
+            ),
+            (
+                JobKind::Video,
+                "minimax",
+                "MiniMax-Hailuo-2.3-Fast",
+                "minimax-hailuo",
+            ),
+            (
+                JobKind::Image,
+                "minimax",
+                "MiniMax-H3-Image",
+                "minimax-h3-image",
+            ),
+            (JobKind::Video, "bailian", "MiniMax-H3", "minimax-h3"),
+            (
+                JobKind::Image,
+                "bailian",
+                "wan2.2-t2i-flash",
+                "bailian-wan-image",
+            ),
+            (
+                JobKind::Image,
+                "bailian",
+                "qwen-image-edit",
+                "bailian-qwen-image",
+            ),
+            (
+                JobKind::Video,
+                "bailian",
+                "wan2.2-i2v-flash",
+                "bailian-wan-video",
+            ),
+            (
+                JobKind::Video,
+                "comfy_local",
+                "wan2.2-ti2v-5b",
+                "bailian-wan-video",
+            ),
+            (
+                JobKind::Image,
+                "comfyui",
+                "flux-klein-int8",
+                "black-forest-labs-flux",
+            ),
+            (JobKind::Image, "comfyui", "sdxl-fp8", "comfyui-sdxl"),
+            (JobKind::Image, "comfy_local", "sd15-fp16", "comfyui-sdxl"),
+            (JobKind::Image, "unknown", "custom", "generic-media"),
+        ];
+        for (kind, provider, model, expected) in cases {
+            let skill = select_prompt_skill(Some(&prompt_skill_target(kind, provider, model)));
+            assert_eq!(
+                skill.map(|item| item.id.as_str()),
+                Some(expected),
+                "{provider}:{model}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn refinement_loops_past_requested_rounds_until_over_200_chars() {
+        let target = prompt_skill_target(JobKind::Image, "ark", "doubao-seedream-5-0-pro-260628");
+        let gateway = Arc::new(SequenceGateway::new([
+            "短提示词".repeat(8),
+            "雨夜天台，冷蓝霓虹映在积水里，主角穿深色风衣，低机位广角镜头缓慢推近，远处广告牌反射，35mm电影胶片颗粒与浅景深，人物发丝和衣摆被夜风吹动，画面层次清晰，禁止文字和水印。".repeat(3),
+            "雨夜天台霓虹反光加强版，主体穿深色风衣站在积水边缘，低机位广角缓慢推进，远处广告牌冷蓝反射，35mm电影胶片颗粒、浅景深、雨滴轨迹与衣摆动态清晰，画面层次分明，保持人物与场景连续，禁止文字和水印。".repeat(3),
+        ]));
+        let sessions = Arc::new(SessionStore::default());
+        let refiner = PromptRefiner::new(Arc::new(TextRoute), gateway.clone(), test_costs())
+            .with_sessions(sessions.clone());
+        let project_id = ProjectId::new();
+        let session_id = AgentSessionId::new();
+        let outcome = refiner
+            .refine_for_target(
+                project_id,
+                "霓虹雨夜",
+                None,
+                1,
+                "job:image-1",
+                Some(target.clone()),
+                Some(session_id),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.rounds.len(), 2);
+        assert!(outcome.prompt.chars().count() > PROMPT_MIN_CHARS_EXCLUSIVE);
+        assert_eq!(outcome.skill_id.as_deref(), Some("volcengine-seedream"));
+        assert_eq!(outcome.session_id, Some(session_id.to_string()));
+        {
+            let prompts = gateway.prompts.lock().unwrap();
+            assert!(prompts[0].contains("火山方舟 Seedream"));
+        }
+
+        let session = sessions
+            .get_session(&session_id)
+            .unwrap()
+            .expect("应创建任务专属子会话");
+        assert_eq!(session.identity, PROMPT_REFINER_IDENTITY);
+        assert!(sessions
+            .list_visible_sessions(Some(&project_id), 20, None)
+            .unwrap()
+            .is_empty());
+        let history = sessions.messages(&session_id, 100).unwrap();
+        assert_eq!(history.len(), 2);
+        assert!(history[0].content.contains("任务提示词"));
+        assert!(history[0].content.contains("霓虹雨夜"));
+        assert_eq!(history[1].content, outcome.prompt);
+        assert!(history
+            .iter()
+            .all(|message| !message.content.contains("任务级提示词子会话")));
+
+        let revised = refiner
+            .refine_for_target(
+                project_id,
+                &outcome.prompt,
+                None,
+                1,
+                "job:image-1",
+                Some(target),
+                Some(session_id),
+                Some("加强霓虹反光与积水倒影"),
+            )
+            .await
+            .unwrap();
+        assert!(revised.prompt.chars().count() > PROMPT_MIN_CHARS_EXCLUSIVE);
+        let prompts = gateway.prompts.lock().unwrap();
+        let last = prompts.last().unwrap();
+        assert!(last.contains("加强霓虹反光与积水倒影"));
+        assert!(last.contains("该任务专属子会话历史"));
+        assert_eq!(
+            last.matches("加强霓虹反光与积水倒影").count(),
+            1,
+            "改版要求只能在子会话上下文中出现一次"
+        );
+        let history = sessions.messages(&session_id, 100).unwrap();
+        assert_eq!(history.len(), 4);
+        assert_eq!(
+            history
+                .iter()
+                .filter(|message| message.content.contains("加强霓虹反光与积水倒影"))
+                .count(),
+            1
+        );
+        assert_eq!(history.last().unwrap().content, revised.prompt);
+    }
+
+    #[tokio::test]
+    async fn short_later_round_does_not_discard_a_valid_refined_prompt() {
+        let long_valid = "雨夜天台，冷蓝霓虹映在积水里，主角穿深色风衣，低机位广角镜头缓慢推近，远处广告牌反射，35mm电影胶片颗粒与浅景深。".repeat(4);
+        let short_invalid = "只剩一个很短的提示词。".repeat(4);
+        let gateway = Arc::new(SequenceGateway::new([long_valid.clone(), short_invalid]));
+        let refiner = PromptRefiner::new(Arc::new(TextRoute), gateway, test_costs());
+        let outcome = refiner
+            .refine_for_target(
+                ProjectId::new(),
+                &long_valid,
+                None,
+                2,
+                "job:image-2",
+                Some(prompt_skill_target(
+                    JobKind::Image,
+                    "ark",
+                    "doubao-seedream-5-0-pro-260628",
+                )),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.rounds.len(), 2);
+        assert_eq!(outcome.prompt, long_valid);
+        assert!(outcome.prompt.chars().count() > PROMPT_MIN_CHARS_EXCLUSIVE);
+    }
+
+    #[tokio::test]
+    async fn prompt_session_cannot_read_a_user_session_or_another_project() {
+        let gateway = Arc::new(SequenceGateway::new(["霓虹雨夜细节补充".repeat(20)]));
+        let sessions = Arc::new(SessionStore::default());
+        let project_id = ProjectId::new();
+        let other_project = ProjectId::new();
+        let session_id = AgentSessionId::new();
+        let mut user_session =
+            AgentSession::new(session_id, Some(project_id), Some("普通 Agent 会话")).unwrap();
+        user_session.identity = "assistant".into();
+        sessions.insert_session(&user_session).unwrap();
+
+        let refiner = PromptRefiner::new(Arc::new(TextRoute), gateway.clone(), test_costs())
+            .with_sessions(sessions.clone());
+        let error = refiner
+            .refine_for_target(
+                project_id,
+                "霓虹雨夜",
+                None,
+                1,
+                "job:image-user-session",
+                Some(prompt_skill_target(
+                    JobKind::Image,
+                    "ark",
+                    "doubao-seedream-5-0-pro-260628",
+                )),
+                Some(session_id),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("普通 Agent 会话"));
+
+        let prompt_session_id = AgentSessionId::new();
+        let mut owned =
+            AgentSession::new(prompt_session_id, Some(project_id), Some("提示词子会话")).unwrap();
+        owned.identity = PROMPT_REFINER_IDENTITY.into();
+        sessions.insert_session(&owned).unwrap();
+        let error = refiner
+            .refine_for_target(
+                other_project,
+                "霓虹雨夜",
+                None,
+                1,
+                "job:image-other-project",
+                Some(prompt_skill_target(
+                    JobKind::Image,
+                    "ark",
+                    "doubao-seedream-5-0-pro-260628",
+                )),
+                Some(prompt_session_id),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("跨工程"));
+        assert!(gateway.prompts.lock().unwrap().is_empty());
     }
 }
 

@@ -1,7 +1,6 @@
 package com.sdworkflow.app
 
 import android.annotation.SuppressLint
-import android.app.Activity
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -21,6 +20,10 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.ProgressBar
 import android.widget.TextView
+import androidx.activity.ComponentActivity
+import androidx.activity.result.ActivityResultLauncher
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
 import computer.iroh.IrohAndroid
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -45,7 +48,7 @@ import java.net.URL
  * 向电脑兑换设备 token（`POST /api/v1/devices/pair`）。配对成功后 token 存
  * 本地，之后没有码也能直接 P2P。
  */
-class MainActivity : Activity() {
+class MainActivity : ComponentActivity() {
     private val prefsName = "sdw"
     private val keyServer = "server"
     private val keyToken = "token"
@@ -69,6 +72,15 @@ class MainActivity : Activity() {
     private lateinit var progress: ProgressBar
     private lateinit var webView: WebView
     private var p2p: P2pTunnel.Session? = null
+    private val pairScanner: ActivityResultLauncher<ScanOptions> =
+        registerForActivityResult(ScanContract()) { result ->
+            val contents = result.contents
+            if (contents.isNullOrBlank()) {
+                showSetup("已取消扫码")
+            } else {
+                handlePairingQr(contents)
+            }
+        }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -89,6 +101,9 @@ class MainActivity : Activity() {
 
         findViewById<Button>(R.id.connect_btn).setOnClickListener {
             connect(urlInput.text.toString(), codeInput.text.toString())
+        }
+        findViewById<Button>(R.id.pair_scan_btn).setOnClickListener {
+            launchPairScanner()
         }
         findViewById<Button>(R.id.clear_btn).setOnClickListener {
             getSharedPreferences(prefsName, MODE_PRIVATE).edit()
@@ -125,6 +140,38 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun launchPairScanner() {
+        val options = ScanOptions()
+            .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+            .setPrompt("对准电脑端「配置 -> 手机配对」的二维码")
+            .setBeepEnabled(false)
+            .setOrientationLocked(false)
+            .setBarcodeImageEnabled(false)
+        runCatching { pairScanner.launch(options) }
+            .onFailure {
+                Log.i(tag, "qr_scan_open_failed ${it.message}")
+                showSetup("无法打开扫码：${it.message}")
+            }
+    }
+
+    private fun handlePairingQr(raw: String) {
+        val parsed = PairingQrParser.parse(raw)
+        if (parsed == null) {
+            Log.i(tag, "qr_scan_invalid")
+            showSetup("无法识别二维码，请扫描电脑端「配置 -> 手机配对」生成的配对码")
+            return
+        }
+        codeInput.setText(parsed.code)
+        if (parsed.serverUrl != null) urlInput.setText(parsed.serverUrl)
+        val directHttp = parsed.serverUrl?.takeIf { it.startsWith("http://", ignoreCase = true) }
+        Log.i(
+            tag,
+            "qr_scan_ok code_len=${parsed.code.length} has_server=${parsed.serverUrl != null}",
+        )
+        showSetup("已识别配对码，正在连接…")
+        connect(directHttp.orEmpty(), parsed.code)
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
@@ -138,13 +185,33 @@ class MainActivity : Activity() {
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun configureWebView() {
-        webView.settings.javaScriptEnabled = true
-        webView.settings.domStorageEnabled = true
-        webView.settings.allowFileAccess = false
-        webView.settings.allowContentAccess = false
-        webView.settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-        webView.settings.builtInZoomControls = false
+        webView.setBackgroundColor(getColor(R.color.bg))
+        webView.overScrollMode = View.OVER_SCROLL_NEVER
+        webView.isVerticalScrollBarEnabled = false
+        webView.isHorizontalScrollBarEnabled = false
+        webView.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            allowFileAccess = false
+            allowContentAccess = false
+            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            useWideViewPort = true
+            loadWithOverviewMode = false
+            builtInZoomControls = false
+            displayZoomControls = false
+            setSupportZoom(false)
+            setSupportMultipleWindows(false)
+            javaScriptCanOpenWindowsAutomatically = false
+        }
         webView.webViewClient = object : WebViewClient() {
+            override fun onPageStarted(
+                view: WebView,
+                url: String,
+                favicon: android.graphics.Bitmap?,
+            ) {
+                progress.visibility = View.VISIBLE
+            }
+
             override fun onPageFinished(view: WebView, url: String) {
                 progress.visibility = View.GONE
                 Log.i(tag, "page_loaded $url")
@@ -189,8 +256,10 @@ class MainActivity : Activity() {
         val pairCode = code.trim().replace(" ", "")
 
         scope.launch {
-            status.text = ""
+            setStatus(null)
             progress.visibility = View.VISIBLE
+            p2p?.close()
+            p2p = null
             // 用户明确填了地址且没给配对码：就按这个地址连（局域网/中转由用户指定），
             // 不去抢 P2P。配对码/无地址时才走「P2P 优先 → 中转兜底」。
             var base: String? = if (pairCode.isEmpty()) typed else null
@@ -271,7 +340,7 @@ class MainActivity : Activity() {
             urlInput.setText(target)
             setTokenCookie(target)
             progress.visibility = View.GONE
-            connLabel.text = target
+            connLabel.text = "已连接 · $target"
             setupPanel.visibility = View.GONE
             webPanel.visibility = View.VISIBLE
             Log.i(tag, "connect $target/ui/")
@@ -359,7 +428,12 @@ class MainActivity : Activity() {
     private fun showSetup(message: String?) {
         webPanel.visibility = View.GONE
         setupPanel.visibility = View.VISIBLE
+        setStatus(message)
+    }
+
+    private fun setStatus(message: String?) {
         status.text = message.orEmpty()
+        status.visibility = if (message.isNullOrBlank()) View.GONE else View.VISIBLE
     }
 
     @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")

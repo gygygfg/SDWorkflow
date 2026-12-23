@@ -7,6 +7,12 @@ agent:
   approval:
     tools: []
 
+# 云端花费确认：默认启用。关闭后，未达到强制确认条件的云端调用会按预算直接执行；
+# 自动重绘等必须由用户确认的调用仍会挂起确认。
+cost:
+  confirmation:
+    enabled: true
+
 # Windows 桌面壳：关闭窗口时默认收进托盘后台运行；也可以改成直接退出进程。
 desktop:
   default:

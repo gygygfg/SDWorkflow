@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
@@ -22,6 +23,8 @@ use crate::ports::{
 pub const MAX_SEQUENCE_FRAMES: usize = 240;
 /// 序列原始帧总大小上限：合成时要把帧复制到临时目录。
 pub const MAX_SEQUENCE_BYTES: u64 = 512 * 1024 * 1024;
+/// 导出目录超过 5 GB 时提醒用户清理历史导出。
+pub const EXPORT_DIR_WARN_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 
 pub struct ExportService {
     exports: Arc<dyn ExportRepo>,
@@ -61,6 +64,7 @@ pub struct BatchExportOutcome {
 pub struct JianYingExportOutcome {
     pub record: ExportRecord,
     pub draft_name: String,
+    pub draft_dir: Option<String>,
     pub duration_ms: u64,
     pub clip_count: usize,
     pub warnings: Vec<String>,
@@ -106,6 +110,8 @@ pub struct ExportCheck {
     pub timeline: Option<ExportTimelineSummary>,
     pub ffmpeg: bool,
     pub subtitle_font: bool,
+    pub export_dir: Option<String>,
+    pub export_total_bytes: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -202,6 +208,21 @@ impl ExportService {
         let mut unreviewed = Vec::new();
         let ffmpeg = self.composer.is_available();
         let subtitle_font = self.composer.subtitle_font_available();
+        let export_dir = self.export_directory();
+        let export_total_bytes = export_dir
+            .as_deref()
+            .map(Path::new)
+            .map(directory_size)
+            .unwrap_or(0);
+        if export_total_bytes > EXPORT_DIR_WARN_BYTES {
+            warnings.push(issue(
+                "export_dir_large",
+                &format!(
+                    "导出目录已占用 {:.1} GB（超过 5 GB），请清理旧导出",
+                    export_total_bytes as f64 / 1024.0 / 1024.0 / 1024.0
+                ),
+            ));
+        }
         if !ffmpeg {
             blockers.push(issue("ffmpeg_missing", "没有可执行的 ffmpeg：不能导出 MP4"));
         }
@@ -216,6 +237,8 @@ impl ExportService {
                 timeline: None,
                 ffmpeg,
                 subtitle_font,
+                export_dir,
+                export_total_bytes,
             });
         };
         if let Err(error) = timeline.doc.validate() {
@@ -387,6 +410,8 @@ impl ExportService {
             timeline: Some(timeline),
             ffmpeg,
             subtitle_font,
+            export_dir,
+            export_total_bytes,
         })
     }
 
@@ -871,13 +896,13 @@ impl ExportService {
                     )
                     .map_err(AppError::internal)?;
             }
-            self.composer
-                .write_export(
-                    &format!("{base_rel}/draft_content.json"),
-                    &serde_json::to_vec_pretty(&bundle.draft_content)
-                        .map_err(|error| AppError::internal(error.to_string()))?,
-                )
-                .map_err(AppError::internal)?;
+            let draft_bytes = serde_json::to_vec_pretty(&bundle.draft_content)
+                .map_err(|error| AppError::internal(error.to_string()))?;
+            for name in ["draft_info.json", "draft_content.json"] {
+                self.composer
+                    .write_export(&format!("{base_rel}/{name}"), &draft_bytes)
+                    .map_err(AppError::internal)?;
+            }
             self.composer
                 .write_export(
                     &format!("{base_rel}/draft_meta_info.json"),
@@ -910,6 +935,7 @@ impl ExportService {
         Ok(JianYingExportOutcome {
             record,
             draft_name: bundle.draft_name,
+            draft_dir: export_dir.map(|path| path.to_string_lossy().into_owned()),
             duration_ms: bundle.duration_ms,
             clip_count: bundle.clip_count,
             warnings,
@@ -1099,6 +1125,28 @@ impl ExportService {
             .ok_or_else(|| AppError::not_found(format!("导出记录 {id} 不存在")))
     }
 
+    /// 导出根目录（`$SDW_HOME/exports`）；远程/内存合成器返回 `None`。
+    pub fn export_directory(&self) -> Option<String> {
+        self.composer.export_root().map(|root| {
+            let path = root.join("exports");
+            std::path::absolute(&path)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .into_owned()
+        })
+    }
+
+    /// 某条导出记录的本机绝对路径，供桌面端在文件管理器中定位。
+    pub fn file_path_for(&self, record: &ExportRecord) -> Option<String> {
+        self.composer.export_root().map(|root| {
+            let path = root.join(&record.rel_path);
+            std::path::absolute(&path)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .into_owned()
+        })
+    }
+
     pub fn file(&self, id: &str) -> Result<ExportFile, AppError> {
         let record = self.get(id)?;
         let bytes = self
@@ -1107,6 +1155,27 @@ impl ExportService {
             .map_err(AppError::internal)?;
         Ok(ExportFile { record, bytes })
     }
+}
+
+fn directory_size(root: &Path) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(directory) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                stack.push(entry.path());
+            } else if kind.is_file() {
+                total = total.saturating_add(entry.metadata().map(|meta| meta.len()).unwrap_or(0));
+            }
+        }
+    }
+    total
 }
 
 fn media_extension(rel_path: &str) -> String {

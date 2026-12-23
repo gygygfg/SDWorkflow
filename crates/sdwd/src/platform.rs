@@ -34,6 +34,114 @@ pub fn hide_console() {
     }
 }
 
+#[cfg(windows)]
+pub fn reveal_file(path: &std::path::Path) -> Result<(), String> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStrExt;
+
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+    use windows::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
+
+    let path = normalize_shell_path(
+        std::path::absolute(path).map_err(|error| format!("解析文件路径失败：{error}"))?,
+    );
+    let raw = path.to_string_lossy();
+    let cleaned: OsString = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}").into()
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.into()
+    } else {
+        path.as_os_str().to_os_string()
+    };
+    let wide: Vec<u16> = cleaned.encode_wide().chain(std::iter::once(0)).collect();
+    std::thread::spawn(move || unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED)
+            .ok()
+            .map_err(|error| format!("初始化 Shell COM 失败：{error}"))?;
+        let item = ILCreateFromPathW(PCWSTR(wide.as_ptr()));
+        if item.is_null() {
+            CoUninitialize();
+            return Err(format!(
+                "创建文件 Shell 项失败：{}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let result = SHOpenFolderAndSelectItems(item, None, 0)
+            .map_err(|error| format!("在资源管理器中定位文件失败：{error}"));
+        ILFree(Some(item));
+        CoUninitialize();
+        result
+    })
+    .join()
+    .map_err(|_| "Shell 定位线程异常退出".to_string())?
+}
+
+#[cfg(windows)]
+pub fn open_directory(path: &std::path::Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let path = normalize_shell_path(
+        std::path::absolute(path).map_err(|error| format!("解析目录路径失败：{error}"))?,
+    );
+    if !path.is_dir() {
+        return Err(format!("目录不存在：{}", path.display()));
+    }
+    let operation: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+    let target: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(operation.as_ptr()),
+            PCWSTR(target.as_ptr()),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        )
+    };
+    if result.0 as isize <= 32 {
+        return Err(format!(
+            "打开文件资源管理器失败：{}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn normalize_shell_path(path: std::path::PathBuf) -> std::path::PathBuf {
+    std::path::PathBuf::from(path.to_string_lossy().replace('/', "\\"))
+}
+
+#[cfg(not(windows))]
+pub fn reveal_file(_path: &std::path::Path) -> Result<(), String> {
+    Err("当前平台不支持 Shell 文件定位".into())
+}
+
+#[cfg(not(windows))]
+pub fn open_directory(path: &std::path::Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let mut command = std::process::Command::new("open");
+    #[cfg(not(target_os = "macos"))]
+    let mut command = std::process::Command::new("xdg-open");
+    command.arg(path);
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("启动文件管理器失败：{error}"))
+}
+
 /// 后台服务（`sdwd --service`）单实例：已经有服务在跑时新进程直接退出。
 #[cfg(windows)]
 pub fn claim_service_instance() -> bool {
@@ -61,6 +169,19 @@ pub fn stop_background_service() {
 
 #[cfg(not(windows))]
 pub fn stop_background_service() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_shell_path_normalizes_forward_slashes() {
+        assert_eq!(
+            normalize_shell_path(std::path::PathBuf::from("C:/Users/A B/exports")),
+            std::path::PathBuf::from(r"C:\Users\A B\exports")
+        );
+    }
+}
 
 #[cfg(windows)]
 mod single_instance {

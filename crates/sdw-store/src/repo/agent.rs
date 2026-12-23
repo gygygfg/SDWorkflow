@@ -103,6 +103,39 @@ impl AgentRepo for Db {
         .map_err(Into::into)
     }
 
+    fn list_visible_sessions(
+        &self,
+        project_id: Option<&ProjectId>,
+        limit: usize,
+        after: Option<&str>,
+    ) -> RepoResult<Vec<AgentSession>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, project_id, title, created_at, updated_at, identity \
+                 FROM agent_session \
+                 WHERE (?1 IS NULL OR project_id = ?1) \
+                   AND (?2 IS NULL OR id < ?2) \
+                   AND identity <> ?3 \
+                 ORDER BY id DESC LIMIT ?4",
+            )?;
+            let rows = stmt.query_map(
+                params![
+                    project_id.map(|p| p.to_string()),
+                    after.map(str::to_string),
+                    sdw_domain::agent::PROMPT_REFINER_IDENTITY,
+                    limit as i64
+                ],
+                session_from_row,
+            )?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+        .map_err(Into::into)
+    }
+
     fn append_message(&self, message: &AgentMessage) -> RepoResult<()> {
         let tool_calls = serde_json::to_string(&message.tool_calls)
             .map_err(|e| sdw_app::ports::RepoError::Other(e.to_string()))?;
