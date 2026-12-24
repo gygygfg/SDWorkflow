@@ -1,7 +1,8 @@
 package com.sdworkflow.app
 
-import android.annotation.SuppressLint
 import android.content.Intent
+import android.content.SharedPreferences
+import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -9,22 +10,22 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import android.view.View
-import android.webkit.CookieManager
-import android.webkit.WebChromeClient
-import android.webkit.WebResourceError
-import android.webkit.WebResourceRequest
-import android.webkit.WebSettings
-import android.webkit.WebView
-import android.webkit.WebViewClient
+import android.view.WindowManager
 import android.widget.Button
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.ProgressBar
 import android.widget.TextView
+import android.window.BackEvent
+import android.window.OnBackAnimationCallback
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
 import androidx.activity.ComponentActivity
 import androidx.activity.result.ActivityResultLauncher
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import computer.iroh.IrohAndroid
+import dev.rune.RuneView
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -32,21 +33,24 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 
 /**
- * v2 手机端：连接电脑并打开 SDWorkflow 界面。
+ * v2 手机端：先连接电脑，再用共享的 Rune 原生界面打开 SDWorkflow。
  *
- * 连接顺序（和电脑端一致）：
+ * 连接顺序：
  *   1. 公网 P2P（iroh 直连打洞，打不通自动走自建 relay）；
  *   2. 公网中转（https://<link>.<你的公网域名>/，nginx + frp）；
  *   3. 局域网地址（手填）。
  *
- * 配对码只用来两件事：向协调服务换 ticket（`/sdw-coord/lookup`）和
- * 向电脑兑换设备 token（`POST /api/v1/devices/pair`）。配对成功后 token 存
- * 本地，之后没有码也能直接 P2P。
+ * 配对码只用来两件事：向协调服务换 ticket（`/sdw-coord/lookup`）和向电脑兑换
+ * 设备 token（`POST /api/v1/devices/pair`）。配对成功后 token 存本地，之后没有码
+ * 也能直接 P2P。界面层直接复用桌面端同一份 Rune 控件代码。
  */
 class MainActivity : ComponentActivity() {
     private val prefsName = "sdw"
@@ -54,24 +58,27 @@ class MainActivity : ComponentActivity() {
     private val keyToken = "token"
     private val keyTicket = "ticket"
     private val keyPublicUrl = "public_url"
-    private val keyCoord = "coord_url"
+    private val keySavedRune = "rune_saved_state"
+    private val nativeLibrary = "sdw_android"
 
     // 真机验收脚本（scripts/android/acceptance.sh）用 logcat 等这些标记：
-    //   connect <url> / p2p_ready <url> / p2p_failed <reason> / page_loaded <url>
-    //   page_error <desc> / ui_ready text=<n>
+    //   connect <url> / p2p_ready <url> / p2p_failed <reason> / ui_ready text=<n>
     private val tag = "SDWorkflow"
     private val mainHandler = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     private lateinit var setupPanel: View
-    private lateinit var webPanel: View
+    private lateinit var runePanel: FrameLayout
     private lateinit var urlInput: EditText
     private lateinit var codeInput: EditText
     private lateinit var status: TextView
-    private lateinit var connLabel: TextView
     private lateinit var progress: ProgressBar
-    private lateinit var webView: WebView
+    private var runeView: RuneView? = null
     private var p2p: P2pTunnel.Session? = null
+    private var activityStarted = false
+    private var activityResumed = false
+    private var backCallback: Any? = null
+    private var backGestureInterceptEnabled = false
     private val pairScanner: ActivityResultLauncher<ScanOptions> =
         registerForActivityResult(ScanContract()) { result ->
             val contents = result.contents
@@ -85,19 +92,17 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         IrohAndroid.installAndroidContext(applicationContext)
+        configureSetupWindow()
         setContentView(R.layout.activity_main)
         Log.i(tag, "onCreate server_url=${intent?.getStringExtra("server_url")}")
 
         setupPanel = findViewById(R.id.setup_panel)
-        webPanel = findViewById(R.id.web_panel)
+        runePanel = findViewById(R.id.rune_panel)
         urlInput = findViewById(R.id.server_url)
         codeInput = findViewById(R.id.pair_code)
         status = findViewById(R.id.setup_status)
-        connLabel = findViewById(R.id.conn_label)
         progress = findViewById(R.id.progress)
-        webView = findViewById(R.id.webview)
-
-        configureWebView()
+        RuneView.stageSavedState(savedInstanceState?.getByteArray(keySavedRune))
 
         findViewById<Button>(R.id.connect_btn).setOnClickListener {
             connect(urlInput.text.toString(), codeInput.text.toString())
@@ -106,12 +111,14 @@ class MainActivity : ComponentActivity() {
             launchPairScanner()
         }
         findViewById<Button>(R.id.clear_btn).setOnClickListener {
+            destroyRuneView()
             getSharedPreferences(prefsName, MODE_PRIVATE).edit()
                 .remove(keyServer)
                 .remove(keyToken)
                 .remove(keyTicket)
                 .remove(keyPublicUrl)
                 .apply()
+            deleteRuntimeConfig()
             p2p?.close()
             p2p = null
             urlInput.setText("")
@@ -119,11 +126,10 @@ class MainActivity : ComponentActivity() {
             urlInput.requestFocus()
             showSetup("已清除保存的地址和设备 token")
         }
-        findViewById<Button>(R.id.settings_btn).setOnClickListener {
-            showSetup(null)
-        }
 
-        val saved = getSharedPreferences(prefsName, MODE_PRIVATE).getString(keyServer, null)
+        val prefs = getSharedPreferences(prefsName, MODE_PRIVATE)
+        val saved = prefs.getString(keyServer, null)
+        val savedTicket = prefs.getString(keyTicket, null)
         // 验收/调试时可以显式带地址启动：adb shell am start -e server_url http://10.0.2.2:8801
         val fromIntent = intent?.getStringExtra("server_url")
         val code = intent?.getStringExtra("pair_code").orEmpty()
@@ -136,6 +142,7 @@ class MainActivity : ComponentActivity() {
                 urlInput.setText(saved)
                 connect(saved, code)
             }
+            !savedTicket.isNullOrBlank() || code.isNotBlank() -> connect("", code)
             else -> showSetup(null)
         }
     }
@@ -180,67 +187,18 @@ class MainActivity : ComponentActivity() {
         if (!fromIntent.isNullOrBlank()) {
             urlInput.setText(fromIntent)
             connect(fromIntent, intent.getStringExtra("pair_code").orEmpty())
-        }
-    }
-
-    @SuppressLint("SetJavaScriptEnabled")
-    private fun configureWebView() {
-        webView.setBackgroundColor(getColor(R.color.bg))
-        webView.overScrollMode = View.OVER_SCROLL_NEVER
-        webView.isVerticalScrollBarEnabled = false
-        webView.isHorizontalScrollBarEnabled = false
-        webView.settings.apply {
-            javaScriptEnabled = true
-            domStorageEnabled = true
-            allowFileAccess = false
-            allowContentAccess = false
-            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-            useWideViewPort = true
-            loadWithOverviewMode = false
-            builtInZoomControls = false
-            displayZoomControls = false
-            setSupportZoom(false)
-            setSupportMultipleWindows(false)
-            javaScriptCanOpenWindowsAutomatically = false
-        }
-        webView.webViewClient = object : WebViewClient() {
-            override fun onPageStarted(
-                view: WebView,
-                url: String,
-                favicon: android.graphics.Bitmap?,
-            ) {
-                progress.visibility = View.VISIBLE
-            }
-
-            override fun onPageFinished(view: WebView, url: String) {
-                progress.visibility = View.GONE
-                Log.i(tag, "page_loaded $url")
-                probeUi(view, 0)
-            }
-
-            override fun onReceivedError(
-                view: WebView,
-                request: WebResourceRequest,
-                error: WebResourceError,
-            ) {
-                if (request.isForMainFrame) {
-                    progress.visibility = View.GONE
-                    Log.i(tag, "page_error ${error.description} ${request.url}")
-                    showSetup("连接失败：${error.description}")
-                }
-            }
-        }
-        webView.webChromeClient = object : WebChromeClient() {
-            override fun onProgressChanged(view: WebView, newProgress: Int) {
-                progress.progress = newProgress
-                progress.visibility = if (newProgress in 1..99) View.VISIBLE else View.GONE
+        } else {
+            runeView?.let {
+                it.handleViewIntent(intent)
+                it.handleShareIntent(intent)
             }
         }
     }
 
     /**
-     * 连接：优先 P2P（有配对码就先换 ticket；没有码就用上次存的 ticket），
-     * 失败退回公网中转地址，最后退回手填的局域网地址。
+     * 连接：优先 P2P（有配对码就先换 ticket；无显式地址但存有 ticket 就直接拨号），
+     * 失败退回公网中转地址，再退回手填的局域网地址。健康检查失败时自动用设备
+     * token 请求新的 P2P ticket，确保移动网络切换后仍能重新打洞。
      */
     private fun connect(raw: String, code: String) {
         val typed = normalize(raw)
@@ -254,15 +212,22 @@ class MainActivity : ComponentActivity() {
         var ticket = prefs.getString(keyTicket, null)
         var publicUrl = prefs.getString(keyPublicUrl, null)
         val pairCode = code.trim().replace(" ", "")
+        val explicitFallback = typed
 
         scope.launch {
+            destroyRuneView()
+            configureSetupWindow()
+            setupPanel.visibility = View.VISIBLE
+            runePanel.visibility = View.GONE
             setStatus(null)
             progress.visibility = View.VISIBLE
             p2p?.close()
             p2p = null
-            // 用户明确填了地址且没给配对码：就按这个地址连（局域网/中转由用户指定），
-            // 不去抢 P2P。配对码/无地址时才走「P2P 优先 → 中转兜底」。
-            var base: String? = if (pairCode.isEmpty()) typed else null
+
+            // 旧的回环地址是上次 P2P 的临时桥接端口，不能直接当普通地址复用。
+            val explicitIsLoopback = typed?.let(::isLoopbackHttpBase) == true
+            var base: String? =
+                if (pairCode.isEmpty() && !explicitIsLoopback) typed else null
             var p2pError = ""
 
             if (pairCode.isNotEmpty()) {
@@ -286,16 +251,7 @@ class MainActivity : ComponentActivity() {
             val storedTicket = ticket
             if (base == null && !storedTicket.isNullOrBlank()) {
                 try {
-                    p2p?.close()
-                    val session = withContext(Dispatchers.IO) {
-                        P2pTunnel.connect(this@MainActivity, storedTicket, 12_000)
-                    }
-                    val port = session.startBridge(scope, 18443) { message ->
-                        Log.i(tag, "p2p_bridge_error $message")
-                    }
-                    session.startHeartbeat(scope)
-                    p2p = session
-                    base = "http://127.0.0.1:$port"
+                    base = openP2pSession(storedTicket)
                     Log.i(tag, "p2p_ready $base")
                 } catch (e: Exception) {
                     p2pError = e.message ?: "P2P 连接失败"
@@ -304,11 +260,13 @@ class MainActivity : ComponentActivity() {
             }
 
             if (base == null) {
-                base = publicUrl?.takeIf { it.isNotBlank() } ?: typed
+                base = publicUrl?.takeIf { it.isNotBlank() } ?: explicitFallback
                 if (base != null) Log.i(tag, "relay_fallback $base")
             }
             if (base == null) {
                 progress.visibility = View.GONE
+                p2p?.close()
+                p2p = null
                 Log.i(tag, "connect_error no_target")
                 showSetup(
                     if (p2pError.isNotBlank()) "连接失败：$p2pError"
@@ -316,35 +274,207 @@ class MainActivity : ComponentActivity() {
                 )
                 return@launch
             }
-            val target = base.trimEnd('/')
 
+            var target = base.trimEnd('/')
+            var token = prefs.getString(keyToken, null)
+            // 一次性配对码总是兑换新设备 token；旧 token 可能属于被撤销的另一台电脑。
             if (pairCode.isNotEmpty()) {
-                val token = prefs.getString(keyToken, null)
-                if (token.isNullOrBlank()) {
-                    try {
-                        val fresh = withContext(Dispatchers.IO) {
-                            pairWithCode(target, pairCode)
-                        }
-                        prefs.edit().putString(keyToken, fresh).apply()
-                        Log.i(tag, "pair_ok token_len=${fresh.length}")
-                    } catch (e: Exception) {
-                        progress.visibility = View.GONE
-                        Log.i(tag, "pair_failed ${e.message}")
-                        showSetup("配对失败：${e.message}")
-                        return@launch
+                try {
+                    val fresh = withContext(Dispatchers.IO) {
+                        pairWithCode(target, pairCode)
                     }
+                    token = fresh
+                    prefs.edit().putString(keyToken, fresh).apply()
+                    Log.i(tag, "pair_ok token_len=${fresh.length}")
+                } catch (e: Exception) {
+                    progress.visibility = View.GONE
+                    p2p?.close()
+                    p2p = null
+                    Log.i(tag, "pair_failed ${e.message}")
+                    showSetup("配对失败：${e.message}")
+                    return@launch
                 }
             }
 
-            prefs.edit().putString(keyServer, target).apply()
-            urlInput.setText(target)
-            setTokenCookie(target)
+            if (!withContext(Dispatchers.IO) { apiHealthy(target, token) }) {
+                setStatus("连接失败，正在自动请求 P2P 打洞…")
+                Log.i(tag, "p2p_recovery_start target=$target")
+                val recovered = recoverWithP2p(target, token, prefs, explicitFallback, publicUrl)
+                if (recovered == null) {
+                    progress.visibility = View.GONE
+                    p2p?.close()
+                    p2p = null
+                    Log.i(tag, "p2p_recovery_failed target=$target")
+                    showSetup(
+                        if (p2pError.isNotBlank()) "连接失败，自动 P2P 打洞也未成功：$p2pError"
+                        else "连接失败，自动 P2P 打洞也未成功"
+                    )
+                    return@launch
+                }
+                target = recovered
+                Log.i(tag, "p2p_recovery_ready $target")
+            }
+
+            val restartServer = if (isLoopbackHttpBase(target)) {
+                publicUrl?.takeIf { !isLoopbackHttpBase(it) }
+                    ?: explicitFallback?.takeIf { !isLoopbackHttpBase(it) }
+                    ?: ""
+            } else {
+                target
+            }
+            prefs.edit()
+                .putString(keyServer, restartServer)
+                .putString(keyToken, token)
+                .apply()
+            writeRuntimeConfig(target, token)
             progress.visibility = View.GONE
-            connLabel.text = "已连接 · $target"
-            setupPanel.visibility = View.GONE
-            webPanel.visibility = View.VISIBLE
-            Log.i(tag, "connect $target/ui/")
-            webView.loadUrl("$target/ui/")
+            Log.i(tag, "connect $target")
+            showRune(target)
+        }
+    }
+
+    private suspend fun openP2pSession(ticket: String): String {
+        p2p?.close()
+        p2p = null
+        val session = withContext(Dispatchers.IO) {
+            P2pTunnel.connect(this@MainActivity, ticket, 12_000)
+        }
+        val port = try {
+            session.startBridge(scope, 18443) { message ->
+                Log.i(tag, "p2p_bridge_error $message")
+            }
+        } catch (error: Exception) {
+            session.close()
+            throw error
+        }
+        session.startHeartbeat(scope)
+        p2p = session
+        return "http://127.0.0.1:$port"
+    }
+
+    /** 用已配对 token 向电脑请求 P2P ticket；旧 ticket 先试一次，再强制刷新。 */
+    private suspend fun recoverWithP2p(
+        failedBase: String,
+        token: String?,
+        prefs: SharedPreferences,
+        explicitFallback: String?,
+        publicUrl: String?,
+    ): String? {
+        val bases = listOfNotNull(
+            failedBase.takeIf { isRemoteHttpBase(it) },
+            publicUrl?.takeIf { isRemoteHttpBase(it) },
+            prefs.getString(keyPublicUrl, null)?.takeIf { isRemoteHttpBase(it) },
+            prefs.getString(keyServer, null)?.takeIf { isRemoteHttpBase(it) },
+            explicitFallback?.takeIf { isRemoteHttpBase(it) },
+        ).map { it.trimEnd('/') }.distinct()
+        val storedTicket = prefs.getString(keyTicket, null)?.takeIf { it.isNotBlank() }
+        val attempts = if (storedTicket.isNullOrBlank()) listOf(true) else listOf(false, true)
+
+        for (fetchFresh in attempts) {
+            try {
+                val ticket = if (fetchFresh) {
+                    if (token.isNullOrBlank() || bases.isEmpty()) {
+                        throw IOException("没有可请求新 P2P ticket 的远程地址或设备 token")
+                    }
+                    var fetched: String? = null
+                    var fetchError: Exception? = null
+                    for (base in bases) {
+                        try {
+                            fetched = withContext(Dispatchers.IO) {
+                                fetchP2pInfo(base, token)
+                            }
+                            break
+                        } catch (error: Exception) {
+                            fetchError = error
+                            Log.i(
+                                tag,
+                                "p2p_recovery_info_failed base=$base reason=${error.message}",
+                            )
+                        }
+                    }
+                    fetched?.also {
+                        prefs.edit().putString(keyTicket, it).apply()
+                    } ?: throw (fetchError ?: IOException("没有可用的 P2P ticket"))
+                } else {
+                    storedTicket
+                }
+                if (ticket.isNullOrBlank()) throw IOException("没有可用的 P2P ticket")
+                val local = openP2pSession(ticket)
+                if (apiHealthy(local, token)) return local
+                p2p?.close()
+                p2p = null
+                throw IOException("P2P 隧道已建立，但电脑服务仍不可达")
+            } catch (error: Exception) {
+                p2p?.close()
+                p2p = null
+                Log.i(
+                    tag,
+                    "p2p_recovery_ticket_failed fetch=$fetchFresh reason=${error.message}",
+                )
+            }
+        }
+        return null
+    }
+
+    private fun isRemoteHttpBase(raw: String): Boolean {
+        val trimmed = raw.trim()
+        if (!trimmed.startsWith("http://") && !trimmed.startsWith("https://")) return false
+        val host = runCatching { URL(trimmed).host }.getOrNull()?.lowercase()
+        return !host.isNullOrBlank() && host !in LOOPBACK_HOSTS
+    }
+
+    private fun isLoopbackHttpBase(raw: String): Boolean {
+        val trimmed = raw.trim()
+        if (!trimmed.startsWith("http://") && !trimmed.startsWith("https://")) return false
+        val host = runCatching { URL(trimmed).host }.getOrNull()?.lowercase()
+        return host in LOOPBACK_HOSTS
+    }
+
+    private fun apiHealthy(base: String, token: String?): Boolean {
+        val url = URL("${base.trimEnd('/')}/api/v1/health")
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            connectTimeout = 3500
+            readTimeout = 3500
+            requestMethod = "GET"
+            setRequestProperty("accept", "application/json")
+            if (!token.isNullOrBlank()) {
+                setRequestProperty("authorization", "Bearer $token")
+            }
+        }
+        return try {
+            conn.responseCode in 200..299
+        } catch (_: Exception) {
+            false
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    /** 从已连接的电脑（局域网或公网中转）取当前 P2P ticket。 */
+    private fun fetchP2pInfo(base: String, token: String): String {
+        val url = URL("${base.trimEnd('/')}/api/v1/p2p/info")
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            connectTimeout = 8000
+            readTimeout = 8000
+            requestMethod = "GET"
+            setRequestProperty("accept", "application/json")
+            setRequestProperty("authorization", "Bearer $token")
+            setRequestProperty("cookie", "sdw_token=$token")
+        }
+        try {
+            val status = conn.responseCode
+            val text = (if (status in 200..299) conn.inputStream else conn.errorStream)
+                ?.bufferedReader()?.use { it.readText() } ?: ""
+            if (status !in 200..299) {
+                throw IOException("获取 P2P ticket 失败：HTTP $status")
+            }
+            val ticket = JSONObject(text).getJSONObject("data").get("ticket")
+            if (ticket == null || ticket == JSONObject.NULL) {
+                throw IOException("电脑没有可用的 P2P ticket")
+            }
+            return ticket.toString()
+        } finally {
+            conn.disconnect()
         }
     }
 
@@ -377,35 +507,156 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun setTokenCookie(base: String) {
-        val token = getSharedPreferences(prefsName, MODE_PRIVATE).getString(keyToken, null)
-        if (token.isNullOrBlank()) return
-        val cookie = "sdw_token=$token; Path=/"
-        CookieManager.getInstance().setCookie(base, cookie)
-        CookieManager.getInstance().flush()
-    }
-
-    /**
-     * onPageFinished 只说明文档加载完，React 可能还没挂载。
-     * 轮询几次 #root 是否真的有子节点，验收脚本等 `ui_ready` 才算界面可用。
-     */
-    private fun probeUi(view: WebView, attempt: Int) {
-        if (attempt >= 8 || webPanel.visibility != View.VISIBLE) return
-        val script = """
-            (function () {
-              var root = document.getElementById('root');
-              var text = (document.body && document.body.innerText ? document.body.innerText : '').trim();
-              var ready = !!(root && root.childElementCount > 0 && text.length > 20);
-              return (ready ? 'ui_ready' : 'ui_pending') + ' text=' + text.length + ' ' + document.title + ' ' + location.pathname;
-            })()
-        """.trimIndent()
-        view.evaluateJavascript(script) { result ->
-            val text = result?.trim('"')?.replace("\\u0020", " ") ?: ""
-            Log.i(tag, "ui_probe $text")
-            if (!text.startsWith("ui_ready")) {
-                mainHandler.postDelayed({ probeUi(view, attempt + 1) }, 500)
+    private suspend fun writeRuntimeConfig(base: String, token: String?) {
+        withContext(Dispatchers.IO) {
+            val json = JSONObject().put("api_base", base.trimEnd('/'))
+            if (!token.isNullOrBlank()) json.put("token", token)
+            val destination = File(filesDir, RUNTIME_CONFIG)
+            val temporary = File(filesDir, "$RUNTIME_CONFIG.tmp")
+            temporary.writeText(json.toString())
+            try {
+                Files.move(
+                    temporary.toPath(),
+                    destination.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE,
+                )
+            } catch (_: Exception) {
+                temporary.copyTo(destination, overwrite = true)
+                temporary.delete()
             }
         }
+    }
+
+    private fun deleteRuntimeConfig() {
+        runCatching { File(filesDir, RUNTIME_CONFIG).delete() }
+        runCatching { File(filesDir, "$RUNTIME_CONFIG.tmp").delete() }
+    }
+
+    private fun showRune(base: String) {
+        configureRuneWindow()
+        setupPanel.visibility = View.GONE
+        runePanel.visibility = View.VISIBLE
+        runePanel.removeAllViews()
+        val view = try {
+            RuneView(this, nativeLibrary)
+        } catch (error: Throwable) {
+            Log.e(tag, "rune_init_failed ${error.message}", error)
+            showSetup("Rune 原生界面启动失败：${error.message}")
+            return
+        }
+        view.autoRegisterMemoryCallbacks = false
+        view.installPackageHandler = { path -> UpdateInstaller.install(this, path) }
+        view.layoutParams = android.view.ViewGroup.LayoutParams(
+            android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+            android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+        )
+        runeView = view
+        view.onBackGestureInterceptChanged = { enabled ->
+            setBackGestureInterceptEnabled(enabled)
+        }
+        runePanel.addView(view)
+        view.requestFocus()
+        if (activityStarted) view.onStart()
+        if (activityResumed) view.onResume()
+        Log.i(tag, "rune_ready base=$base")
+    }
+
+    private fun destroyRuneView() {
+        val view = runeView ?: return
+        runeView = null
+        unregisterBackCallback()
+        backGestureInterceptEnabled = false
+        view.onBackGestureInterceptChanged = null
+        view.installPackageHandler = null
+        runePanel.removeView(view)
+        view.onDestroy()
+    }
+
+    fun setBackGestureInterceptEnabled(enabled: Boolean) {
+        if (backGestureInterceptEnabled == enabled) {
+            if (enabled && backCallback == null) registerBackCallback()
+            return
+        }
+        backGestureInterceptEnabled = enabled
+        if (enabled) registerBackCallback() else unregisterBackCallback()
+    }
+
+    private fun registerBackCallback() {
+        if (Build.VERSION.SDK_INT < 33 ||
+            !backGestureInterceptEnabled ||
+            backCallback != null ||
+            isDestroyed ||
+            runeView == null
+        ) {
+            return
+        }
+        val view = runeView ?: return
+        val callback: OnBackInvokedCallback = if (Build.VERSION.SDK_INT >= 34) {
+            Api34BackCallback.create(view) { onUnhandledBack() }
+        } else {
+            OnBackInvokedCallback {
+                if (!view.handleBack()) onUnhandledBack()
+            }
+        }
+        backCallback = callback
+        try {
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                callback,
+            )
+        } catch (_: Throwable) {
+            backCallback = null
+        }
+    }
+
+    private fun unregisterBackCallback() {
+        if (Build.VERSION.SDK_INT < 33) return
+        val callback = backCallback as? OnBackInvokedCallback ?: return
+        backCallback = null
+        try {
+            onBackInvokedDispatcher.unregisterOnBackInvokedCallback(callback)
+        } catch (_: Throwable) {
+            // Window dispatcher may already be tearing down.
+        }
+    }
+
+    private fun onUnhandledBack() {
+        if (runePanel.visibility == View.VISIBLE) {
+            finish()
+        } else {
+            @Suppress("DEPRECATION")
+            super.onBackPressed()
+        }
+    }
+
+    private fun configureRuneWindow() {
+        window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING)
+        if (Build.VERSION.SDK_INT >= 30) {
+            window.setDecorFitsSystemWindows(false)
+        } else {
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility = (
+                View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                    or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                    or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                )
+        }
+        window.statusBarColor = Color.TRANSPARENT
+        window.navigationBarColor = Color.TRANSPARENT
+    }
+
+    @Suppress("DEPRECATION")
+    private fun configureSetupWindow() {
+        window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        if (Build.VERSION.SDK_INT >= 30) {
+            window.setDecorFitsSystemWindows(true)
+        } else {
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility = 0
+        }
+        window.statusBarColor = getColor(R.color.bg)
+        window.navigationBarColor = getColor(R.color.bg)
     }
 
     private fun normalize(raw: String): String? {
@@ -426,7 +677,9 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun showSetup(message: String?) {
-        webPanel.visibility = View.GONE
+        destroyRuneView()
+        configureSetupWindow()
+        runePanel.visibility = View.GONE
         setupPanel.visibility = View.VISIBLE
         setStatus(message)
     }
@@ -438,11 +691,64 @@ class MainActivity : ComponentActivity() {
 
     @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
     override fun onBackPressed() {
-        if (webPanel.visibility == View.VISIBLE && webView.canGoBack()) {
-            webView.goBack()
-        } else {
-            super.onBackPressed()
+        val view = runeView
+        if (view != null && runePanel.visibility == View.VISIBLE && view.handleBack()) {
+            return
         }
+        super.onBackPressed()
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        if (backGestureInterceptEnabled) registerBackCallback()
+    }
+
+    override fun onDetachedFromWindow() {
+        unregisterBackCallback()
+        super.onDetachedFromWindow()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        activityStarted = true
+        runeView?.onStart()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        activityResumed = true
+        runeView?.onResume()
+    }
+
+    override fun onPause() {
+        runeView?.onPause()
+        activityResumed = false
+        super.onPause()
+    }
+
+    override fun onStop() {
+        runeView?.onStop()
+        activityStarted = false
+        super.onStop()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        val bytes = runeView?.saveInstanceState() ?: return
+        if (bytes.size <= RuneView.MAX_SAVED_STATE_BYTES) {
+            outState.putByteArray(keySavedRune, bytes)
+        }
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        runeView?.onTrimMemory(level)
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onLowMemory() {
+        super.onLowMemory()
+        runeView?.onLowMemory()
     }
 
     override fun onDestroy() {
@@ -450,7 +756,40 @@ class MainActivity : ComponentActivity() {
         scope.cancel()
         p2p?.close()
         p2p = null
-        webView.destroy()
+        destroyRuneView()
         super.onDestroy()
+    }
+
+    companion object {
+        private const val RUNTIME_CONFIG = "rune-runtime.json"
+        private val LOOPBACK_HOSTS = setOf("127.0.0.1", "localhost", "::1", "[::1]")
+    }
+
+    /** Isolated API 34+ helper so older ART never verifies BackEvent classes. */
+    private object Api34BackCallback {
+        fun create(
+            view: RuneView,
+            onUnhandled: () -> Unit,
+        ): OnBackInvokedCallback = object : OnBackAnimationCallback {
+            override fun onBackStarted(backEvent: BackEvent) {
+                view.handleBackStarted(backEvent.touchY, backEvent.swipeEdge)
+            }
+
+            override fun onBackProgressed(backEvent: BackEvent) {
+                view.handleBackProgressed(
+                    backEvent.progress,
+                    backEvent.touchY,
+                    backEvent.swipeEdge,
+                )
+            }
+
+            override fun onBackCancelled() {
+                view.handleBackCancelled()
+            }
+
+            override fun onBackInvoked() {
+                if (!view.handleBackCommitted()) onUnhandled()
+            }
+        }
     }
 }

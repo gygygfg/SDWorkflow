@@ -115,14 +115,15 @@ impl AgentRepo for Db {
                  FROM agent_session \
                  WHERE (?1 IS NULL OR project_id = ?1) \
                    AND (?2 IS NULL OR id < ?2) \
-                   AND identity <> ?3 \
-                 ORDER BY id DESC LIMIT ?4",
+                   AND identity NOT IN (?3, ?4) \
+                 ORDER BY id DESC LIMIT ?5",
             )?;
             let rows = stmt.query_map(
                 params![
                     project_id.map(|p| p.to_string()),
                     after.map(str::to_string),
                     sdw_domain::agent::PROMPT_REFINER_IDENTITY,
+                    sdw_domain::agent::REVIEW_CHECKER_IDENTITY,
                     limit as i64
                 ],
                 session_from_row,

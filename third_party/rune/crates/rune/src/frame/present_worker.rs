@@ -2,14 +2,21 @@
 //! display-priority/TID registration, and Windows above-normal thread priority while keeping
 //! `rune-present` `#![forbid(unsafe_code)]`.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[cfg(target_os = "android")]
+use std::sync::atomic::AtomicI32;
+
 #[cfg_attr(
     not(any(target_os = "macos", target_os = "android", target_os = "windows")),
     allow(dead_code)
 )]
 pub(crate) struct PresentWorker {
     inner: rune_present::timing::worker::PresentWorker,
+    busy: Arc<AtomicBool>,
     #[cfg(target_os = "android")]
-    tid: std::sync::Arc<std::sync::atomic::AtomicI32>,
+    tid: Arc<AtomicI32>,
 }
 
 #[cfg_attr(
@@ -20,17 +27,18 @@ impl PresentWorker {
     /// `None` when the thread can't be made; the caller presents on its own thread.
     pub(crate) fn spawn() -> Option<PresentWorker> {
         #[cfg(target_os = "android")]
-        let tid = std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0));
+        let tid = Arc::new(AtomicI32::new(0));
         #[cfg(target_os = "android")]
-        let worker_tid = std::sync::Arc::clone(&tid);
+        let worker_tid = Arc::clone(&tid);
         let inner = rune_present::timing::worker::PresentWorker::spawn_with_init(move || {
             #[cfg(any(target_os = "macos", target_os = "android", target_os = "windows"))]
             interactive();
             #[cfg(target_os = "android")]
-            worker_tid.store(current_android_tid(), std::sync::atomic::Ordering::Release);
+            worker_tid.store(current_android_tid(), Ordering::Release);
         })?;
         Some(PresentWorker {
             inner,
+            busy: Arc::new(AtomicBool::new(false)),
             #[cfg(target_os = "android")]
             tid,
         })
@@ -41,14 +49,35 @@ impl PresentWorker {
     #[cfg(target_os = "android")]
     #[inline]
     pub(crate) fn android_tid(&self) -> Option<i32> {
-        let id = self.tid.load(std::sync::atomic::Ordering::Acquire);
+        let id = self.tid.load(Ordering::Acquire);
         (id > 0).then_some(id)
+    }
+
+    /// Whether a submitted job is still running on the worker thread.
+    #[cfg(target_os = "android")]
+    #[inline]
+    pub(crate) fn is_busy(&self) -> bool {
+        self.busy.load(Ordering::Acquire)
     }
 
     /// Runs `job` on the thread once the job before it has finished.
     #[inline]
     pub(crate) fn run(&mut self, job: impl FnOnce() + Send + 'static) {
-        self.inner.run(job);
+        self.inner.wait();
+        self.busy.store(true, Ordering::Release);
+        let busy = Arc::clone(&self.busy);
+        self.inner.run(move || {
+            struct BusyGuard(Arc<AtomicBool>);
+
+            impl Drop for BusyGuard {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+
+            let _guard = BusyGuard(busy);
+            job();
+        });
     }
 
     /// Blocks until the job in flight, if any, has finished.

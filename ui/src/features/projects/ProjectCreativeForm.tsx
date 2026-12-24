@@ -77,6 +77,41 @@ type TextKey =
 	| "negative"
 	| "notes";
 
+type PresetKey = TextKey | "aspect_ratio";
+
+const CREATIVE_PRESETS: Partial<
+	Record<PresetKey, readonly string[]>
+> = {
+	aspect_ratio: ["16:9", "9:16", "1:1", "4:3", "3:4", "21:9"],
+	language: ["中文", "English", "中英混排", "粤语", "方言"],
+	tone: ["冷峻", "悬疑", "温暖", "热血", "轻松幽默", "治愈", "史诗", "荒诞"],
+	audience: ["全年龄", "儿童", "青少年", "青年", "成人向"],
+	era: ["现代", "近未来", "赛博未来", "民国", "近现代", "架空古代"],
+	pacing: ["快节奏", "中节奏", "慢燃", "每 6 秒一个钩子"],
+	structure: ["三幕式", "单元剧", "双线", "倒叙", "环形"],
+	target_duration: ["15 秒", "30 秒", "60 秒", "3 分钟", "5 分钟"],
+	color_palette: [
+		"冷蓝青橙",
+		"低饱和电影感",
+		"高对比霓虹",
+		"暖金复古",
+		"黑白灰",
+	],
+	lighting: ["自然光", "侧逆光", "霓虹", "低调高反差", "柔和漫射"],
+	camera_language: [
+		"固定机位",
+		"手持跟拍",
+		"长镜头",
+		"低机位仰拍",
+		"高机位俯拍",
+		"浅景深特写",
+	],
+	composition: ["三分法", "中心构图", "对称构图", "框中框", "留白"],
+	texture: ["写实", "胶片颗粒", "湿润反光", "磨砂金属", "手绘质感"],
+	sound: ["电影配乐", "环境声", "低频氛围", "轻快节奏", "静默留白"],
+	dialogue_style: ["短句克制", "自然口语", "文学化", "冷幽默", "热血直白"],
+};
+
 const MORE_FIELDS: {
 	key: TextKey;
 	label: string;
@@ -197,6 +232,66 @@ const MORE_FIELDS: {
 	{ key: "notes", label: "补充说明", textarea: true },
 ];
 
+type PresetFieldProps = {
+	fieldKey: PresetKey;
+	label: string;
+	value: string;
+	presets: readonly string[];
+	customSelected: boolean;
+	onSelect: (next: string) => void;
+	onChange: (next: string) => void;
+	wide?: boolean;
+	placeholder?: string;
+};
+
+function PresetField({
+	fieldKey,
+	label,
+	value,
+	presets,
+	customSelected,
+	onSelect,
+	onChange,
+	wide = false,
+	placeholder = "输入自定义值",
+}: PresetFieldProps) {
+	const isPreset = presets.includes(value);
+	const custom = !isPreset && (value !== "" || customSelected);
+	const selectValue = isPreset ? value : custom ? "__custom__" : "";
+	const id = `creative-field-${fieldKey}`;
+
+	return (
+		<label
+			htmlFor={id}
+			className={`prompt-field${wide ? " wide" : ""}`}
+		>
+			{label}
+			<select
+				id={id}
+				data-testid={id}
+				value={selectValue}
+				onChange={(event) => onSelect(event.target.value)}
+			>
+				<option value="">未设置</option>
+				{presets.map((preset) => (
+					<option key={preset} value={preset}>
+						{preset}
+					</option>
+				))}
+				<option value="__custom__">自定义…</option>
+			</select>
+			{custom ? (
+				<input
+					data-testid={`${id}-custom`}
+					value={value}
+					onChange={(event) => onChange(event.target.value)}
+					placeholder={placeholder}
+				/>
+			) : null}
+		</label>
+	);
+}
+
 type Props = {
 	value: ProjectCreative;
 	onChange: (next: ProjectCreative) => void;
@@ -214,6 +309,32 @@ export function ProjectCreativeForm({
 		key: K,
 		next: ProjectCreative[K],
 	) => onChange({ ...value, [key]: next });
+	const [customPresetFields, setCustomPresetFields] = useState<Set<string>>(
+		() => new Set(),
+	);
+
+	const selectPreset = (key: PresetKey, next: string) => {
+		const presets = CREATIVE_PRESETS[key];
+		if (!presets) return;
+		if (next === "__custom__") {
+			setCustomPresetFields((current) => {
+				const updated = new Set(current);
+				updated.add(key);
+				return updated;
+			});
+			if (presets.includes(value[key] ?? "")) {
+				patch(key, "");
+			}
+			return;
+		}
+		setCustomPresetFields((current) => {
+			if (!current.has(key)) return current;
+			const updated = new Set(current);
+			updated.delete(key);
+			return updated;
+		});
+		patch(key, next);
+	};
 
 	const styles = useQuery({
 		queryKey: ["styles", "creative", projectId ?? "global"],
@@ -304,14 +425,16 @@ export function ProjectCreativeForm({
 						placeholder="赛博悬疑 / 古风甜宠 / 都市奇幻"
 					/>
 				</label>
-				<label className="prompt-field">
-					默认画幅
-					<input
-						value={value.aspect_ratio ?? ""}
-						onChange={(event) => patch("aspect_ratio", event.target.value)}
-						placeholder="16:9 / 9:16 / 1:1"
-					/>
-				</label>
+				<PresetField
+					fieldKey="aspect_ratio"
+					label="默认画幅"
+					value={value.aspect_ratio ?? ""}
+					presets={CREATIVE_PRESETS.aspect_ratio ?? []}
+					customSelected={customPresetFields.has("aspect_ratio")}
+					onSelect={(next) => selectPreset("aspect_ratio", next)}
+					onChange={(next) => patch("aspect_ratio", next)}
+					placeholder="例如 2.35:1，或输入 W:H"
+				/>
 			</div>
 			<label className="prompt-field">
 				一句话故事
@@ -400,33 +523,51 @@ export function ProjectCreativeForm({
 					</span>
 				</div>
 				<div className="creative-grid">
-					{MORE_FIELDS.map((field) => (
-						<label
-							key={field.key}
-							htmlFor={`creative-field-${field.key}`}
-							className={`prompt-field${field.textarea ? " wide" : ""}`}
-						>
-							{field.label}
-							{field.textarea ? (
-								<textarea
-									id={`creative-field-${field.key}`}
-									data-testid={`creative-field-${field.key}`}
-									rows={2}
+					{MORE_FIELDS.map((field) => {
+						const presets = CREATIVE_PRESETS[field.key];
+						if (!field.textarea && presets) {
+							return (
+								<PresetField
+									key={field.key}
+									fieldKey={field.key}
+									label={field.label}
 									value={(value[field.key] as string | undefined) ?? ""}
-									onChange={(event) => patch(field.key, event.target.value)}
+									presets={presets}
+									customSelected={customPresetFields.has(field.key)}
+									onSelect={(next) => selectPreset(field.key, next)}
+									onChange={(next) => patch(field.key, next)}
 									placeholder={field.placeholder}
 								/>
-							) : (
-								<input
-									id={`creative-field-${field.key}`}
-									data-testid={`creative-field-${field.key}`}
-									value={(value[field.key] as string | undefined) ?? ""}
-									onChange={(event) => patch(field.key, event.target.value)}
-									placeholder={field.placeholder}
-								/>
-							)}
-						</label>
-					))}
+							);
+						}
+						return (
+							<label
+								key={field.key}
+								htmlFor={`creative-field-${field.key}`}
+								className={`prompt-field${field.textarea ? " wide" : ""}`}
+							>
+								{field.label}
+								{field.textarea ? (
+									<textarea
+										id={`creative-field-${field.key}`}
+										data-testid={`creative-field-${field.key}`}
+										rows={2}
+										value={(value[field.key] as string | undefined) ?? ""}
+										onChange={(event) => patch(field.key, event.target.value)}
+										placeholder={field.placeholder}
+									/>
+								) : (
+									<input
+										id={`creative-field-${field.key}`}
+										data-testid={`creative-field-${field.key}`}
+										value={(value[field.key] as string | undefined) ?? ""}
+										onChange={(event) => patch(field.key, event.target.value)}
+										placeholder={field.placeholder}
+									/>
+								)}
+							</label>
+						);
+					})}
 					<label className="prompt-field wide">
 						关键词（逗号分隔）
 						<input

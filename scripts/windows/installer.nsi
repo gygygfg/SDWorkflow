@@ -39,7 +39,8 @@ InstallDir "$LOCALAPPDATA\Programs\${APP_NAME}"
 InstallDirRegKey HKCU "Software\${APP_ID}" "InstallDir"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
-SetCompressorDictSize 32
+; 安装内容约 63 MB；64 MB 字典可覆盖完整 payload，压缩率高于默认 32 MB。
+SetCompressorDictSize 64
 XPStyle on
 ShowInstDetails nevershow
 ShowUninstDetails nevershow

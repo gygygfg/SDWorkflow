@@ -100,6 +100,7 @@ struct OptimisticRollback {
     review_rework_fields: Option<HashMap<String, TextEdit>>,
     review_rework_extra: Option<TextEdit>,
     review_auto_approve: Option<bool>,
+    review_auto_check: Option<bool>,
     cost_confirmation_enabled: Option<bool>,
     desktop_config: Option<Option<Value>>,
     layout: Option<LayoutPrefs>,
@@ -345,7 +346,7 @@ impl Tab {
             Tab::Sources => "素材源与评测（Alt+6）",
             Tab::Platforms => "平台登录与发布（Alt+7）",
             Tab::Exports => "批次导出（Alt+8）",
-            Tab::Config => "配置：提示词、工作流、模型与系统（Alt+9）",
+            Tab::Config => "配置：项目设定、工作流、模型与系统（Alt+9）",
         }
     }
 }
@@ -353,7 +354,6 @@ impl Tab {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfigCat {
     Creative,
-    Prompts,
     Workflows,
     Characters,
     Styles,
@@ -371,9 +371,8 @@ pub enum ConfigCat {
 }
 
 impl ConfigCat {
-    pub const ALL: [ConfigCat; 16] = [
+    pub const ALL: [ConfigCat; 15] = [
         ConfigCat::Creative,
-        ConfigCat::Prompts,
         ConfigCat::Workflows,
         ConfigCat::Characters,
         ConfigCat::Styles,
@@ -393,7 +392,6 @@ impl ConfigCat {
     pub fn id(self) -> &'static str {
         match self {
             ConfigCat::Creative => "creative",
-            ConfigCat::Prompts => "prompts",
             ConfigCat::Workflows => "workflows",
             ConfigCat::Characters => "characters",
             ConfigCat::Styles => "styles",
@@ -414,7 +412,6 @@ impl ConfigCat {
     pub fn label(self) -> &'static str {
         match self {
             ConfigCat::Creative => "项目设定",
-            ConfigCat::Prompts => "提示词",
             ConfigCat::Workflows => "工作流",
             ConfigCat::Characters => "角色卡",
             ConfigCat::Styles => "风格卡",
@@ -435,7 +432,6 @@ impl ConfigCat {
     pub fn hint(self) -> &'static str {
         match self {
             ConfigCat::Creative => "画风 / 人物 / 场景 / 约束",
-            ConfigCat::Prompts => "编译 / 风格 / 角色",
             ConfigCat::Workflows => "DAG、运行记录",
             ConfigCat::Characters => "人物一致性",
             ConfigCat::Styles => "全局 / 工程风格库",
@@ -456,7 +452,6 @@ impl ConfigCat {
     pub fn group(self) -> &'static str {
         match self {
             ConfigCat::Creative
-            | ConfigCat::Prompts
             | ConfigCat::Workflows
             | ConfigCat::Characters
             | ConfigCat::Styles
@@ -468,7 +463,7 @@ impl ConfigCat {
     }
 
     pub fn needs_project(self) -> bool {
-        matches!(self, ConfigCat::Creative | ConfigCat::Prompts)
+        matches!(self, ConfigCat::Creative)
     }
 }
 
@@ -529,9 +524,7 @@ pub struct LayoutPrefs {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResourcePickerTarget {
     CreativeStyle,
-    PromptStyle,
     CreativeCharacters,
-    PromptCharacters,
     CharacterThumbnail,
     CharacterTurnaround(usize),
     StyleThumbnail,
@@ -539,7 +532,7 @@ pub enum ResourcePickerTarget {
 
 impl ResourcePickerTarget {
     pub fn is_multiple(self) -> bool {
-        matches!(self, Self::CreativeCharacters | Self::PromptCharacters)
+        matches!(self, Self::CreativeCharacters)
     }
 
     pub fn uses_project_images(self) -> bool {
@@ -673,14 +666,6 @@ pub const PHOTO_COLORS: [&str; 7] = [
 
 pub const PHOTO_BRUSHES: [f32; 5] = [3.0, 7.0, 14.0, 26.0, 44.0];
 pub const PHOTO_TEXT_SIZES: [f32; 4] = [20.0, 32.0, 48.0, 72.0];
-
-pub const PROMPT_PROVIDERS: [(&str, &str); 4] = [
-    ("generic", "generic"),
-    ("h3_local", "h3_local"),
-    ("comfy", "comfy"),
-    ("seedance", "seedance"),
-];
-pub const PROMPT_LANGUAGES: [(&str, &str); 2] = [("zh", "中文"), ("en", "English")];
 
 pub const CREATIVE_FIELDS: &[(&str, &str, bool)] = &[
     ("genre", "题材/类型", false),
@@ -965,6 +950,7 @@ pub struct State {
     pub mobile_sidebar_open: bool,
     pub desktop_config: Option<serde_json::Value>,
     pub review_auto_approve: bool,
+    pub review_auto_check: bool,
     pub layout: LayoutPrefs,
     pub layout_drag_base: Option<LayoutPrefs>,
     pub layout_dirty: bool,
@@ -1053,7 +1039,6 @@ pub struct State {
     pub resource_picker: Option<ResourcePickerTarget>,
     pub resource_picker_selected: Vec<String>,
     pub resource_picker_query: TextEdit,
-    pub prompt_editor_open: bool,
     pub workflow_editor_open: bool,
     pub agent_sessions: Vec<AgentSession>,
     pub agent_session_id: Option<String>,
@@ -1270,21 +1255,6 @@ pub struct State {
     pub workflow_layout_workflow: Option<String>,
     pub workflow_drag: Option<(String, (f32, f32))>,
 
-    // 原生编辑器：提示词编译
-    pub prompt_provider: usize,
-    pub prompt_language: usize,
-    pub prompt_subject: TextEdit,
-    pub prompt_action: TextEdit,
-    pub prompt_camera: TextEdit,
-    pub prompt_lighting: TextEdit,
-    pub prompt_style: TextEdit,
-    pub prompt_negative: TextEdit,
-    pub prompt_aspect: TextEdit,
-    pub prompt_style_id: Option<String>,
-    pub prompt_character_ids: Vec<String>,
-    pub prompt_plan: Option<PromptPlan>,
-    pub prompt_message: Option<String>,
-
     // 原生编辑器：平台发布表单
     pub publish_asset_id: Option<String>,
     pub publish_cover_id: Option<String>,
@@ -1366,6 +1336,7 @@ impl State {
             mobile_sidebar_open: false,
             desktop_config: None,
             review_auto_approve: false,
+            review_auto_check: false,
             layout: LayoutPrefs::default(),
             layout_drag_base: None,
             layout_dirty: false,
@@ -1457,7 +1428,6 @@ impl State {
             resource_picker: None,
             resource_picker_selected: Vec::new(),
             resource_picker_query: TextEdit::default(),
-            prompt_editor_open: false,
             workflow_editor_open: false,
             agent_sessions: Vec::new(),
             agent_session_id: None,
@@ -1663,19 +1633,6 @@ impl State {
             workflow_layout: HashMap::new(),
             workflow_layout_workflow: None,
             workflow_drag: None,
-            prompt_provider: 0,
-            prompt_language: 0,
-            prompt_subject: TextEdit::default(),
-            prompt_action: TextEdit::default(),
-            prompt_camera: TextEdit::default(),
-            prompt_lighting: TextEdit::default(),
-            prompt_style: TextEdit::default(),
-            prompt_negative: TextEdit::default(),
-            prompt_aspect: TextEdit::new("16:9"),
-            prompt_style_id: None,
-            prompt_character_ids: Vec::new(),
-            prompt_plan: None,
-            prompt_message: None,
             publish_asset_id: None,
             publish_cover_id: None,
             publish_title: TextEdit::default(),
@@ -1978,6 +1935,11 @@ impl State {
     fn notify_job_snapshot(&mut self, context_changed: bool) {
         let jobs = self.jobs.clone();
         let mut next_seen = HashMap::with_capacity(jobs.len());
+        let auto_checked_assets: HashSet<String> = jobs
+            .iter()
+            .filter(|job| is_review_auto_check_job(job))
+            .filter_map(review_check_asset_id)
+            .collect();
         if context_changed {
             for job in &jobs {
                 next_seen.insert(job.id.clone(), job.state.clone());
@@ -1989,43 +1951,101 @@ impl State {
         for job in &jobs {
             next_seen.insert(job.id.clone(), job.state.clone());
             let previous = self.jobs_seen.get(&job.id);
-            if previous.is_none() {
-                if job.state == "succeeded" {
-                    self.notify_job_finished(job, true);
-                } else if job.state == "failed" {
-                    self.notify_job_finished(job, false);
-                } else if job.state != "cancelled" {
-                    let target = NotificationTarget {
-                        project_id: job.project_id.clone(),
-                        job_id: job.id.clone(),
-                        ..NotificationTarget::default()
-                    };
-                    let label = job_kind_label(&job.kind);
-                    let body = format!("{label}任务已加入队列");
-                    self.push_global_toast(
-                        "任务已创建",
-                        body.clone(),
-                        ToastTone::Info,
-                        Some(target.clone()),
-                    );
-                    Self::post_system_notification(
-                        "任务已创建",
-                        &body,
-                        &target,
-                        &format!("job-created-{}", job.id),
-                    );
+            let changed = previous.is_none() || previous.is_some_and(|state| state != &job.state);
+            if !changed {
+                continue;
+            }
+            if is_review_auto_check_job(job) {
+                match job.state.as_str() {
+                    "succeeded" => self.notify_review_check_finished(job, true),
+                    "failed" => self.notify_review_check_finished(job, false),
+                    _ => {}
                 }
                 continue;
             }
-            if previous.is_some_and(|state| state != &job.state) {
+            if job.state == "succeeded" || job.state == "failed" {
+                let checked_by_ai = job_output_asset_ids(job)
+                    .iter()
+                    .any(|asset_id| auto_checked_assets.contains(asset_id));
+                if checked_by_ai {
+                    continue;
+                }
                 if job.state == "succeeded" {
                     self.notify_job_finished(job, true);
-                } else if job.state == "failed" {
+                } else {
                     self.notify_job_finished(job, false);
                 }
+            } else if previous.is_none() && job.state != "cancelled" {
+                let target = NotificationTarget {
+                    project_id: job.project_id.clone(),
+                    job_id: job.id.clone(),
+                    ..NotificationTarget::default()
+                };
+                let label = job_kind_label(&job.kind);
+                let body = format!("{label}任务已加入队列");
+                self.push_global_toast(
+                    "任务已创建",
+                    body.clone(),
+                    ToastTone::Info,
+                    Some(target.clone()),
+                );
+                Self::post_system_notification(
+                    "任务已创建",
+                    &body,
+                    &target,
+                    &format!("job-created-{}", job.id),
+                );
             }
         }
         self.jobs_seen = next_seen;
+    }
+
+    fn notify_review_check_finished(&mut self, job: &Job, succeeded: bool) {
+        let asset_id = review_check_asset_id(job).unwrap_or_default();
+        let target = NotificationTarget {
+            project_id: job.project_id.clone(),
+            asset_id,
+            job_id: job.id.clone(),
+        };
+        let (title, body, tone) = if succeeded {
+            let passed = job
+                .output
+                .get("status")
+                .and_then(Value::as_str)
+                .is_some_and(|status| status == "passed");
+            if passed {
+                (
+                    "自动检查完成",
+                    "素材自动检查通过，点击到审阅页查看".to_string(),
+                    ToastTone::Success,
+                )
+            } else {
+                (
+                    "自动检查完成",
+                    "素材需要人工关注，点击到审阅页查看".to_string(),
+                    ToastTone::Danger,
+                )
+            }
+        } else {
+            let reason = job
+                .error
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .unwrap_or("视觉模型执行失败");
+            (
+                "自动检查失败",
+                format!("{reason}，点击到审阅页查看"),
+                ToastTone::Danger,
+            )
+        };
+        self.push_global_toast(title, body.clone(), tone, Some(target.clone()));
+        Self::post_system_notification(
+            title,
+            &body,
+            &target,
+            &format!("review-check-{}-{}", job.id, job.state),
+        );
     }
 
     fn notify_job_finished(&mut self, job: &Job, succeeded: bool) {
@@ -2171,11 +2191,6 @@ impl State {
         self.publish_desc = TextEdit::default();
         self.publish_tags = TextEdit::default();
         self.publish_message = None;
-        self.prompt_plan = None;
-        self.prompt_message = None;
-        self.prompt_editor_open = false;
-        self.prompt_character_ids.clear();
-        self.prompt_style_id = None;
         self.character_selected = None;
         self.character_editor_open = false;
         self.character_name = TextEdit::default();
@@ -4845,56 +4860,7 @@ impl State {
         });
     }
 
-    pub fn compile_prompt(&mut self) {
-        let subject = self.prompt_subject.text.trim();
-        if subject.is_empty() {
-            self.prompt_message = Some("主体不能为空".into());
-            return;
-        }
-        let provider = PROMPT_PROVIDERS[self.prompt_provider.min(PROMPT_PROVIDERS.len() - 1)].0;
-        let language = PROMPT_LANGUAGES[self.prompt_language.min(PROMPT_LANGUAGES.len() - 1)].0;
-        let negative: Vec<String> = self
-            .prompt_negative
-            .text
-            .split([',', '，'])
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .collect();
-        let aspect = {
-            let a = self.prompt_aspect.text.trim();
-            if a.is_empty() {
-                "16:9".to_string()
-            } else {
-                a.to_string()
-            }
-        };
-        let mut body = json!({
-            "provider": provider,
-            "language": language,
-            "subject": subject,
-            "action": self.prompt_action.text.trim(),
-            "camera": self.prompt_camera.text.trim(),
-            "lighting": self.prompt_lighting.text.trim(),
-            "style": self.prompt_style.text.trim(),
-            "negative": negative,
-            "aspect_ratio": aspect,
-        });
-        if let Some(pid) = &self.project_id {
-            body["project_id"] = json!(pid);
-        }
-        if !self.prompt_character_ids.is_empty() {
-            body["character_ids"] = json!(self.prompt_character_ids);
-        }
-        if let Some(style_id) = &self.prompt_style_id {
-            body["style_id"] = json!(style_id);
-        }
-        self.prompt_message = Some("编译中…".into());
-        self.request_action(Action::CompilePrompt { body });
-    }
-
     pub fn close_making_dialogs(&mut self) {
-        self.prompt_editor_open = false;
         self.workflow_editor_open = false;
         self.workflow_new = false;
         self.workflow_drag = None;
@@ -5392,9 +5358,7 @@ impl State {
             ResourcePickerTarget::CreativeStyle => {
                 self.creative_style_id.clone().into_iter().collect()
             }
-            ResourcePickerTarget::PromptStyle => self.prompt_style_id.clone().into_iter().collect(),
             ResourcePickerTarget::CreativeCharacters => self.creative_character_ids.clone(),
-            ResourcePickerTarget::PromptCharacters => self.prompt_character_ids.clone(),
             ResourcePickerTarget::CharacterThumbnail => {
                 self.character_thumbnail.clone().into_iter().collect()
             }
@@ -5462,14 +5426,8 @@ impl State {
             ResourcePickerTarget::CreativeStyle => {
                 self.creative_style_id = selected.into_iter().next();
             }
-            ResourcePickerTarget::PromptStyle => {
-                self.prompt_style_id = selected.into_iter().next();
-            }
             ResourcePickerTarget::CreativeCharacters => {
                 self.creative_character_ids = selected;
-            }
-            ResourcePickerTarget::PromptCharacters => {
-                self.prompt_character_ids = selected;
             }
             ResourcePickerTarget::CharacterThumbnail => {
                 self.character_thumbnail = selected.into_iter().next();
@@ -6143,6 +6101,13 @@ impl State {
         self.request_action(Action::SaveReviewConfig { auto_approve });
     }
 
+    pub fn save_review_auto_check(&mut self, enabled: bool) {
+        if self.action_pending || self.review_auto_check == enabled {
+            return;
+        }
+        self.request_action(Action::SaveReviewAutoCheck { enabled });
+    }
+
     fn next_optimistic_id(&mut self, prefix: &str) -> String {
         self.optimistic_seq = self.optimistic_seq.wrapping_add(1);
         let id = format!("local-{prefix}-{}", self.optimistic_seq);
@@ -6280,6 +6245,9 @@ impl State {
         }
         if let Some(value) = rollback.review_auto_approve {
             self.review_auto_approve = value;
+        }
+        if let Some(value) = rollback.review_auto_check {
+            self.review_auto_check = value;
         }
         if let Some(value) = rollback.cost_confirmation_enabled {
             self.cost_confirmation_enabled = value;
@@ -6975,6 +6943,14 @@ impl State {
                 self.review_auto_approve = *auto_approve;
                 Some(rollback)
             }
+            Action::SaveReviewAutoCheck { enabled } => {
+                let rollback = OptimisticRollback {
+                    review_auto_check: Some(self.review_auto_check),
+                    ..OptimisticRollback::default()
+                };
+                self.review_auto_check = *enabled;
+                Some(rollback)
+            }
             Action::SaveCostConfirmation { enabled } => {
                 let rollback = OptimisticRollback {
                     cost_confirmation_enabled: Some(self.cost_confirmation_enabled),
@@ -7246,6 +7222,7 @@ impl State {
         self.agent_approval = snap.agent_approval;
         self.desktop_config = snap.desktop_config;
         self.review_auto_approve = snap.review_auto_approve;
+        self.review_auto_check = snap.review_auto_check;
         if !self.layout_dirty {
             self.layout = LayoutPrefs::from_desktop_config(self.desktop_config.as_ref());
         }
@@ -7515,18 +7492,6 @@ impl State {
             self.publish_cover_id = None;
         }
 
-        // 提示词表单：清理不存在的角色/风格选择。
-        self.prompt_character_ids
-            .retain(|id| self.characters.iter().any(|c| &c.id == id));
-        if let Some(sid) = &self.prompt_style_id
-            && !self
-                .styles
-                .iter()
-                .any(|s| s.get("id").and_then(Value::as_str) == Some(sid.as_str()))
-        {
-            self.prompt_style_id = None;
-        }
-
         // P 图：在 P 图视图中自动加载当前选中的图片/PSD。
         if self.tab == Tab::Editor
             && self.editor_view == EditorView::Photo
@@ -7591,7 +7556,6 @@ impl State {
             timeline_raw_doc,
             blockout_scene,
             blockout_revision,
-            prompt_plan,
             pairing_code,
             adobe_document,
             adobe_import,
@@ -7599,6 +7563,7 @@ impl State {
             log_upload_settings,
             desktop_config,
             review_auto_approve,
+            review_auto_check,
             cancel_accepted: _,
             agent_cancelled,
             agent_code_key,
@@ -7664,10 +7629,6 @@ impl State {
             b.revision = rev;
             b.exists = true;
         }
-        if let Some(plan) = prompt_plan {
-            self.prompt_plan = Some(plan);
-            self.prompt_message = Some("编译完成".into());
-        }
         if let Some(code) = pairing_code {
             self.pairing_code = Some(code);
             self.pairing_message = Some("配对码已生成（10 分钟内有效）".into());
@@ -7712,6 +7673,9 @@ impl State {
         }
         if let Some(enabled) = review_auto_approve {
             self.review_auto_approve = enabled;
+        }
+        if let Some(enabled) = review_auto_check {
+            self.review_auto_check = enabled;
         }
         if let Some(id) = created_workflow_id {
             self.workflow_new = false;
@@ -7779,9 +7743,6 @@ impl State {
             }
             if msg.contains("工作流") {
                 self.workflow_message = Some(msg.clone());
-            }
-            if msg.contains("提示词") {
-                self.prompt_message = Some(msg.clone());
             }
             if msg.contains("项目设定") {
                 self.creative_message = Some(msg.clone());
@@ -8096,6 +8057,34 @@ fn parse_json_object(raw: &str, label: &str) -> Result<Value, String> {
         return Err(format!("{label} 必须是 JSON 对象"));
     }
     Ok(value)
+}
+
+fn is_review_auto_check_job(job: &Job) -> bool {
+    job.kind == "vision"
+        && job
+            .input
+            .get("review_auto_check")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+}
+
+fn review_check_asset_id(job: &Job) -> Option<String> {
+    job.input
+        .get("asset_id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn job_output_asset_ids(job: &Job) -> Vec<String> {
+    let mut ids = Vec::new();
+    if let Some(asset_id) = job.output.get("asset_id").and_then(Value::as_str) {
+        ids.push(asset_id.to_string());
+    }
+    if let Some(items) = job.output.get("asset_ids").and_then(Value::as_array) {
+        ids.extend(items.iter().filter_map(Value::as_str).map(str::to_string));
+    }
+    ids
 }
 
 fn job_kind_label(kind: &str) -> &'static str {
@@ -8759,7 +8748,6 @@ pub fn on_key(state: &mut State, event: &KeyEvent, _tx: &mut Tx) -> bool {
             return true;
         }
         if state.style_editor_open
-            || state.prompt_editor_open
             || state.workflow_editor_open
             || state.character_editor_open
             || state.effect_editor_open
@@ -8966,7 +8954,6 @@ macro_rules! config_scene {
 }
 
 config_scene!(scene_config_creative, ConfigCat::Creative);
-config_scene!(scene_config_prompts, ConfigCat::Prompts);
 config_scene!(scene_config_workflows, ConfigCat::Workflows);
 config_scene!(scene_config_characters, ConfigCat::Characters);
 config_scene!(scene_config_styles, ConfigCat::Styles);
@@ -8999,7 +8986,6 @@ pub fn app_spec() -> AppSpec<State> {
             ("exports", |s| s.tab = Tab::Exports),
             ("config", scene_config_models),
             ("config-creative", scene_config_creative),
-            ("config-prompts", scene_config_prompts),
             ("config-workflows", scene_config_workflows),
             ("config-characters", scene_config_characters),
             ("config-styles", scene_config_styles),
@@ -9163,6 +9149,7 @@ pub(crate) mod tests {
             review_state: review.into(),
             quality: quality.into(),
             media_state: "ready".into(),
+            ai_review: None,
             size_bytes: 1024,
             created_at: 1,
         }
@@ -9437,6 +9424,71 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn auto_check_defers_task_notification_until_check_finishes() {
+        let mut s = fixture();
+        s.project_id = Some("p1".into());
+        let image = Job {
+            id: "j-image".into(),
+            project_id: "p1".into(),
+            kind: "image".into(),
+            state: "queued".into(),
+            ..Job::default()
+        };
+        let check = Job {
+            id: "j-check".into(),
+            project_id: "p1".into(),
+            kind: "vision".into(),
+            state: "queued".into(),
+            input: json!({
+                "asset_id": "a1",
+                "review_auto_check": true,
+                "review_session_id": "s-check"
+            }),
+            ..Job::default()
+        };
+        s.apply_snapshot(Snapshot {
+            project_id: Some("p1".into()),
+            jobs: vec![image.clone(), check.clone()],
+            assets: vec![asset("a1", "image", "pending", "good")],
+            ..Snapshot::default()
+        });
+        assert!(s.global_toasts.is_empty());
+
+        let mut image_done = image;
+        image_done.state = "succeeded".into();
+        image_done.output = json!({"asset_id": "a1"});
+        s.apply_snapshot(Snapshot {
+            project_id: Some("p1".into()),
+            jobs: vec![image_done, check.clone()],
+            assets: vec![asset("a1", "image", "pending", "good")],
+            ..Snapshot::default()
+        });
+        assert!(
+            s.global_toasts.is_empty(),
+            "素材任务先完成时，通知应等待自动检查"
+        );
+
+        let mut check_done = check;
+        check_done.state = "succeeded".into();
+        check_done.output = json!({"status": "needs_attention", "summary": "手部异常"});
+        s.apply_snapshot(Snapshot {
+            project_id: Some("p1".into()),
+            jobs: vec![check_done],
+            assets: vec![asset("a1", "image", "pending", "good")],
+            ..Snapshot::default()
+        });
+        assert_eq!(s.global_toasts.len(), 1);
+        assert_eq!(s.global_toasts[0].title, "自动检查完成");
+        let target = s.global_toasts[0]
+            .target
+            .clone()
+            .expect("自动检查通知应带素材目标");
+        s.open_notification_target(target);
+        assert_eq!(s.tab, Tab::Review);
+        assert_eq!(s.review_detail_id.as_deref(), Some("a1"));
+    }
+
+    #[test]
     fn notification_click_payload_opens_matching_review_asset() {
         let mut s = fixture();
         s.project_id = Some("p1".into());
@@ -9504,7 +9556,7 @@ pub(crate) mod tests {
                 .iter()
                 .filter(|cat| cat.group() == "制作")
                 .count(),
-            6
+            5
         );
         assert_eq!(
             CREATIVE_FIELDS

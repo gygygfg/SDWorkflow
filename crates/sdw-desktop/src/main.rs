@@ -981,37 +981,16 @@ mod tests {
             objs_before + 1
         );
 
-        // 配置 → 提示词
+        // 配置 → 项目设定；提示词不再作为独立页面。
         rt.click("tab-config");
-        rt.click("config-cat-prompts");
-        assert!(rt.find("prompt-edit").is_some());
-        assert!(rt.find("prompt-compile").is_none());
-        rt.click("prompt-edit");
+        assert!(rt.find("config-cat-prompts").is_none());
+        rt.click("config-cat-creative");
         rt.frame(1.0 / 60.0);
-        assert!(rt.find("prompt-dialog-box").is_some());
-        assert!(rt.find("prompt-compile").is_some());
-        rt.state.prompt_subject = rune::TextEdit::new("雨夜剑客");
-        rt.click("prompt-provider");
-        assert_eq!(rt.state.prompt_provider, 1);
-        assert!(rt.find("prompt-characters-select").is_some());
-        rt.click("prompt-characters-select");
+        assert!(rt.find("project-creative-summary").is_some());
+        rt.click("creative-edit");
         rt.frame(1.0 / 60.0);
-        assert!(rt.find("resource-picker-box").is_some());
-        rt.click("resource-picker-item-a1");
-        rt.click("resource-picker-confirm");
-        rt.frame(1.0 / 60.0);
-        assert!(rt.state.prompt_character_ids.contains(&"a1".into()));
-        assert!(rt.find("prompt-style-select").is_some());
-        rt.click("prompt-style-select");
-        rt.frame(1.0 / 60.0);
-        rt.click("resource-picker-item-style1");
-        rt.click("resource-picker-confirm");
-        rt.frame(1.0 / 60.0);
-        assert_eq!(rt.state.prompt_style_id.as_deref(), Some("style1"));
-        rt.click("prompt-compile");
-        rt.click("prompt-close");
-        rt.frame(1.0 / 60.0);
-        assert!(rt.find("prompt-dialog-box").is_none());
+        assert!(rt.find("creative-dialog-box").is_some());
+        rt.click("creative-close");
 
         // 配置 → 工作流 DAG
         rt.click("config-cat-workflows");

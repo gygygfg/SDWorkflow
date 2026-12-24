@@ -21,6 +21,7 @@ const FLAG_HAS_AUDIO: i64 = 1 << 3;
 const FLAG_HAS_ERROR: i64 = 1 << 4;
 
 const MAX_JNI_FRAME_BYTES: usize = 64 * 1024 * 1024;
+const FRAME_PACKET_RGBA8: i64 = 1;
 
 pub(super) unsafe fn to_string_array(
     env: *mut JNIEnv,
@@ -151,12 +152,27 @@ pub(super) unsafe fn parse_frame_packet(
     if arr.is_null() {
         return None;
     }
-    // SAFETY: `env` and `arr` are valid JNI handles for `Object[4]`.
-    unsafe {
+    // SAFETY: `env` and `arr` are valid JNI handles.
+    let len = unsafe {
         let len = (**env).GetArrayLength?(env, arr);
-        if jni_clear_exception(env) || len < 4 {
+        if jni_clear_exception(env) {
             return None;
         }
+        len
+    };
+    match len {
+        4 => unsafe { parse_yuv_frame_packet(env, arr) },
+        2 => unsafe { parse_rgba8_frame_packet(env, arr) },
+        _ => None,
+    }
+}
+
+unsafe fn parse_yuv_frame_packet(
+    env: *mut JNIEnv,
+    arr: jobjectArray,
+) -> Option<AndroidDecodedFrame> {
+    // SAFETY: `env` and `arr` are valid JNI handles for `Object[4]`.
+    unsafe {
         let get_elem = (**env).GetObjectArrayElement?;
         let mut elems: [jobject; 4] = [ptr::null_mut(); 4];
         for (i, slot) in elems.iter_mut().enumerate() {
@@ -226,6 +242,69 @@ pub(super) unsafe fn parse_frame_packet(
                 v_row_stride,
                 v_pixel_stride,
             },
+        })
+    }
+}
+
+unsafe fn parse_rgba8_frame_packet(
+    env: *mut JNIEnv,
+    arr: jobjectArray,
+) -> Option<AndroidDecodedFrame> {
+    // SAFETY: `env` and `arr` are valid JNI handles for `Object[2]`.
+    unsafe {
+        let get_elem = (**env).GetObjectArrayElement?;
+        let mut elems: [jobject; 2] = [ptr::null_mut(); 2];
+        for (i, slot) in elems.iter_mut().enumerate() {
+            *slot = get_elem(env, arr, i as jsize);
+            if jni_clear_exception(env) {
+                for prev in &elems[..=i] {
+                    let guard = LocalRef::adopt(env, *prev);
+                    drop(guard);
+                }
+                return None;
+            }
+        }
+        let meta_obj = LocalRef::adopt(env, elems[0]);
+        let data_obj = LocalRef::adopt(env, elems[1]);
+        if meta_obj.obj().is_null() || data_obj.obj().is_null() {
+            return None;
+        }
+
+        let meta = read_long_array(env, meta_obj.obj(), 13)?;
+        if meta[12] != FRAME_PACKET_RGBA8 {
+            return None;
+        }
+        let width = u32::try_from(meta[0]).ok()?;
+        let height = u32::try_from(meta[1]).ok()?;
+        let (w, h) = validate_frame_dimensions(width, height).ok()?;
+        let row_stride = usize::try_from(meta[7]).ok()?;
+        let data_len = bounded_byte_array_len(env, data_obj.obj())?;
+        let row_bytes = w.checked_mul(4)?;
+        if row_stride < row_bytes {
+            return None;
+        }
+        let needed = (h - 1)
+            .checked_mul(row_stride)
+            .and_then(|bytes| bytes.checked_add(row_bytes))?;
+        if data_len < needed {
+            return None;
+        }
+        let data = copy_byte_array(env, data_obj.obj(), data_len)?;
+
+        let color_standard = i32::try_from(meta[4]).unwrap_or(1);
+        let color_range = i32::try_from(meta[5]).unwrap_or(2);
+        let color_transfer = i32::try_from(meta[6]).unwrap_or(3);
+        let (full_range, color) =
+            color_info_from_media_format(color_standard, color_range, color_transfer);
+
+        Some(AndroidDecodedFrame {
+            width,
+            height,
+            rotation_degrees: i32::try_from(meta[2]).unwrap_or(0),
+            pts_us: meta[3],
+            color,
+            full_range,
+            pixels: AndroidFramePixels::Rgba8 { data, row_stride },
         })
     }
 }

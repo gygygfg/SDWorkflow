@@ -59,7 +59,22 @@ impl ReviewService {
         action: ReviewAction,
         note: impl Into<String>,
     ) -> Result<(Asset, ReviewNote), AppError> {
-        self.review_in(asset_id, action, note, None)
+        self.review_in(asset_id, action, note, None, None, "user")
+    }
+
+    pub fn review_with_parameters(
+        &self,
+        asset_id: AssetId,
+        action: ReviewAction,
+        note: impl Into<String>,
+        parameters: Option<serde_json::Value>,
+    ) -> Result<(Asset, ReviewNote), AppError> {
+        self.review_in(asset_id, action, note, parameters, None, "user")
+    }
+
+    /// 系统按配置自动通过（例如手动导入后自动审阅通过），标签来源记为 `auto`。
+    pub fn auto_approve(&self, asset_id: AssetId) -> Result<(Asset, ReviewNote), AppError> {
+        self.review_in(asset_id, ReviewAction::Approve, "", None, None, "auto")
     }
 
     /// 批量审阅：逐项返回结果，单项失败（不存在、已终态、不属于该工程）不中断。
@@ -68,6 +83,17 @@ impl ReviewService {
         asset_ids: &[AssetId],
         action: ReviewAction,
         note: &str,
+        project_id: Option<ProjectId>,
+    ) -> Result<BatchReviewOutcome, AppError> {
+        self.review_many_with_parameters(asset_ids, action, note, None, project_id)
+    }
+
+    pub fn review_many_with_parameters(
+        &self,
+        asset_ids: &[AssetId],
+        action: ReviewAction,
+        note: &str,
+        parameters: Option<serde_json::Value>,
         project_id: Option<ProjectId>,
     ) -> Result<BatchReviewOutcome, AppError> {
         if asset_ids.is_empty() {
@@ -80,11 +106,7 @@ impl ReviewService {
                 format!("一次最多审阅 {MAX_BATCH_REVIEWS} 个素材"),
             )));
         }
-        if action != ReviewAction::Approve && note.trim().is_empty() {
-            return Err(AppError::Domain(sdw_domain::DomainError::validation(
-                "打回/返工必须填写原因",
-            )));
-        }
+        let parameters = sdw_domain::review::validate_rework_parameters(action, parameters)?;
         let mut unique = HashSet::new();
         for id in asset_ids {
             if !unique.insert(*id) {
@@ -96,7 +118,14 @@ impl ReviewService {
 
         let mut items = Vec::with_capacity(asset_ids.len());
         for id in asset_ids {
-            match self.review_in(*id, action, note.to_string(), project_id) {
+            match self.review_in(
+                *id,
+                action,
+                note.to_string(),
+                parameters.clone(),
+                project_id,
+                "user",
+            ) {
                 Ok(_) => items.push(BatchReviewItem {
                     asset_id: *id,
                     error: None,
@@ -139,7 +168,9 @@ impl ReviewService {
         asset_id: AssetId,
         action: ReviewAction,
         note: impl Into<String>,
+        parameters: Option<serde_json::Value>,
         project_id: Option<ProjectId>,
+        source: &str,
     ) -> Result<(Asset, ReviewNote), AppError> {
         let mut asset = self
             .assets
@@ -152,7 +183,7 @@ impl ReviewService {
                 )));
             }
         }
-        let review_note = asset.apply_review(action, &note.into())?;
+        let review_note = asset.apply_review_with_parameters(action, &note.into(), parameters)?;
 
         let now = sdw_domain::time::now_ms();
         for label in self.assets.labels(&asset_id)? {
@@ -161,7 +192,7 @@ impl ReviewService {
                     .remove_label(&asset_id, &label.key, &label.value, now)?;
             }
         }
-        let label = AssetLabel::new("review", action.target_state().as_str(), "user")?;
+        let label = AssetLabel::new("review", action.target_state().as_str(), source)?;
         self.assets.add_label(&asset_id, &label)?;
         self.assets
             .set_review_state(&asset_id, asset.review_state)?;
@@ -347,15 +378,50 @@ mod tests {
     }
 
     #[test]
-    fn rework_requires_note_and_replaces_previous_review_label() {
-        let (svc, assets, _reviews, _events, asset) = setup();
+    fn rework_allows_empty_note_and_replaces_previous_review_label() {
+        let (svc, assets, reviews, _events, asset) = setup();
         svc.review(asset.id, ReviewAction::Approve, "").unwrap();
-        assert!(svc.review(asset.id, ReviewAction::Rework, "  ").is_err());
-        svc.review(asset.id, ReviewAction::Rework, "重画").unwrap();
+        let (_, empty) = svc.review(asset.id, ReviewAction::Rework, "  ").unwrap();
+        assert!(empty.note.is_empty());
+        svc.review(asset.id, ReviewAction::Approve, "").unwrap();
+        let (_, note) = svc
+            .review_with_parameters(
+                asset.id,
+                ReviewAction::Rework,
+                "重画",
+                Some(serde_json::json!({
+                    "prompt": "fix hands",
+                    "width": 1280,
+                    "height": 720,
+                    "duration_s": 6,
+                    "fps": 24,
+                    "seed": 9
+                })),
+            )
+            .unwrap();
+        assert_eq!(note.parameters.as_ref().unwrap()["width"], 1280);
+        assert_eq!(
+            reviews.notes(&asset.id).unwrap().last().unwrap().parameters,
+            note.parameters
+        );
         let labels = AssetRepo::labels(&*assets, &asset.id).unwrap();
         let active: Vec<_> = labels.iter().filter(|l| l.is_active()).collect();
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].value, "rework");
+        assert_eq!(active[0].source, "user");
+    }
+
+    #[test]
+    fn auto_approve_marks_system_source() {
+        let (svc, assets, reviews, _events, asset) = setup();
+        let (updated, note) = svc.auto_approve(asset.id).unwrap();
+        assert_eq!(updated.review_state, ReviewState::Approved);
+        assert_eq!(note.action, ReviewAction::Approve);
+        assert_eq!(reviews.notes(&asset.id).unwrap().len(), 1);
+        let labels = AssetRepo::labels(&*assets, &asset.id).unwrap();
+        let active: Vec<_> = labels.iter().filter(|l| l.is_active()).collect();
+        assert_eq!(active[0].value, "approved");
+        assert_eq!(active[0].source, "auto");
     }
 
     fn extra_asset(project_id: ProjectId, hash: &str) -> Asset {
@@ -423,9 +489,24 @@ mod tests {
                 .review_many(&case, ReviewAction::Approve, "", None)
                 .is_err());
         }
-        // 打回/返工缺原因：整个请求拒绝，而不是逐项失败。
+        // 打回和修改都不要求填写原因。
+        svc.review_many(&[second.id], ReviewAction::Reject, "", None)
+            .unwrap();
+        assert!(
+            svc.review_many(&[second.id], ReviewAction::Rework, "", None)
+                .unwrap()
+                .ok_count
+                == 1
+        );
+        // 修改参数不合法时整个批量请求拒绝，不留下部分更新。
         assert!(svc
-            .review_many(&[second.id], ReviewAction::Rework, "  ", None)
+            .review_many_with_parameters(
+                &[second.id],
+                ReviewAction::Rework,
+                "重画",
+                Some(serde_json::json!({"fps": 0})),
+                None,
+            )
             .is_err());
     }
 
@@ -440,8 +521,7 @@ mod tests {
         AssetRepo::insert(&*assets, &other).unwrap();
 
         svc.review(first.id, ReviewAction::Approve, "").unwrap();
-        svc.review(second.id, ReviewAction::Reject, "手部穿帮")
-            .unwrap();
+        svc.review(second.id, ReviewAction::Reject, "").unwrap();
         let summary = svc.summary(first.project_id).unwrap();
         assert_eq!(summary.total, 3);
         assert_eq!(summary.approved, 1);

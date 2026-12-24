@@ -8,17 +8,26 @@ use axum::Json;
 
 use sdw_app::ports::AssetFilter;
 use sdw_contract::dto::{
-    AddAssetLabelRequest, AssetLabelResponse, AssetResponse, PurgeAssetRequest,
-    RemoveAssetLabelRequest, SearchAssetsQuery, ThumbQuery, UploadAssetQuery, VideoShotResponse,
-    VideoShotsResponse,
+    AssetLabelResponse, AssetResponse, PurgeAssetRequest, SearchAssetsQuery, ThumbQuery,
+    UploadAssetQuery, VideoShotResponse, VideoShotsResponse,
 };
 use sdw_contract::envelope::{Data, List};
 use sdw_contract::pagination::PageQuery;
+use sdw_domain::asset::{Asset, ReviewState};
 use sdw_domain::ids::{AssetId, ProjectId};
 
 use crate::http::error::{from_app, HttpError};
 use crate::http::extractors::{ApiBytes, ApiJson, ApiQuery, IdPath, ReqId};
 use crate::state::AppState;
+
+pub(super) fn asset_response(
+    state: &AppState,
+    asset: &Asset,
+) -> Result<AssetResponse, sdw_app::AppError> {
+    let mut response = AssetResponse::from(asset);
+    response.ai_review = state.assets.ai_review_status(asset.id)?;
+    Ok(response)
+}
 
 pub async fn list_for_project(
     State(state): State<Arc<AppState>>,
@@ -30,7 +39,10 @@ pub async fn list_for_project(
         .assets
         .list_by_project(project_id, query.limit() as usize, query.cursor())
         .map_err(|e| from_app(e, &req.0))?;
-    let items = page.items.into_iter().map(AssetResponse::from).collect();
+    let mut items = Vec::with_capacity(page.items.len());
+    for asset in &page.items {
+        items.push(asset_response(&state, asset).map_err(|e| from_app(e, &req.0))?);
+    }
     Ok(Json(
         List::new(items, page.next_cursor).with_request_id(req.0),
     ))
@@ -59,7 +71,10 @@ pub async fn search(
             query.page_cursor(),
         )
         .map_err(|e| from_app(e, &req.0))?;
-    let items = page.items.into_iter().map(AssetResponse::from).collect();
+    let mut items = Vec::with_capacity(page.items.len());
+    for asset in &page.items {
+        items.push(asset_response(&state, asset).map_err(|e| from_app(e, &req.0))?);
+    }
     Ok(Json(
         List::new(items, page.next_cursor).with_request_id(req.0),
     ))
@@ -71,10 +86,21 @@ pub async fn get_asset(
     req: ReqId,
 ) -> Result<Json<Data<AssetResponse>>, HttpError> {
     let asset = state.assets.get(id).map_err(|e| from_app(e, &req.0))?;
-    Ok(Json(Data::with_request_id(
-        AssetResponse::from(asset),
-        req.0,
-    )))
+    let response = asset_response(&state, &asset).map_err(|e| from_app(e, &req.0))?;
+    Ok(Json(Data::with_request_id(response, req.0)))
+}
+
+pub async fn versions(
+    State(state): State<Arc<AppState>>,
+    IdPath(id): IdPath<AssetId>,
+    req: ReqId,
+) -> Result<Json<List<AssetResponse>>, HttpError> {
+    let versions = state.assets.versions(id).map_err(|e| from_app(e, &req.0))?;
+    let mut items = Vec::with_capacity(versions.len());
+    for asset in &versions {
+        items.push(asset_response(&state, asset).map_err(|e| from_app(e, &req.0))?);
+    }
+    Ok(Json(List::new(items, None).with_request_id(req.0)))
 }
 
 pub async fn shots(
@@ -148,40 +174,6 @@ pub async fn labels(
     Ok(Json(List::new(items, None).with_request_id(req.0)))
 }
 
-pub async fn add_label(
-    State(state): State<Arc<AppState>>,
-    IdPath(id): IdPath<AssetId>,
-    req: ReqId,
-    ApiJson(body): ApiJson<AddAssetLabelRequest>,
-) -> Result<Json<Data<AssetLabelResponse>>, HttpError> {
-    let label = state
-        .assets
-        .add_label(
-            id,
-            body.key,
-            body.value,
-            body.source.unwrap_or_else(|| "user".into()),
-        )
-        .map_err(|e| from_app(e, &req.0))?;
-    Ok(Json(Data::with_request_id(
-        AssetLabelResponse::from(&label),
-        req.0,
-    )))
-}
-
-pub async fn remove_label(
-    State(state): State<Arc<AppState>>,
-    IdPath(id): IdPath<AssetId>,
-    req: ReqId,
-    ApiJson(body): ApiJson<RemoveAssetLabelRequest>,
-) -> Result<StatusCode, HttpError> {
-    state
-        .assets
-        .remove_label(id, &body.key, &body.value)
-        .map_err(|e| from_app(e, &req.0))?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
 pub async fn upload(
     State(state): State<Arc<AppState>>,
     IdPath(project_id): IdPath<ProjectId>,
@@ -189,22 +181,32 @@ pub async fn upload(
     ApiQuery(query): ApiQuery<UploadAssetQuery>,
     ApiBytes(bytes): ApiBytes,
 ) -> Result<(StatusCode, Json<Data<AssetResponse>>), HttpError> {
-    let outcome = state
+    let manual = query.manual.unwrap_or(true);
+    let auto_approve = manual
+        && state
+            .config
+            .resolve("review", "manual_import", Some(project_id))
+            .map_err(|e| from_app(e, &req.0))?
+            .and_then(|config| config.value.get("auto_approve").and_then(|v| v.as_bool()))
+            .unwrap_or(false);
+    let mut outcome = state
         .assets
-        .import(project_id, &query.filename, &bytes)
+        .import_with_auto_check(project_id, &query.filename, &bytes, !auto_approve)
         .map_err(|e| from_app(e, &req.0))?;
+    if auto_approve && outcome.asset.review_state == ReviewState::Pending {
+        let (asset, _) = state
+            .reviews
+            .auto_approve(outcome.asset.id)
+            .map_err(|e| from_app(e, &req.0))?;
+        outcome.asset = asset;
+    }
     let status = if outcome.deduplicated {
         StatusCode::OK
     } else {
         StatusCode::CREATED
     };
-    Ok((
-        status,
-        Json(Data::with_request_id(
-            AssetResponse::from(outcome.asset),
-            req.0,
-        )),
-    ))
+    let response = asset_response(&state, &outcome.asset).map_err(|e| from_app(e, &req.0))?;
+    Ok((status, Json(Data::with_request_id(response, req.0))))
 }
 
 pub async fn trash(
@@ -213,10 +215,8 @@ pub async fn trash(
     req: ReqId,
 ) -> Result<Json<Data<AssetResponse>>, HttpError> {
     let asset = state.assets.trash(id).map_err(|e| from_app(e, &req.0))?;
-    Ok(Json(Data::with_request_id(
-        AssetResponse::from(asset),
-        req.0,
-    )))
+    let response = asset_response(&state, &asset).map_err(|e| from_app(e, &req.0))?;
+    Ok(Json(Data::with_request_id(response, req.0)))
 }
 
 pub async fn restore(
@@ -225,10 +225,8 @@ pub async fn restore(
     req: ReqId,
 ) -> Result<Json<Data<AssetResponse>>, HttpError> {
     let asset = state.assets.restore(id).map_err(|e| from_app(e, &req.0))?;
-    Ok(Json(Data::with_request_id(
-        AssetResponse::from(asset),
-        req.0,
-    )))
+    let response = asset_response(&state, &asset).map_err(|e| from_app(e, &req.0))?;
+    Ok(Json(Data::with_request_id(response, req.0)))
 }
 
 pub async fn purge(

@@ -55,22 +55,22 @@ fn seeded_state() -> (Router, Arc<AppState>, PathBuf, String) {
     let timeline_json = serde_json::to_string(&timeline_doc()).unwrap();
     let project = seed_large_project(&db, options, &timeline_json).expect("seed");
 
-    let state = sdwd::bootstrap::build_state(
+    let state = sdwd::bootstrap::build_state(sdwd::bootstrap::BuildStateArgs {
         db,
-        Arc::new(EventBus::default()),
-        Arc::new(LocalBlobStore::new(&home)),
-        Arc::new(ThumbnailCache::new(&home)),
-        Arc::new(LocalPackWriter::new(&home)),
-        Arc::new(FfmpegComposer::new(&home)),
-        Arc::new(BTreeMap::new()),
-        None,
-        &home,
-        Arc::new(sdwd::device_env::LocalDeviceEnvironment::new(
+        events: Arc::new(EventBus::default()),
+        blobs: Arc::new(LocalBlobStore::new(&home)),
+        thumbnails: Arc::new(ThumbnailCache::new(&home)),
+        pack_writer: Arc::new(LocalPackWriter::new(&home)),
+        video_composer: Arc::new(FfmpegComposer::new(&home)),
+        config_defaults: Arc::new(BTreeMap::new()),
+        token: None,
+        home: &home,
+        device_env: Arc::new(sdwd::device_env::LocalDeviceEnvironment::new(
             home.clone(),
             None,
         )),
-        false,
-    )
+        require_device_auth_remote: false,
+    })
     .expect("state");
     (sdwd::http::router(state.clone()), state, home, project)
 }
@@ -274,14 +274,22 @@ async fn large_project_requests_stay_within_budget() {
     )
     .await;
 
-    let mut label_write = Report::new("asset.labels.put");
-    for i in 0..200 {
+    let mut label_write = Report::new("asset.labels.system_write");
+    for _ in 0..100 {
         let start = Instant::now();
         let (status, _) = call(
             &router,
             Method::POST,
-            &format!("/api/v1/assets/{asset_id}/labels"),
-            Some(json!({"key": "perf", "value": format!("v{i}")})),
+            &format!("/api/v1/assets/{asset_id}/trash"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = call(
+            &router,
+            Method::POST,
+            &format!("/api/v1/assets/{asset_id}/restore"),
+            None,
         )
         .await;
         assert_eq!(status, StatusCode::OK);
@@ -465,26 +473,26 @@ async fn soak_long(router: &Router, project: &str, asset_id: &str, seconds: u64)
         assert!(status.is_success(), "soak complete: {status}");
         requests += 2;
 
-        // 标签增删（同一 key/value 反复写读）。
+        // 系统标签写入/移除（回收站与恢复走真实业务入口）。
         let (status, _) = call(
             router,
             Method::POST,
-            &format!("/api/v1/assets/{asset_id}/labels"),
-            Some(json!({"key": "soak", "value": format!("r{round}")})),
+            &format!("/api/v1/assets/{asset_id}/trash"),
+            None,
         )
         .await;
         assert!(status.is_success(), "soak label add: {status}");
         let (status, _) = call(
             router,
             Method::POST,
-            &format!("/api/v1/assets/{asset_id}/labels/remove"),
-            Some(json!({"key": "soak", "value": format!("r{round}")})),
+            &format!("/api/v1/assets/{asset_id}/restore"),
+            None,
         )
         .await;
         assert!(status.is_success(), "soak label remove: {status}");
         requests += 2;
 
-        if round % 10 == 0 {
+        if round.is_multiple_of(10) {
             let (status, _) = call(
                 router,
                 Method::GET,

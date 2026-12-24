@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 
 use sdw_app::ports::AgentRepo;
-use sdw_app::worker::WorkerOutcome;
+use sdw_app::worker::{JobTerminalHook, WorkerOutcome};
 use sdw_domain::config::ConfigScope;
 use sdw_domain::events::EventTopic;
 use sdw_tools::ToolRegistry;
@@ -729,6 +729,96 @@ async fn job_flow_and_project_filter() {
     let body = json_body(resp).await;
     assert_eq!(body["data"].as_array().unwrap().len(), 1);
     assert_eq!(body["data"][0]["id"], job_id);
+}
+
+#[tokio::test]
+async fn delete_job_requires_confirmation_and_rejects_running() {
+    let (router, _) = app();
+    let project = create_project(&router, "delete-job").await;
+    let project_id = project["id"].as_str().unwrap().to_string();
+
+    let resp = router
+        .clone()
+        .oneshot(post_json(
+            "/api/v1/jobs",
+            json!({"project_id": project_id, "kind": "text", "input": {"prompt": "queued"}}),
+        ))
+        .await
+        .unwrap();
+    let queued_id = json_body(resp).await["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let resp = router
+        .clone()
+        .oneshot(delete(&format!("/api/v1/jobs/{queued_id}")))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let resp = router
+        .clone()
+        .oneshot(delete(&format!("/api/v1/jobs/{queued_id}?confirm=true")))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    let resp = router
+        .clone()
+        .oneshot(get(&format!("/api/v1/jobs/{queued_id}")))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    let resp = router
+        .clone()
+        .oneshot(post_json(
+            "/api/v1/jobs",
+            json!({"project_id": project_id, "kind": "text", "input": {"prompt": "running"}}),
+        ))
+        .await
+        .unwrap();
+    let running_id = json_body(resp).await["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let resp = router
+        .clone()
+        .oneshot(post_json(
+            &format!("/api/v1/jobs/{running_id}/claim"),
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let resp = router
+        .clone()
+        .oneshot(delete(&format!("/api/v1/jobs/{running_id}?confirm=true")))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    let resp = router
+        .clone()
+        .oneshot(get(&format!("/api/v1/jobs/{running_id}")))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let resp = router
+        .clone()
+        .oneshot(post_json(
+            &format!("/api/v1/jobs/{running_id}/cancel"),
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = router
+        .oneshot(delete(&format!("/api/v1/jobs/{running_id}?confirm=true")))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
 }
 
 #[tokio::test]
@@ -2533,8 +2623,25 @@ async fn agent_chat_runs_tool_calls_and_persists_conversation() {
         .map(|tool| tool["name"].as_str().unwrap().to_string())
         .collect();
     assert!(!names.contains(&"project_create".to_string()));
-    assert!(names.contains(&"db_query".to_string()));
+    assert!(names.contains(&"workspace".to_string()));
+    assert!(names.contains(&"job".to_string()));
+    assert!(!names.contains(&"db_query".to_string()));
+    assert!(!names.contains(&"workspace_list".to_string()));
+    assert!(!names.contains(&"workspace_read".to_string()));
+    assert!(!names.contains(&"workspace_write".to_string()));
     assert!(names.contains(&"ask_user".to_string()));
+    let workspace_tool = tools["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "workspace")
+        .unwrap();
+    assert!(workspace_tool["parameters"]["properties"]
+        .get("sql")
+        .is_none());
+    assert!(workspace_tool["parameters"]["properties"]
+        .get("action")
+        .is_some());
     for tool in tools["data"].as_array().unwrap() {
         let exposes_project_id = tool["parameters"]["properties"]
             .as_object()
@@ -2572,11 +2679,37 @@ async fn agent_chat_runs_tool_calls_and_persists_conversation() {
     assert_eq!(messages.len(), 4);
     assert_eq!(messages[0]["role"], "user");
     assert_eq!(messages[1]["role"], "assistant");
-    assert_eq!(messages[1]["tool_calls"][0]["name"], "db_query");
+    assert_eq!(messages[1]["tool_calls"][0]["name"], "workspace");
     assert_eq!(messages[2]["role"], "tool");
     assert!(messages[2]["content"].as_str().unwrap().contains("main"));
     assert_eq!(messages[3]["role"], "assistant");
     assert_eq!(body["data"]["session"]["title"], "帮我看看有哪些分支");
+
+    let resp = router
+        .clone()
+        .oneshot(post_json(
+            &format!("/api/v1/agent/sessions/{session_id}/execute"),
+            json!({"language": "sql", "code": "SELECT 1 AS n"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let executed = json_body(resp).await;
+    assert_eq!(executed["data"]["language"], "sql");
+    assert_eq!(executed["data"]["result"]["database_merged"], true);
+    let stdout = executed["data"]["result"]["stdout"].as_str().unwrap();
+    let sql_result: Value = serde_json::from_str(stdout).unwrap();
+    assert_eq!(sql_result["rows"][0][0], 1);
+
+    let resp = router
+        .clone()
+        .oneshot(post_json(
+            &format!("/api/v1/agent/sessions/{session_id}/execute"),
+            json!({"language": "shell", "code": "rm -rf /"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
     // Agent 没有任何创建工程的入口。
     let resp = router
@@ -2776,19 +2909,25 @@ async fn agent_session_delete_cascades_messages_and_model_config_is_sql_operable
         state.prompts.clone(),
         state.config.clone(),
         state.db.clone(),
+        &state.home,
     );
     assert!(tools
         .execute(
             &project,
-            "model_config_set",
-            &json!({"role": "text", "api_key": "must-not-pass"})
+            "workspace",
+            &json!({
+                "action": "model_config_set",
+                "role": "text",
+                "api_key": "must-not-pass"
+            })
         )
         .is_err());
     let updated = tools
         .execute(
             &project,
-            "model_config_set",
+            "workspace",
             &json!({
+                "action": "model_config_set",
                 "role": "text",
                 "provider": "ark",
                 "base_url": "https://ark.example/v1",
@@ -2798,21 +2937,235 @@ async fn agent_session_delete_cascades_messages_and_model_config_is_sql_operable
             }),
         )
         .unwrap();
-    assert_eq!(updated["scope"], "project");
-    assert_eq!(updated["sql_table"], "model_config");
-    assert_eq!(updated["sql_row_id"], "project:text");
+    assert_eq!(updated["role"], "text");
+    assert_eq!(updated["stored"], true);
+    assert_eq!(updated["synced_table"], "model_config");
     let rows = tools
         .execute(
             &project,
-            "db_query",
+            "workspace",
             &json!({
-                "sql": "SELECT row_id, role, provider, model, enabled, timeout_secs FROM model_config WHERE row_id = 'project:text'"
+                "action": "query",
+                "table": "model_config",
+                "columns": ["role", "provider", "model", "enabled", "timeout_secs"],
+                "filters": {"role": "text"}
             }),
         )
         .unwrap();
     assert_eq!(rows["row_count"], 1);
-    assert_eq!(rows["rows"][0][3], "doubao-agent");
-    assert_eq!(rows["rows"][0][4], 1);
+    assert_eq!(rows["rows"][0][2], "doubao-agent");
+    assert_eq!(rows["rows"][0][3], 1);
+}
+
+#[tokio::test]
+async fn agent_workspace_uses_copy_validation_and_revisable_jobs() {
+    let (_router, state) = app();
+    let project = state
+        .projects
+        .create(sdw_app::project::NewProject {
+            name: "agent-workspace-copy".into(),
+            root_path: "/tmp/agent-workspace-copy".into(),
+        })
+        .unwrap();
+    let project_id = project.id;
+    state
+        .assets
+        .import(project_id, "readonly.png", PNG_1X1)
+        .unwrap();
+    state
+        .config
+        .set(
+            "models",
+            "text",
+            ConfigScope::Project,
+            Some(project_id),
+            json!({
+                "provider": "ark",
+                "model": "old-model",
+                "api_key": "must-stay-local"
+            }),
+        )
+        .unwrap();
+    let tools = ToolRegistry::new(
+        state.projects.clone(),
+        state.jobs.clone(),
+        state.prompts.clone(),
+        state.config.clone(),
+        state.db.clone(),
+        &state.home,
+    );
+
+    let denied = tools
+        .execute(
+            &project_id,
+            "workspace",
+            &json!({
+                "action": "query",
+                "table": "branch",
+                "project_id": project_id.to_string()
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(denied.contains("作用域"));
+
+    let resolved = tools
+        .execute(
+            &project_id,
+            "workspace",
+            &json!({
+                "action": "config_resolve",
+                "kind": "models",
+                "name": "text"
+            }),
+        )
+        .unwrap();
+    assert_eq!(resolved["value"]["model"], "old-model");
+    assert!(resolved["value"].get("api_key").is_none());
+
+    let python = r#"
+import json, os, sqlite3
+connection = sqlite3.connect(os.environ["SDW_DATABASE"])
+tables = [row[0] for row in connection.execute(
+    "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name"
+)]
+assert all(not name.startswith("project_") for name in tables), tables
+for table in tables:
+    columns = [row[1] for row in connection.execute(f'PRAGMA table_info("{table}")')]
+    assert "project_id" not in columns and "scope" not in columns, (table, columns)
+connection.execute(
+    "INSERT INTO episode (id, number, title, summary, status, created_at, updated_at) "
+    "VALUES ('agent-episode-9', 9, '第九集', '', 'planned', 1, 1)"
+)
+connection.commit()
+print(json.dumps({"tables": tables}, ensure_ascii=False))
+"#;
+    let merged = tools
+        .execute(
+            &project_id,
+            "python_run",
+            &json!({"code": python, "timeout_ms": 5_000}),
+        )
+        .unwrap();
+    assert_eq!(merged["database_merged"], true);
+    assert_eq!(
+        merged["database_changes"]["tables"][0], "episode",
+        "{merged}"
+    );
+    let episode_count = state
+        .db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM episode WHERE project_id = ?1 AND id = 'agent-episode-9'",
+                [project_id.to_string()],
+                |row| row.get::<_, i64>(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(episode_count, 1);
+
+    let rejected = tools
+        .execute(
+            &project_id,
+            "python_run",
+            &json!({
+                "code": r#"
+import os, sqlite3
+connection = sqlite3.connect(os.environ["SDW_DATABASE"])
+connection.execute("UPDATE asset SET rel_path = 'changed.png'")
+connection.execute(
+    "INSERT INTO episode (id, number, title, summary, status, created_at, updated_at) "
+    "VALUES ('agent-episode-10', 10, '不应写入', '', 'planned', 1, 1)"
+)
+connection.commit()
+"#,
+                "timeout_ms": 5_000
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(rejected.contains("只读表"), "{rejected}");
+    assert!(rejected.contains("未合并"), "{rejected}");
+    let count = state
+        .db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM episode WHERE project_id = ?1 AND id = 'agent-episode-10'",
+                [project_id.to_string()],
+                |row| row.get::<_, i64>(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(count, 0, "任一表校验失败必须整批回滚");
+
+    let shell = tools
+        .execute(
+            &project_id,
+            "workspace",
+            &json!({
+                "action": "shell",
+                "command": "printf ok > outputs/shell-ok.txt",
+                "timeout_ms": 5_000
+            }),
+        )
+        .unwrap();
+    assert_eq!(shell["database_merged"], true);
+    let workspace = sdw_app::workspace::ProjectWorkspace::open(&state.home, &project_id).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(workspace.root().join("outputs/shell-ok.txt")).unwrap(),
+        "ok"
+    );
+
+    let updated = tools
+        .execute(
+            &project_id,
+            "workspace",
+            &json!({
+                "action": "model_config_set",
+                "role": "text",
+                "model": "copy-model"
+            }),
+        )
+        .unwrap();
+    assert_eq!(updated["database_merged"], true);
+    assert_eq!(updated["value"]["model"], "copy-model");
+    assert!(updated["value"].get("api_key").is_none());
+    let stored = state
+        .config
+        .get("models", "text", ConfigScope::Project, Some(project_id))
+        .unwrap()
+        .value;
+    assert_eq!(stored["model"], "copy-model");
+    assert_eq!(stored["api_key"], "must-stay-local");
+
+    let created = tools
+        .execute(
+            &project_id,
+            "job",
+            &json!({"action": "create", "kind": "text", "prompt": "原始提示词"}),
+        )
+        .unwrap();
+    let old_id: sdw_domain::ids::JobId = created["job"]["id"].as_str().unwrap().parse().unwrap();
+    state.jobs.claim(old_id).unwrap();
+    let revised = tools
+        .execute(
+            &project_id,
+            "job",
+            &json!({
+                "action": "update",
+                "job_id": old_id.to_string(),
+                "prompt": "修改后的提示词"
+            }),
+        )
+        .unwrap();
+    assert_eq!(revised["queued"], true);
+    assert_eq!(revised["previous_state"], "running");
+    assert_eq!(revised["job"]["state"], "queued");
+    assert_eq!(revised["job"]["input"]["prompt"], "修改后的提示词");
+    assert_eq!(
+        state.jobs.get(old_id).unwrap().state,
+        sdw_domain::job::JobState::Cancelled
+    );
 }
 
 #[tokio::test]
@@ -2866,8 +3219,9 @@ async fn agent_generation_without_style_waits_for_ask_user_selection() {
                         "id": "call-create-image",
                         "type": "function",
                         "function": {
-                            "name": "job_create",
+                            "name": "job",
                             "arguments": json!({
+                                "action": "create",
                                 "kind": "image",
                                 "prompt": "雨夜霓虹街景",
                                 "ai_refine": false
@@ -2985,7 +3339,7 @@ async fn agent_generation_without_style_waits_for_ask_user_selection() {
         .messages
         .iter()
         .find(|message| message.role == sdw_domain::agent::AgentRole::Tool)
-        .expect("job_create tool result");
+        .expect("job tool result");
     assert!(tool_message.content.contains("\"job\""));
 
     let project_resp = router
@@ -3060,8 +3414,9 @@ async fn agent_cancel_stops_pending_ask_and_route_reports_accepted() {
                     "id": "call-create-image",
                     "type": "function",
                     "function": {
-                        "name": "job_create",
+                        "name": "job",
                         "arguments": json!({
+                            "action": "create",
                             "kind": "image",
                             "prompt": "雨夜霓虹街景",
                             "ai_refine": false
@@ -3201,8 +3556,8 @@ async fn agent_mock_state() -> Arc<AppState> {
                         "id": "call_1",
                         "type": "function",
                         "function": {
-                            "name": "db_query",
-                            "arguments": "{\"sql\":\"SELECT name FROM branch ORDER BY name LIMIT 1\"}"
+                            "name": "workspace",
+                            "arguments": "{\"action\":\"query\",\"table\":\"branch\",\"columns\":[\"name\"],\"order_by\":\"name\",\"max_rows\":1}"
                         }
                     }]
                 }}]}))
@@ -3757,6 +4112,19 @@ async fn comfy_worker_generates_image_asset() {
     assert_eq!(asset.kind, sdw_domain::asset::AssetKind::Image);
     let file = state.assets.file(asset.id).unwrap();
     assert_eq!(file.bytes, PNG_1X1);
+    let labels = state.assets.labels(asset.id).unwrap();
+    let has_label = |key: &str, value: &str| {
+        labels
+            .iter()
+            .any(|label| label.key == key && label.value == value)
+    };
+    assert!(has_label("origin", "generated"));
+    assert!(has_label("provider", "comfyui"));
+    assert!(has_label("model", "mock-comfy"));
+    assert!(has_label("operation", "generate"));
+    assert!(labels
+        .iter()
+        .any(|label| label.key == "seed" && !label.value.is_empty()));
     assert_eq!(job.state, sdw_domain::job::JobState::Queued);
 }
 
@@ -3955,7 +4323,7 @@ async fn comfy_mock_state() -> Arc<AppState> {
 }
 
 #[tokio::test]
-async fn asset_labels_add_list_and_remove() {
+async fn asset_labels_are_read_only_and_system_managed() {
     let (router, _) = app();
     let project = create_project(&router, "p").await;
     let project_id = project["id"].as_str().unwrap();
@@ -3990,51 +4358,10 @@ async fn asset_labels_add_list_and_remove() {
         ))
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let label = json_body(resp).await;
-    assert_eq!(label["data"]["key"], "review");
-    assert_eq!(label["data"]["source"], "user");
-
-    let resp = router.clone().oneshot(get(&path)).await.unwrap();
-    let body = json_body(resp).await;
-    assert_eq!(
-        body["data"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|label| label["source"] != "auto")
-            .count(),
-        1
-    );
+    assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
 
     let resp = router
         .clone()
-        .oneshot(post_json(
-            &path,
-            json!({"key": "review", "value": "approved"}),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::CONFLICT);
-
-    let resp = router
-        .clone()
-        .oneshot(post_json(
-            &format!("{path}/remove"),
-            json!({"key": "review", "value": "approved"}),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
-    let resp = router.clone().oneshot(get(&path)).await.unwrap();
-    let body = json_body(resp).await;
-    assert!(body["data"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|label| label["source"] == "auto"));
-
-    let resp = router
         .oneshot(post_json(
             &format!("{path}/remove"),
             json!({"key": "review", "value": "approved"}),
@@ -4042,6 +4369,14 @@ async fn asset_labels_add_list_and_remove() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    let resp = router.clone().oneshot(get(&path)).await.unwrap();
+    let body = json_body(resp).await;
+    assert!(body["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|label| label["source"] == "auto"));
 }
 
 #[tokio::test]
@@ -4089,7 +4424,7 @@ async fn review_writes_label_and_note() {
         .clone()
         .oneshot(post_json(
             &format!("/api/v1/assets/{asset_id}/review"),
-            json!({"action": "reject", "note": "构图不对"}),
+            json!({"action": "reject"}),
         ))
         .await
         .unwrap();
@@ -4118,16 +4453,280 @@ async fn review_writes_label_and_note() {
         .unwrap();
     let notes = json_body(resp).await;
     assert_eq!(notes["data"].as_array().unwrap().len(), 2);
-    assert_eq!(notes["data"][1]["note"], "构图不对");
+    assert_eq!(notes["data"][1]["note"], "");
 
     let resp = router
+        .clone()
         .oneshot(post_json(
             &format!("/api/v1/assets/{asset_id}/review"),
-            json!({"action": "rework"}),
+            json!({"action": "rework", "parameters": {"fps": 0}}),
         ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let parameters = json!({
+        "prompt": "fix hands",
+        "width": 1280,
+        "height": 720,
+        "duration_s": 6,
+        "fps": 24,
+        "seed": 7,
+        "steps": 30
+    });
+    let resp = router
+        .clone()
+        .oneshot(post_json(
+            &format!("/api/v1/assets/{asset_id}/review"),
+            json!({
+                "action": "rework",
+                "parameters": parameters
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(json_body(resp).await["data"]["review_state"], "rework");
+
+    let resp = router
+        .clone()
+        .oneshot(get(&format!("/api/v1/assets/{asset_id}/reviews")))
+        .await
+        .unwrap();
+    let notes = json_body(resp).await;
+    assert_eq!(notes["data"].as_array().unwrap().len(), 3);
+    assert_eq!(notes["data"][2]["note"], "");
+    assert_eq!(notes["data"][2]["parameters"]["width"], 1280);
+    assert_eq!(notes["data"][2]["parameters"]["prompt"], "fix hands");
+}
+
+#[tokio::test]
+async fn review_auto_check_schedules_hidden_session_and_clears_checking_on_finish() {
+    let (router, state) = app();
+    let project = create_project(&router, "auto-check").await;
+    let project_id = project["id"].as_str().unwrap().to_string();
+
+    // 默认关闭：普通上传不创建内部检查任务。
+    let resp = router
+        .clone()
+        .oneshot(post_bytes(
+            &format!("/api/v1/projects/{project_id}/assets?filename=plain.png"),
+            PNG_1X1,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    assert!(json_body(resp).await["data"]["ai_review"].is_null());
+    assert!(state
+        .jobs
+        .list(None, 100, None)
+        .unwrap()
+        .items
+        .iter()
+        .all(|job| job.input.get("review_auto_check").is_none()));
+
+    state
+        .config
+        .set(
+            "review",
+            "auto_check",
+            ConfigScope::Global,
+            None,
+            json!({ "enabled": true }),
+        )
+        .unwrap();
+
+    let resp = router
+        .clone()
+        .oneshot(post_bytes(
+            &format!("/api/v1/projects/{project_id}/assets?filename=checked.png"),
+            PNG_2X2_RED,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let asset = json_body(resp).await;
+    let asset_id = asset["data"]["id"].as_str().unwrap().to_string();
+    assert_eq!(asset["data"]["ai_review"], "checking");
+
+    let check_job = state
+        .jobs
+        .list(None, 100, None)
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|job| {
+            job.input.get("asset_id").and_then(Value::as_str) == Some(asset_id.as_str())
+                && job.input.get("review_auto_check").and_then(Value::as_bool) == Some(true)
+        })
+        .expect("应创建内部自动检查任务");
+    assert_eq!(check_job.kind, sdw_domain::job::JobKind::Vision);
+
+    let visible_sessions = state.db.list_visible_sessions(None, 100, None).unwrap();
+    assert!(visible_sessions
+        .iter()
+        .all(|session| session.identity != sdw_domain::agent::REVIEW_CHECKER_IDENTITY));
+    let check_session = state
+        .db
+        .list_sessions(None, 100, None)
+        .unwrap()
+        .into_iter()
+        .find(|session| session.identity == sdw_domain::agent::REVIEW_CHECKER_IDENTITY)
+        .expect("应创建独立自动检查会话");
+
+    state.jobs.claim(check_job.id).unwrap();
+    let completed = state
+        .jobs
+        .complete(
+            check_job.id,
+            json!({
+                "status": "needs_attention",
+                "summary": "手部结构异常",
+                "issues": [{"problem": "六指"}]
+            }),
+        )
+        .unwrap();
+    assert_eq!(completed.state, sdw_domain::job::JobState::Succeeded);
+
+    let asset_uuid: sdw_domain::ids::AssetId = asset_id.parse().unwrap();
+    assert_eq!(
+        state.assets.ai_review_status(asset_uuid).unwrap(),
+        Some("needs_attention".into())
+    );
+    let labels = state.assets.labels(asset_uuid).unwrap();
+    assert!(labels
+        .iter()
+        .any(|label| label.key == "ai_review" && label.value == "needs_attention"));
+    assert!(labels
+        .iter()
+        .any(|label| label.key == "ai_review_note" && label.value.contains("手部")));
+    assert!(!labels
+        .iter()
+        .any(|label| label.key == "ai_review" && label.value == "checking"));
+    let messages = state.db.messages(&check_session.id, 100).unwrap();
+    assert!(messages
+        .last()
+        .is_some_and(|message| message.content.contains("needs_attention")));
+    let terminal_labels_before = labels
+        .iter()
+        .filter(|label| {
+            label.is_active() && label.key == "ai_review" && label.value == "needs_attention"
+        })
+        .count();
+    let messages_before = messages.len();
+    let tracker = sdw_app::review_check::ReviewAutoCheckTracker::new(
+        state.db.clone(),
+        state.db.clone(),
+        state.events.clone(),
+    );
+    tracker.on_terminal(&completed);
+    tracker.on_terminal(&completed);
+    let repeated_labels = state.assets.labels(asset_uuid).unwrap();
+    assert_eq!(
+        repeated_labels
+            .iter()
+            .filter(|label| {
+                label.is_active() && label.key == "ai_review" && label.value == "needs_attention"
+            })
+            .count(),
+        terminal_labels_before
+    );
+    assert_eq!(
+        state.db.messages(&check_session.id, 100).unwrap().len(),
+        messages_before,
+        "重复终态回调不能重复追加自动检查结果"
+    );
+
+    // 排队中的内部检查被取消时，也必须清掉 checking 遮罩。
+    let resp = router
+        .clone()
+        .oneshot(post_bytes(
+            &format!("/api/v1/projects/{project_id}/assets?filename=cancel-check.png"),
+            PNG_BIG,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let cancel_asset_id = json_body(resp).await["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let cancel_job = state
+        .jobs
+        .list(None, 100, None)
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|job| {
+            job.input.get("asset_id").and_then(Value::as_str) == Some(cancel_asset_id.as_str())
+                && job.input.get("review_auto_check").and_then(Value::as_bool) == Some(true)
+        })
+        .expect("应创建待取消的内部检查任务");
+    state.jobs.cancel(cancel_job.id).unwrap();
+    let cancel_asset_uuid: sdw_domain::ids::AssetId = cancel_asset_id.parse().unwrap();
+    assert_eq!(
+        state.assets.ai_review_status(cancel_asset_uuid).unwrap(),
+        Some("cancelled".into())
+    );
+}
+
+#[tokio::test]
+async fn manual_upload_auto_approve_follows_review_config() {
+    let (router, _) = app();
+    let project = create_project(&router, "manual-review-config").await;
+    let project_id = project["id"].as_str().unwrap();
+
+    let resp = router
+        .clone()
+        .oneshot(post_bytes(
+            &format!("/api/v1/projects/{project_id}/assets?filename=a.png"),
+            PNG_1X1,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(json_body(resp).await["data"]["review_state"], "pending");
+
+    let resp = router
+        .clone()
+        .oneshot(put_json(
+            "/api/v1/config/review/manual_import?scope=global",
+            json!({"value": {"auto_approve": true}}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let resp = router
+        .clone()
+        .oneshot(post_bytes(
+            &format!("/api/v1/projects/{project_id}/assets?filename=b.png"),
+            PNG_2X2_RED,
+        ))
+        .await
+        .unwrap();
+    let body = json_body(resp).await;
+    assert_eq!(body["data"]["review_state"], "approved");
+    let asset_id = body["data"]["id"].as_str().unwrap();
+
+    let resp = router
+        .clone()
+        .oneshot(get(&format!("/api/v1/assets/{asset_id}/labels")))
+        .await
+        .unwrap();
+    let labels = json_body(resp).await;
+    assert!(labels["data"].as_array().unwrap().iter().any(|label| {
+        label["key"] == "review" && label["value"] == "approved" && label["source"] == "auto"
+    }));
+
+    let resp = router
+        .clone()
+        .oneshot(post_bytes(
+            &format!("/api/v1/projects/{project_id}/assets?filename=save.png&manual=false"),
+            PNG_BIG,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(json_body(resp).await["data"]["review_state"], "pending");
 }
 
 #[tokio::test]
@@ -4224,12 +4823,30 @@ async fn batch_review_and_summary_are_partial_and_scoped() {
     assert_eq!(summary["approved"], 2);
     assert_eq!(summary["pending"], 1);
 
-    // 打回缺原因 → 422；空/重复/101 个 → 422。
+    // 修改不要求原因；空/重复/101 个 → 422。
     let resp = router
         .clone()
         .oneshot(post_json(
             "/api/v1/assets/review",
             json!({"asset_ids": [assets[2]], "action": "rework", "note": "  "}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    assert_eq!(body["data"]["ok_count"], 1);
+    assert_eq!(body["data"]["failed_count"], 0);
+
+    // 修改参数不合法仍由请求级校验整体拒绝。
+    let resp = router
+        .clone()
+        .oneshot(post_json(
+            "/api/v1/assets/review",
+            json!({
+                "asset_ids": [assets[2]],
+                "action": "rework",
+                "parameters": {"fps": 0}
+            }),
         ))
         .await
         .unwrap();
@@ -5029,6 +5646,27 @@ async fn jianying_export_produces_draft_zip_without_ffmpeg() {
         .find(|item| item["id"] == export_id.as_str())
         .expect("export record");
     assert_eq!(record["format"], "zip");
+    let export_path = record["file_path"]
+        .as_str()
+        .expect("export file path")
+        .to_string();
+    assert!(Path::new(&export_path).is_file(), "{export_path}");
+
+    std::fs::remove_file(&export_path).unwrap();
+    let resp = router
+        .clone()
+        .oneshot(get(&format!("/api/v1/projects/{project_id}/exports")))
+        .await
+        .unwrap();
+    let list = json_body(resp).await;
+    assert!(
+        !list["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["id"] == export_id.as_str()),
+        "文件管理器删除导出文件后，接口不应再返回失效条目：{list}"
+    );
 }
 
 #[tokio::test]
@@ -6665,6 +7303,59 @@ fn ffmpeg_available() -> bool {
 }
 
 #[tokio::test]
+async fn blockout_frame_upload_generates_system_labels() {
+    let (router, _) = app();
+    let project = create_project(&router, "blockout-frame").await;
+    let project_id = project["id"].as_str().unwrap();
+    let uri = format!(
+        "/api/v1/projects/{project_id}/blockout/frames\
+         ?filename=frame-1.png&mode=keys&channel=depth&revision=2&index=1&time_ms=1250"
+    );
+    let resp = router
+        .clone()
+        .oneshot(post_bytes(&uri, PNG_1X1))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let asset_id = json_body(resp).await["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let resp = router
+        .clone()
+        .oneshot(get(&format!("/api/v1/assets/{asset_id}/labels")))
+        .await
+        .unwrap();
+    let body = json_body(resp).await;
+    let labels = body["data"].as_array().unwrap();
+    let has = |key: &str, value: &str| {
+        labels
+            .iter()
+            .any(|label| label["key"] == key && label["value"] == value)
+    };
+    assert!(has("origin", "blockout"));
+    assert!(has("blockout_channel", "depth"));
+    assert!(has("blockout_revision", "2"));
+    assert!(has("blockout_anim", "key"));
+    assert!(has("blockout_key_index", "1"));
+    assert!(has("blockout_time_ms", "1250"));
+    assert!(labels.iter().all(|label| label["source"] != "user"));
+
+    let resp = router
+        .oneshot(post_bytes(
+            &format!(
+                "/api/v1/projects/{project_id}/blockout/frames\
+                 ?filename=bad.png&mode=unsupported"
+            ),
+            PNG_2X2_RED,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
 async fn blockout_sequence_video_composes_frames_into_video_asset() {
     if !ffmpeg_available() {
         return;
@@ -6898,9 +7589,9 @@ async fn blockout_scene_roundtrip_and_conflicts() {
     assert_eq!(resp.status(), StatusCode::CONFLICT);
 
     let resp = router
-        .oneshot(get(&format!(
-            "/api/v1/projects/0190f000-0000-7000-8000-000000000077/blockout"
-        )))
+        .oneshot(get(
+            "/api/v1/projects/0190f000-0000-7000-8000-000000000077/blockout",
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
@@ -7366,8 +8057,9 @@ fn app_public_with_token(token: &str) -> (Router, Arc<AppState>) {
     (sdwd::http::public_router(state.clone()), state)
 }
 
-/// 公网入口：设备管理/配对码生成/花费确认/更新/诊断/中转状态一律 403，
+/// 公网入口：设备管理/配对码生成/花费确认/诊断/中转状态一律 403，
 /// 即使请求带了管理 token（来源是 frpc 的 127.0.0.1，不能当成桌面本机）。
+/// 更新入口按产品要求对已认证设备开放，供手机端远程更新桌面端或自身。
 #[tokio::test]
 async fn public_edge_denies_desktop_only_routes_even_with_admin_token() {
     let (app, _state) = app_public_with_token("s3cret");
@@ -7379,8 +8071,6 @@ async fn public_edge_denies_desktop_only_routes_even_with_admin_token() {
         (Method::POST, "/api/v1/cost/cost_1/decision"),
         (Method::GET, "/api/v1/relay/status"),
         (Method::GET, "/api/v1/diagnostics"),
-        (Method::POST, "/api/v1/update/check"),
-        (Method::POST, "/api/v1/update/apply"),
     ] {
         let req = Request::builder()
             .method(method.clone())
@@ -7398,11 +8088,37 @@ async fn public_edge_denies_desktop_only_routes_even_with_admin_token() {
     }
 }
 
-/// 公网入口仍然放行手机需要的接口：健康检查、配对兑换、业务 API。
+/// 公网入口的普通接口一律要鉴权；配对兑换仍由一次性配对码校验。
 #[tokio::test]
-async fn public_edge_allows_phone_routes() {
+async fn public_edge_requires_auth_for_non_bootstrap_routes() {
     let (app, _state) = app_public_with_token("s3cret");
-    let resp = app.clone().oneshot(get("/api/v1/health")).await.unwrap();
+    for uri in [
+        "/health",
+        "/api/v1/health",
+        "/api/v1/openapi.json",
+        "/lan/info",
+        "/lan/ca.pem",
+        "/api/v1/lan/info",
+        "/api/v1/lan/ca.pem",
+        "/ui/",
+        "/api/v1/projects",
+    ] {
+        let resp = app.clone().oneshot(get(uri)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{uri} 应要求鉴权");
+    }
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/health")
+                .header(header::AUTHORIZATION, "Bearer s3cret")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 
     let resp = app
@@ -7416,6 +8132,7 @@ async fn public_edge_allows_phone_routes() {
     assert_ne!(resp.status(), StatusCode::FORBIDDEN);
 
     let resp = app
+        .clone()
         .oneshot(
             Request::builder()
                 .method(Method::GET)
@@ -7427,6 +8144,131 @@ async fn public_edge_allows_phone_routes() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
+
+    for (method, uri) in [
+        (Method::GET, "/api/v1/update/status"),
+        (Method::POST, "/api/v1/update/check"),
+        (Method::POST, "/api/v1/update/apply?target=mobile"),
+        (Method::GET, "/api/v1/update/mobile.apk"),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method.clone())
+                    .uri(uri)
+                    .header(header::AUTHORIZATION, "Bearer s3cret")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "已认证手机应能访问更新入口：{method} {uri}"
+        );
+    }
+
+    for uri in ["/api/v1/update/status", "/api/v1/update/mobile.apk"] {
+        let resp = app.clone().oneshot(get(uri)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn public_edge_requires_auth_for_every_contract_business_route() {
+    let (app, _state) = app_public_with_token("s3cret");
+    let mut checked = 0usize;
+    for route in sdw_contract::routes::ROUTES
+        .iter()
+        .filter(|route| route.auth)
+    {
+        let path = route
+            .path
+            .split('/')
+            .map(|part| {
+                if part.starts_with(':') {
+                    "test-id"
+                } else {
+                    part
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("/");
+        let req = Request::builder()
+            .method(Method::from_bytes(route.method.as_bytes()).unwrap())
+            .uri(path)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert!(
+            matches!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+            ),
+            "{} {} 暴露在公网时必须拒绝未认证请求，实际 {}",
+            route.method,
+            route.path,
+            resp.status()
+        );
+        checked += 1;
+    }
+    assert!(checked > 100, "契约路由清单异常，只有 {checked} 条鉴权接口");
+}
+
+#[tokio::test]
+async fn public_edge_without_global_token_still_requires_paired_device() {
+    let state = sdwd::bootstrap::test_state_with_device(None, Some(TEST_FP), Some(TEST_BASE));
+    let grant = state.devices.issue_pairing_code().expect("pairing code");
+    let paired = state
+        .devices
+        .pair(&grant.code, "公网鉴权测试手机", "android")
+        .expect("paired device");
+    let app = sdwd::http::public_router(state);
+
+    let resp = app.clone().oneshot(get("/api/v1/projects")).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/projects")
+                .header(header::AUTHORIZATION, format!("Bearer {}", paired.token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+/// 手机 WebView 实际使用设备 Cookie。更新入口必须在公网/P2P 边界接受它，
+/// 否则界面会只停留在“加载更新状态…”而看不到真实错误。
+#[tokio::test]
+async fn public_edge_update_status_accepts_paired_device_cookie() {
+    let state =
+        sdwd::bootstrap::test_state_with_device(Some("s3cret"), Some(TEST_FP), Some(TEST_BASE));
+    let grant = state.devices.issue_pairing_code().expect("pairing code");
+    let paired = state
+        .devices
+        .pair(&grant.code, "更新测试手机", "android")
+        .expect("paired device");
+    let app = sdwd::http::public_router(state);
+
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/v1/update/status")
+        .header(header::COOKIE, format!("sdw_token={}", paired.token))
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    assert!(body["data"]["current_version"].as_str().is_some());
 }
 
 /// 公网入口打开 /ui/ 时绝不能下发管理 token Cookie（否则等于把管理权限给手机）。
@@ -7451,10 +8293,61 @@ async fn public_edge_never_issues_loopback_admin_cookie() {
 
     let (public, _state) = app_public_with_token("s3cret");
     let resp = public.oneshot(ui_request()).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     assert!(
         resp.headers().get(header::SET_COOKIE).is_none(),
         "公网入口不能下发管理 token Cookie"
     );
+}
+
+#[tokio::test]
+async fn public_edge_relay_echo_requires_request_proof() {
+    let (app, state) = app_public_with_token("s3cret");
+    {
+        let mut cfg = state.relay.cfg.write().unwrap();
+        cfg.probe_secret = "probe-secret".into();
+    }
+    let resp = app
+        .clone()
+        .oneshot(get("/api/v1/relay/echo?nonce=abc123"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/relay/echo?nonce=abc123")
+                .header("x-sdw-relay-proof", "wrong")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    let request_proof = {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(b"probe-secret:request:abc123");
+        digest
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/relay/echo?nonce=abc123")
+                .header("x-sdw-relay-proof", request_proof)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
 }
 
 /// 自检 proof 只由本机密钥决定，换密钥/换 nonce 结果都不同。

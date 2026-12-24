@@ -3,7 +3,6 @@ import { useEffect, useMemo, useRef, useState } from "react";
 
 import { blockoutApi } from "../../shared/api/blockout";
 import { jobsApi } from "../../shared/api/jobs";
-import { assetsApi, projectsApi } from "../../shared/api/projects";
 import type {
 	Asset,
 	BlockoutScene,
@@ -137,29 +136,6 @@ function buildExportFrames(
 	return { frames, videoFps };
 }
 
-function frameTags(
-	frame: FrameSpec,
-	mode: ExportMode,
-	channel: BlockoutChannel,
-	revision: number,
-): Array<[string, string]> {
-	const tags: Array<[string, string]> = [
-		["origin", "blockout"],
-		["blockout_channel", channel],
-	];
-	if (revision > 0) tags.push(["blockout_revision", String(revision)]);
-	if (mode === "current") return tags;
-	tags.push(["blockout_anim", mode === "keys" ? "key" : "sequence"]);
-	tags.push([
-		mode === "keys" ? "blockout_key_index" : "blockout_frame_index",
-		String(frame.index),
-	]);
-	if (frame.time !== undefined) {
-		tags.push(["blockout_time_ms", String(Math.round(frame.time * 1000))]);
-	}
-	return tags;
-}
-
 async function exportOneFrame(
 	ctx: ExportContext,
 	frame: FrameSpec,
@@ -179,20 +155,14 @@ async function exportOneFrame(
 			type: "image/png",
 		},
 	);
-	const uploaded = await projectsApi.uploadAsset(ctx.projectId, file);
-	const tags = frameTags(
-		frame,
-		ctx.exportMode,
-		ctx.exportChannel,
-		ctx.revision,
-	);
-	for (const [key, value] of tags) {
-		try {
-			await assetsApi.addLabel(uploaded.data.id, key, value);
-		} catch {
-			// 标签失败不影响图片已经入库。
-		}
-	}
+	const uploaded = await blockoutApi.uploadFrame(ctx.projectId, file, {
+		mode: ctx.exportMode,
+		channel: ctx.exportChannel,
+		revision: ctx.revision,
+		index: ctx.exportMode === "current" ? undefined : frame.index,
+		timeMs:
+			frame.time === undefined ? undefined : Math.round(frame.time * 1000),
+	});
 	return uploaded.data;
 }
 

@@ -50,7 +50,12 @@ fn runs(state: &State) -> Result<&WeakRange> {
 }
 
 /// Moves one end of a long field's range, taking the other along if they'd cross.
-fn set_long_endpoint(start: &mut usize, end: &mut usize, endpoint: TextPatternRangeEndpoint, at: usize) {
+fn set_long_endpoint(
+    start: &mut usize,
+    end: &mut usize,
+    endpoint: TextPatternRangeEndpoint,
+    at: usize,
+) {
     if endpoint == TextPatternRangeEndpoint_Start {
         *start = at;
         *end = (*end).max(at);
@@ -271,7 +276,12 @@ impl PlatformRange {
     }
 
     /// Bytes `start..end` of long field `node`'s value.
-    pub(crate) fn new_long(context: &Weak<Context>, node: FullNodeId, start: usize, end: usize) -> Self {
+    pub(crate) fn new_long(
+        context: &Weak<Context>,
+        node: FullNodeId,
+        start: usize,
+        end: usize,
+    ) -> Self {
         Self {
             context: context.clone(),
             state: RwLock::new(State::Long { node, start, end }),
@@ -304,13 +314,19 @@ impl PlatformRange {
                 State::Long { node, start, end } => (node, start, end),
                 State::Runs(_) => return Err(invalid_arg()),
             };
-            let node = tree.state().node_by_id(node_id).ok_or_else(element_not_available)?;
+            let node = tree
+                .state()
+                .node_by_id(node_id)
+                .ok_or_else(element_not_available)?;
             let (text, _) = long_text(&node).ok_or_else(element_not_available)?;
             // The value may have changed since the range was made.
             start = text.clamp(start);
             end = text.clamp(end).max(start);
             let res = f(text, node, &context, &mut start, &mut end)?;
-            if let State::Long { start: s, end: e, .. } = &mut *self.write_state() {
+            if let State::Long {
+                start: s, end: e, ..
+            } = &mut *self.write_state()
+            {
                 *s = start;
                 *e = end;
             }
@@ -325,16 +341,28 @@ impl PlatformRange {
         }
     }
 
-    fn long_action(&self, action: Action, data: impl FnOnce(NodeRef, usize, usize) -> Option<ActionData>) -> Result<()> {
+    fn long_action(
+        &self,
+        action: Action,
+        data: impl FnOnce(NodeRef, usize, usize) -> Option<ActionData>,
+    ) -> Result<()> {
         uia_catch(|| {
             let context = self.upgrade_context()?;
             let tree = context.read_tree();
             let (id, start, end) = self.long_endpoints().ok_or_else(invalid_arg)?;
-            let node = tree.state().node_by_id(id).ok_or_else(element_not_available)?;
+            let node = tree
+                .state()
+                .node_by_id(id)
+                .ok_or_else(element_not_available)?;
             let (target_node, target_tree) = node.locate();
             let data = data(node, start, end);
             drop(tree);
-            context.do_action(ActionRequest { action, target_tree, target_node, data });
+            context.do_action(ActionRequest {
+                action,
+                target_tree,
+                target_node,
+                data,
+            });
             Ok(())
         })
     }
@@ -453,9 +481,10 @@ impl ITextRangeProvider_Impl for PlatformRange_Impl {
     fn Compare(&self, other: Ref<ITextRangeProvider>) -> Result<BOOL> {
         uia_catch(|| {
             let other = unsafe { required_param(&other)?.as_impl() };
-            Ok((self.context.ptr_eq(&other.context)
-                && *self.read_state() == *other.read_state())
-            .into())
+            Ok(
+                (self.context.ptr_eq(&other.context) && *self.read_state() == *other.read_state())
+                    .into(),
+            )
         })
     }
 
@@ -468,15 +497,18 @@ impl ITextRangeProvider_Impl for PlatformRange_Impl {
         uia_catch(|| {
             let other = unsafe { required_param(&other)?.as_impl() };
             if self.is_long() || other.is_long() {
-                let (Some(mine), Some(theirs)) = (self.long_endpoints(), other.long_endpoints()) else {
+                let (Some(mine), Some(theirs)) = (self.long_endpoints(), other.long_endpoints())
+                else {
                     return Err(invalid_arg());
                 };
-                let at = |e: TextPatternRangeEndpoint, (node, start, end): (FullNodeId, usize, usize)| match e {
-                    _ if node != mine.0 => Err(invalid_arg()),
-                    TextPatternRangeEndpoint_Start => Ok(start),
-                    TextPatternRangeEndpoint_End => Ok(end),
-                    _ => Err(invalid_arg()),
-                };
+                let at =
+                    |e: TextPatternRangeEndpoint,
+                     (node, start, end): (FullNodeId, usize, usize)| match e {
+                        _ if node != mine.0 => Err(invalid_arg()),
+                        TextPatternRangeEndpoint_Start => Ok(start),
+                        TextPatternRangeEndpoint_End => Ok(end),
+                        _ => Err(invalid_arg()),
+                    };
                 return Ok(at(endpoint, mine)?.cmp(&at(other_endpoint, theirs)?) as i32);
             }
             if std::ptr::eq(other as *const _, &self.this as *const _) {
@@ -487,7 +519,8 @@ impl ITextRangeProvider_Impl for PlatformRange_Impl {
                 let state = self.read_state();
                 let other_state = other.read_state();
                 let pos = weak_comparable_position_from_endpoint(runs(&state)?, endpoint)?;
-                let other_pos = weak_comparable_position_from_endpoint(runs(&other_state)?, other_endpoint)?;
+                let other_pos =
+                    weak_comparable_position_from_endpoint(runs(&other_state)?, other_endpoint)?;
                 let result = pos.cmp(other_pos);
                 return Ok(result as i32);
             }
@@ -516,10 +549,18 @@ impl ITextRangeProvider_Impl for PlatformRange_Impl {
                 if unit == Unit::Line {
                     let state = drawn_state(&node, text);
                     *start = text.start_of_in(*start, unit, &state);
-                    *end = if *start == text.len() { *start } else { text.next_in(*start, unit, &state.lines) };
+                    *end = if *start == text.len() {
+                        *start
+                    } else {
+                        text.next_in(*start, unit, &state.lines)
+                    };
                 } else {
                     *start = text.start_of(*start, unit);
-                    *end = if *start == text.len() { *start } else { text.next(*start, unit) };
+                    *end = if *start == text.len() {
+                        *start
+                    } else {
+                        text.next(*start, unit)
+                    };
                 }
                 Ok(())
             });
@@ -603,7 +644,8 @@ impl ITextRangeProvider_Impl for PlatformRange_Impl {
                     // `IsSpellingError` flag on long/elided fields via `UIA_AnnotationTypesAttributeId`.
                     UIA_AnnotationTypesAttributeId => {
                         let state = drawn_state(&node, text);
-                        let value = match spelling_in_range(&state.lines, text.len(), *start, *end) {
+                        let value = match spelling_in_range(&state.lines, text.len(), *start, *end)
+                        {
                             None => TextRangePropertyValue::Mixed,
                             Some(is_err) => TextRangePropertyValue::Single(
                                 is_err.then_some(AnnotationTypes(AnnotationType_SpellingError.0)),
@@ -701,9 +743,8 @@ impl ITextRangeProvider_Impl for PlatformRange_Impl {
                 let value = if mixed {
                     TextRangePropertyValue::Mixed
                 } else {
-                    let is_err = found.unwrap_or_else(|| {
-                        range.start().inner_node().data().is_spelling_error()
-                    });
+                    let is_err = found
+                        .unwrap_or_else(|| range.start().inner_node().data().is_spelling_error());
                     TextRangePropertyValue::Single(
                         is_err.then_some(AnnotationTypes(AnnotationType_SpellingError.0)),
                     )
@@ -757,7 +798,9 @@ impl ITextRangeProvider_Impl for PlatformRange_Impl {
         // Revisit this if we eventually support embedded objects.
         if self.is_long() {
             return self.long(|_, node, context, _, _| {
-                Ok(context.get_or_create_platform_node(node.id()).into_interface())
+                Ok(context
+                    .get_or_create_platform_node(node.id())
+                    .into_interface())
             });
         }
         uia_catch(|| {
@@ -806,7 +849,11 @@ impl ITextRangeProvider_Impl for PlatformRange_Impl {
                 let (at, moved) = text.step_in(from, unit, count, drawn);
                 if moved != 0 {
                     *start = at;
-                    *end = if degenerate || at == text.len() { at } else { text.next_in(at, unit, drawn) };
+                    *end = if degenerate || at == text.len() {
+                        at
+                    } else {
+                        text.next_in(at, unit, drawn)
+                    };
                 }
                 Ok(moved)
             });
@@ -842,7 +889,11 @@ impl ITextRangeProvider_Impl for PlatformRange_Impl {
         if self.is_long() {
             return self.long(|text, node, _, start, end| {
                 let unit = long_unit(unit)?;
-                let drawn = if unit == Unit::Line { drawn_lines(&node, text) } else { Vec::new() };
+                let drawn = if unit == Unit::Line {
+                    drawn_lines(&node, text)
+                } else {
+                    Vec::new()
+                };
                 let at = match endpoint {
                     TextPatternRangeEndpoint_Start => *start,
                     TextPatternRangeEndpoint_End => *end,
@@ -912,8 +963,14 @@ impl ITextRangeProvider_Impl for PlatformRange_Impl {
         if self.is_long() {
             return self.long_action(Action::SetTextSelection, |node, start, end| {
                 let (id, _) = node.locate();
-                let at = |character_index| WeakPosition { node: id, character_index };
-                Some(ActionData::SetTextSelection(TextSelection { anchor: at(start), focus: at(end) }))
+                let at = |character_index| WeakPosition {
+                    node: id,
+                    character_index,
+                };
+                Some(ActionData::SetTextSelection(TextSelection {
+                    anchor: at(start),
+                    focus: at(end),
+                }))
             });
         }
         self.do_action(|range, tree| {
@@ -1039,7 +1096,11 @@ mod spelling_tests {
     fn assert_mixed(val: &VARIANT) {
         assert_eq!(val.vt(), VT_UNKNOWN);
         let expected = unsafe { UiaGetReservedMixedAttributeValue() }.unwrap();
-        let got = unsafe { (*val.Anonymous.Anonymous.Anonymous.punkVal).as_ref().unwrap() };
+        let got = unsafe {
+            (*val.Anonymous.Anonymous.Anonymous.punkVal)
+                .as_ref()
+                .unwrap()
+        };
         assert_eq!(got, &expected);
     }
 
@@ -1052,8 +1113,14 @@ mod spelling_tests {
         let mut long_field = Node::new(Role::MultilineTextInput);
         long_field.set_value(long_val);
         long_field.set_text_selection(TextSelection {
-            anchor: WeakPosition { node: NodeId(1), character_index: 6 },
-            focus: WeakPosition { node: NodeId(1), character_index: 11 },
+            anchor: WeakPosition {
+                node: NodeId(1),
+                character_index: 6,
+            },
+            focus: WeakPosition {
+                node: NodeId(1),
+                character_index: 11,
+            },
         });
         long_field.set_children(vec![NodeId(2)]);
 
@@ -1087,8 +1154,14 @@ mod spelling_tests {
         let mut elided_field = Node::new(Role::TextInput);
         elided_field.set_value(elided_val);
         elided_field.set_text_selection(TextSelection {
-            anchor: WeakPosition { node: NodeId(20), character_index: 0 },
-            focus: WeakPosition { node: NodeId(20), character_index: 0 },
+            anchor: WeakPosition {
+                node: NodeId(20),
+                character_index: 0,
+            },
+            focus: WeakPosition {
+                node: NodeId(20),
+                character_index: 0,
+            },
         });
         elided_field.set_children(vec![NodeId(21)]);
 
@@ -1124,30 +1197,44 @@ mod spelling_tests {
 
         let lf_id = find_id(&ctx, NodeId(1));
         let weak = Arc::downgrade(&ctx);
-        let range = |a, b| -> ITextRangeProvider {
-            PlatformRange::new_long(&weak, lf_id, a, b).into()
-        };
+        let range =
+            |a, b| -> ITextRangeProvider { PlatformRange::new_long(&weak, lf_id, a, b).into() };
 
         // Misspelled word, clean word, mixed span, and degenerate carets.
-        let err_val = unsafe { range(6, 11).GetAttributeValue(UIA_AnnotationTypesAttributeId) }.unwrap();
-        assert_eq!(read_annotation_ids(&err_val), vec![AnnotationType_SpellingError.0]);
+        let err_val =
+            unsafe { range(6, 11).GetAttributeValue(UIA_AnnotationTypesAttributeId) }.unwrap();
+        assert_eq!(
+            read_annotation_ids(&err_val),
+            vec![AnnotationType_SpellingError.0]
+        );
 
-        let clean_val = unsafe { range(0, 6).GetAttributeValue(UIA_AnnotationTypesAttributeId) }.unwrap();
+        let clean_val =
+            unsafe { range(0, 6).GetAttributeValue(UIA_AnnotationTypesAttributeId) }.unwrap();
         assert_eq!(clean_val.vt(), VT_EMPTY);
 
-        let mixed_val = unsafe { range(0, 11).GetAttributeValue(UIA_AnnotationTypesAttributeId) }.unwrap();
+        let mixed_val =
+            unsafe { range(0, 11).GetAttributeValue(UIA_AnnotationTypesAttributeId) }.unwrap();
         assert_mixed(&mixed_val);
 
-        let caret_in_err = unsafe { range(8, 8).GetAttributeValue(UIA_AnnotationTypesAttributeId) }.unwrap();
-        assert_eq!(read_annotation_ids(&caret_in_err), vec![AnnotationType_SpellingError.0]);
+        let caret_in_err =
+            unsafe { range(8, 8).GetAttributeValue(UIA_AnnotationTypesAttributeId) }.unwrap();
+        assert_eq!(
+            read_annotation_ids(&caret_in_err),
+            vec![AnnotationType_SpellingError.0]
+        );
 
-        let caret_after_err = unsafe { range(11, 11).GetAttributeValue(UIA_AnnotationTypesAttributeId) }.unwrap();
+        let caret_after_err =
+            unsafe { range(11, 11).GetAttributeValue(UIA_AnnotationTypesAttributeId) }.unwrap();
         assert_eq!(caret_after_err.vt(), VT_EMPTY);
 
         // Internal spelling split must not trigger BeginningOfLine/EndOfLine or fragment ExpandToEnclosingUnit(Line).
-        let caret_pos = unsafe { range(6, 6).GetAttributeValue(UIA_CaretPositionAttributeId) }.unwrap();
+        let caret_pos =
+            unsafe { range(6, 6).GetAttributeValue(UIA_CaretPositionAttributeId) }.unwrap();
         assert_eq!(caret_pos.vt(), VT_I4);
-        assert_eq!(unsafe { caret_pos.Anonymous.Anonymous.Anonymous.lVal }, CaretPosition_Unknown.0);
+        assert_eq!(
+            unsafe { caret_pos.Anonymous.Anonymous.Anonymous.lVal },
+            CaretPosition_Unknown.0
+        );
 
         let line_range = range(2, 2);
         unsafe { line_range.ExpandToEnclosingUnit(TextUnit_Line) }.unwrap();
@@ -1156,14 +1243,21 @@ mod spelling_tests {
 
         // Elided field: visible "wrnog" is marked; hidden "anotherr" past ellipsis stays clean.
         let ef_id = find_id(&ctx, NodeId(20));
-        let erange = |a, b| -> ITextRangeProvider {
-            PlatformRange::new_long(&weak, ef_id, a, b).into()
-        };
-        let e_err = unsafe { erange(0, 5).GetAttributeValue(UIA_AnnotationTypesAttributeId) }.unwrap();
-        assert_eq!(read_annotation_ids(&e_err), vec![AnnotationType_SpellingError.0]);
-        let e_hidden = unsafe { erange(34, 42).GetAttributeValue(UIA_AnnotationTypesAttributeId) }.unwrap();
+        let erange =
+            |a, b| -> ITextRangeProvider { PlatformRange::new_long(&weak, ef_id, a, b).into() };
+        let e_err =
+            unsafe { erange(0, 5).GetAttributeValue(UIA_AnnotationTypesAttributeId) }.unwrap();
+        assert_eq!(
+            read_annotation_ids(&e_err),
+            vec![AnnotationType_SpellingError.0]
+        );
+        let e_hidden =
+            unsafe { erange(34, 42).GetAttributeValue(UIA_AnnotationTypesAttributeId) }.unwrap();
         assert_eq!(e_hidden.vt(), VT_EMPTY);
-        let e_mixed = unsafe { erange(0, elided_val.len()).GetAttributeValue(UIA_AnnotationTypesAttributeId) }.unwrap();
+        let e_mixed = unsafe {
+            erange(0, elided_val.len()).GetAttributeValue(UIA_AnnotationTypesAttributeId)
+        }
+        .unwrap();
         assert_mixed(&e_mixed);
     }
 }

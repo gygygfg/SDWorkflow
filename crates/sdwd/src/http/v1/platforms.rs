@@ -10,9 +10,9 @@ use axum::Json;
 
 use sdw_app::platform::{PlatformView, PublishInput};
 use sdw_contract::dto::{
-    LoginStartResponse, LoginStatusResponse, PlatformAccountResponse, PlatformResponse,
-    PlatformSyncResponse, PlatformWorkResponse, PlatformWorksResponse, PlatformsResponse,
-    PublishRecordResponse, PublishRequest, PublishStartResponse,
+    LoginStartResponse, LoginStatusResponse, PlatformAccountResponse, PlatformLoginRequest,
+    PlatformResponse, PlatformSyncResponse, PlatformWorkResponse, PlatformWorksResponse,
+    PlatformsResponse, PublishRecordResponse, PublishRequest, PublishStartResponse,
 };
 use sdw_contract::envelope::{Data, List};
 
@@ -73,10 +73,11 @@ pub async fn login(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     req: ReqId,
+    ApiJson(body): ApiJson<PlatformLoginRequest>,
 ) -> Result<(StatusCode, Json<Data<LoginStartResponse>>), HttpError> {
     let open = state
         .platforms
-        .start_login(&id)
+        .start_login(&id, body.project_id)
         .await
         .map_err(|e| from_app(e, &req.0))?;
     Ok((

@@ -4,6 +4,7 @@ import { configApi } from "../../shared/api/config";
 import { systemApi } from "../../shared/api/system";
 import {
 	type CloseBehavior,
+	desktopConfigRecord,
 	readCloseBehavior,
 	useDesktopConfig,
 } from "../../shared/desktop";
@@ -23,6 +24,7 @@ export function DesktopSettingsPanel() {
 	const save = useMutation({
 		mutationFn: (next: CloseBehavior) =>
 			configApi.set("desktop", "default", "global", null, {
+				...desktopConfigRecord(resolved.data),
 				close_behavior: next,
 			}),
 		onSuccess: () => {

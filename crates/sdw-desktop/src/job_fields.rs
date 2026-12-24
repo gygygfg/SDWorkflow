@@ -37,6 +37,10 @@ impl JobField {
             }
             return Ok(None);
         }
+        self.parse_non_empty(trimmed)
+    }
+
+    fn parse_non_empty(&self, trimmed: &str) -> Result<Option<Value>, String> {
         match self.kind {
             FieldKind::Text => Ok(Some(Value::String(self.value.clone()))),
             FieldKind::Number => parse_number(trimmed)
@@ -76,6 +80,192 @@ pub fn retry_fields(kind: &str, input: &Value) -> Vec<JobField> {
     fields
 }
 
+/// 修改单参数：与任务重做共用字段定义，但未填写的字段一律表示“沿用原参数”。
+pub fn rework_fields(kind: &str) -> Vec<JobField> {
+    let mut fields = retry_fields(kind, &Value::Object(Map::new()));
+    for field in &mut fields {
+        field.value.clear();
+        field.required = false;
+    }
+    fields
+}
+
+/// 修改弹窗默认值：先用生成时写入的系统标签，再用原作业输入补齐提示词等字段。
+pub fn rework_fields_from_generation(
+    kind: &str,
+    input: Option<&Value>,
+    labels: &[(String, String)],
+) -> Vec<JobField> {
+    let mut fields = rework_fields(kind);
+    for field in &mut fields {
+        if let Some(value) = generation_field_value(&field.path, input, labels) {
+            field.value = value;
+        }
+    }
+    fields
+}
+
+/// 未映射到固定输入框的生成参数，放进修改弹窗的“扩展参数”JSON。
+pub fn rework_extra_from_generation(
+    input: Option<&Value>,
+    labels: &[(String, String)],
+) -> Map<String, Value> {
+    let mut extra = Map::new();
+    for (key, value) in labels {
+        if generation_known_key(key)
+            || generation_metadata_key(key)
+            || value.len() > 1024
+            || value.trim_start().starts_with("data:")
+        {
+            continue;
+        }
+        extra.insert(key.clone(), infer_scalar_label(value));
+    }
+    if let Some(object) = input.and_then(Value::as_object) {
+        for (key, value) in object {
+            if generation_known_key(key)
+                || generation_metadata_key(key)
+                || !matches!(value, Value::String(_) | Value::Number(_) | Value::Bool(_))
+            {
+                continue;
+            }
+            if let Value::String(text) = value
+                && (text.len() > 1024 || text.trim_start().starts_with("data:"))
+            {
+                continue;
+            }
+            extra.entry(key.clone()).or_insert_with(|| value.clone());
+        }
+    }
+    extra
+}
+
+fn generation_field_value(
+    path: &str,
+    input: Option<&Value>,
+    labels: &[(String, String)],
+) -> Option<String> {
+    let keys = generation_field_keys(path);
+    for key in keys {
+        if let Some((_, value)) = labels
+            .iter()
+            .rev()
+            .find(|(label_key, value)| label_key == key && !value.trim().is_empty())
+        {
+            return Some(value.clone());
+        }
+    }
+    let input = input?;
+    keys.iter()
+        .find_map(|key| input.get(*key).and_then(generation_scalar_text))
+}
+
+fn generation_field_keys(path: &str) -> &'static [&'static str] {
+    match path {
+        "n" => &["n", "count"],
+        "duration_s" => &["duration_s", "seconds"],
+        "sampler" => &["sampler", "sampler_name"],
+        "first_frame_asset_id" => &["first_frame_asset_id", "reference_first_frame"],
+        "asset_id" => &["asset_id", "reference_base"],
+        "mask_asset_id" => &["mask_asset_id", "reference_mask"],
+        "prompt" => &["prompt"],
+        "negative" => &["negative"],
+        "description" => &["description"],
+        "width" => &["width"],
+        "height" => &["height"],
+        "fps" => &["fps"],
+        "ai_refine" => &["ai_refine"],
+        "ai_refine_rounds" => &["ai_refine_rounds"],
+        "seed" => &["seed"],
+        "steps" => &["steps"],
+        "scheduler" => &["scheduler"],
+        "cfg" => &["cfg"],
+        "provider" => &["provider"],
+        "model" => &["model"],
+        "style_id" => &["style_id"],
+        "aspect_ratio" => &["aspect_ratio"],
+        _ => &[],
+    }
+}
+
+fn generation_scalar_text(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) if !text.trim().is_empty() => Some(text.clone()),
+        Value::Bool(flag) => Some(flag.to_string()),
+        Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    }
+}
+
+fn infer_scalar_label(raw: &str) -> Value {
+    if let Some(value) = parse_number(raw) {
+        return value;
+    }
+    if let Some(value) = parse_bool(raw) {
+        return Value::Bool(value);
+    }
+    Value::String(raw.to_string())
+}
+
+fn generation_known_key(key: &str) -> bool {
+    matches!(
+        key,
+        "prompt"
+            | "description"
+            | "negative"
+            | "width"
+            | "height"
+            | "n"
+            | "count"
+            | "seed"
+            | "duration_s"
+            | "seconds"
+            | "fps"
+            | "ai_refine"
+            | "ai_refine_rounds"
+            | "steps"
+            | "sampler"
+            | "sampler_name"
+            | "scheduler"
+            | "cfg"
+            | "provider"
+            | "model"
+            | "style_id"
+            | "aspect_ratio"
+            | "first_frame_asset_id"
+            | "reference_first_frame"
+            | "asset_id"
+            | "reference_base"
+            | "mask_asset_id"
+            | "reference_mask"
+    )
+}
+
+fn generation_metadata_key(key: &str) -> bool {
+    matches!(
+        key,
+        "origin"
+            | "operation"
+            | "job_id"
+            | "mime"
+            | "name"
+            | "review"
+            | "quality"
+            | "media"
+            | "hash"
+            | "revision"
+            | "created_at"
+            | "updated_at"
+            | "prompt_session_id"
+            | "revision_of"
+            | "revision_request"
+            | "revision_index"
+            | "first_frame_image"
+            | "reference_base_image"
+            | "reference_mask_image"
+    )
+}
+
 /// 用编辑后的字段覆盖原始输入；未显示的内部字段和复杂对象保持原样。
 pub fn restore_fields(original: &Value, fields: &[JobField]) -> Result<Value, String> {
     let mut restored = original.clone();
@@ -85,6 +275,22 @@ pub fn restore_fields(original: &Value, fields: &[JobField]) -> Result<Value, St
     for field in fields {
         let value = field.parse_value()?;
         set_path(&mut restored, &field.parts, value);
+    }
+    Ok(restored)
+}
+
+/// 只写入用户实际填写的修改参数，空字段跳过。
+pub fn restore_optional_fields(original: &Value, fields: &[JobField]) -> Result<Value, String> {
+    let mut restored = original.clone();
+    if !restored.is_object() {
+        restored = Value::Object(Map::new());
+    }
+    for field in fields {
+        let trimmed = field.value.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        set_path(&mut restored, &field.parts, field.parse_non_empty(trimmed)?);
     }
     Ok(restored)
 }
@@ -210,6 +416,14 @@ fn add_missing_retry_fields(kind: &str, fields: &mut Vec<JobField>) {
         known.push(("ai_refine_rounds", FieldKind::Number, "2".into()));
         known.push(("seed", FieldKind::Number, String::new()));
         known.push(("negative", FieldKind::Text, String::new()));
+        known.push(("steps", FieldKind::Number, String::new()));
+        known.push(("sampler", FieldKind::Text, String::new()));
+        known.push(("scheduler", FieldKind::Text, String::new()));
+        known.push(("cfg", FieldKind::Number, String::new()));
+        known.push(("provider", FieldKind::Text, String::new()));
+        known.push(("model", FieldKind::Text, String::new()));
+        known.push(("style_id", FieldKind::Text, String::new()));
+        known.push(("aspect_ratio", FieldKind::Text, String::new()));
     }
     if kind == "video" {
         known.push(("duration_s", FieldKind::Number, "6".into()));
@@ -579,11 +793,72 @@ mod tests {
             "ai_refine",
             "seed",
             "first_frame_asset_id",
+            "steps",
+            "sampler",
+            "scheduler",
+            "cfg",
         ] {
             assert!(
                 fields.iter().any(|field| field.path == expected),
                 "missing {expected}"
             );
         }
+    }
+
+    #[test]
+    fn rework_fields_keep_empty_values_optional() {
+        let mut fields = rework_fields("video");
+        assert!(
+            fields
+                .iter()
+                .all(|field| !field.required && field.value.is_empty())
+        );
+        fields
+            .iter_mut()
+            .find(|field| field.path == "fps")
+            .unwrap()
+            .value = "30".into();
+        let restored = restore_optional_fields(&json!({"fps": 24}), &fields).unwrap();
+        assert_eq!(restored["fps"], 30);
+        assert!(restored.get("width").is_none());
+    }
+
+    #[test]
+    fn rework_fields_default_from_generation_labels_and_job_input() {
+        let input = json!({
+            "prompt": "雨夜天台",
+            "negative": "文字水印",
+            "width": 768,
+            "seed": 42
+        });
+        let labels = vec![
+            ("width".into(), "1280".into()),
+            ("model".into(), "seedream-4".into()),
+            ("count".into(), "2".into()),
+        ];
+        let fields = rework_fields_from_generation("image", Some(&input), &labels);
+        let value = |path: &str| {
+            fields
+                .iter()
+                .find(|field| field.path == path)
+                .map(|field| field.value.as_str())
+        };
+        assert_eq!(value("prompt"), Some("雨夜天台"));
+        assert_eq!(value("negative"), Some("文字水印"));
+        assert_eq!(value("width"), Some("1280"));
+        assert_eq!(value("seed"), Some("42"));
+        assert_eq!(value("model"), Some("seedream-4"));
+        assert_eq!(value("n"), Some("2"));
+
+        let extra = rework_extra_from_generation(
+            Some(&input),
+            &[
+                ("denoise".into(), "0.55".into()),
+                ("origin".into(), "generated".into()),
+            ],
+        );
+        assert_eq!(extra.get("denoise"), Some(&json!(0.55)));
+        assert!(!extra.contains_key("origin"));
+        assert!(!extra.contains_key("prompt"));
     }
 }

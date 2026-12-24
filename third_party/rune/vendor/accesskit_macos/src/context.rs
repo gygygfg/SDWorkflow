@@ -67,13 +67,7 @@ impl Context {
         action_handler: Rc<dyn ActionHandlerNoMut>,
         mtm: MainThreadMarker,
     ) -> Rc<Self> {
-        Self::with_ax_query_tracker(
-            view,
-            tree,
-            action_handler,
-            mtm,
-            Arc::new(AtomicU64::new(0)),
-        )
+        Self::with_ax_query_tracker(view, tree, action_handler, mtm, Arc::new(AtomicU64::new(0)))
     }
 
     // Rune (vendor/accesskit_macos.patch): constructs a `Context` sharing the owning adapter's

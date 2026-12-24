@@ -17,7 +17,7 @@ export TMPDIR="$TMP_ROOT" TEMP="$TMP_ROOT" TMP="$TMP_ROOT"
 # shellcheck source=scripts/lib/load-env.sh
 . "$ROOT/scripts/lib/load-env.sh"
 sdw_load_env
-VERSION="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2 || echo 2.0.0-alpha.1)"
+WORKSPACE_VERSION="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2 || echo 2.0.0-alpha.1)"
 
 fail() {
   echo "PACKAGING FAIL: $*" >&2
@@ -85,10 +85,26 @@ grep -q 'MainActivity' android/app/src/main/AndroidManifest.xml \
   || fail "Android Manifest 没注册 MainActivity"
 grep -q 'buildToolsVersion = "35.0.0"' android/app/build.gradle.kts \
   || fail "Android 没有使用提供 16 KB 对齐能力的 Build-Tools 35"
-grep -q 'useLegacyPackaging = false' android/app/build.gradle.kts \
-  || fail "Android 没有保留未压缩 .so 供 16 KB 对齐"
+grep -Fq 'System.getenv("SDW_VERSION")' android/app/build.gradle.kts \
+  || fail "Android versionName 没有复用桌面端的 SDW_VERSION"
+if grep -q 'SDW_ANDROID_VERSION_NAME' android/app/build.gradle.kts scripts/android/build-apk.sh; then
+  fail "Android 仍保留独立版本号覆盖入口"
+fi
+grep -Fq 'VERSION="$SDW_VERSION"' scripts/android/build-apk.sh \
+  || fail "Android 构建没有保留完整共享版本号"
+grep -Fq 'MOBILE_VERSION="$VERSION"' scripts/update/publish.sh \
+  || fail "更新清单的移动端版本没有复用桌面端版本"
+grep -Fq 'env!("SDW_APP_VERSION")' crates/sdw-desktop/src/app.rs \
+  || fail "Android 客户端没有嵌入共享版本号"
+[ -f crates/sdw-android/build.rs ] || fail "缺少 Android 共享版本 build.rs"
+grep -Fq 'SDW_APP_VERSION' crates/sdw-android/build.rs \
+  || fail "Android build.rs 没有注入共享版本号"
+grep -q 'useLegacyPackaging = true' android/app/build.gradle.kts \
+  || fail "Android 没有启用 APK 内原生库压缩"
 grep -q 'isDebuggable = false' android/app/build.gradle.kts \
   || fail "Android release 没有明确关闭 debuggable"
+grep -q 'SetCompressorDictSize 64' scripts/windows/installer.nsi \
+  || fail "Windows 安装器没有启用 64 MB LZMA 压缩字典"
 grep -q 'zipalign" -P 16 -f 4' scripts/android/build-apk.sh \
   || fail "Android 构建脚本没有按 16 KB 页对齐 APK"
 grep -q 'zipalign" -c -P 16 4' scripts/android/build-apk.sh \
@@ -219,6 +235,19 @@ grep -q 'InsecureUrl' crates/sdw-adapters/src/update.rs \
   || fail "更新客户端没有协议白名单"
 grep -q 'update/status' crates/sdwd/src/http/v1/mod.rs \
   || fail "没有 update/status 路由"
+grep -q 'update/mobile.apk' crates/sdwd/src/http/v1/mod.rs \
+  || fail "没有移动端更新包下载路由"
+grep -q 'manifest_verified' crates/sdwd/src/update.rs \
+  || fail "移动端更新没有要求桌面端先完成清单验签"
+grep -q 'REQUEST_INSTALL_PACKAGES' android/app/src/main/AndroidManifest.xml \
+  || fail "Android 安装器没有申请安装未知来源权限"
+grep -q 'FileProvider' android/app/src/main/AndroidManifest.xml \
+  || fail "Android 没有为已校验 APK 注册 FileProvider"
+grep -Fq 'view.installPackageHandler = { path -> UpdateInstaller.install(this, path) }' \
+  android/app/src/main/java/com/sdworkflow/app/MainActivity.kt \
+  || fail "Rune Android 没有接上系统安装器回调"
+grep -q 'rune::android::install_package' crates/sdw-desktop/src/system_files.rs \
+  || fail "移动端更新没有调用 Rune Android 安装桥"
 grep -q 'update check' crates/sdwd/src/main.rs || fail "没有 update CLI"
 grep -q 'UpdateStatusResponse' crates/sdw-contract/src/openapi.rs \
   || fail "更新 DTO 没进 OpenAPI"
@@ -234,6 +263,16 @@ grep -q 'http_request' crates/sdwd/src/http/middleware.rs \
   || fail "没有请求日志中间件"
 grep -q 'CatchPanicLayer' crates/sdwd/src/http/mod.rs \
   || fail "handler panic 没有转 JSON 500"
+grep -q 'is_relay_bootstrap' crates/sdwd/src/http/middleware.rs \
+  || fail "公网边界没有限制免鉴权 bootstrap 路由"
+grep -q 'verify_echo_request' crates/sdwd/src/relay.rs \
+  || fail "公网自检接口没有验证请求 proof"
+grep -q 'bearer_auth(token)' crates/sdwd/src/p2p.rs \
+  || fail "桌面端向公网协调服务发布配对码时没有带认证"
+grep -q 'def _auth' scripts/relay/sdw-coord \
+  || fail "公网协调服务没有校验认证"
+grep -q 'enrollment token 不正确或未配置' scripts/relay/sdw-pool \
+  || fail "公网链路池探活/申请没有统一校验 enrollment token"
 grep -q 'shutdown_signal' crates/sdwd/src/main.rs \
   || fail "服务没有信号退出"
 grep -q 'diagnostics' crates/sdwd/src/http/v1/mod.rs \
@@ -252,16 +291,31 @@ grep -q 'SDW_UPDATE_ALLOW_UNSIGNED' scripts/windows/build-windows.sh \
   || fail "打包脚本没有拦截未签名放行开关"
 grep -q 'signer_sha256' scripts/update/publish.sh \
   || fail "发布脚本没有写入安装包签名指纹 signer_sha256"
+grep -Fq 'SDWorkflow-[A-Za-z0-9._+-]+\.apk$' \
+  scripts/update/deploy/nginx-sdworkflow.conf \
+  || fail "更新站 nginx 没有放行 APK 下载"
+grep -Fq 'verify_public_url "$MOBILE_URL" "移动端安装包"' scripts/update/publish.sh \
+  || fail "发布脚本没有校验移动端安装包公网下载"
 grep -q '未签名安装包默认被拒' scripts/windows/acceptance.ps1 \
   || fail "Windows 验收没测未签名安装包被拒"
 grep -q '已签名安装包：Authenticode 有效' scripts/windows/acceptance.ps1 \
   || fail "Windows 验收没测已签名安装包"
 
-# Android：地址可从 intent 传入，日志标记必须和验收脚本一致。
+# Android：地址可从 intent 传入，原生库与日志标记必须和验收脚本一致。
 grep -q 'server_url' android/app/src/main/java/com/sdworkflow/app/MainActivity.kt \
   || fail "MainActivity 不支持 server_url intent extra"
-grep -q '"ui_ready"' android/app/src/main/java/com/sdworkflow/app/MainActivity.kt \
-  || fail "MainActivity 没输出 ui_ready 标记"
+grep -q 'RuneView(this, nativeLibrary)' android/app/src/main/java/com/sdworkflow/app/MainActivity.kt \
+  || fail "MainActivity 没使用 RuneView"
+grep -Fq 'println!("ui_ready text=' crates/sdw-android/src/lib.rs \
+  || fail "Rune Android 入口没输出 ui_ready 标记"
+grep -q 'libsdw_android.so' scripts/android/build-apk.sh \
+  || fail "Android 打包脚本没构建 libsdw_android.so"
+grep -q 'target/sdw-rustup' scripts/android/build-apk.sh \
+  || fail "Android 打包脚本没有自动复用仓库内 Rustup 工具链"
+grep -q 'android-ndk-\*' scripts/android/build-apk.sh \
+  || fail "Android 打包脚本没有自动发现仓库内 NDK"
+grep -q 'lib/$abi/libsdw_android.so' scripts/android/acceptance.sh \
+  || fail "Android 验收没校验 Rune 原生库"
 grep -q 'server_url' scripts/android/acceptance.sh || fail "Android 验收脚本没传 server_url"
 grep -q 'ui_ready' scripts/android/acceptance.sh || fail "Android 验收脚本没等 ui_ready"
 grep -q 'connect_error invalid_url' android/app/src/main/java/com/sdworkflow/app/MainActivity.kt \
@@ -350,8 +404,46 @@ else
   note "没有 dist/windows/*-setup.exe，跳过安装包冒烟"
 fi
 
-APK="$(ls -1t dist/android/*.apk 2>/dev/null | head -1 || true)"
+DELIVERED_APK="dist/installers/SDWorkflow.apk"
+if [ -f "$DELIVERED_APK" ]; then
+  APK="$DELIVERED_APK"
+else
+  APK="$(ls -1t dist/android/*.apk 2>/dev/null | head -1 || true)"
+fi
 if [ -n "$APK" ]; then
+  APK_NAME="$(basename "$APK")"
+  INSTALLER_VERSION=""
+  if [ -f dist/installers/BUILD.txt ]; then
+    INSTALLER_VERSION="$(
+      sed -n 's/^[[:space:]]*version:[[:space:]]*//p' dist/installers/BUILD.txt \
+        | head -1 | tr -d '\r' | sed 's/[[:space:]]*$//'
+    )"
+  fi
+  if [ "$APK" = "$DELIVERED_APK" ]; then
+    [ -n "$INSTALLER_VERSION" ] \
+      || fail "交付 APK 存在但 BUILD.txt 缺少 version"
+    APK_VERSION="$INSTALLER_VERSION"
+    grep -q '^android_mode: release$' dist/installers/BUILD.txt \
+      || fail "dist/installers 交付的 APK 必须记录为 android_mode: release"
+  else
+    case "$APK_NAME" in
+      SDWorkflow-*-release.apk)
+        APK_VERSION="${APK_NAME#SDWorkflow-}"
+        APK_VERSION="${APK_VERSION%-release.apk}"
+        ;;
+      SDWorkflow-*-debug.apk)
+        APK_VERSION="${APK_NAME#SDWorkflow-}"
+        APK_VERSION="${APK_VERSION%-debug.apk}"
+        ;;
+      *)
+        fail "APK 文件名不符合 SDWorkflow-<version>-<mode>.apk：$APK_NAME"
+        ;;
+    esac
+  fi
+  case "$APK_VERSION" in
+    "$WORKSPACE_VERSION"|"$WORKSPACE_VERSION"+*) ;;
+    *) fail "APK 版本 $APK_VERSION 没有复用工作区版本 $WORKSPACE_VERSION" ;;
+  esac
   SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
   if [ -z "$SDK" ]; then
     for c in /opt/android-sdk "$HOME/Android/Sdk" "$HOME/Library/Android/sdk"; do
@@ -369,7 +461,8 @@ if [ -n "$APK" ]; then
     badging="$TMPDIR_SMOKE/badging.txt"
     "$BUILD_TOOLS/aapt" dump badging "$APK" >"$badging" || fail "aapt 读不了 APK"
     grep -q "package: name='com.sdworkflow.app'" "$badging" || fail "APK 包名不对"
-    grep -q "versionName='$VERSION'" "$badging" || fail "APK 版本不是 $VERSION"
+    grep -Fq "versionName='$APK_VERSION'" "$badging" \
+      || fail "APK versionName 不是共享版本 $APK_VERSION"
     grep -q "launchable-activity: name='com.sdworkflow.app.MainActivity'" "$badging" \
       || fail "APK 启动 Activity 不是 MainActivity"
     note "APK badging 正常: $(grep -m1 '^package:' "$badging" | cut -d' ' -f2-3)"
@@ -383,6 +476,11 @@ if [ -n "$APK" ]; then
     fi
     if [[ "$(basename "$APK")" == *-release.apk ]] && grep -q '^application-debuggable' "$badging"; then
       fail "release APK 仍带 android:debuggable"
+    fi
+    if [[ "$(basename "$APK")" == *-release.apk ]]; then
+      unzip -lv "$APK" \
+        | awk '$2 == "Stored" && $8 ~ /^lib\/.*\.so$/ { bad = 1 } END { exit bad }' \
+        || fail "release APK 原生库未压缩"
     fi
 
     if [ -x "$BUILD_TOOLS/zipalign" ]; then

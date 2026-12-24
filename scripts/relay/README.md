@@ -12,7 +12,7 @@ nginx 模板用 `envsubst` 从 `.env` 渲染，`iroh-relay.toml` 的 `<SDW_...>`
 | `sdw-frps.service` + `frps.toml.example` | frp 服务端（127.0.0.1:7000，TLS + token） |
 | `sdw-link` | 链路池：分配域名/端口、写 registry、生成 nginx map、回收 |
 | `sdw-pool.service` + `sdw-pool` | 给已安装的桌面自动发链路（`POST /sdw-link/new`） |
-| `sdw-coord` + `sdw-coord.service` | P2P 协调服务：配对码 → iroh ticket（内存 + 短 TTL） |
+| `sdw-coord` + `sdw-coord.service` | P2P 协调服务：配对码 → iroh ticket（announce/health 校验 enrollment token，lookup 校验配对码；内存 + 短 TTL） |
 | `iroh-relay.toml` + `sdw-iroh-relay.service` | 自建 iroh relay（TLS 127.0.0.1:8446） |
 | `nginx/sdw-links.site` | 链路 vhost（127.0.0.1:4453，按 Host 选上游） |
 | `nginx/sdw-links.conf` | 上游 map（由 `sdw-link` 重写，不要手改） |
@@ -49,3 +49,12 @@ systemctl status sdw-relay sdw-frps sdw-pool sdw-coord sdw-iroh-relay
 7000    frps 控制口（只绑 127.0.0.1）
 5560-5599  frps 给链路开的远端端口
 ```
+
+`sdw-coord` 的 `POST /announce` 与 `/health`、`sdw-pool` 的 `/health` 与
+`POST /new` 都要求 `Authorization: Bearer <enroll.token>`。协调服务默认读取
+`/etc/sdw-relay/enroll.token`，可用 `SDW_COORD_TOKEN_FILE` 指向单独文件；
+`sdw-pool` 默认读取同一个文件，也可分别用 `SDW_COORD_TOKEN` /
+`SDW_POOL_ENROLL_TOKEN` 或 `SDW_POOL_TOKEN_FILE` 覆盖。桌面端默认复用
+`SDW_RELAY_ENROLL_TOKEN`，也可用 `SDW_P2P_ANNOUNCE_TOKEN` 覆盖。
+`GET /lookup?code=...` 在持有设备 token 之前调用，只接受格式正确且仍有效的
+配对码，并继续按来源 IP 限流。

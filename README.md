@@ -21,7 +21,7 @@ Windows 单机 AI 短剧生产工具的 **v2 全量重写分支**。
 - 模型路由：配置优先级（默认 → 全局 → 工程）+ 供应商状态（key 只回显有无/打码前缀）+ 阿里百炼/火山引擎方舟/MiniMax/DeepSeek 四家供应商目录、自动拉取并缓存模型列表与类型/调用方式识别（供应商页模型列表默认折叠，不展示系统自动配置的文本/图片等角色卡片） + 内置 ComfyUI 工作流目录（v1 迁入）+ 本地 OpenAI-compatible text/image/video（同步 + 异步 Sora）/TTS/ASR 转写/字幕回填、VLM 视觉分析/视频逐镜头描述/图片局部重绘、素材源目录/搜索、3D 白模（含 AI 生成）+ ComfyUI workflow（image/video/audio）；云端作业/Agent 调用统一走花费与预算门禁
 - 本地模型部署：`config/models.lock.yaml` 清单；`sdwd models list/status/plan/install/verify`；ModelScope 优先 → hf-mirror 回落、`.part` 续传、size+sha256 校验、离线 `--file` 导入；HTTP 只读 `/api/v1/models` + 配置页只读面板
 - 素材：上传/入库体检/缩略图、原文件名 `name` 标签、按名称/类型/审阅/体检/缺失搜索筛选、回收站/恢复/彻底删除（用户确认）；标签追加/移除（removed_at）、前端 chips
-- 审阅：通过/打回/返工写入 `review=...` 标签 + review_note 记录 + 批量审阅/汇总计数 + 前端操作
+- 审阅：通过/打回/修改写入 `review=...` 标签 + review_note 记录 + 批量审阅/汇总计数 + 前端操作
 - OpenAPI/TS 契约生成：Rust DTO → `/api/v1/openapi.json` → 前端类型别名，生成物 diff 门禁
 - 工程分支：每工程默认 `main`、新建/切换/按分支隔离时间轴 revision；前端时间轴分支条；素材仍是工程级共享
 - 工程打包：`.sdwpack` v2（manifest + 素材文件 + 每分支时间轴）、兼容 v1 导入、下载、导入（新工程 + 素材重建 + 分支/时间轴重映射）、逐项校验、前端入口
@@ -40,7 +40,8 @@ Windows 单机 AI 短剧生产工具的 **v2 全量重写分支**。
   工作流 DAG 画布、提示词编译表单、平台发布表单、Adobe 导入/导出对话框；使用 Rune headless
   `Runtime` 与真实服务测试（`cargo test -p sdw-desktop`），见
   [docs/v2/rune-desktop.md](docs/v2/rune-desktop.md)
-- Android WebView 客户端：配对码 P2P/局域网配置、加载 `/ui/`、非 http(s) scheme 拒绝、release 自签 APK
+- Android Rune 原生客户端：保留扫码/配对码/P2P/局域网连接，连接成功后直接进入共享 Rune 界面，
+  窄屏按安全区上下堆叠，视频预览走 Android MediaCodec，release 自签 APK
 - 手机配对：自签 CA 指纹二维码 + 一次性 6 位配对码（10 分钟、一次性、只留最近 5 个）、设备 token 只存 SHA-256、列表打码前缀、撤销立即 401；没有 CA 指纹时拒绝出码；P2P 仅如实返回未启用
 - 真机验收：Windows Rune 原生 UI（UIAutomation：九个工作台/Agent/托盘/单实例/关窗后台+再次打开恢复/缺省骨架/真实上传与拖放/签名校验/`SDW_TOKEN` 回环 Cookie/启动失败诊断/运行中覆盖安装/65MB 413/自动更新真实静默安装）、Android 模拟器/真机脚本（非法地址 + `ui_ready` + 截图）
 - Authenticode 签名流水线：`sign-pe.sh` + `SDW_CODESIGN_PFX`/`CERT+KEY`，拒绝 TLS 证书；测试自签名在 VM 里 `Get-AuthenticodeSignature = Valid`
@@ -110,7 +111,7 @@ target/debug/sdwd models status
 # Windows 安装包（需要 mingw-w64 + NSIS + Windows target）
 scripts/windows/build-windows.sh --skip-ui
 
-# Android release APK（需要 Android SDK 34 + Build-Tools 35 + JDK 17）
+# Android release APK（需要 Android SDK 34 + Build-Tools 35 + NDK + Rust Android target + JDK 17）
 scripts/android/build-apk.sh
 
 # 一键打 Windows + Android；Windows 包默认自动发布到更新站点
@@ -168,7 +169,7 @@ cargo test --workspace          # 领域/契约/仓储/应用/HTTP 集成
 scripts/check-arch.sh           # 依赖方向 / 直接 fetch / HTTP 层 SQL
 scripts/check-packaging.sh      # 安装脚本 / APK 壳 / 演练开关门禁 / 产物冒烟
 scripts/windows/build-windows.sh --skip-ui   # Windows 安装包
-scripts/android/build-apk.sh                 # Android release APK（自动自签 + 16 KB 对齐）
+scripts/android/build-apk.sh                 # Android Rune release APK（编译 .so + 自动自签 + 16 KB 对齐）
 scripts/perf.sh                              # 大工程性能/长稳压测（release，见 docs/v2/performance.md）
 
 # 真机/模拟器验收（需要设备，参数见 docs/v2/packaging.md）

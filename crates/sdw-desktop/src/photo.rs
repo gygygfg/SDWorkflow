@@ -509,7 +509,7 @@ impl PhotoDoc {
         self.push_undo();
         match kind {
             Adjust::Brighten(delta) => {
-                for px in self.base.chunks_exact_mut(4) {
+                for px in self.base.as_chunks_mut::<4>().0 {
                     for c in &mut px[..3] {
                         *c = (*c as i32 + delta).clamp(0, 255) as u8;
                     }
@@ -517,7 +517,7 @@ impl PhotoDoc {
             }
             Adjust::Contrast(amount) => {
                 let f = (259.0 * (amount as f64 + 255.0)) / (255.0 * (259.0 - amount as f64));
-                for px in self.base.chunks_exact_mut(4) {
+                for px in self.base.as_chunks_mut::<4>().0 {
                     for c in &mut px[..3] {
                         let v = f * (*c as f64 - 128.0) + 128.0;
                         *c = v.round().clamp(0.0, 255.0) as u8;
@@ -526,7 +526,7 @@ impl PhotoDoc {
             }
             Adjust::Saturate(amount) => {
                 let f = 1.0 + amount as f32 / 100.0;
-                for px in self.base.chunks_exact_mut(4) {
+                for px in self.base.as_chunks_mut::<4>().0 {
                     let l = 0.299 * px[0] as f32 + 0.587 * px[1] as f32 + 0.114 * px[2] as f32;
                     for c in &mut px[..3] {
                         *c = (l + (*c as f32 - l) * f).round().clamp(0.0, 255.0) as u8;
@@ -534,7 +534,7 @@ impl PhotoDoc {
                 }
             }
             Adjust::Grayscale => {
-                for px in self.base.chunks_exact_mut(4) {
+                for px in self.base.as_chunks_mut::<4>().0 {
                     let v = (0.299 * px[0] as f32 + 0.587 * px[1] as f32 + 0.114 * px[2] as f32)
                         .round() as u8;
                     px[0] = v;
@@ -543,7 +543,7 @@ impl PhotoDoc {
                 }
             }
             Adjust::Invert => {
-                for px in self.base.chunks_exact_mut(4) {
+                for px in self.base.as_chunks_mut::<4>().0 {
                     px[0] = 255 - px[0];
                     px[1] = 255 - px[1];
                     px[2] = 255 - px[2];
@@ -579,7 +579,12 @@ impl PhotoDoc {
 
     pub fn composite(&self) -> Vec<u8> {
         let mut out = self.base.clone();
-        for (dst, src) in out.chunks_exact_mut(4).zip(self.ink.chunks_exact(4)) {
+        for (dst, src) in out
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(self.ink.as_chunks::<4>().0)
+        {
             let a = src[3] as f32 / 255.0;
             if a > 0.0 {
                 blend_over(dst, [src[0], src[1], src[2], 255], a);
@@ -599,7 +604,7 @@ impl PhotoDoc {
             "底图".to_string(),
             encode_png(self.width, self.height, &self.base)?,
         ));
-        let has_ink = self.ink.chunks_exact(4).any(|px| px[3] > 0);
+        let has_ink = self.ink.as_chunks::<4>().0.iter().any(|px| px[3] > 0);
         if has_ink {
             layers.push((
                 "标注层".to_string(),
@@ -640,7 +645,12 @@ pub const PHOTO_MAX_SIDE: u32 = MAX_EDIT_SIDE;
 
 fn build_pixels(width: u32, height: u32, base: &[u8], ink: &[u8]) -> Pixels {
     let mut out = base.to_vec();
-    for (dst, src) in out.chunks_exact_mut(4).zip(ink.chunks_exact(4)) {
+    for (dst, src) in out
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(ink.as_chunks::<4>().0)
+    {
         let a = src[3] as f32 / 255.0;
         if a > 0.0 {
             blend_over(dst, [src[0], src[1], src[2], 255], a);
@@ -800,10 +810,10 @@ pub fn parse_hex(color: &str) -> Option<[u8; 4]> {
 
 fn font_candidates() -> Vec<String> {
     let mut list = Vec::new();
-    if let Ok(p) = std::env::var("SDW_FONT_PATH") {
-        if !p.trim().is_empty() {
-            list.push(p);
-        }
+    if let Ok(p) = std::env::var("SDW_FONT_PATH")
+        && !p.trim().is_empty()
+    {
+        list.push(p);
     }
     if cfg!(windows) {
         let win = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
@@ -844,10 +854,10 @@ fn font_candidates() -> Vec<String> {
 
 fn load_font() -> Result<Vec<u8>, String> {
     for path in font_candidates() {
-        if let Ok(bytes) = std::fs::read(&path) {
-            if !bytes.is_empty() {
-                return Ok(bytes);
-            }
+        if let Ok(bytes) = std::fs::read(&path)
+            && !bytes.is_empty()
+        {
+            return Ok(bytes);
         }
     }
     Err("没有找到可用的系统字体（可用 SDW_FONT_PATH 指定 .ttf/.ttc/.otf）".into())
@@ -944,7 +954,7 @@ pub fn raster_text(text: &str, px: f32, color: [u8; 4]) -> Result<(u32, u32, Vec
 
     // tiny-skia 输出预乘 RGBA；转换为非预乘供标注层 alpha 混合。
     let mut raw = pixmap.take();
-    for px in raw.chunks_exact_mut(4) {
+    for px in raw.as_chunks_mut::<4>().0 {
         let a = px[3];
         if a > 0 && a < 255 {
             for c in &mut px[..3] {
@@ -961,7 +971,7 @@ mod tests {
 
     #[test]
     fn brush_rect_undo_and_crop_change_pixels() {
-        let base = vec![20u8, 22, 28, 255].repeat(64 * 64);
+        let base = [20u8, 22, 28, 255].repeat(64 * 64);
         let mut doc = PhotoDoc::from_rgba("a1".into(), "test.png".into(), 64, 64, base);
         let before = doc.composite();
         doc.stroke([10.0, 10.0], [40.0, 20.0], 4.0, [255, 0, 0, 255], false);
@@ -979,7 +989,7 @@ mod tests {
         let png = doc.to_png().unwrap();
         assert!(png.starts_with(&[0x89, b'P', b'N', b'G']));
         let layers = doc.layer_pngs().unwrap();
-        assert!(layers.len() >= 1);
+        assert!(!layers.is_empty());
     }
 
     #[test]
@@ -987,7 +997,7 @@ mod tests {
         match raster_text("测试 SD", 32.0, [255, 255, 255, 255]) {
             Ok((w, h, rgba)) => {
                 assert!(w > 8 && h > 8);
-                assert!(rgba.chunks_exact(4).any(|px| px[3] > 0));
+                assert!(rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 0));
             }
             Err(err) if err.contains("没有找到") => {}
             Err(err) => panic!("raster_text failed: {err}"),
@@ -996,7 +1006,7 @@ mod tests {
 
     #[test]
     fn adjust_grayscale_sets_channels_equal() {
-        let base = vec![200u8, 100, 50, 255].repeat(16 * 16);
+        let base = [200u8, 100, 50, 255].repeat(16 * 16);
         let mut doc = PhotoDoc::from_rgba("a1".into(), "t".into(), 16, 16, base);
         doc.adjust(Adjust::Grayscale);
         let out = doc.composite();
@@ -1006,7 +1016,7 @@ mod tests {
 
     #[test]
     fn line_ellipse_and_bucket_fill_work_on_composite() {
-        let base = vec![0u8, 0, 0, 255].repeat(32 * 32);
+        let base = [0u8, 0, 0, 255].repeat(32 * 32);
         let mut doc = PhotoDoc::from_rgba("a1".into(), "t".into(), 32, 32, base);
         doc.draw_line([2.0, 2.0], [28.0, 2.0], 2.0, [255, 0, 0, 255]);
         assert_eq!(doc.pixel_at(15, 2).unwrap()[..3], [255, 0, 0]);

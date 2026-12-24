@@ -2,7 +2,8 @@
 //!
 //! 服务端已经展开了一份草稿目录，但草稿里的媒体路径仍指向 `$SDW_HOME/exports`。
 //! 安装时会把媒体路径重写到剪映草稿库中的新目录，补齐媒体池并同步
-//! `root_meta_info.json`；Windows 上启动后再通过 UIAutomation 点开刚安装的草稿。
+//! `root_meta_info.json`；启动时把草稿目录作为启动参数传入，Windows 再以
+//! UIAutomation 打开首页卡片作为不同剪映版本的回退。
 
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -99,6 +100,7 @@ fn activate_installed_draft(draft_name: &str) -> Result<(), String> {
     let output = Command::new(&helper)
         .arg("--activate-jianying-draft")
         .arg(draft_name)
+        .arg("--direct-launch")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -220,20 +222,12 @@ pub fn extract_draft_zip(bytes: &[u8], key: &str) -> Result<ExtractedDraft, Stri
 }
 
 pub fn launch_draft(draft_dir: &Path, app: &Path) -> Result<(), String> {
-    let mut command = if is_macos_app(app) {
-        let mut command = Command::new("open");
-        command.arg("-a").arg(app);
-        if !cfg!(windows) {
-            command.arg(draft_dir);
-        }
-        command
-    } else {
-        let mut command = Command::new(app);
-        if !cfg!(windows) {
-            command.arg(draft_dir);
-        }
-        command
-    };
+    let (program, args) = launch_command_parts(draft_dir, app);
+    let mut command = Command::new(program);
+    command.args(args);
+    if !is_macos_app(app) {
+        command.current_dir(draft_dir);
+    }
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -241,6 +235,24 @@ pub fn launch_draft(draft_dir: &Path, app: &Path) -> Result<(), String> {
         .spawn()
         .map(|_| ())
         .map_err(|error| format!("{}：{error}", app.display()))
+}
+
+fn launch_command_parts(draft_dir: &Path, app: &Path) -> (PathBuf, Vec<std::ffi::OsString>) {
+    if is_macos_app(app) {
+        (
+            PathBuf::from("open"),
+            vec![
+                std::ffi::OsString::from("-a"),
+                app.as_os_str().to_os_string(),
+                draft_dir.as_os_str().to_os_string(),
+            ],
+        )
+    } else {
+        (
+            app.to_path_buf(),
+            vec![draft_dir.as_os_str().to_os_string()],
+        )
+    }
 }
 
 pub fn locate_jianying_app() -> Option<PathBuf> {
@@ -1418,5 +1430,17 @@ mod tests {
             draft.to_string_lossy()
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn launch_command_uses_the_draft_path_as_a_startup_argument() {
+        let draft = Path::new(r"C:\Drafts\SDWorkflow_Demo");
+        let app = Path::new(r"C:\JianyingPro\JianyingPro.exe");
+        let (program, args) = launch_command_parts(draft, app);
+        assert_eq!(program, app);
+        assert_eq!(
+            args.last().and_then(|value| value.to_str()),
+            Some(r"C:\Drafts\SDWorkflow_Demo")
+        );
     }
 }

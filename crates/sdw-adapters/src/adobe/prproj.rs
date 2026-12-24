@@ -133,7 +133,7 @@ pub fn read_prproj(bytes: &[u8]) -> Result<PrProject, String> {
         for track in &mut tracks {
             let key = (track.kind as u8, track.index);
             let seen = used.entry(key).or_insert(0);
-            track.index = track.index + *seen * 1000;
+            track.index += *seen * 1000;
             *seen += 1;
         }
 

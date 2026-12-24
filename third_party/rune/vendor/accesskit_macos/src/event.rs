@@ -472,11 +472,7 @@ fn is_character_step_text_runs<'a>(
     }
 }
 
-fn is_word_step_forward<'a>(
-    from: &TextPosition<'a>,
-    to: &TextPosition<'a>,
-    to_u16: usize,
-) -> bool {
+fn is_word_step_forward<'a>(from: &TextPosition<'a>, to: &TextPosition<'a>, to_u16: usize) -> bool {
     let ws1 = from.forward_to_word_start();
     let ws1_u16 = ws1.to_global_utf16_index();
     if to_u16 == ws1_u16 {
@@ -502,11 +498,7 @@ fn is_word_step_backward<'a>(from: &TextPosition<'a>, to_u16: usize) -> bool {
     !from.is_document_start() && from.backward_to_word_start().to_global_utf16_index() == to_u16
 }
 
-fn is_line_end_target<'a>(
-    from: &TextPosition<'a>,
-    to: &TextPosition<'a>,
-    to_u16: usize,
-) -> bool {
+fn is_line_end_target<'a>(from: &TextPosition<'a>, to: &TextPosition<'a>, to_u16: usize) -> bool {
     let line_end = from.forward_to_line_end();
     let line_end_u16 = line_end.to_global_utf16_index();
     if to_u16 == line_end_u16 {
@@ -954,8 +946,14 @@ fn derive_text_selection_change(
     } else if old_node.supports_text_ranges() {
         let sel = has_valid_text_run_selection(old_node).then(|| {
             (
-                old_node.text_selection_anchor().unwrap().to_global_usv_index(),
-                old_node.text_selection_focus().unwrap().to_global_usv_index(),
+                old_node
+                    .text_selection_anchor()
+                    .unwrap()
+                    .to_global_usv_index(),
+                old_node
+                    .text_selection_focus()
+                    .unwrap()
+                    .to_global_usv_index(),
             )
         });
         (old_node.document_end().to_global_usv_index(), sel)
@@ -973,8 +971,14 @@ fn derive_text_selection_change(
     } else if new_node.supports_text_ranges() {
         let sel = has_valid_text_run_selection(new_node).then(|| {
             (
-                new_node.text_selection_anchor().unwrap().to_global_usv_index(),
-                new_node.text_selection_focus().unwrap().to_global_usv_index(),
+                new_node
+                    .text_selection_anchor()
+                    .unwrap()
+                    .to_global_usv_index(),
+                new_node
+                    .text_selection_focus()
+                    .unwrap()
+                    .to_global_usv_index(),
             )
         });
         (new_node.document_end().to_global_usv_index(), sel)
@@ -982,7 +986,14 @@ fn derive_text_selection_change(
         (0, None)
     };
 
-    classify_edit(old_len, new_len, old_sel, new_sel, state_sync, changed_focus)
+    classify_edit(
+        old_len,
+        new_len,
+        old_sel,
+        new_sel,
+        state_sync,
+        changed_focus,
+    )
 }
 
 // This type is designed to be safe to create on a non-main thread
@@ -1420,7 +1431,12 @@ mod tests {
         run
     }
 
-    fn make_sel(anchor_node: NodeId, anchor_idx: usize, focus_node: NodeId, focus_idx: usize) -> TextSelection {
+    fn make_sel(
+        anchor_node: NodeId,
+        anchor_idx: usize,
+        focus_node: NodeId,
+        focus_idx: usize,
+    ) -> TextSelection {
         TextSelection {
             anchor: AkTextPosition {
                 node: anchor_node,
@@ -1702,21 +1718,36 @@ mod tests {
 
         // Shift+Right: extend forward by 1 character (0..1).
         let changes = update_single_line_selection(&ctx, 0, 1, NodeId(1));
-        assert_eq!(changes[0].1.change_type, TextStateChangeType::SelectionExtend);
+        assert_eq!(
+            changes[0].1.change_type,
+            TextStateChangeType::SelectionExtend
+        );
         assert_eq!(changes[0].1.direction, TextSelectionDirection::Next);
-        assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Character);
+        assert_eq!(
+            changes[0].1.granularity,
+            TextSelectionGranularity::Character
+        );
 
         // Shift+Option+Right: extend forward to end of word (0..5).
         let changes = update_single_line_selection(&ctx, 0, 5, NodeId(1));
-        assert_eq!(changes[0].1.change_type, TextStateChangeType::SelectionExtend);
+        assert_eq!(
+            changes[0].1.change_type,
+            TextStateChangeType::SelectionExtend
+        );
         assert_eq!(changes[0].1.direction, TextSelectionDirection::Next);
         assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Word);
 
         // Shift+Left: shrink non-empty selection by 1 character (0..4).
         let changes = update_single_line_selection(&ctx, 0, 4, NodeId(1));
-        assert_eq!(changes[0].1.change_type, TextStateChangeType::SelectionExtend);
+        assert_eq!(
+            changes[0].1.change_type,
+            TextStateChangeType::SelectionExtend
+        );
         assert_eq!(changes[0].1.direction, TextSelectionDirection::Previous);
-        assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Character);
+        assert_eq!(
+            changes[0].1.granularity,
+            TextSelectionGranularity::Character
+        );
 
         // Right arrow collapses forward selection 0..4 to its right edge 4..4 -> Next.
         let changes = update_single_line_selection(&ctx, 4, 4, NodeId(1));
@@ -1726,19 +1757,31 @@ mod tests {
 
         // Shift+Left from caret 4..4 -> backward selection 4..3.
         let changes = update_single_line_selection(&ctx, 4, 3, NodeId(1));
-        assert_eq!(changes[0].1.change_type, TextStateChangeType::SelectionExtend);
+        assert_eq!(
+            changes[0].1.change_type,
+            TextStateChangeType::SelectionExtend
+        );
         assert_eq!(changes[0].1.direction, TextSelectionDirection::Previous);
-        assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Character);
+        assert_eq!(
+            changes[0].1.granularity,
+            TextSelectionGranularity::Character
+        );
 
         // Shift+Right shrinks 1-char backward selection 4..3 back to caret 4..4 -> Next + Character.
         let changes = update_single_line_selection(&ctx, 4, 4, NodeId(1));
         assert_eq!(changes[0].1.change_type, TextStateChangeType::SelectionMove);
         assert_eq!(changes[0].1.direction, TextSelectionDirection::Next);
-        assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Character);
+        assert_eq!(
+            changes[0].1.granularity,
+            TextSelectionGranularity::Character
+        );
 
         // Cmd+A: select all (0..11) -> SelectionExtend + Document.
         let changes = update_single_line_selection(&ctx, 0, 11, NodeId(1));
-        assert_eq!(changes[0].1.change_type, TextStateChangeType::SelectionExtend);
+        assert_eq!(
+            changes[0].1.change_type,
+            TextStateChangeType::SelectionExtend
+        );
         assert_eq!(changes[0].1.direction, TextSelectionDirection::Next);
         assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Document);
 
@@ -1798,15 +1841,24 @@ mod tests {
         assert_eq!(changes[0].1.change_type, TextStateChangeType::Edit);
         assert_eq!(changes[0].1.edit_type, Some(TextEditType::Delete));
         assert_eq!(changes[0].1.direction, TextSelectionDirection::Previous);
-        assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Character);
+        assert_eq!(
+            changes[0].1.granularity,
+            TextSelectionGranularity::Character
+        );
 
         // Select "worl" (6..10), then type '!' -> replaces selection with 1 char -> Edit + Typing.
-        assert_eq!(update_single_line_selection(&ctx, 6, 10, NodeId(1)).len(), 1);
+        assert_eq!(
+            update_single_line_selection(&ctx, 6, 10, NodeId(1)).len(),
+            1
+        );
         let changes = update_text("hello !", &[6], 7, 7);
         assert_eq!(changes[0].1.change_type, TextStateChangeType::Edit);
         assert_eq!(changes[0].1.edit_type, Some(TextEditType::Typing));
         assert_eq!(changes[0].1.direction, TextSelectionDirection::Next);
-        assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Character);
+        assert_eq!(
+            changes[0].1.granularity,
+            TextSelectionGranularity::Character
+        );
     }
 
     #[test]
@@ -1817,8 +1869,11 @@ mod tests {
         let mut input = Node::new(Role::MultilineTextInput);
         input.set_children(vec![NodeId(2), NodeId(3)]);
         input.set_text_selection(make_sel(NodeId(3), 0, NodeId(3), 0));
-        let run0 = make_run("a😀b
-", &[]);
+        let run0 = make_run(
+            "a😀b
+",
+            &[],
+        );
         let run1 = make_run("tail", &[]);
         let ctx = make_context(TreeUpdate {
             nodes: vec![
@@ -1865,7 +1920,10 @@ mod tests {
         );
         assert_eq!(changes[0].1.change_type, TextStateChangeType::SelectionMove);
         assert_eq!(changes[0].1.direction, TextSelectionDirection::Previous);
-        assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Character);
+        assert_eq!(
+            changes[0].1.granularity,
+            TextSelectionGranularity::Character
+        );
 
         let mut step2 = Node::new(Role::MultilineTextInput);
         step2.set_children(vec![NodeId(2)]);
@@ -1881,14 +1939,20 @@ mod tests {
         );
         assert_eq!(changes[0].1.change_type, TextStateChangeType::SelectionMove);
         assert_eq!(changes[0].1.direction, TextSelectionDirection::Previous);
-        assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Character);
+        assert_eq!(
+            changes[0].1.granularity,
+            TextSelectionGranularity::Character
+        );
     }
 
     #[test]
     fn double_click_word_selection_reports_word_granularity() {
         let ctx = make_single_line_input("hello world", &[6], 2, 2, NodeId(1));
         let changes = update_single_line_selection(&ctx, 0, 5, NodeId(1));
-        assert_eq!(changes[0].1.change_type, TextStateChangeType::SelectionExtend);
+        assert_eq!(
+            changes[0].1.change_type,
+            TextStateChangeType::SelectionExtend
+        );
         assert_eq!(changes[0].1.direction, TextSelectionDirection::Next);
         assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Word);
     }
@@ -1935,7 +1999,10 @@ mod tests {
         );
         assert!(!changes[0].1.changed_focus);
         assert!(changes[0].1.state_sync);
-        assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Character);
+        assert_eq!(
+            changes[0].1.granularity,
+            TextSelectionGranularity::Character
+        );
     }
 
     #[test]
@@ -1971,7 +2038,10 @@ mod tests {
         let changes = update_long("hello world\nsecond line", 1, 1);
         assert_eq!(changes[0].1.change_type, TextStateChangeType::SelectionMove);
         assert_eq!(changes[0].1.direction, TextSelectionDirection::Next);
-        assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Character);
+        assert_eq!(
+            changes[0].1.granularity,
+            TextSelectionGranularity::Character
+        );
 
         // Word forward (1 -> 5, "hello| world").
         let changes = update_long("hello world\nsecond line", 5, 5);
@@ -1985,9 +2055,15 @@ mod tests {
 
         // Extend forward by 1 char.
         let changes = update_long("hello world\nsecond line", 17, 18);
-        assert_eq!(changes[0].1.change_type, TextStateChangeType::SelectionExtend);
+        assert_eq!(
+            changes[0].1.change_type,
+            TextStateChangeType::SelectionExtend
+        );
         assert_eq!(changes[0].1.direction, TextSelectionDirection::Next);
-        assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Character);
+        assert_eq!(
+            changes[0].1.granularity,
+            TextSelectionGranularity::Character
+        );
 
         // Type '!' at end.
         assert_eq!(update_long("hello world\nsecond line", 23, 23).len(), 1);
@@ -1995,14 +2071,20 @@ mod tests {
         assert_eq!(changes[0].1.change_type, TextStateChangeType::Edit);
         assert_eq!(changes[0].1.edit_type, Some(TextEditType::Typing));
         assert_eq!(changes[0].1.direction, TextSelectionDirection::Next);
-        assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Character);
+        assert_eq!(
+            changes[0].1.granularity,
+            TextSelectionGranularity::Character
+        );
 
         // Backspace '!'.
         let changes = update_long("hello world\nsecond line", 23, 23);
         assert_eq!(changes[0].1.change_type, TextStateChangeType::Edit);
         assert_eq!(changes[0].1.edit_type, Some(TextEditType::Delete));
         assert_eq!(changes[0].1.direction, TextSelectionDirection::Previous);
-        assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Character);
+        assert_eq!(
+            changes[0].1.granularity,
+            TextSelectionGranularity::Character
+        );
     }
 
     #[test]

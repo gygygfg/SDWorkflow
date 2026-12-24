@@ -40,38 +40,38 @@ export const projectsApi = {
 		api.get<List<Asset>>(
 			`/api/v1/projects/${encodeURIComponent(id)}/assets${queryString({ limit, cursor })}`,
 		),
-	uploadAsset: (id: string, file: File) =>
+	uploadAsset: (id: string, file: File, manual = true) =>
 		api.postBytes<Data<Asset>>(
 			`/api/v1/projects/${encodeURIComponent(id)}/assets`,
 			file,
 			file.name,
+			{ manual: manual ? undefined : "false" },
 		),
 };
 
 export const assetsApi = {
 	get: (id: string) =>
 		api.get<Data<Asset>>(`/api/v1/assets/${encodeURIComponent(id)}`),
+	versions: (id: string) =>
+		api.get<List<Asset>>(
+			`/api/v1/assets/${encodeURIComponent(id)}/versions`,
+		),
 	labels: (id: string) =>
 		api.get<List<AssetLabel>>(
 			`/api/v1/assets/${encodeURIComponent(id)}/labels`,
 		),
-	addLabel: (id: string, key: string, value: string) =>
-		api.post<Data<AssetLabel>>(
-			`/api/v1/assets/${encodeURIComponent(id)}/labels`,
-			{
-				key,
-				value,
-			},
-		),
-	removeLabel: (id: string, key: string, value: string) =>
-		api.post(`/api/v1/assets/${encodeURIComponent(id)}/labels/remove`, {
-			key,
-			value,
-		}),
-	review: (id: string, action: ReviewAction, note = "") =>
+	review: (
+		id: string,
+		action: ReviewAction,
+		note = "",
+		parameters?: Record<string, unknown>,
+	) =>
 		api.post<Data<Asset>>(`/api/v1/assets/${encodeURIComponent(id)}/review`, {
 			action,
 			note,
+			...(parameters && Object.keys(parameters).length > 0
+				? { parameters }
+				: {}),
 		}),
 	reviews: (id: string) =>
 		api.get<List<ReviewNote>>(
@@ -120,12 +120,16 @@ export const assetsApi = {
 		assetIds: string[];
 		action: ReviewAction;
 		note?: string;
+		parameters?: Record<string, unknown>;
 		projectId?: string;
 	}) =>
 		api.post<Data<BatchReview>>("/api/v1/assets/review", {
 			asset_ids: input.assetIds,
 			action: input.action,
 			note: input.note ?? "",
+			...(input.parameters && Object.keys(input.parameters).length > 0
+				? { parameters: input.parameters }
+				: {}),
 			project_id: input.projectId,
 		}),
 	reviewSummary: (projectId: string) =>

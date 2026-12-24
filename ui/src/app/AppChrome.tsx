@@ -325,6 +325,9 @@ type DeskRouterProps = {
 	onOpenEditor: (assetId?: string) => void;
 	pendingAssetId: string | null;
 	onFocusConsumed: () => void;
+	onOpenReview: (assetId: string) => void;
+	pendingReviewAssetId: string | null;
+	onReviewFocusConsumed: () => void;
 	onAdobeFile: (file: File) => void;
 	configCategory: ConfigCategory | null;
 	onConfigCategoryChange: (category: ConfigCategory) => void;
@@ -340,6 +343,9 @@ export function DeskRouter({
 	onOpenEditor,
 	pendingAssetId,
 	onFocusConsumed,
+	onOpenReview,
+	pendingReviewAssetId,
+	onReviewFocusConsumed,
 	onAdobeFile,
 	configCategory,
 	onConfigCategoryChange,
@@ -366,10 +372,17 @@ export function DeskRouter({
 					onGoConfig={() => onSelectView("config")}
 					focusAssetId={pendingAssetId}
 					onFocusConsumed={onFocusConsumed}
+					onOpenReview={onOpenReview}
 				/>
 			);
 		case "review":
-			return <ReviewDesk projectId={projectId} />;
+			return (
+				<ReviewDesk
+					projectId={projectId}
+					focusAssetId={pendingReviewAssetId}
+					onFocusConsumed={onReviewFocusConsumed}
+				/>
+			);
 		case "jobs":
 			return <JobsDesk projectId={projectId} />;
 		case "blockout":

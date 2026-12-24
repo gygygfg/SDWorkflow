@@ -122,7 +122,7 @@ pub fn key_path(_home: &Path) -> PathBuf {
 }
 
 fn load_or_create_key(path: &Path) -> anyhow::Result<SecretKey> {
-    if let Some(text) = std::fs::read_to_string(path).ok() {
+    if let Ok(text) = std::fs::read_to_string(path) {
         let raw = text.trim();
         if raw.len() == 64 {
             let mut bytes = [0u8; 32];
@@ -363,6 +363,14 @@ pub async fn publish_pairing_code(state: &AppState, code: &str, expires_at: i64)
     let Some(ticket) = state.p2p.ticket() else {
         return;
     };
+    let Some(token) = coord_announce_token(state) else {
+        crate::logging::log(
+            crate::logging::Level::Warn,
+            "p2p_coord_token_missing",
+            json!({"error": "协调服务发布需要 SDW_RELAY_ENROLL_TOKEN 或 SDW_P2P_ANNOUNCE_TOKEN"}),
+        );
+        return;
+    };
     let Ok(ticket) = serde_json::to_value(&ticket) else {
         return;
     };
@@ -390,6 +398,7 @@ pub async fn publish_pairing_code(state: &AppState, code: &str, expires_at: i64)
     };
     match client
         .post(format!("{coord}/announce"))
+        .bearer_auth(token)
         .json(&body)
         .send()
         .await
@@ -416,6 +425,18 @@ pub async fn publish_pairing_code(state: &AppState, code: &str, expires_at: i64)
             );
         }
     }
+}
+
+fn coord_announce_token(state: &AppState) -> Option<String> {
+    if let Ok(token) = std::env::var("SDW_P2P_ANNOUNCE_TOKEN") {
+        let token = token.trim().to_string();
+        if !token.is_empty() {
+            return Some(token);
+        }
+    }
+    crate::relay::enroll_config(&state.home)
+        .map(|config| config.token.trim().to_string())
+        .filter(|token| !token.is_empty())
 }
 
 // ---------------------------------------------------------------- 状态

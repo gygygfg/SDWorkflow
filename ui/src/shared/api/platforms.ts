@@ -14,9 +14,10 @@ export const platformsApi = {
 	list: () => api.get<Data<PlatformsResponse>>("/api/v1/platforms"),
 	get: (id: string) =>
 		api.get<Data<Platform>>(`/api/v1/platforms/${encodeURIComponent(id)}`),
-	login: (id: string) =>
+	login: (id: string, projectId?: string | null) =>
 		api.post<Data<PlatformLoginStart>>(
 			`/api/v1/platforms/${encodeURIComponent(id)}/login`,
+			projectId ? { project_id: projectId } : {},
 		),
 	loginStatus: (id: string, sessionId: string) =>
 		api.get<Data<PlatformLoginStatus>>(

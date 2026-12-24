@@ -1,9 +1,12 @@
 //! 受控 Python 3 脚本执行。
 //!
-//! 这是“临时目录 + 最小环境变量 + 超时 + 输出上限”的受控执行，不是完整 OS 沙箱。
+//! Agent 工具使用当前工程工作区，保留脚本与产物；临时入口仍供单测和环境自检使用。
+//! 所有执行都采用最小环境变量、超时和输出上限，这不是完整 OS 沙箱。
 
 use std::fs;
 use std::io::Read;
+use std::path::Path;
+#[cfg(test)]
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,8 +29,10 @@ pub struct PythonRunResult {
     pub timed_out: bool,
     pub truncated: bool,
     pub elapsed_ms: u64,
+    pub workspace: String,
 }
 
+#[cfg(test)]
 pub fn run_python(code: &str, timeout: Duration) -> Result<PythonRunResult, String> {
     let code = code.trim();
     if code.is_empty() {
@@ -42,20 +47,84 @@ pub fn run_python(code: &str, timeout: Duration) -> Result<PythonRunResult, Stri
     let (program, prefix) = find_python()
         .ok_or_else(|| "未找到 Python 3；请安装 Python 或设置 SDW_PYTHON".to_string())?;
     let workdir = create_workdir()?;
-    let outcome = run_in_workdir(&program, &prefix, &workdir, code, timeout);
+    let script_path = workdir.join("script.py");
+    let outcome = run_in_workdir(
+        &program,
+        &prefix,
+        &workdir,
+        &script_path,
+        code,
+        timeout,
+        &[],
+    );
     let _ = fs::remove_dir_all(&workdir);
     outcome
+}
+
+#[cfg(test)]
+pub fn run_python_in_workspace(
+    code: &str,
+    timeout: Duration,
+    workspace: &Path,
+) -> Result<PythonRunResult, String> {
+    run_python_in_workspace_with_env(code, timeout, workspace, &[])
+}
+
+pub fn run_python_in_workspace_with_env(
+    code: &str,
+    timeout: Duration,
+    workspace: &Path,
+    extra_env: &[(&str, &str)],
+) -> Result<PythonRunResult, String> {
+    let code = code.trim();
+    if code.is_empty() {
+        return Err("Python 代码不能为空".into());
+    }
+    if code.len() > MAX_CODE_BYTES {
+        return Err(format!("Python 代码超过 {MAX_CODE_BYTES} 字节上限"));
+    }
+    if code.contains('\0') {
+        return Err("Python 代码包含非法 NUL 字符".into());
+    }
+    let (program, prefix) = find_python()
+        .ok_or_else(|| "未找到 Python 3；请安装 Python 或设置 SDW_PYTHON".to_string())?;
+    fs::create_dir_all(workspace)
+        .and_then(|()| fs::create_dir_all(workspace.join("outputs")))
+        .and_then(|()| fs::create_dir_all(workspace.join("scripts")))
+        .and_then(|()| fs::create_dir_all(workspace.join("tmp")))
+        .map_err(|error| format!("准备 Agent 工作区失败: {error}"))?;
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::SeqCst);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let script_path = workspace
+        .join("scripts")
+        .join(format!("python-{}-{nanos}-{seq}.py", std::process::id()));
+    run_in_workdir(
+        &program,
+        &prefix,
+        workspace,
+        &script_path,
+        code,
+        timeout,
+        extra_env,
+    )
 }
 
 fn run_in_workdir(
     program: &str,
     prefix: &[&str],
-    workdir: &PathBuf,
+    workdir: &Path,
+    script_path: &Path,
     code: &str,
     timeout: Duration,
+    extra_env: &[(&str, &str)],
 ) -> Result<PythonRunResult, String> {
-    let script_path = workdir.join("script.py");
-    fs::write(&script_path, code).map_err(|error| format!("写入临时脚本失败: {error}"))?;
+    fs::write(script_path, code).map_err(|error| format!("写入临时脚本失败: {error}"))?;
+    let tmp_dir = workdir.join("tmp");
+    let _ = fs::create_dir_all(&tmp_dir);
+    let temp_root = if tmp_dir.is_dir() { &tmp_dir } else { workdir };
 
     let mut command = Command::new(program);
     command
@@ -64,16 +133,22 @@ fn run_in_workdir(
         .arg("-B")
         .arg("-X")
         .arg("utf8")
-        .arg("script.py")
+        .arg(script_path)
         .current_dir(workdir)
         .env_clear()
-        .env("TMPDIR", workdir)
-        .env("TMP", workdir)
-        .env("TEMP", workdir)
+        .env("HOME", workdir)
+        .env("USERPROFILE", workdir)
+        .env("SDW_WORKSPACE_ROOT", workdir)
+        .env("TMPDIR", temp_root)
+        .env("TMP", temp_root)
+        .env("TEMP", temp_root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
+    for (key, value) in extra_env {
+        command.env(key, value);
+    }
     for key in runtime_env_keys() {
         if let Ok(value) = std::env::var(key) {
             command.env(key, value);
@@ -130,6 +205,7 @@ fn run_in_workdir(
         timed_out,
         truncated: stdout_truncated || stderr_truncated,
         elapsed_ms: started.elapsed().as_millis() as u64,
+        workspace: workdir.to_string_lossy().into_owned(),
     })
 }
 
@@ -177,6 +253,7 @@ fn runtime_env_keys() -> &'static [&'static str] {
     }
 }
 
+#[cfg(test)]
 fn create_workdir() -> Result<PathBuf, String> {
     let seq = TEMP_SEQ.fetch_add(1, Ordering::SeqCst);
     let nanos = SystemTime::now()
@@ -243,6 +320,31 @@ mod tests {
         assert!(result.stdout.contains("sdw-agent-python-"));
         assert!(result.stderr.contains("hello"));
         assert!(!result.timed_out);
+    }
+
+    #[test]
+    fn workspace_run_preserves_scripts_and_outputs() {
+        if find_python().is_none() {
+            return;
+        }
+        let workspace = std::env::temp_dir().join(format!(
+            "sdw-python-workspace-{}-{}",
+            std::process::id(),
+            TEMP_SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        let result = run_python_in_workspace(
+            "from pathlib import Path\nPath('outputs/result.txt').write_text('ok', encoding='utf-8')\nprint(Path.cwd())",
+            Duration::from_secs(5),
+            &workspace,
+        )
+        .unwrap();
+        assert!(result.ok, "{result:?}");
+        assert!(result.stdout.contains(&workspace.display().to_string()));
+        assert_eq!(
+            fs::read_to_string(workspace.join("outputs/result.txt")).unwrap(),
+            "ok"
+        );
+        let _ = fs::remove_dir_all(workspace);
     }
 
     #[test]

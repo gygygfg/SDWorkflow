@@ -1,6 +1,6 @@
 # v2 配置默认值（最低优先级）
 # 用户配置页写入的全局/工程值会覆盖这里；环境变量只用于密钥，不作为普通配置来源。
-# Agent 工具审批：默认不拦截。写入 tools: [model_config_set] 或 all: true 后，
+# Agent 工具审批：默认不拦截。写入 tools: [workspace] 或 all: true 后，
 # Agent 调用对应工具前会挂起，等待用户在界面确认。
 # Agent 固定为通用助手身份，由程序内置，不提供身份切换，也不需要在这里配置。
 agent:
@@ -17,6 +17,16 @@ cost:
 desktop:
   default:
     close_behavior: tray
+    # Agent 输入框：ctrl_enter（Enter 换行，Ctrl+Enter 发送）或 enter（Enter 直接发送）
+    agent_send_mode: ctrl_enter
+
+# 手动导入素材后的审阅策略：开启时自动通过；关闭时保持待审并跳到审阅页。
+review:
+  manual_import:
+    auto_approve: false
+  # 使用视觉模型自动检查新进入审阅的图片/视频；启用会产生 Token 费用。
+  auto_check:
+    enabled: false
 
 models:
   # 配置了模型但未写 enabled 时自动启用；只有显式 enabled: false 才禁用。

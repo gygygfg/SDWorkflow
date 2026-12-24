@@ -26,6 +26,10 @@ export const jobsApi = {
 		}),
 	cancel: (id: string) =>
 		api.post<Data<Job>>(`/api/v1/jobs/${encodeURIComponent(id)}/cancel`),
+	remove: (id: string) =>
+		api.delete(
+			`/api/v1/jobs/${encodeURIComponent(id)}${queryString({ confirm: "true" })}`,
+		),
 	cancelMany: (jobIds: string[]) =>
 		api.post<Data<BatchCancelJobs>>("/api/v1/jobs/batch/cancel", {
 			job_ids: jobIds,

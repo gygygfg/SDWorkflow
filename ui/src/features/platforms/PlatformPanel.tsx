@@ -96,7 +96,7 @@ export function PlatformPanel({
 	});
 
 	const login = useMutation({
-		mutationFn: (id: string) => platformsApi.login(id),
+		mutationFn: (id: string) => platformsApi.login(id, projectId),
 		onSuccess: (response, id) => {
 			setLoginSession({ platform: id, sessionId: response.data.session_id });
 		},
@@ -118,7 +118,11 @@ export function PlatformPanel({
 			const status = (
 				query.state.data as { data?: PlatformLoginStatus } | undefined
 			)?.data?.status;
-			return status === "waiting_user" ? 2000 : false;
+			return status === "logged_in" ||
+				status === "failed" ||
+				status === "expired"
+				? false
+				: 1500;
 		},
 	});
 

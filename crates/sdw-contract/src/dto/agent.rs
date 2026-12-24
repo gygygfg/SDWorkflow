@@ -144,6 +144,20 @@ pub struct AgentChatResponse {
     pub messages: Vec<AgentMessageResponse>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct AgentExecuteRequest {
+    /// 允许 `sql`/`sqlite`（数据库副本）、`python` 或 `shell`（当前工作空间）。
+    pub language: String,
+    pub code: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct AgentExecuteResponse {
+    pub language: String,
+    #[schema(value_type = Object)]
+    pub result: serde_json::Value,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct ToolAskResponse {
     pub id: String,

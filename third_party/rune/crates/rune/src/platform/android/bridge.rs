@@ -29,6 +29,7 @@ static CLIPBOARD_REVISION: AtomicU64 = AtomicU64::new(0);
 struct LinkTarget {
     obj: jobject,
     open_url: jmethodID,
+    install_package: jmethodID,
 }
 
 // SAFETY: JNI global references and `jmethodID`s are process-wide and safe to share across threads
@@ -502,8 +503,14 @@ unsafe fn replace_link_target(env: *mut JNIEnv, next: Option<LinkTarget>) {
     }
 }
 
-/// Binds `RuneView.openUrl` for link launches. Replaces any previous view's global ref.
-pub(super) unsafe fn set_link_target(env: *mut JNIEnv, view: jobject, open_url: jmethodID) {
+/// Binds `RuneView.openUrl` and `RuneView.installPackage`. Replaces any previous view's
+/// global ref.
+pub(super) unsafe fn set_link_target(
+    env: *mut JNIEnv,
+    view: jobject,
+    open_url: jmethodID,
+    install_package: jmethodID,
+) {
     if open_url.is_null() { return; }
     // SAFETY: `env` and `view` are valid JNI handles on the UI thread.
     let global = unsafe {
@@ -513,7 +520,16 @@ pub(super) unsafe fn set_link_target(env: *mut JNIEnv, view: jobject, open_url: 
         g
     };
     // SAFETY: `env` is valid on this thread and `global` is a live global ref.
-    unsafe { replace_link_target(env, Some(LinkTarget { obj: global, open_url })) };
+    unsafe {
+        replace_link_target(
+            env,
+            Some(LinkTarget {
+                obj: global,
+                open_url,
+                install_package,
+            }),
+        )
+    };
 }
 
 pub(super) unsafe fn clear_link_target(env: *mut JNIEnv) {
@@ -614,6 +630,49 @@ pub(crate) fn open_url(url: &str) -> Result<(), String> {
                 return Ok(());
             }
             Err(from_jstring(env, ret.obj()).unwrap_or_else(|| "couldn't open link".into()))
+        }
+    })
+    .unwrap_or_else(|| Err("Android JNI unavailable".into()))
+}
+
+/// Hands a verified local APK path to `RuneView.installPackage`.
+pub(crate) fn install_package(path: &str) -> Result<(), String> {
+    with_jni_env(|env| {
+        // SAFETY: `env` is attached to the current thread. Promote the cached view global ref to a
+        // local ref under the lock so teardown cannot invalidate it during the Java call.
+        unsafe {
+            let (view_local, method) = {
+                let guard = LINK_VIEW.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(target) = guard.as_ref() else {
+                    return Err("no active Android view".into());
+                };
+                if target.install_package.is_null() {
+                    return Err("Android host does not support package installation".into());
+                }
+                let Some(local) = LocalRef::promote(env, target.obj) else {
+                    return Err("no active Android view".into());
+                };
+                (local, target.install_package)
+            };
+            let Some(path_jstr) = to_jstring_ref(env, path) else {
+                return Err("failed to encode package path for Android".into());
+            };
+            let args = [jvalue { l: path_jstr.obj() }];
+            let ret = LocalRef::adopt(
+                env,
+                (**env)
+                    .CallObjectMethodA
+                    .map(|call| call(env, view_local.obj(), method, args.as_ptr()))
+                    .unwrap_or(ptr::null_mut()),
+            );
+            if jni_clear_exception(env) {
+                return Err("Android package installer threw an exception".into());
+            }
+            if ret.obj().is_null() {
+                return Ok(());
+            }
+            Err(from_jstring(env, ret.obj())
+                .unwrap_or_else(|| "couldn't launch package installer".into()))
         }
     })
     .unwrap_or_else(|| Err("Android JNI unavailable".into()))

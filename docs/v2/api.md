@@ -3,8 +3,8 @@
 ## 基础
 
 - 业务 API 前缀：`/api/v1`
-- 探活：`GET /health`、`GET /api/v1/health`（免鉴权）
-- 设备启动协议：`GET /api/v1/lan/info`、`GET /api/v1/lan/ca.pem` 免鉴权；
+- 探活：`GET /health`、`GET /api/v1/health`（本机/局域网引导期免鉴权；公网入口需 token）
+- 设备启动协议：`GET /api/v1/lan/info`、`GET /api/v1/lan/ca.pem` 免鉴权（公网入口需 token）；
   设备管理在 `/api/v1/devices/*`，P2P 状态在 `/api/v1/p2p/status`（见“设备与手机配对”）
 - 事件流：`GET /api/v1/events`
 - JSON 字段统一 `snake_case`
@@ -84,6 +84,10 @@
   手机等设备仍必须自己带 token。
 - 探活接口、`/api/v1/lan/*`、`POST /api/v1/devices/pair` 免鉴权；其余设备管理接口
   （生成配对码/列表/撤销）需要鉴权。
+- **公网边界**（frp/P2P 共用的 `127.0.0.1:18466` 入口）不按回环来源放行：
+  `POST /api/v1/devices/pair` 由配对码校验，`GET /api/v1/relay/echo` 由本机
+  request proof 校验；health、OpenAPI、UI 与其余业务接口全部要求有效的管理或
+  设备 token。
 - 浏览器 SSE 无法设置 Authorization 头，生产应使用 Cookie。
 
 ## 分页
@@ -98,7 +102,7 @@
 |---|---|---|
 | GET | `/health` | 进程探针，旧路径 |
 | GET | `/api/v1/health` | 契约化探针 |
-| GET | `/api/v1/openapi.json` | OpenAPI 文档（免鉴权） |
+| GET | `/api/v1/openapi.json` | OpenAPI 文档（本机/局域网免鉴权，公网入口需 token） |
 | GET | `/api/v1/projects` | 工程列表（`limit/cursor`） |
 | POST | `/api/v1/projects` | 创建工程 `{name, root_path, creative?}` |
 | GET | `/api/v1/projects/:id` | 工程详情 |
@@ -110,11 +114,10 @@
 | GET | `/api/v1/projects/:id/assets` | 工程素材列表 |
 | POST | `/api/v1/projects/:id/assets?filename=...` | 上传素材原始字节（`application/octet-stream`，最大 64MB） |
 | GET | `/api/v1/assets/:id` | 素材详情 |
+| GET | `/api/v1/assets/:id/versions` | 同槽素材版本（按创建时间升序，V1 最早） |
 | GET | `/api/v1/assets/:id/file` | 素材原始文件（图片/视频预览） |
 | GET | `/api/v1/assets/:id/thumb?w=320` | 缩略图（JPEG，只缩不放，缓存 24h） |
 | GET | `/api/v1/assets/:id/labels` | 生效标签列表 |
-| POST | `/api/v1/assets/:id/labels` | 追加标签 `{key, value, source?}` |
-| POST | `/api/v1/assets/:id/labels/remove` | 移除标签 `{key, value}`（写 removed_at） |
 | POST | `/api/v1/assets/:id/review` | 审阅 `{action: approve|reject|rework, note?}` |
 | GET | `/api/v1/assets/:id/reviews` | 审阅记录列表 |
 | POST | `/api/v1/assets/:id/shots` | 视频镜头切分（本地 ffmpeg，无费用） |
@@ -143,6 +146,7 @@
 | GET | `/api/v1/platforms/:id/works` | 作品 + 指标（未同步返回空 + null） |
 | GET | `/api/v1/projects/:id/blockout` | 读取白模场景（没有时返回模板） |
 | PUT | `/api/v1/projects/:id/blockout` | 保存白模 `{scene, expected_revision}` |
+| POST | `/api/v1/projects/:id/blockout/frames` | 上传白模帧，后端按帧参数自动写标签 |
 | POST | `/api/v1/projects/:id/blockout/video` | 运镜帧序列 → MP4 素材 |
 | GET | `/api/v1/config/:kind` | 配置列表（`scope`/`project_id`） |
 | GET | `/api/v1/config/:kind/:name` | 单条配置 |
@@ -514,7 +518,7 @@ POST /api/v1/projects/:id/current-branch
 - `color` 可选 `#RRGGBB`；同名分支返回 `409`。
 - `current-branch` 在事务里切换，同一工程最多一个 `is_current=1`（数据库部分唯一索引兜底）。
 - 分支是工程级：素材仍只属于工程，不按分支复制。
-- Agent 通过 `db_query` 只读查询分支与时间轴；没有创建/切换/删除分支的工具。
+- Agent 通过 `workspace` 的 `action=query` 结构化查询分支与时间轴；没有创建/切换/删除分支的工具。
 
 ## 时间轴
 
@@ -865,12 +869,12 @@ ComfyUI：
 
 ```http
 GET  /api/v1/assets/:id/labels
-POST /api/v1/assets/:id/labels          { "key": "review", "value": "approved", "source": "user" }
-POST /api/v1/assets/:id/labels/remove   { "key": "review", "value": "approved" }
 ```
 
+- 标签由系统自动管理，不提供手工增删接口：导入写文件名/体检，模型生成写实际参数，
+  审阅写 `review`，白模写帧参数，来源导入写来源字段，回收站写 `trash`。
 - 标签只增不改：新增写一行，移除只写 `removed_at`，不物理删。
-- 同一素材同一 `key=value` 已生效时再添加返回 `409 conflict`。
+- 系统写入同一素材同一 `key=value` 时幂等跳过。
 - 列表只返回生效标签；历史保留在 `asset_label`。
 - 审阅/返工/缺失/替代等状态统一用标签表达；`asset.review_state` 仅作为当前列表缓存，
   后续读路径会以标签为准。
@@ -881,23 +885,30 @@ POST /api/v1/assets/:id/labels/remove   { "key": "review", "value": "approved" }
 POST /api/v1/assets/:id/review
 { "action": "approve" }
 { "action": "reject", "note": "构图不对" }
-{ "action": "rework", "note": "重画手部" }
+{ "action": "rework", "note": "重画手部", "parameters": {
+  "prompt": "fix hands", "width": 1280, "height": 720,
+  "duration_s": 6, "fps": 24, "seed": 7
+} }
 
 POST /api/v1/assets/review
 { "asset_ids": ["..."], "action": "approve", "project_id": "..." }
-{ "asset_ids": ["..."], "action": "reject", "note": "手部穿帮" }
+{ "asset_ids": ["..."], "action": "reject" }
 
 GET  /api/v1/projects/:id/review-summary
 ```
 
-- 通过不需要原因；打回/返工必须带非空原因。
+- 通过、打回和修改都不要求填写原因。
 - 审阅状态写入 `asset_label(review=approved|rejected|rework)`；旧的 review 标签写 `removed_at`。
 - 同时更新 `asset.review_state` 作为列表缓存，并写一条 `review_note`。
+- 修改（API 动作仍为 `rework`）可在 `parameters` 提交详细生成参数 JSON 对象（最大 64 KB）；只随修改记录保存，
+  不会覆盖原素材。图片宽高、数量、帧率、时长等已知数值字段会在服务端校验。
 - 同一状态重复审阅返回 `409 conflict`。
-- `GET /api/v1/assets/:id/reviews` 返回动作、原因、时间。
+- `GET /api/v1/assets/:id/reviews` 返回动作、原因、详细参数、时间。
 - 批量审阅 1–100 个不重复素材：逐项返回 `ok/error`，单项失败（不存在、已终态、
-  不属于 `project_id`）不中断；打回/返工缺原因整个请求 422。
+  不属于 `project_id`）不中断；修改的详细参数非法时整个请求 422。
 - `review-summary` 返回 `pending/approved/rejected/rework/total`，审阅页顶部展示。
+- 配置 `review/manual_import` 的 `auto_approve` 控制手动导入：开启时上传接口直接写
+  `review=approved`（来源 `auto`）；关闭时保持 `pending`，前端跳到审阅页并选中新条目。
 
 ## OpenAPI / TS 生成
 
@@ -1187,13 +1198,24 @@ POST   /api/v1/workflow-runs/:id/retry
   400 字摘要（同样走 `authorize_text` 花费门禁），摘要失败则退化为“已省略”提示。
 - `agent_subtask`：模型可把独立子任务交给新子会话执行。子会话出现在会话列表，
   共用工程/工具/模型/花费网关；最多嵌套 2 层，子层不再获得 `agent_subtask`。
-- 工具审批：默认不拦截。配置 `agent/approval` 为 `{"tools": ["model_config_set"]}`
+- 工具审批：默认不拦截。配置 `agent/approval` 为 `{"tools": ["workspace"]}`
   或 `{"all": true}` 后，Agent 调用对应工具前挂起，前端弹窗允许/拒绝；
   拒绝会作为 tool 结果回灌（`rejected: true`），不会执行工具。
-- 工具面已收敛为：`job_create`、`prompt_compile`、`config_resolve`、`model_config_set`、
-  `db_query`（单条只读 SQLite）、`python_run`（受控临时目录 Python）、`ui_guide`
-  （界面高亮/操作引导脚本）以及服务端注入的 `agent_subtask`；普通数据读取交给
-  `db_query`，计算/文本处理交给 `python_run`。
+- 工具面收敛为：`workspace`（`list/read/write/shell/query/config_resolve/model_config_set`）、
+  `job`（`compile/create/update`）、`python_run`（工作区 Python）、`ui_guide`
+  （界面高亮/操作引导脚本），以及服务端注入的 `agent_subtask` 和 `ask_user`。
+- `workspace action=query` 只接受白名单表、列、标量过滤、排序和行数，不接受 SQL 文本；
+  `config_resolve` 读取生效配置，`model_config_set` 修改当前作用域的模型路由覆盖。
+- Python、Shell 和配置修改都先操作当前作用域数据库副本。副本剥离 `project_id`、`scope`
+  等作用域字段，不包含其他作用域数据；系统对比基线并校验白名单表、结构和跨作用域引用，
+  通过后原子合并，否则整批回滚并返回明确原因。`job action=update` 会取消旧的非终态执行，
+  合并输入后新建 queued 作业自动重新请求。
+- 镜像不导出 `config_item.kind='models'`，模型配置中的密钥不会进入 Agent 工作区；
+  `agent/approval`、`cost/confirmation`、`review/manual_import` 也由系统拒绝 Agent 修改。
+- 工作区文件工具只接受相对路径并拒绝 `..`、盘符和绝对路径；Python 与 Shell 的当前目录、
+  `HOME`、临时目录都指向当前会话独立工作区，不继承应用密钥，`SDW_DATABASE` 指向本次副本。
+- `model_config_set`、`config_resolve`、`workspace_list/read/write`、`job_create`、
+  `prompt_compile`、`db_query` 等旧工具名已合并，不再出现在 `/api/v1/agent/tools`。
 - 工程只能由用户创建、改名、归档和删除；Agent 工具不暴露工程表或工程管理动作，也不能
   传 `project_id` 读取或操作其他工程。
 - Agent 运行进度通过 `/api/v1/events` 的 SSE 推送：`invalidate` + `topic=agent`，
@@ -1557,7 +1579,7 @@ PUT /api/v1/projects/:id/blockout
   - 运镜关键帧：按 `anim.keys` 每个关键帧出一张
   - 运镜序列：按 6/12/24 fps 采样，最多 72 张（超长自动抽稀）
 - 关键帧之间对 position/target/fov 线性插值；没有 `anim` 时只能当前视角
-- 出图后走现有素材上传接口入库，标签：
+- 出图后走专用帧上传接口入库，标签由后端按帧参数自动生成：
   `origin=blockout`、`blockout_channel`、`blockout_anim=key|sequence`、
   `blockout_key_index` / `blockout_frame_index`、`blockout_time_ms`、
   `blockout_revision`

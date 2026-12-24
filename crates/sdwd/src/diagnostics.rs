@@ -106,15 +106,17 @@ pub fn snapshot(state: &AppState) -> DiagnosticsResponse {
 
 fn counts(state: &AppState) -> Result<DiagnosticsCounts, StoreError> {
     state.db.with_conn(|conn| {
-        let mut out = DiagnosticsCounts::default();
-        out.projects = conn.query_row("SELECT COUNT(*) FROM project", [], |row| row.get(0))?;
-        out.assets = conn.query_row("SELECT COUNT(*) FROM asset", [], |row| row.get(0))?;
-        out.active_labels = conn.query_row(
-            "SELECT COUNT(*) FROM asset_label WHERE removed_at IS NULL",
-            [],
-            |row| row.get(0),
-        )?;
-        out.events = conn.query_row("SELECT COUNT(*) FROM event_log", [], |row| row.get(0))?;
+        let mut out = DiagnosticsCounts {
+            projects: conn.query_row("SELECT COUNT(*) FROM project", [], |row| row.get(0))?,
+            assets: conn.query_row("SELECT COUNT(*) FROM asset", [], |row| row.get(0))?,
+            active_labels: conn.query_row(
+                "SELECT COUNT(*) FROM asset_label WHERE removed_at IS NULL",
+                [],
+                |row| row.get(0),
+            )?,
+            events: conn.query_row("SELECT COUNT(*) FROM event_log", [], |row| row.get(0))?,
+            ..Default::default()
+        };
 
         let mut statement = conn.prepare("SELECT state, COUNT(*) FROM job GROUP BY state")?;
         let rows = statement.query_map([], |row| {

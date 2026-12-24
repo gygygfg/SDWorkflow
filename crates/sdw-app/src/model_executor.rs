@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use url::Url;
 
 use sdw_domain::character::CharacterInput;
-use sdw_domain::ids::{AgentSessionId, CharacterId};
+use sdw_domain::ids::{AgentSessionId, CharacterId, SlotId};
 use sdw_domain::job::{Job, JobKind};
 use sdw_domain::project::ProjectCreative;
 use sdw_domain::prompt::{compile, PromptCharacter, PromptLanguage, PromptProvider, PromptRequest};
@@ -31,6 +31,9 @@ use crate::ports::{
 use crate::prompt::{
     project_context_for_refine, select_prompt_skill, PromptRefiner, PromptTarget,
     DEFAULT_PROMPT_REFINE_ROUNDS, MAX_PROMPT_REFINE_ROUNDS, PROMPT_MIN_CHARS_EXCLUSIVE,
+};
+use crate::review_check::{
+    is_auto_check_job, parse_asset_id, REVIEW_CHECK_PROMPT, REVIEW_SAMPLE_INTERVAL_SECS,
 };
 use crate::styles::{fill_style_model_orders, StyleFamily};
 
@@ -316,11 +319,352 @@ impl ModelExecutor {
             "usage": usage_json(total_usage)
         }))
     }
+
+    /// 审阅自动检查：图片单次调用，视频按 0.2 秒抽帧并在一次预算确认内逐帧检查。
+    async fn run_review_auto_check(&self, job: &Job) -> Result<Value, ExecutorError> {
+        let requirement = ModelRouteRequirement::for_kind(JobKind::Vision);
+        let routes = self
+            .routes
+            .resolve_candidates_for(job.project_id, &requirement)
+            .map_err(ExecutorError::Unavailable)?;
+        if routes.is_empty() {
+            return Err(ExecutorError::Unavailable(
+                "未配置 models/vision，请先在配置页启用视觉模型".into(),
+            ));
+        }
+        let asset_id = parse_asset_id(&job.input)
+            .ok_or_else(|| ExecutorError::Failed("自动检查缺少合法 asset_id".into()))?;
+        let file =
+            Arc::new(self.first_frames.read(asset_id).map_err(|error| {
+                ExecutorError::Failed(format!("读取自动检查素材失败: {error}"))
+            })?);
+        let prompt = job
+            .input
+            .get("prompt")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(REVIEW_CHECK_PROMPT);
+        let primary_model = routes[0].model.clone();
+        let mut last_error = None;
+        for (index, route) in routes.iter().enumerate() {
+            match self
+                .run_review_check_on_route(job, route, &file, prompt, REVIEW_SAMPLE_INTERVAL_SECS)
+                .await
+            {
+                Ok(mut value) => {
+                    if index > 0 {
+                        if let Some(object) = value.as_object_mut() {
+                            object.insert("fallback_from".into(), json!(primary_model));
+                            object.insert("fallback_used".into(), json!(route.model));
+                            object.insert("fallback_index".into(), json!(index));
+                        }
+                    }
+                    return Ok(value);
+                }
+                Err(attempt) if attempt.fallback && index + 1 < routes.len() => {
+                    last_error = Some(attempt.error);
+                }
+                Err(attempt) => return Err(attempt.error),
+            }
+        }
+        Err(last_error
+            .unwrap_or_else(|| ExecutorError::Unavailable("没有可用的视觉模型路由".into())))
+    }
+
+    async fn run_review_check_on_route(
+        &self,
+        job: &Job,
+        route: &ModelRoute,
+        file: &Arc<AssetBytes>,
+        prompt: &str,
+        interval_s: f64,
+    ) -> Result<Value, RouteAttemptError> {
+        let is_image = file.mime.starts_with("image/");
+        let is_video = file.mime.starts_with("video/");
+        if !is_image && !is_video {
+            return Err(RouteAttemptError::stop(ExecutorError::Failed(format!(
+                "自动检查仅支持图片或视频（当前 {}）",
+                file.mime
+            ))));
+        }
+        if is_image && file.bytes.len() > 20 * 1024 * 1024 {
+            return Err(RouteAttemptError::stop(ExecutorError::Failed(
+                "自动检查图片不能超过 20MB".into(),
+            )));
+        }
+        if is_video && file.bytes.len() > 1024 * 1024 * 1024 {
+            return Err(RouteAttemptError::stop(ExecutorError::Failed(
+                "自动检查视频不能超过 1GB".into(),
+            )));
+        }
+
+        let (extension, sample_times, calls) = if is_video {
+            let extension = video_extension_for(&file.mime);
+            let detected = self.shots.detect(&file.bytes, extension).map_err(|error| {
+                RouteAttemptError::stop(ExecutorError::Failed(format!(
+                    "视频时长/镜头检测失败: {error}"
+                )))
+            })?;
+            if !detected.duration_s.is_finite() || detected.duration_s <= 0.0 {
+                return Err(RouteAttemptError::stop(ExecutorError::Failed(
+                    "视频时长无效，无法自动检查".into(),
+                )));
+            }
+            let frame_count = (detected.duration_s / interval_s).ceil() as usize;
+            let mut times: Vec<f64> = (0..frame_count.max(1))
+                .map(|index| index as f64 * interval_s)
+                .take_while(|time| *time < detected.duration_s)
+                .collect();
+            if times.is_empty() {
+                times.push(0.0);
+            }
+            let calls = times.len();
+            (extension.to_string(), times, calls)
+        } else {
+            (String::new(), Vec::new(), 1)
+        };
+
+        let cost_input = MediaCostInput {
+            count: calls as u64,
+            ..image_cost_input()
+        };
+        let summary = if is_video {
+            format!(
+                "审阅自动检查：视频按 {:.1} 秒抽帧，共 {} 帧",
+                interval_s, calls
+            )
+        } else {
+            "审阅自动检查：图片 1 张".to_string()
+        };
+        let subject = format!("job:{}", job.id);
+        let tickets = self
+            .costs
+            .authorize_media_invocations(route, cost_input, summary, &subject, Some(job.project_id))
+            .await
+            .map_err(|error| RouteAttemptError::stop(cost_error(error)))?;
+        if tickets.len() != calls {
+            for ticket in &tickets {
+                self.costs.release(ticket);
+            }
+            return Err(RouteAttemptError::stop(ExecutorError::Failed(format!(
+                "自动检查预算凭据数量不匹配：需要 {calls}，实际 {}",
+                tickets.len()
+            ))));
+        }
+
+        let mut results = Vec::with_capacity(calls);
+        let mut total_usage = UsageStats::default();
+        if is_image {
+            let response = match self
+                .gateway
+                .vision(
+                    route,
+                    &crate::ports::VisionRequest {
+                        bytes: file.bytes.clone(),
+                        mime: file.mime.clone(),
+                        prompt: prompt.to_string(),
+                        max_tokens: MAX_JOB_OUTPUT_TOKENS,
+                    },
+                )
+                .await
+            {
+                Ok(result) => result,
+                Err(error) => {
+                    self.costs.release(&tickets[0]);
+                    return Err(RouteAttemptError::fallback(to_executor_error(error)));
+                }
+            };
+            if response.text.trim().is_empty() {
+                self.costs.release(&tickets[0]);
+                return Err(RouteAttemptError::fallback(ExecutorError::Failed(
+                    "视觉模型返回了空结果".into(),
+                )));
+            }
+            self.costs
+                .settle(&tickets[0], response.usage)
+                .map_err(|error| RouteAttemptError::stop(cost_error(error)))?;
+            merge_usage(&mut total_usage, response.usage);
+            results.push(parse_review_frame(None, &response.text)?);
+        } else {
+            let extractor = self.frames.clone();
+            let video = Arc::clone(file);
+            let extension = extension.clone();
+            let (sender, mut receiver) =
+                tokio::sync::mpsc::channel::<Result<(f64, AssetBytes), String>>(2);
+            let extraction = tokio::task::spawn_blocking(move || {
+                let result = extractor.extract_many_with(
+                    &video.bytes,
+                    &extension,
+                    &sample_times,
+                    &mut |at_s, frame| {
+                        sender
+                            .blocking_send(Ok((at_s, frame)))
+                            .map_err(|_| "自动检查已停止".to_string())
+                    },
+                );
+                if let Err(error) = &result {
+                    let _ = sender.blocking_send(Err(error.clone()));
+                }
+                result
+            });
+
+            let processing: Result<(), RouteAttemptError> = async {
+                for index in 0..calls {
+                    let (time_s, frame) = match receiver.recv().await {
+                        Some(Ok(frame)) => frame,
+                        Some(Err(error)) => {
+                            for ticket in &tickets[index..] {
+                                self.costs.release(ticket);
+                            }
+                            return Err(RouteAttemptError::stop(ExecutorError::Failed(format!(
+                                "视频按 {:.1} 秒抽帧失败: {error}",
+                                interval_s
+                            ))));
+                        }
+                        None => {
+                            for ticket in &tickets[index..] {
+                                self.costs.release(ticket);
+                            }
+                            return Err(RouteAttemptError::stop(ExecutorError::Failed(format!(
+                                "抽帧数量不匹配：需要 {calls}，实际只收到 {index}"
+                            ))));
+                        }
+                    };
+                    let frame_prompt = format!(
+                        "{prompt}\n\n当前是视频第 {}/{} 帧，时间点 {:.1}s（每 {:.1}s 采样）。请只检查这一帧。",
+                        index + 1,
+                        calls,
+                        time_s,
+                        interval_s
+                    );
+                    let response = match self
+                        .gateway
+                        .vision(
+                            route,
+                            &crate::ports::VisionRequest {
+                                bytes: frame.bytes,
+                                mime: frame.mime,
+                                prompt: frame_prompt,
+                                max_tokens: MAX_JOB_OUTPUT_TOKENS,
+                            },
+                        )
+                        .await
+                    {
+                        Ok(result) => result,
+                        Err(error) => {
+                            for ticket in &tickets[index..] {
+                                self.costs.release(ticket);
+                            }
+                            let converted = to_executor_error(error);
+                            return Err(if index == 0 {
+                                RouteAttemptError::fallback(converted)
+                            } else {
+                                RouteAttemptError::stop(converted)
+                            });
+                        }
+                    };
+                    if response.text.trim().is_empty() {
+                        for ticket in &tickets[index..] {
+                            self.costs.release(ticket);
+                        }
+                        let error = ExecutorError::Failed(format!(
+                            "视觉模型对第 {} 帧返回了空结果",
+                            index + 1
+                        ));
+                        return Err(if index == 0 {
+                            RouteAttemptError::fallback(error)
+                        } else {
+                            RouteAttemptError::stop(error)
+                        });
+                    }
+                    if let Err(error) = self.costs.settle(&tickets[index], response.usage) {
+                        for ticket in &tickets[index..] {
+                            self.costs.release(ticket);
+                        }
+                        return Err(RouteAttemptError::stop(cost_error(error)));
+                    }
+                    merge_usage(&mut total_usage, response.usage);
+                    results.push(parse_review_frame(Some(time_s), &response.text)?);
+                }
+                Ok(())
+            }
+            .await;
+
+            drop(receiver);
+            let extraction = extraction.await;
+            processing?;
+            match extraction {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    return Err(RouteAttemptError::stop(ExecutorError::Failed(format!(
+                        "视频按 {:.1} 秒抽帧失败: {error}",
+                        interval_s
+                    ))));
+                }
+                Err(error) => {
+                    return Err(RouteAttemptError::stop(ExecutorError::Failed(format!(
+                        "视频抽帧线程失败: {error}"
+                    ))));
+                }
+            }
+        }
+
+        let needs_attention = results
+            .iter()
+            .any(|result| result["verdict"].as_str() == Some("needs_attention"));
+        let issues: Vec<Value> = results
+            .iter()
+            .filter_map(|result| result.get("issues").and_then(Value::as_array))
+            .flatten()
+            .cloned()
+            .collect();
+        let summary = if needs_attention {
+            let details: Vec<String> = results
+                .iter()
+                .filter(|result| result["verdict"].as_str() == Some("needs_attention"))
+                .filter_map(|result| result["summary"].as_str())
+                .filter(|value| !value.trim().is_empty())
+                .take(3)
+                .map(str::to_string)
+                .collect();
+            if details.is_empty() {
+                "自动检查发现需要人工关注的内容".to_string()
+            } else {
+                format!("发现需要关注的内容：{}", details.join("；"))
+            }
+        } else if is_video {
+            format!(
+                "已按 {:.1} 秒间隔检查 {} 帧，未发现明显问题",
+                interval_s, calls
+            )
+        } else {
+            results
+                .first()
+                .and_then(|result| result["summary"].as_str())
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or("未发现明显问题")
+                .to_string()
+        };
+        Ok(json!({
+            "status": if needs_attention { "needs_attention" } else { "passed" },
+            "summary": short_review_text(&summary, 400),
+            "issues": issues,
+            "frames_checked": calls,
+            "sample_interval_s": if is_video { Some(interval_s) } else { None },
+            "frames": results,
+            "model": route.model,
+            "usage": usage_json(total_usage)
+        }))
+    }
 }
 
 #[async_trait]
 impl JobExecutor for ModelExecutor {
     async fn execute(&self, job: &Job) -> Result<Value, ExecutorError> {
+        if is_auto_check_job(job) {
+            return self.run_review_auto_check(job).await;
+        }
         if !matches!(
             job.kind,
             JobKind::Text
@@ -603,9 +947,17 @@ impl ModelExecutor {
                     }
                 }
                 let require_confirmation = job.input.get("redraw_card").is_some();
+                let slot_id = job
+                    .input
+                    .get("asset_id")
+                    .and_then(Value::as_str)
+                    .and_then(|raw| raw.parse::<sdw_domain::ids::AssetId>().ok())
+                    .and_then(|asset_id| self.assets.slot_for_asset(asset_id))
+                    .unwrap_or_default();
                 let batch = self
                     .run_media_calls(
                         job.project_id,
+                        slot_id,
                         job.id,
                         route,
                         prompt,
@@ -946,6 +1298,7 @@ impl ModelExecutor {
     async fn run_media_calls(
         &self,
         project_id: sdw_domain::ids::ProjectId,
+        slot_id: SlotId,
         job_id: sdw_domain::ids::JobId,
         route: &ModelRoute,
         prompt: &str,
@@ -1050,9 +1403,22 @@ impl ModelExecutor {
                     let filename = generated_filename(&media.mime);
                     let asset = self
                         .assets
-                        .import(project_id, filename, &media.bytes)
+                        .import_version(project_id, filename, &media.bytes, slot_id)
                         .map_err(|error| {
                             ExecutorError::Failed(format!("生成结果入库失败: {error}"))
+                        })?;
+                    let labels = generated_asset_labels(
+                        job_id,
+                        route,
+                        media_input,
+                        edited,
+                        &options,
+                        &media.mime,
+                    );
+                    self.assets
+                        .add_generated_labels(asset.id, &labels)
+                        .map_err(|error| {
+                            ExecutorError::Failed(format!("生成参数标签写入失败: {error}"))
                         })?;
                     merge_usage(&mut total_usage, usage);
                     imported.push(ImportedMediaCall {
@@ -1451,7 +1817,7 @@ fn cost_error(error: AppError) -> ExecutorError {
 }
 
 fn blockout_prompt(user: &str, max_objects: usize) -> String {
-    let min = max_objects.min(6).max(1);
+    let min = max_objects.clamp(1, 6);
     format!(
         r##"你是 3D 白模（blockout）场景生成器。只输出一个 JSON 对象，不要 markdown 代码块、不要解释、不要多余文字。
 
@@ -1970,6 +2336,88 @@ fn merge_usage(total: &mut UsageStats, usage: UsageStats) {
     total.characters += usage.characters;
 }
 
+fn parse_review_frame(time_s: Option<f64>, text: &str) -> Result<Value, ExecutorError> {
+    let fallback_summary = format!(
+        "模型未返回可解析的结构化检查结果：{}",
+        short_review_text(text, 180)
+    );
+    let Some(payload) = extract_json_object(text) else {
+        return Ok(json!({
+            "time_s": time_s,
+            "verdict": "needs_attention",
+            "summary": fallback_summary,
+            "issues": []
+        }));
+    };
+
+    let mut issues = payload
+        .get("issues")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(time_s) = time_s {
+        for issue in &mut issues {
+            if let Some(object) = issue.as_object_mut() {
+                object.entry("time_s").or_insert_with(|| json!(time_s));
+            }
+        }
+    }
+    let raw_verdict = payload
+        .get("verdict")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let parsed_pass = matches!(
+        raw_verdict.as_str(),
+        "pass" | "passed" | "ok" | "approved" | "reasonable"
+    );
+    let verdict = if parsed_pass && issues.is_empty() {
+        "passed"
+    } else {
+        "needs_attention"
+    };
+    let default_summary = if verdict == "passed" {
+        "未发现明显问题"
+    } else if issues.is_empty() {
+        "模型未给出明确结论，请人工确认"
+    } else {
+        "发现需要人工关注的内容"
+    };
+    let summary = payload
+        .get("summary")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| short_review_text(value, 240))
+        .unwrap_or_else(|| default_summary.to_string());
+    Ok(json!({
+        "time_s": time_s,
+        "verdict": verdict,
+        "summary": summary,
+        "issues": issues
+    }))
+}
+
+fn extract_json_object(text: &str) -> Option<Value> {
+    let start = text.find('{')?;
+    let end = text.rfind('}')?;
+    if end < start {
+        return None;
+    }
+    serde_json::from_str(&text[start..=end]).ok()
+}
+
+fn short_review_text(value: &str, max_chars: usize) -> String {
+    let value = value.trim();
+    if value.chars().count() <= max_chars {
+        return value.to_string();
+    }
+    let mut out: String = value.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
 fn media_invocation_options(
     base: &Value,
     route_options: &Value,
@@ -2177,6 +2625,128 @@ fn media_execution_metadata(
             "refine": refine_info.cloned().unwrap_or(Value::Null),
         },
     })
+}
+
+fn generated_asset_labels(
+    job_id: sdw_domain::ids::JobId,
+    route: &ModelRoute,
+    media: MediaCostInput,
+    edited: bool,
+    options: &Value,
+    mime: &str,
+) -> Vec<(String, String)> {
+    let mut labels = vec![
+        ("origin".to_string(), "generated".to_string()),
+        ("provider".to_string(), route.provider.clone()),
+        ("model".to_string(), route.model.clone()),
+        (
+            "operation".to_string(),
+            if edited { "edit" } else { "generate" }.to_string(),
+        ),
+        ("job_id".to_string(), job_id.to_string()),
+        ("mime".to_string(), mime.to_string()),
+    ];
+    let push_number = |labels: &mut Vec<(String, String)>, key: &str, value: u64| {
+        labels.push((key.to_string(), value.to_string()));
+    };
+
+    match media.kind {
+        JobKind::Image => {
+            push_number(&mut labels, "width", u64::from(media.width));
+            push_number(&mut labels, "height", u64::from(media.height));
+        }
+        JobKind::Video => {
+            push_number(&mut labels, "width", u64::from(media.width));
+            push_number(&mut labels, "height", u64::from(media.height));
+            push_number(&mut labels, "fps", u64::from(media.fps));
+            labels.push(("duration_s".to_string(), media.duration_s.to_string()));
+        }
+        JobKind::Audio if media.duration_s > 0.0 => {
+            labels.push(("duration_s".to_string(), media.duration_s.to_string()));
+        }
+        _ => {}
+    }
+    if media.count > 1 {
+        push_number(&mut labels, "count", media.count);
+    }
+
+    if let Some(seed) = options
+        .get("seed")
+        .or_else(|| route.options.get("seed"))
+        .and_then(scalar_label_value)
+    {
+        labels.push(("seed".to_string(), seed));
+    }
+
+    for (input_key, label_key) in [
+        ("first_frame_asset_id", "reference_first_frame"),
+        ("asset_id", "reference_base"),
+        ("mask_asset_id", "reference_mask"),
+    ] {
+        if let Some(value) = options
+            .get(input_key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            labels.push((label_key.to_string(), value.to_string()));
+        }
+    }
+
+    let mut parameters = std::collections::BTreeMap::new();
+    for source in [&route.options, options] {
+        for key in [
+            "steps",
+            "cfg",
+            "sampler",
+            "sampler_name",
+            "scheduler",
+            "shift",
+            "denoise",
+            "resolution",
+            "ratio",
+            "duration",
+            "generate_audio",
+            "output_format",
+            "style_id",
+            "aspect_ratio",
+            "voice",
+            "format",
+            "mode",
+            "call_method",
+        ] {
+            if let Some(value) = source.get(key).and_then(scalar_label_value) {
+                parameters.insert(key, value);
+            }
+        }
+    }
+    labels.extend(
+        parameters
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value)),
+    );
+    labels.retain(|(key, value)| !key.trim().is_empty() && !value.trim().is_empty());
+    labels
+}
+
+fn scalar_label_value(value: &Value) -> Option<String> {
+    let raw = match value {
+        Value::String(text) => {
+            let text = text.trim();
+            if text.is_empty() || text.starts_with("data:") {
+                return None;
+            }
+            text.split_whitespace().collect::<Vec<_>>().join(" ")
+        }
+        Value::Number(number) => number.to_string(),
+        Value::Bool(value) => value.to_string(),
+        _ => return None,
+    };
+    let mut text: String = raw.chars().take(160).collect();
+    if raw.chars().count() > 160 {
+        text.push_str("...");
+    }
+    (!text.is_empty()).then_some(text)
 }
 
 fn execution_input_hidden(key: &str) -> bool {
@@ -2425,9 +2995,12 @@ mod tests {
         }
     }
 
+    type CapturedLabels = Vec<(AssetId, Vec<(String, String)>)>;
+
     #[derive(Default)]
     struct Sink {
         imports: Mutex<Vec<(ProjectId, String, Vec<u8>)>>,
+        labels: Mutex<CapturedLabels>,
     }
 
     impl GeneratedAssetSink for Sink {
@@ -2451,6 +3024,18 @@ mod tests {
                 bytes.len() as u64,
             )
             .map_err(crate::error::AppError::Domain)
+        }
+
+        fn add_generated_labels(
+            &self,
+            asset_id: AssetId,
+            labels: &[(String, String)],
+        ) -> Result<(), crate::error::AppError> {
+            self.labels
+                .lock()
+                .unwrap()
+                .push((asset_id, labels.to_vec()));
+            Ok(())
         }
     }
 
@@ -2659,6 +3244,70 @@ mod tests {
             .unwrap();
         assert!(out["asset_id"].as_str().is_some());
         assert_eq!(sink.imports.lock().unwrap()[0].1, "generated.png");
+    }
+
+    #[tokio::test]
+    async fn generated_assets_record_actual_generation_parameters_as_labels() {
+        let gateway = Arc::new(Gateway::image(b"png"));
+        let sink = Arc::new(Sink::default());
+        let mut model_route = route("http://localhost:8080/v1");
+        model_route.provider = "ark".into();
+        model_route.model = "seedream-4".into();
+        model_route.options = json!({
+            "steps": 50,
+            "sampler": "dpmpp",
+            "workflow": {"secret": "ignored"}
+        });
+        let ex = executor(Some(model_route), gateway, sink.clone());
+        let generated = job(
+            JobKind::Image,
+            json!({
+                "prompt": media_prompt("雨夜街角"),
+                "width": 768,
+                "height": 1280,
+                "seed": 42,
+                "n": 2,
+                "steps": 30,
+                "cfg": 7.5,
+                "style_id": "noir",
+                "aspect_ratio": "9:16",
+                "first_frame_image": "data:image/png;base64,ignored"
+            }),
+        );
+        let expected_job_id = generated.id.to_string();
+        let out = ex.execute(&generated).await.unwrap();
+
+        assert_eq!(out["asset_ids"].as_array().unwrap().len(), 2);
+        let labels = sink.labels.lock().unwrap().clone();
+        assert_eq!(labels.len(), 2);
+        let value = |asset_index: usize, key: &str| {
+            labels[asset_index]
+                .1
+                .iter()
+                .find(|(item, _)| item == key)
+                .map(|(_, value)| value.as_str())
+        };
+        assert_eq!(value(0, "origin"), Some("generated"));
+        assert_eq!(value(0, "provider"), Some("ark"));
+        assert_eq!(value(0, "model"), Some("seedream-4"));
+        assert_eq!(value(0, "operation"), Some("generate"));
+        assert_eq!(value(0, "width"), Some("768"));
+        assert_eq!(value(0, "height"), Some("1280"));
+        assert_eq!(value(0, "count"), Some("2"));
+        assert_eq!(value(0, "steps"), Some("30"));
+        assert_eq!(value(0, "cfg"), Some("7.5"));
+        assert_eq!(value(0, "sampler"), Some("dpmpp"));
+        assert_eq!(value(0, "style_id"), Some("noir"));
+        assert_eq!(value(0, "aspect_ratio"), Some("9:16"));
+        assert_eq!(value(0, "seed"), Some("42"));
+        assert_eq!(value(1, "seed"), Some("43"));
+        assert_eq!(value(0, "mime"), Some("image/png"));
+        assert_eq!(value(0, "job_id"), Some(expected_job_id.as_str()));
+        assert_eq!(value(1, "job_id"), Some(expected_job_id.as_str()));
+        assert!(!labels
+            .iter()
+            .flat_map(|(_, items)| items)
+            .any(|(_, value)| value.contains("data:image") || value.contains("secret")));
     }
 
     #[tokio::test]
@@ -3595,6 +4244,132 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn review_auto_check_image_returns_structured_status() {
+        let gateway = Arc::new(Gateway::vision(
+            r#"{"verdict":"pass","summary":"画面合理","issues":[]}"#,
+        ));
+        let (costs, _gate, _ledger) = cost_service(0.0, CostDecision::Approve);
+        let ex = executor_with_cost(
+            Some(route("http://127.0.0.1:8080/v1")),
+            gateway.clone(),
+            Arc::new(Sink::default()),
+            costs,
+        )
+        .with_asset_source(Arc::new(Frames {
+            bytes: b"png-bytes".to_vec(),
+            mime: "image/png",
+        }));
+
+        let output = ex
+            .execute(&job(
+                JobKind::Vision,
+                json!({
+                    "asset_id": AssetId::new().to_string(),
+                    "prompt": REVIEW_CHECK_PROMPT,
+                    "review_auto_check": true,
+                    "review_session_id": AgentSessionId::new().to_string()
+                }),
+            ))
+            .await
+            .unwrap();
+
+        assert_eq!(output["status"], "passed");
+        assert_eq!(output["frames_checked"], 1);
+        assert_eq!(output["summary"], "画面合理");
+        assert_eq!(gateway.vision_requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn review_auto_check_video_samples_every_point_two_seconds() {
+        struct Shots;
+        impl crate::ports::ShotDetector for Shots {
+            fn detect(
+                &self,
+                _bytes: &[u8],
+                _extension: &str,
+            ) -> Result<crate::ports::DetectedShots, String> {
+                Ok(crate::ports::DetectedShots {
+                    duration_s: 0.55,
+                    shots: vec![(0.0, 0.55)],
+                })
+            }
+        }
+        #[derive(Default)]
+        struct Extractor {
+            times: Mutex<Vec<f64>>,
+        }
+        impl crate::ports::FrameExtractor for Extractor {
+            fn extract(
+                &self,
+                _bytes: &[u8],
+                _extension: &str,
+                at_s: f64,
+            ) -> Result<crate::ports::AssetBytes, String> {
+                self.times.lock().unwrap().push(at_s);
+                Ok(crate::ports::AssetBytes {
+                    bytes: format!("frame-{at_s:.1}").into_bytes(),
+                    mime: "image/jpeg".into(),
+                })
+            }
+        }
+        let gateway = Arc::new(Gateway::vision(
+            r#"{"verdict":"pass","summary":"帧正常","issues":[]}"#,
+        ));
+        let (costs, _gate, _ledger) = cost_service(0.0, CostDecision::Approve);
+        let extractor = Arc::new(Extractor::default());
+        let ex = executor_with_cost(
+            Some(route("http://127.0.0.1:8080/v1")),
+            gateway.clone(),
+            Arc::new(Sink::default()),
+            costs,
+        )
+        .with_asset_source(Arc::new(Frames {
+            bytes: b"mp4-bytes".to_vec(),
+            mime: "video/mp4",
+        }))
+        .with_video_tools(Arc::new(Shots), extractor.clone());
+
+        let output = ex
+            .execute(&job(
+                JobKind::Vision,
+                json!({
+                    "asset_id": AssetId::new().to_string(),
+                    "prompt": REVIEW_CHECK_PROMPT,
+                    "review_auto_check": true,
+                    "review_session_id": AgentSessionId::new().to_string()
+                }),
+            ))
+            .await
+            .unwrap();
+
+        assert_eq!(output["status"], "passed");
+        assert_eq!(output["frames_checked"], 3);
+        assert_eq!(output["sample_interval_s"], 0.2);
+        assert_eq!(*extractor.times.lock().unwrap(), vec![0.0, 0.2, 0.4]);
+        let requests = gateway.vision_requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[2].prompt.contains("0.4s"));
+    }
+
+    #[test]
+    fn review_check_parser_preserves_issue_coordinates_and_time() {
+        let parsed = parse_review_frame(
+            Some(1.2),
+            "```json\n{\"verdict\":\"needs_attention\",\"summary\":\"手部异常\",\
+             \"issues\":[{\"severity\":\"high\",\"bbox\":[0.1,0.2,0.3,0.4],\
+             \"problem\":\"六指\",\"suggestion\":\"重画手部\"}]}\n```",
+        )
+        .unwrap();
+        assert_eq!(parsed["verdict"], "needs_attention");
+        assert_eq!(parsed["issues"][0]["time_s"], 1.2);
+        assert_eq!(parsed["issues"][0]["bbox"][0], 0.1);
+
+        let invalid = parse_review_frame(None, "看起来还可以").unwrap();
+        assert_eq!(invalid["verdict"], "needs_attention");
+        assert!(invalid["summary"].as_str().unwrap().contains("可解析"));
+    }
+
+    #[tokio::test]
     async fn asr_job_uploads_audio_and_returns_transcript() {
         let gateway = Arc::new(Gateway::asr("第一句台词", 12.5));
         let (costs, _gate, ledger) = cost_service(0.0, CostDecision::Approve);
@@ -3706,15 +4481,18 @@ mod tests {
         assert_eq!(out["text"], "cloud-text");
         assert_eq!(gate.asks.lock().unwrap().len(), 1);
         assert!(gate.asks.lock().unwrap()[0].summary.contains("text 作业"));
-        let usages = ledger.usages.lock().unwrap();
-        assert_eq!(usages[0].subject, format!("job:{job_id}"));
-        assert_eq!(usages[0].total, 2.0);
-        assert_eq!(gateway.prompts.lock().unwrap().len(), 1);
-        drop(usages);
+        {
+            let usages = ledger.usages.lock().unwrap();
+            assert_eq!(usages[0].subject, format!("job:{job_id}"));
+            assert_eq!(usages[0].total, 2.0);
+            assert_eq!(gateway.prompts.lock().unwrap().len(), 1);
+        }
         // 真实用量回写到同一条记录（id 来自放行时创建的 usage）。
-        let updates = ledger.updates.lock().unwrap();
-        assert_eq!(updates.len(), 1);
-        assert_eq!(updates[0].0, ledger.usages.lock().unwrap()[0].id);
+        {
+            let updates = ledger.updates.lock().unwrap();
+            assert_eq!(updates.len(), 1);
+            assert_eq!(updates[0].0, ledger.usages.lock().unwrap()[0].id);
+        }
 
         let (costs, gate, ledger) = cost_service(2.0, CostDecision::Cancel);
         let ex = executor_with_cost(

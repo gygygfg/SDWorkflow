@@ -4,14 +4,14 @@ use sha2::{Digest, Sha256};
 
 use sdw_domain::asset::{Asset, AssetKind, AssetLabel, Quality};
 use sdw_domain::events::EventTopic;
-use sdw_domain::ids::{AssetId, ProjectId};
+use sdw_domain::ids::{AssetId, ProjectId, SlotId};
 use sdw_domain::media::{detect_kind, mime_for, safe_extension};
 
 use crate::error::AppError;
 use crate::page::{clamp_limit, finish, Page};
 use crate::ports::{
     AssetFilter, AssetRepo, BlobError, BlobStore, MediaProbe, MediaProbeOutcome, ProjectRepo,
-    QualityVerdict, SharedEventSink, ThumbError, Thumbnail, Thumbnailer,
+    QualityVerdict, ReviewAutoCheckSink, SharedEventSink, ThumbError, Thumbnail, Thumbnailer,
 };
 
 pub struct AssetService {
@@ -21,6 +21,7 @@ pub struct AssetService {
     thumbnails: Arc<dyn Thumbnailer>,
     probe: Arc<dyn MediaProbe>,
     events: SharedEventSink,
+    review_auto_check: Option<Arc<dyn ReviewAutoCheckSink>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,7 +63,14 @@ impl AssetService {
             thumbnails,
             probe,
             events,
+            review_auto_check: None,
         }
+    }
+
+    /// 装配新素材入库后的自动检查调度；配置开关由调度器实时读取。
+    pub fn with_review_auto_check(mut self, scheduler: Arc<dyn ReviewAutoCheckSink>) -> Self {
+        self.review_auto_check = Some(scheduler);
+        self
     }
 
     pub fn list_by_project(
@@ -106,6 +114,24 @@ impl AssetService {
             .ok_or_else(|| AppError::not_found(format!("素材 {id} 不存在")))
     }
 
+    /// 同槽历史版本，按创建顺序排列；没有槽的旧素材也作为自己的 V1。
+    pub fn versions(&self, id: AssetId) -> Result<Vec<Asset>, AppError> {
+        let asset = self.get(id)?;
+        let mut versions = match asset.slot_id {
+            Some(slot_id) => self.assets.list_by_slot(&asset.project_id, &slot_id)?,
+            None => Vec::new(),
+        };
+        if !versions.iter().any(|item| item.id == asset.id) {
+            versions.push(asset);
+        }
+        versions.sort_by(|left, right| {
+            left.created_at
+                .cmp(&right.created_at)
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        Ok(versions)
+    }
+
     pub fn file(&self, id: AssetId) -> Result<AssetFile, AppError> {
         let asset = self.get(id)?;
         let bytes = self.blobs.read(&asset.rel_path).map_err(|e| match e {
@@ -142,6 +168,15 @@ impl AssetService {
             .collect())
     }
 
+    /// 当前自动检查状态。值来自系统标签 `ai_review`，不另建状态列。
+    pub fn ai_review_status(&self, id: AssetId) -> Result<Option<String>, AppError> {
+        Ok(self
+            .labels(id)?
+            .into_iter()
+            .find(|label| label.key == crate::review_check::REVIEW_CHECK_LABEL_KEY)
+            .map(|label| label.value))
+    }
+
     pub fn add_label(
         &self,
         id: AssetId,
@@ -166,6 +201,42 @@ impl AssetService {
         self.events
             .publish(EventTopic::Assets, Some(asset.project_id.to_string()));
         Ok(label)
+    }
+
+    /// 系统按业务事实批量打标签：空值跳过，已有生效标签跳过，一次写入只发一次事件。
+    pub fn add_system_labels(
+        &self,
+        id: AssetId,
+        source: &str,
+        labels: &[(String, String)],
+    ) -> Result<usize, AppError> {
+        let asset = self.get(id)?;
+        let mut active: std::collections::HashSet<(String, String)> = self
+            .assets
+            .labels(&id)?
+            .into_iter()
+            .filter(AssetLabel::is_active)
+            .map(|label| (label.key, label.value))
+            .collect();
+        let mut added = 0usize;
+        for (key, value) in labels {
+            let key = key.trim();
+            let value = value.trim();
+            if key.is_empty() || value.is_empty() {
+                continue;
+            }
+            if !active.insert((key.to_string(), value.to_string())) {
+                continue;
+            }
+            let label = AssetLabel::new(key, value, source)?;
+            self.assets.add_label(&id, &label)?;
+            added += 1;
+        }
+        if added > 0 {
+            self.events
+                .publish(EventTopic::Assets, Some(asset.project_id.to_string()));
+        }
+        Ok(added)
     }
 
     pub fn remove_label(&self, id: AssetId, key: &str, value: &str) -> Result<(), AppError> {
@@ -255,6 +326,30 @@ impl AssetService {
         filename: &str,
         bytes: &[u8],
     ) -> Result<ImportOutcome, AppError> {
+        self.import_in_slot(project_id, filename, bytes, None, true)
+    }
+
+    /// 导入原始字节，并允许调用方关闭自动检查调度。
+    ///
+    /// 手动导入在主配置为“自动审阅通过”时使用该入口，避免先创建检查任务再立即通过。
+    pub fn import_with_auto_check(
+        &self,
+        project_id: ProjectId,
+        filename: &str,
+        bytes: &[u8],
+        auto_check: bool,
+    ) -> Result<ImportOutcome, AppError> {
+        self.import_in_slot(project_id, filename, bytes, None, auto_check)
+    }
+
+    fn import_in_slot(
+        &self,
+        project_id: ProjectId,
+        filename: &str,
+        bytes: &[u8],
+        slot_id: Option<SlotId>,
+        auto_check: bool,
+    ) -> Result<ImportOutcome, AppError> {
         self.ensure_project(&project_id)?;
 
         let filename = filename.trim();
@@ -276,6 +371,10 @@ impl AssetService {
                 deduplicated: true,
             });
         }
+        let previous_versions = match slot_id {
+            Some(slot_id) => self.assets.list_by_slot(&project_id, &slot_id)?,
+            None => Vec::new(),
+        };
 
         let kind = detect_kind(bytes);
         let extension = safe_extension(filename, kind);
@@ -287,7 +386,7 @@ impl AssetService {
         let mut asset = Asset::new(
             AssetId::new(),
             project_id,
-            None,
+            Some(slot_id.unwrap_or_default()),
             kind,
             hash,
             rel_path,
@@ -307,8 +406,20 @@ impl AssetService {
                 self.assets.add_label(&asset.id, &label)?;
             }
         }
+        for previous in previous_versions {
+            self.add_system_labels(
+                previous.id,
+                "system",
+                &[("superseded".to_string(), "true".to_string())],
+            )?;
+        }
         self.events
             .publish(EventTopic::Assets, Some(project_id.to_string()));
+        if auto_check && asset.review_state == sdw_domain::asset::ReviewState::Pending {
+            if let Some(scheduler) = &self.review_auto_check {
+                let _ = scheduler.schedule(&asset);
+            }
+        }
 
         Ok(ImportOutcome {
             asset,
@@ -349,6 +460,33 @@ impl crate::ports::GeneratedAssetSink for AssetService {
     ) -> Result<Asset, AppError> {
         AssetService::import(self, project_id, filename, bytes).map(|outcome| outcome.asset)
     }
+
+    fn import_version(
+        &self,
+        project_id: ProjectId,
+        filename: &str,
+        bytes: &[u8],
+        slot_id: SlotId,
+    ) -> Result<Asset, AppError> {
+        AssetService::import_in_slot(self, project_id, filename, bytes, Some(slot_id), true)
+            .map(|outcome| outcome.asset)
+    }
+
+    fn slot_for_asset(&self, asset_id: AssetId) -> Option<SlotId> {
+        self.assets
+            .get(&asset_id)
+            .ok()
+            .flatten()
+            .and_then(|asset| asset.slot_id)
+    }
+
+    fn add_generated_labels(
+        &self,
+        asset_id: AssetId,
+        labels: &[(String, String)],
+    ) -> Result<(), AppError> {
+        AssetService::add_system_labels(self, asset_id, "generation", labels).map(|_| ())
+    }
 }
 
 /// 体检策略：判定只看类型和探测事实，失败也只标标签，不阻止入库。
@@ -361,7 +499,8 @@ pub fn assess_quality(kind: AssetKind, outcome: &MediaProbeOutcome) -> QualityVe
         quality,
         reason: reason.map(str::to_string),
     };
-    let result = match outcome {
+
+    match outcome {
         MediaProbeOutcome::Unsupported | MediaProbeOutcome::Unavailable(_) => unchecked(),
         MediaProbeOutcome::Invalid(_) => verdict(Quality::Fail, Some("invalid_media")),
         MediaProbeOutcome::Facts(facts) => match kind {
@@ -410,8 +549,7 @@ pub fn assess_quality(kind: AssetKind, outcome: &MediaProbeOutcome) -> QualityVe
             }
             AssetKind::Text | AssetKind::Other => unchecked(),
         },
-    };
-    result
+    }
 }
 
 pub fn hash_hex(bytes: &[u8]) -> String {
@@ -500,7 +638,7 @@ mod tests {
                 .filter(|a| !trashed.contains(&a.id.to_string()))
                 .filter(|a| {
                     after
-                        .map(|cursor| a.id.to_string() > cursor.to_string())
+                        .map(|cursor| a.id.to_string().as_str() > cursor)
                         .unwrap_or(true)
                 })
                 .take(limit)
@@ -518,6 +656,16 @@ mod tests {
         }
         fn get(&self, id: &AssetId) -> RepoResult<Option<Asset>> {
             Ok(self.rows.lock().unwrap().get(&id.to_string()).cloned())
+        }
+        fn list_by_slot(&self, project_id: &ProjectId, slot_id: &SlotId) -> RepoResult<Vec<Asset>> {
+            Ok(self
+                .rows
+                .lock()
+                .unwrap()
+                .values()
+                .filter(|asset| asset.project_id == *project_id && asset.slot_id == Some(*slot_id))
+                .cloned()
+                .collect())
         }
         fn labels(&self, asset_id: &AssetId) -> RepoResult<Vec<AssetLabel>> {
             Ok(self
@@ -679,7 +827,7 @@ mod tests {
         let projects = Arc::new(FakeProjects::default());
         let assets = Arc::new(FakeAssets::default());
         let blobs = Arc::new(FakeBlobs::default());
-        let thumbs = Arc::new(FakeThumbs::default());
+        let thumbs = Arc::new(FakeThumbs);
         let events = Arc::new(FakeEvents::default());
         let svc = AssetService::new(
             assets.clone(),
@@ -839,6 +987,47 @@ mod tests {
     }
 
     #[test]
+    fn system_labels_skip_empty_and_existing_values() {
+        let f = fixture();
+        let pid = seed_project(&f.projects);
+        let out = f.svc.import(pid, "cat.png", PNG).unwrap();
+        let labels = vec![
+            ("origin".to_string(), "generated".to_string()),
+            ("steps".to_string(), "30".to_string()),
+            ("empty".to_string(), "  ".to_string()),
+        ];
+
+        assert_eq!(
+            f.svc
+                .add_system_labels(out.asset.id, "generation", &labels)
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            f.svc
+                .add_system_labels(out.asset.id, "generation", &labels)
+                .unwrap(),
+            0
+        );
+        let active = f.svc.labels(out.asset.id).unwrap();
+        assert_eq!(
+            active
+                .iter()
+                .filter(|label| label.key == "origin" && label.value == "generated")
+                .count(),
+            1
+        );
+        assert_eq!(
+            active
+                .iter()
+                .find(|label| label.key == "steps")
+                .map(|label| label.source.as_str()),
+            Some("generation")
+        );
+        assert!(!active.iter().any(|label| label.key == "empty"));
+    }
+
+    #[test]
     fn importing_same_bytes_deduplicates() {
         let f = fixture();
         let pid = seed_project(&f.projects);
@@ -850,6 +1039,43 @@ mod tests {
         assert_eq!(f.blobs.writes.lock().unwrap().len(), 1);
         assert_eq!(f.assets.rows.lock().unwrap().len(), 1);
         assert_eq!(*f.events.count.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn versions_follow_creation_order_within_one_slot() {
+        let f = fixture();
+        let pid = seed_project(&f.projects);
+        let first = f.svc.import(pid, "v1.png", PNG).unwrap();
+        let slot = first
+            .asset
+            .slot_id
+            .expect("manual import starts a version slot");
+        let mut second_bytes = PNG.to_vec();
+        second_bytes.push(1);
+        let second = f
+            .svc
+            .import_in_slot(pid, "v2.png", &second_bytes, Some(slot), true)
+            .unwrap();
+
+        let versions = f.svc.versions(second.asset.id).unwrap();
+        assert_eq!(versions.len(), 2);
+        assert_eq!(versions[0].id, first.asset.id);
+        assert_eq!(versions[1].id, second.asset.id);
+        assert!(versions.iter().all(|asset| asset.slot_id == Some(slot)));
+        assert!(f
+            .svc
+            .labels(first.asset.id)
+            .unwrap()
+            .iter()
+            .any(|label| label.key == "superseded"
+                && label.value == "true"
+                && label.source == "system"));
+        assert!(!f
+            .svc
+            .labels(second.asset.id)
+            .unwrap()
+            .iter()
+            .any(|label| label.key == "superseded"));
     }
 
     #[test]

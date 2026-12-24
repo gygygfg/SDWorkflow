@@ -94,9 +94,12 @@ scripts/update/publish.sh dist/installers/SDWorkflow-setup.exe \
 2. 强制校验安装包 Authenticode 签名/证书链并提取叶子证书指纹，配置
    `SDW_UPDATE_SIGNER_SHA256` 时要求一致；
 3. 计算 `sha256` / `size`、写 `manifest.json`（含 `signer_sha256`）；
-4. 用 `/etc/sdw-update/update-key.pem` 签出 `manifest.json.sig`，并用公钥回验；
-5. 全部校验通过后再把安装包放进站点根和 `releases/<version>/`，随后替换稳定入口
-   `manifest.json.sig` → `manifest.json`，并生成 `index.html`。
+4. 传入 `--mobile-apk` 时用 `aapt` 校验 APK `versionName` 与桌面端 `VERSION` 完全一致；
+5. 用 `/etc/sdw-update/update-key.pem` 签出 `manifest.json.sig`，并用公钥回验；
+6. 全部校验通过后把安装包放进站点根和 `releases/<version>/`，并在替换稳定入口前用
+   HTTP HEAD 自检公网清单入口、桌面安装包和移动端 APK；任一链接 404 会直接失败，
+   旧清单保持不变。测试环境可用 `SDW_UPDATE_VERIFY_REMOTE=0` 跳过，正式发布不要关闭。
+7. 自检通过后再依次替换 `manifest.json.sig` → `manifest.json`，并生成 `index.html`。
 
 发布后自检：
 

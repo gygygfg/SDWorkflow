@@ -15,6 +15,7 @@ import type {
 	AgentUserAsk,
 	AgentUserAskOption,
 } from "../../shared/api/types";
+import { readAgentSendMode, useDesktopConfig } from "../../shared/desktop";
 import { MarkdownContent } from "./MarkdownContent";
 
 const ROUND_LABEL: Record<AgentMessage["role"], string> = {
@@ -25,9 +26,9 @@ const ROUND_LABEL: Record<AgentMessage["role"], string> = {
 };
 
 const ASSISTANT_GREETING =
-	"我是当前工程的助手，可以整理素材、创建作业、检查时间轴和查询工程数据。";
+	"我是当前工作空间的助手，可以整理素材、创建作业、检查时间轴和查询工作数据。";
 const EMPTY_SUGGESTIONS = [
-	"列出当前工程的素材",
+	"列出当前素材",
 	"帮我创建一个图像作业",
 	"读一下时间轴并告诉我还缺什么",
 ];
@@ -40,6 +41,8 @@ const TOOL_LABELS: Record<string, string> = {
 	timeline_get: "读取时间轴",
 	config_resolve: "读取配置",
 	db_query: "查询数据库",
+	workspace: "工作空间",
+	job: "作业",
 	python_run: "运行 Python",
 	agent_subtask: "子任务",
 	ui_guide: "界面引导",
@@ -449,6 +452,8 @@ export function AgentPanel({
 	onRequestOpen,
 }: Props) {
 	const queryClient = useQueryClient();
+	const desktopConfig = useDesktopConfig();
+	const sendMode = readAgentSendMode(desktopConfig.data);
 	const [selectedId, setSelectedId] = useState<string | null>(null);
 	const [draft, setDraft] = useState("");
 	const [runs, setRuns] = useState<Record<string, AgentRun>>({});
@@ -800,7 +805,11 @@ export function AgentPanel({
 									<ToolOutput content={item.message.content} />
 								) : item.message.content ? (
 									<div className="agent-content">
-										<MarkdownContent content={item.message.content} />
+										<MarkdownContent
+											content={item.message.content}
+											sessionId={selectedId ?? undefined}
+											allowExecute={item.message.role === "assistant"}
+										/>
 									</div>
 								) : null}
 							</li>
@@ -865,12 +874,19 @@ export function AgentPanel({
 					}}
 					onDrop={insertAssetReference}
 					onKeyDown={(event) => {
+						const primaryModifier = event.ctrlKey || event.metaKey;
+						const shouldSend =
+							event.key === "Enter"
+								? sendMode === "enter"
+									? !event.altKey && !event.shiftKey
+									: primaryModifier && !event.altKey && !event.shiftKey
+								: sendMode === "ctrl_enter" &&
+									primaryModifier &&
+									!event.altKey &&
+									!event.shiftKey &&
+									(event.code === "Space" || event.key === " ");
 						if (
-							event.ctrlKey &&
-							!event.altKey &&
-							!event.metaKey &&
-							!event.shiftKey &&
-							(event.code === "Space" || event.key === " ") &&
+							shouldSend &&
 							!event.nativeEvent.isComposing
 						) {
 							event.preventDefault();
@@ -881,7 +897,9 @@ export function AgentPanel({
 						!projectId
 							? "先选择一个工程"
 							: selectedId
-								? "输入消息，Ctrl+Space 发送，Enter 换行"
+								? sendMode === "enter"
+									? "输入消息，Enter 发送，Shift+Enter 换行"
+									: "输入消息，Ctrl+Enter 发送，Enter 换行"
 								: "先新建一个会话"
 					}
 					wrap="soft"

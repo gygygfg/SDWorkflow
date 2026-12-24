@@ -18,10 +18,16 @@ pub enum WorkerOutcome {
     Cancelled(Job),
 }
 
+/// 作业进入终态后的内部钩子。用于清理自动检查遮罩等旁路状态。
+pub trait JobTerminalHook: Send + Sync {
+    fn on_terminal(&self, job: &Job);
+}
+
 pub struct JobWorker {
     repo: Arc<dyn JobRepo>,
     executor: Arc<dyn JobExecutor>,
     events: SharedEventSink,
+    terminal_hook: Option<Arc<dyn JobTerminalHook>>,
 }
 
 impl JobWorker {
@@ -34,7 +40,13 @@ impl JobWorker {
             repo,
             executor,
             events,
+            terminal_hook: None,
         }
+    }
+
+    pub fn with_terminal_hook(mut self, hook: Arc<dyn JobTerminalHook>) -> Self {
+        self.terminal_hook = Some(hook);
+        self
     }
 
     pub async fn run_once(&self) -> Result<WorkerOutcome, AppError> {
@@ -73,6 +85,7 @@ impl JobWorker {
         if !self.repo.update(&job)? {
             if let Some(current) = self.repo.get(&job.id)? {
                 if current.state == JobState::Cancelled {
+                    self.after_terminal(&current);
                     return Ok(WorkerOutcome::Cancelled(current));
                 }
             }
@@ -81,12 +94,19 @@ impl JobWorker {
                 job.id
             )));
         }
-        self.publish(&job);
+        self.after_terminal(&job);
         Ok(match done {
             Done::Succeeded => WorkerOutcome::Succeeded(job),
             Done::Cancelled => WorkerOutcome::Cancelled(job),
             Done::Failed => WorkerOutcome::Failed(job),
         })
+    }
+
+    fn after_terminal(&self, job: &Job) {
+        if let Some(hook) = &self.terminal_hook {
+            hook.on_terminal(job);
+        }
+        self.publish(job);
     }
 
     fn publish(&self, job: &Job) {

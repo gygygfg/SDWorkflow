@@ -217,7 +217,7 @@ impl ExportService {
         if export_total_bytes > EXPORT_DIR_WARN_BYTES {
             warnings.push(issue(
                 "export_dir_large",
-                &format!(
+                format!(
                     "导出目录已占用 {:.1} GB（超过 5 GB），请清理旧导出",
                     export_total_bytes as f64 / 1024.0 / 1024.0 / 1024.0
                 ),
@@ -378,7 +378,7 @@ impl ExportService {
         if still_ms > 0 {
             warnings.push(issue(
                 "stills_on_video_track",
-                &format!(
+                format!(
                     "主轨有静帧图片，共 {:.1}s（导出允许，但不是真视频）",
                     still_ms as f64 / 1000.0
                 ),
@@ -387,7 +387,7 @@ impl ExportService {
         if !unreviewed.is_empty() {
             warnings.push(issue(
                 "unreviewed_assets",
-                &format!("{} 个时间轴素材还未审阅通过", unreviewed.len()),
+                format!("{} 个时间轴素材还未审阅通过", unreviewed.len()),
             ));
         }
 
@@ -979,7 +979,7 @@ impl ExportService {
                 "视频尺寸必须在 64..=3840 之间",
             )));
         }
-        if width % 2 != 0 || height % 2 != 0 {
+        if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
             return Err(AppError::Domain(sdw_domain::DomainError::validation(
                 "视频宽高必须是偶数（H.264 要求）",
             )));
@@ -1116,7 +1116,14 @@ impl ExportService {
         self.projects
             .get(&project_id)?
             .ok_or_else(|| AppError::not_found(format!("工程 {project_id} 不存在")))?;
-        Ok(self.exports.list(&project_id)?)
+        let records = self.exports.list(&project_id)?;
+        let Some(root) = self.composer.export_root() else {
+            return Ok(records);
+        };
+        Ok(records
+            .into_iter()
+            .filter(|record| root.join(&record.rel_path).is_file())
+            .collect())
     }
 
     pub fn get(&self, id: &str) -> Result<ExportRecord, AppError> {
@@ -1138,13 +1145,17 @@ impl ExportService {
 
     /// 某条导出记录的本机绝对路径，供桌面端在文件管理器中定位。
     pub fn file_path_for(&self, record: &ExportRecord) -> Option<String> {
-        self.composer.export_root().map(|root| {
-            let path = root.join(&record.rel_path);
+        let root = self.composer.export_root()?;
+        let path = root.join(&record.rel_path);
+        if !path.is_file() {
+            return None;
+        }
+        Some(
             std::path::absolute(&path)
                 .unwrap_or(path)
                 .to_string_lossy()
-                .into_owned()
-        })
+                .into_owned(),
+        )
     }
 
     pub fn file(&self, id: &str) -> Result<ExportFile, AppError> {

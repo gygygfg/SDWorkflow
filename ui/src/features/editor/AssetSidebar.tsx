@@ -20,12 +20,15 @@ import {
 import { AssetLabels } from "../assets/AssetLabels";
 import { assetDragLeave, assetDragOver } from "../assets/assetDrag";
 import { ReviewActions } from "../assets/ReviewActions";
+import { ReviewReworkDialog } from "../assets/ReviewReworkDialog";
+import { promptReviewNote } from "../assets/reviewAction";
 
 type Props = {
 	projectId: string;
 	selectedId: string | null;
 	onSelect: (id: string) => void;
 	onOpen: (asset: Asset) => void;
+	onOpenReview: (assetId: string) => void;
 };
 
 const KIND_LABEL: Record<AssetKind, string> = {
@@ -42,6 +45,7 @@ export function AssetSidebar({
 	selectedId,
 	onSelect,
 	onOpen,
+	onOpenReview,
 }: Props) {
 	const queryClient = useQueryClient();
 	const [query, setQuery] = useState("");
@@ -53,6 +57,7 @@ export function AssetSidebar({
 	const [dragging, setDragging] = useState(false);
 	const [selectedIds, setSelectedIds] = useState<string[]>([]);
 	const [message, setMessage] = useState<string | null>(null);
+	const [batchReworkOpen, setBatchReworkOpen] = useState(false);
 
 	const filtering =
 		query.trim() !== "" ||
@@ -95,15 +100,19 @@ export function AssetSidebar({
 
 	const upload = useMutation({
 		mutationFn: async (files: File[]) => {
-			let first: string | null = null;
+			const imported: Asset[] = [];
 			for (const file of files) {
 				const result = await projectsApi.uploadAsset(projectId, file);
-				first = first ?? result.data.id;
+				imported.push(result.data);
 			}
-			return first;
+			return imported;
 		},
-		onSuccess: (first) => {
-			if (first) onSelect(first);
+		onSuccess: (imported) => {
+			const pending = [...imported]
+				.reverse()
+				.find((asset) => asset.review_state !== "approved");
+			if (pending) onOpenReview(pending.id);
+			else if (imported[0]) onSelect(imported[0].id);
 			invalidateProjectAssets(queryClient, projectId);
 		},
 	});
@@ -128,11 +137,16 @@ export function AssetSidebar({
 	});
 
 	const batch = useMutation({
-		mutationFn: (action: ReviewAction) =>
+		mutationFn: (input: {
+			action: ReviewAction;
+			note: string;
+			parameters?: Record<string, unknown>;
+		}) =>
 			assetsApi.batchReview({
 				assetIds: selectedIds,
-				action,
-				note: action === "approve" ? "" : "素材库批量处理",
+				action: input.action,
+				note: input.note,
+				parameters: input.parameters,
 				projectId,
 			}),
 		onSuccess: (result) => {
@@ -140,9 +154,20 @@ export function AssetSidebar({
 				`已更新 ${result.data.ok_count} · 失败 ${result.data.failed_count}`,
 			);
 			setSelectedIds([]);
+			setBatchReworkOpen(false);
 			invalidateProjectAssets(queryClient, projectId);
 		},
 	});
+
+	const batchAct = (action: ReviewAction) => {
+		if (action === "rework") {
+			setBatchReworkOpen(true);
+			return;
+		}
+		const note = promptReviewNote(action);
+		if (note === null) return;
+		batch.mutate({ action, note });
+	};
 
 	const all = assets.data?.data ?? [];
 	const scoped = scope.data?.data;
@@ -163,6 +188,10 @@ export function AssetSidebar({
 		}
 		return [...list].sort((a, b) => b.created_at - a.created_at);
 	}, [all, cur, others, scoped, showOthers, showTrash]);
+	const selectedAsset =
+		rows.find((asset) => asset.id === selectedId) ??
+		all.find((asset) => asset.id === selectedId) ??
+		null;
 
 	const importFiles = (files: FileList | File[]) => {
 		const list = Array.from(files);
@@ -271,7 +300,7 @@ export function AssetSidebar({
 				{summary.data ? (
 					<div className="review-summary asset-review-line">
 						待审 {summary.data.data.pending} · 通过 {summary.data.data.approved}{" "}
-						· 打回 {summary.data.data.rejected} · 返工{" "}
+						· 打回 {summary.data.data.rejected} · 修改{" "}
 						{summary.data.data.rework}
 					</div>
 				) : null}
@@ -295,7 +324,7 @@ export function AssetSidebar({
 						<button
 							type="button"
 							className="ghost small"
-							onClick={() => batch.mutate("approve")}
+								onClick={() => batchAct("approve")}
 							disabled={batch.isPending}
 						>
 							批量通过
@@ -303,7 +332,7 @@ export function AssetSidebar({
 						<button
 							type="button"
 							className="ghost small"
-							onClick={() => batch.mutate("reject")}
+								onClick={() => batchAct("reject")}
 							disabled={batch.isPending}
 						>
 							批量打回
@@ -311,10 +340,10 @@ export function AssetSidebar({
 						<button
 							type="button"
 							className="ghost small"
-							onClick={() => batch.mutate("rework")}
+								onClick={() => batchAct("rework")}
 							disabled={batch.isPending}
 						>
-							批量返工
+							批量修改
 						</button>
 					</div>
 				) : null}
@@ -366,6 +395,18 @@ export function AssetSidebar({
 										asset.rel_path.split(/[\\/]/).pop() || asset.id,
 									);
 									event.dataTransfer.effectAllowed = "copy";
+									const thumb =
+										event.currentTarget.querySelector<HTMLElement>(
+											".asset-thumb",
+										);
+									if (thumb) {
+										const rect = thumb.getBoundingClientRect();
+										event.dataTransfer.setDragImage(
+											thumb,
+											rect.width / 2,
+											rect.height / 2,
+										);
+									}
 								}}
 								onClick={() => onSelect(asset.id)}
 								onDoubleClick={() => (showTrash ? undefined : onOpen(asset))}
@@ -454,15 +495,30 @@ export function AssetSidebar({
 					))}
 				</ul>
 
-				{selectedId && !showTrash ? (
+				{selectedAsset && !showTrash ? (
 					<div className="asset-label-box">
-						<ReviewActions assetId={selectedId} />
-						<AssetLabels assetId={selectedId} />
+						<ReviewActions asset={selectedAsset} />
+						<AssetLabels assetId={selectedAsset.id} />
 					</div>
 				) : null}
 
 				{dragging ? <div className="drop-hint">松开导入素材</div> : null}
 			</section>
+			{batchReworkOpen ? (
+				<ReviewReworkDialog
+					assets={rows.filter((asset) => selectedIds.includes(asset.id))}
+					pending={batch.isPending}
+					error={batch.error}
+					onCancel={() => setBatchReworkOpen(false)}
+					onSubmit={(input) =>
+						batch.mutate({
+							action: "rework",
+							note: input.note,
+							parameters: input.parameters,
+						})
+					}
+				/>
+			) : null}
 		</ComponentScope>
 	);
 }

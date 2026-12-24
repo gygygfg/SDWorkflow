@@ -83,6 +83,13 @@ pub struct ImportedTimeline {
     pub warnings: Vec<String>,
 }
 
+type ParsedDocuments = (
+    Option<PsdDocument>,
+    Option<XflDocument>,
+    Option<PrProject>,
+    Vec<String>,
+);
+
 pub struct AdobeService {
     codec: Arc<dyn AdobeCodec>,
     assets: Arc<AssetService>,
@@ -168,15 +175,7 @@ impl AdobeService {
         format: AdobeFormat,
         bytes: &[u8],
         bitmap_assets: &mut Vec<Asset>,
-    ) -> Result<
-        (
-            Option<PsdDocument>,
-            Option<XflDocument>,
-            Option<PrProject>,
-            Vec<String>,
-        ),
-        AppError,
-    > {
+    ) -> Result<ParsedDocuments, AppError> {
         match format {
             AdobeFormat::Psd => {
                 let doc = self

@@ -49,7 +49,7 @@ impl JobRepo for Db {
                     serde_json::to_string(&job.input).map_err(|e| {
                         crate::db::StoreError::Data(e.to_string())
                     })?,
-                    job.output.as_ref().map(|v| serde_json::to_string(v)).transpose().map_err(|e| {
+                    job.output.as_ref().map(serde_json::to_string).transpose().map_err(|e| {
                         crate::db::StoreError::Data(e.to_string())
                     })?,
                     job.error,
@@ -127,7 +127,7 @@ impl JobRepo for Db {
                     job.state.as_str(),
                     job.output
                         .as_ref()
-                        .map(|v| serde_json::to_string(v))
+                        .map(serde_json::to_string)
                         .transpose()
                         .map_err(|e| { crate::db::StoreError::Data(e.to_string()) })?,
                     job.error,
@@ -151,6 +151,18 @@ impl JobRepo for Db {
                  RETURNING {COLUMNS}"
             );
             Ok(conn.query_row(&sql, params![now], row_to_job).optional()?)
+        })
+        .map_err(Into::into)
+    }
+
+    fn delete(&self, id: &JobId) -> RepoResult<bool> {
+        self.with_conn(|conn| {
+            let changed = conn.execute(
+                "DELETE FROM job \
+                 WHERE id = ?1 AND state IN ('queued', 'succeeded', 'failed', 'cancelled')",
+                params![id.to_string()],
+            )?;
+            Ok(changed > 0)
         })
         .map_err(Into::into)
     }
@@ -252,5 +264,28 @@ mod tests {
         let still = JobRepo::get(&db, &j.id).unwrap().unwrap();
         assert_eq!(still.state, sdw_domain::job::JobState::Cancelled);
         assert!(still.error.is_none());
+    }
+
+    #[test]
+    fn delete_removes_queued_or_cancelled_but_not_running() {
+        let db = Db::open_in_memory().unwrap();
+        let p = make_project(&db, "p");
+
+        let queued = job(p.id);
+        JobRepo::insert(&db, &queued).unwrap();
+        assert!(JobRepo::delete(&db, &queued.id).unwrap());
+        assert!(JobRepo::get(&db, &queued.id).unwrap().is_none());
+
+        let running = job(p.id);
+        JobRepo::insert(&db, &running).unwrap();
+        assert_eq!(JobRepo::claim_next(&db).unwrap().unwrap().id, running.id);
+        assert!(!JobRepo::delete(&db, &running.id).unwrap());
+        assert!(JobRepo::get(&db, &running.id).unwrap().is_some());
+
+        let mut cancelled = job(p.id);
+        cancelled.cancel().unwrap();
+        JobRepo::insert(&db, &cancelled).unwrap();
+        assert!(JobRepo::delete(&db, &cancelled.id).unwrap());
+        assert!(JobRepo::get(&db, &cancelled.id).unwrap().is_none());
     }
 }

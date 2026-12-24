@@ -31,7 +31,7 @@ import java.net.URL
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * 公网 P2P：把 WebView 的本地 TCP 连接接到 iroh QUIC 流上。
+ * 公网 P2P：把手机 Rune 客户端的本地 TCP 连接接到 iroh QUIC 流上。
  *
  * 手机先向协调服务（`/sdw-coord/lookup?code=...`）用配对码换 ticket，然后
  * 直接拨号：能打洞就直连，打不通自动走跳板机上的 iroh relay。连不上就由
@@ -235,19 +235,29 @@ object P2pTunnel {
                 item.has("Ip") -> direct.add(item.getString("Ip"))
             }
         }
-        if (relay == null) {
-            throw IOException("ticket 里没有 relay 地址")
+        if (relay == null && direct.isEmpty()) {
+            throw IOException("ticket 里没有可用的 relay 或直连地址")
+        }
+        val relayMode = if (relay != null) {
+            RelayMode.customFromUrls(listOf(relay))
+        } else {
+            RelayMode.disabled()
         }
         val options = EndpointOptions(
             preset = presetMinimal(),
             secretKey = secretKey(ctx),
             alpns = listOf(ALPN.toByteArray()),
-            relayMode = RelayMode.customFromUrls(listOf(relay)),
+            relayMode = relayMode,
         )
         val endpoint = Endpoint.bind(options)
         val addr = EndpointAddr(id, relay, direct)
-        val connection = withTimeout(timeoutMs) { endpoint.connect(addr, ALPN.toByteArray()) }
-        Log.i(TAG, "p2p_connected id=${id.fmtShort()} relay=$relay")
+        val connection = try {
+            withTimeout(timeoutMs) { endpoint.connect(addr, ALPN.toByteArray()) }
+        } catch (error: Exception) {
+            runCatching { endpoint.close() }
+            throw error
+        }
+        Log.i(TAG, "p2p_connected id=${id.fmtShort()} relay=${relay ?: "disabled"}")
         return Session(endpoint, connection, id.toString(), addr)
     }
 }

@@ -100,9 +100,12 @@ fn with_checkpoints<R>(
     let edge = edge_sample(s);
     CHECKPOINTS.with(|cell| {
         let mut ring = cell.borrow_mut();
-        if let Some(hit) = ring.slots.iter().flatten().find(|c| {
-            c.content_key == content_key && c.len == s.len() && c.edge == edge
-        }) {
+        if let Some(hit) = ring
+            .slots
+            .iter()
+            .flatten()
+            .find(|c| c.content_key == content_key && c.len == s.len() && c.edge == edge)
+        {
             return f(hit.marks.as_slice(), Some(hit.total_usv));
         }
         let mut marks = Vec::with_capacity(s.len() / CHECKPOINT_STRIDE + 2);
@@ -222,9 +225,7 @@ pub(crate) fn drawn_state<'a>(node: &NodeRef<'a>, text: Text<'a>) -> DrawnState<
 }
 
 fn continues_prev(drawn: &[DrawnLine], k: usize) -> bool {
-    k > 0
-        && drawn[k].node.data().previous_on_line().is_some()
-        && drawn[k - 1].end == drawn[k].start
+    k > 0 && drawn[k].node.data().previous_on_line().is_some() && drawn[k - 1].end == drawn[k].start
 }
 
 fn continues_next(drawn: &[DrawnLine], k: usize) -> bool {
@@ -380,15 +381,12 @@ pub(crate) fn bounding_boxes(node: &NodeRef, text: Text, a: usize, b: usize) -> 
     if a == b {
         if state.upstream_caret
             && a == state.caret_byte
-            && let Some((_, d)) = drawn
-                .iter()
-                .enumerate()
-                .find(|&(k, d)| {
-                    a == d.end
-                        && d.start < d.end
-                        && !continues_next(drawn, k)
-                        && !line_is_hard_end(text, d.end)
-                })
+            && let Some((_, d)) = drawn.iter().enumerate().find(|&(k, d)| {
+                a == d.end
+                    && d.start < d.end
+                    && !continues_next(drawn, k)
+                    && !line_is_hard_end(text, d.end)
+            })
             && let Some(mut rect) = d.node.data().bounds()
         {
             let x = caret_x_in_line(&d.node, a - d.start, true);
@@ -500,11 +498,7 @@ pub(crate) fn byte_at_point(node: &NodeRef, text: Text, point: Point) -> Option<
         0
     };
     let line_end = text.clamp(d.end.saturating_sub(trim)).max(d.start);
-    let leading = if rtl {
-        rel_x >= max_x
-    } else {
-        rel_x <= min_x
-    };
+    let leading = if rtl { rel_x >= max_x } else { rel_x <= min_x };
     if leading {
         Some(d.start)
     } else {
@@ -586,10 +580,7 @@ impl<'a> Text<'a> {
                 return total;
             }
             let idx = marks.partition_point(|m| m.byte <= byte).saturating_sub(1);
-            let m = marks
-                .get(idx)
-                .copied()
-                .unwrap_or(Mark { byte: 0, usv: 0 });
+            let m = marks.get(idx).copied().unwrap_or(Mark { byte: 0, usv: 0 });
             m.usv + self.0.get(m.byte..byte).map_or(0, usv_len)
         })
     }
@@ -620,10 +611,7 @@ impl<'a> Text<'a> {
                 }
             }
             let idx = marks.partition_point(|m| m.usv <= target).saturating_sub(1);
-            let m = marks
-                .get(idx)
-                .copied()
-                .unwrap_or(Mark { byte: 0, usv: 0 });
+            let m = marks.get(idx).copied().unwrap_or(Mark { byte: 0, usv: 0 });
             let mut seen = m.usv;
             let tail = self.0.get(m.byte..).unwrap_or("");
             for (k, _) in tail.char_indices() {
@@ -1018,15 +1006,27 @@ mod tests {
         let sel_b = sel_a + "é 🦀".len();
         let drawn_rect = Rect::new(10.0, 20.0, 130.0, 40.0);
         let (mut adapter, field, events, actions) = build(
-            make_long_field(&full, sel_a, sel_b, 0x1234, &[(prefix.len(), full.len(), drawn_rect)]),
+            make_long_field(
+                &full,
+                sel_a,
+                sel_b,
+                0x1234,
+                &[(prefix.len(), full.len(), drawn_rect)],
+            ),
             NodeId(1),
         );
 
         assert!(field.supports_text().unwrap());
         assert!(field.supports_editable_text().unwrap());
-        assert_eq!(field.character_count().unwrap(), full.chars().count() as i32);
+        assert_eq!(
+            field.character_count().unwrap(),
+            full.chars().count() as i32
+        );
         assert_eq!(field.n_selections().unwrap(), 1);
-        assert_eq!(field.selection(0).unwrap(), (prefix_usv + 3, prefix_usv + 6));
+        assert_eq!(
+            field.selection(0).unwrap(),
+            (prefix_usv + 3, prefix_usv + 6)
+        );
         assert_eq!(field.caret_offset().unwrap(), prefix_usv + 6);
         assert_eq!(field.text(prefix_usv + 3, prefix_usv + 6).unwrap(), "é 🦀");
         assert_eq!(field.text(prefix_usv + 6, -1).unwrap(), " world");
@@ -1062,7 +1062,10 @@ mod tests {
             focus: NodeId(1),
         });
         assert_eq!(field.n_selections().unwrap(), 1);
-        assert_eq!(field.selection(0).unwrap(), (prefix_usv + 3, prefix_usv + 6));
+        assert_eq!(
+            field.selection(0).unwrap(),
+            (prefix_usv + 3, prefix_usv + 6)
+        );
         assert_eq!(field.caret_offset().unwrap(), prefix_usv + 3);
         assert_eq!(
             *events.lock().unwrap(),
@@ -1070,7 +1073,11 @@ mod tests {
         );
 
         // SetSelection / SetCaretOffset / RemoveSelection translate USV offsets back to UTF-8 bytes.
-        assert!(field.set_selection(0, prefix_usv + 3, prefix_usv + 6).unwrap());
+        assert!(
+            field
+                .set_selection(0, prefix_usv + 3, prefix_usv + 6)
+                .unwrap()
+        );
         assert!(field.set_caret_offset(prefix_usv + 5).unwrap());
         assert!(field.remove_selection(0).unwrap());
         let recorded = actions.lock().unwrap();
@@ -1179,69 +1186,73 @@ mod tests {
         let (_adapter, field, _, _) = build(vec![(NodeId(0), root), (NodeId(1), pw)], NodeId(1));
         assert!(!field.supports_text().unwrap());
         assert!(!field.supports_editable_text().unwrap());
-        assert!(matches!(field.selection(0), Err(Error::UnsupportedInterface)));
+        assert!(matches!(
+            field.selection(0),
+            Err(Error::UnsupportedInterface)
+        ));
     }
 
     #[test]
     fn long_and_elided_fields_report_spelling_attribute_runs_and_visual_lines() {
-        let make_field_with_segs = |value: &str,
-                                    key: u64,
-                                    segs: &[(usize, usize, Rect, bool, bool, bool)]| {
-            let mut root = Node::new(Role::Window);
-            root.set_children(vec![NodeId(1)]);
+        let make_field_with_segs =
+            |value: &str, key: u64, segs: &[(usize, usize, Rect, bool, bool, bool)]| {
+                let mut root = Node::new(Role::Window);
+                root.set_children(vec![NodeId(1)]);
 
-            let mut field = Node::new(Role::MultilineTextInput);
-            field.set_value(value);
-            field.set_text_selection(TextSelection {
-                anchor: TextPosition {
-                    node: NodeId(1),
-                    character_index: 0,
-                },
-                focus: TextPosition {
-                    node: NodeId(1),
-                    character_index: 0,
-                },
-            });
-            field.set_children(vec![NodeId(2)]);
+                let mut field = Node::new(Role::MultilineTextInput);
+                field.set_value(value);
+                field.set_text_selection(TextSelection {
+                    anchor: TextPosition {
+                        node: NodeId(1),
+                        character_index: 0,
+                    },
+                    focus: TextPosition {
+                        node: NodeId(1),
+                        character_index: 0,
+                    },
+                });
+                field.set_children(vec![NodeId(2)]);
 
-            let mut lbox = Node::new(Role::GenericContainer);
-            lbox.set_class_name(LINES_BOX_CLASS);
-            lbox.set_author_id(format!("{key:x}:0"));
-            let mut child_ids = Vec::with_capacity(segs.len());
-            let mut nodes = vec![(NodeId(0), root), (NodeId(1), field)];
-            let mut line_nodes = Vec::with_capacity(segs.len());
-            for (idx, &(start, end, bounds, is_err, has_prev, has_next)) in segs.iter().enumerate() {
-                let lid = NodeId(100 + idx as u64);
-                child_ids.push(lid);
-                let mut ln = Node::new(Role::GenericContainer);
-                ln.set_class_name(LINE_CLASS);
-                ln.set_author_id(format!("{start}:{end}"));
-                ln.set_bounds(bounds);
-                if is_err {
-                    ln.set_is_spelling_error();
+                let mut lbox = Node::new(Role::GenericContainer);
+                lbox.set_class_name(LINES_BOX_CLASS);
+                lbox.set_author_id(format!("{key:x}:0"));
+                let mut child_ids = Vec::with_capacity(segs.len());
+                let mut nodes = vec![(NodeId(0), root), (NodeId(1), field)];
+                let mut line_nodes = Vec::with_capacity(segs.len());
+                for (idx, &(start, end, bounds, is_err, has_prev, has_next)) in
+                    segs.iter().enumerate()
+                {
+                    let lid = NodeId(100 + idx as u64);
+                    child_ids.push(lid);
+                    let mut ln = Node::new(Role::GenericContainer);
+                    ln.set_class_name(LINE_CLASS);
+                    ln.set_author_id(format!("{start}:{end}"));
+                    ln.set_bounds(bounds);
+                    if is_err {
+                        ln.set_is_spelling_error();
+                    }
+                    if has_prev {
+                        ln.set_previous_on_line(NodeId(100 + idx as u64 - 1));
+                    }
+                    if has_next {
+                        ln.set_next_on_line(NodeId(100 + idx as u64 + 1));
+                    }
+                    let slice = &value[start..end];
+                    let lengths: Vec<u8> = slice.chars().map(|c| c.len_utf8() as u8).collect();
+                    let count = lengths.len().max(1) as f32;
+                    let cw = bounds.width() as f32 / count;
+                    let positions: Vec<f32> = (0..lengths.len()).map(|k| k as f32 * cw).collect();
+                    let widths: Vec<f32> = vec![cw; lengths.len()];
+                    ln.set_character_lengths(lengths);
+                    ln.set_character_positions(positions);
+                    ln.set_character_widths(widths);
+                    line_nodes.push((lid, ln));
                 }
-                if has_prev {
-                    ln.set_previous_on_line(NodeId(100 + idx as u64 - 1));
-                }
-                if has_next {
-                    ln.set_next_on_line(NodeId(100 + idx as u64 + 1));
-                }
-                let slice = &value[start..end];
-                let lengths: Vec<u8> = slice.chars().map(|c| c.len_utf8() as u8).collect();
-                let count = lengths.len().max(1) as f32;
-                let cw = bounds.width() as f32 / count;
-                let positions: Vec<f32> = (0..lengths.len()).map(|k| k as f32 * cw).collect();
-                let widths: Vec<f32> = vec![cw; lengths.len()];
-                ln.set_character_lengths(lengths);
-                ln.set_character_positions(positions);
-                ln.set_character_widths(widths);
-                line_nodes.push((lid, ln));
-            }
-            lbox.set_children(child_ids);
-            nodes.push((NodeId(2), lbox));
-            nodes.extend(line_nodes);
-            nodes
-        };
+                lbox.set_children(child_ids);
+                nodes.push((NodeId(2), lbox));
+                nodes.extend(line_nodes);
+                nodes
+            };
 
         // 1. Long multi-byte field > 64 KiB with a visual line split around misspelled "wrnog".
         let prefix = "héllo 🦀\n".repeat(5_500);
@@ -1264,8 +1275,22 @@ mod tests {
                 &[
                     (b0, b1, Rect::new(0.0, 0.0, 48.0, 20.0), false, false, true),
                     (b1, b2, Rect::new(48.0, 0.0, 88.0, 20.0), true, true, true),
-                    (b2, b3, Rect::new(88.0, 0.0, 140.0, 20.0), false, true, false),
-                    (b3, b4, Rect::new(0.0, 20.0, 72.0, 40.0), false, false, false),
+                    (
+                        b2,
+                        b3,
+                        Rect::new(88.0, 0.0, 140.0, 20.0),
+                        false,
+                        true,
+                        false,
+                    ),
+                    (
+                        b3,
+                        b4,
+                        Rect::new(0.0, 20.0, 72.0, 40.0),
+                        false,
+                        false,
+                        false,
+                    ),
                 ],
             ),
             NodeId(1),
@@ -1280,26 +1305,59 @@ mod tests {
         assert_eq!((s1, e1), (prefix_usv + 6, prefix_usv + 11));
 
         let (attrs1_def, s1d, e1d) = field.text_attribute_run(prefix_usv + 10, true).unwrap();
-        assert_eq!(attrs1_def.get("invalid").map(String::as_str), Some("spelling"));
+        assert_eq!(
+            attrs1_def.get("invalid").map(String::as_str),
+            Some("spelling")
+        );
         assert_eq!((s1d, e1d), (prefix_usv + 6, prefix_usv + 11));
 
         let (attrs2, s2, e2) = field.text_attribute_run(prefix_usv + 11, false).unwrap();
         assert!(!attrs2.contains_key("invalid"));
         assert_eq!((s2, e2), (prefix_usv + 11, total_usv));
 
-        assert_eq!(field.text_attribute_value(prefix_usv, "invalid").unwrap(), "");
-        assert_eq!(field.text_attribute_value(prefix_usv + 6, "invalid").unwrap(), "spelling");
-        assert_eq!(field.text_attribute_value(prefix_usv + 10, "invalid").unwrap(), "spelling");
-        assert_eq!(field.text_attribute_value(prefix_usv + 11, "invalid").unwrap(), "");
+        assert_eq!(
+            field.text_attribute_value(prefix_usv, "invalid").unwrap(),
+            ""
+        );
+        assert_eq!(
+            field
+                .text_attribute_value(prefix_usv + 6, "invalid")
+                .unwrap(),
+            "spelling"
+        );
+        assert_eq!(
+            field
+                .text_attribute_value(prefix_usv + 10, "invalid")
+                .unwrap(),
+            "spelling"
+        );
+        assert_eq!(
+            field
+                .text_attribute_value(prefix_usv + 11, "invalid")
+                .unwrap(),
+            ""
+        );
 
         // Visual-line granularity stays unified across spelling-split segments.
         assert_eq!(
-            field.string_at_offset(prefix_usv, Granularity::Line).unwrap(),
-            (line0.to_string(), prefix_usv, prefix_usv + line0.len() as i32)
+            field
+                .string_at_offset(prefix_usv, Granularity::Line)
+                .unwrap(),
+            (
+                line0.to_string(),
+                prefix_usv,
+                prefix_usv + line0.len() as i32
+            )
         );
         assert_eq!(
-            field.string_at_offset(prefix_usv + 7, Granularity::Line).unwrap(),
-            (line0.to_string(), prefix_usv, prefix_usv + line0.len() as i32)
+            field
+                .string_at_offset(prefix_usv + 7, Granularity::Line)
+                .unwrap(),
+            (
+                line0.to_string(),
+                prefix_usv,
+                prefix_usv + line0.len() as i32
+            )
         );
 
         // 2. Elided field: visible "wrnog" is marked; hidden "anotherr" past ellipsis stays clean.
@@ -1310,7 +1368,14 @@ mod tests {
                 0x9abc,
                 &[
                     (0, 5, Rect::new(0.0, 0.0, 40.0, 20.0), true, false, true),
-                    (5, elided_val.len(), Rect::new(40.0, 0.0, 140.0, 20.0), false, true, false),
+                    (
+                        5,
+                        elided_val.len(),
+                        Rect::new(40.0, 0.0, 140.0, 20.0),
+                        false,
+                        true,
+                        false,
+                    ),
                 ],
             ),
             NodeId(1),
@@ -1339,7 +1404,10 @@ mod tests {
         let (ta, ts, te) = tfield.text_attribute_run(8, false).unwrap();
         assert_eq!(ta.get("invalid").map(String::as_str), Some("spelling"));
         assert_eq!((ts, te), (3, 8));
-        assert_eq!(tfield.text_attribute_value(8, "invalid").unwrap(), "spelling");
+        assert_eq!(
+            tfield.text_attribute_value(8, "invalid").unwrap(),
+            "spelling"
+        );
         assert_eq!(tfield.text_attribute_value(0, "invalid").unwrap(), "");
     }
 }

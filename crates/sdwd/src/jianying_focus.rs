@@ -6,14 +6,14 @@
 
 use std::time::Duration;
 
-pub fn open_draft(draft_name: &str, timeout: Duration) -> Result<(), String> {
+pub fn open_draft(draft_name: &str, timeout: Duration, direct_launch: bool) -> Result<(), String> {
     #[cfg(windows)]
     {
-        return imp::open_draft(draft_name, timeout);
+        return imp::open_draft(draft_name, timeout, direct_launch);
     }
     #[cfg(not(windows))]
     {
-        let _ = (draft_name, timeout);
+        let _ = (draft_name, timeout, direct_launch);
         Err("当前平台不支持剪映草稿自动打开".into())
     }
 }
@@ -43,16 +43,24 @@ mod imp {
         SW_RESTORE,
     };
 
-    pub fn open_draft(draft_name: &str, timeout: Duration) -> Result<(), String> {
+    pub fn open_draft(
+        draft_name: &str,
+        timeout: Duration,
+        direct_launch: bool,
+    ) -> Result<(), String> {
         let initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
-        let result = open_draft_inner(draft_name, timeout);
+        let result = open_draft_inner(draft_name, timeout, direct_launch);
         if initialized {
             unsafe { CoUninitialize() };
         }
         result
     }
 
-    fn open_draft_inner(draft_name: &str, timeout: Duration) -> Result<(), String> {
+    fn open_draft_inner(
+        draft_name: &str,
+        timeout: Duration,
+        direct_launch: bool,
+    ) -> Result<(), String> {
         let automation: IUIAutomation = unsafe {
             CoCreateInstance(
                 &CUIAutomation,
@@ -83,6 +91,9 @@ mod imp {
                     }
                 }
             } else if find_window_by_class("mainwindow").is_some() {
+                if direct_launch {
+                    return Ok(());
+                }
                 let seen = editor_seen_at.get_or_insert_with(Instant::now);
                 if seen.elapsed() >= Duration::from_secs(2) {
                     return Err("剪映当前停留在其他草稿编辑页，请回到首页后重试".into());

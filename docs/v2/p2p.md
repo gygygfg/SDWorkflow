@@ -29,14 +29,14 @@ P2P 和中转最终都进同一个**公网边界路由**（`127.0.0.1:18466`，�
 - ticket 只含「relay + 主网卡私有地址 + Tailscale」；Docker/VM 网桥、公网 IPv6
   会被过滤（对手机不可达，只会拖慢打洞）。
 - iroh 外层 QUIC 已经端到端加密且双方 EndpointId 互相认证，**不再套 TLS**；
-  手机的 WebView 连 `http://127.0.0.1:18443`，不需要装本地 CA。
+  Android Rune 的 API 客户端连本机桥接出的 `http://127.0.0.1:<port>`，不需要装本地 CA。
 - 手机每 20 秒做一次健康检查（同时保活 QUIC）；连接被回收时自动用同一张
   ticket 重拨。P2P 连不上（12 秒超时）就回退中转地址。
 
 ### 中转（兜底，nginx 做跳板）
 
 ```text
-手机 https://sdw-<id>.example.com/ui/
+Android Rune 客户端 https://sdw-<id>.example.com/
   │ TLS（跳板机 nginx 用 *.example.com 的 Let's Encrypt 证书终止）
   ▼
 example :443 sdw-relay（按 SNI 分流）→ 127.0.0.1:4453 nginx
@@ -66,11 +66,15 @@ example :443 sdw-relay（按 SNI 分流）→ 127.0.0.1:4453 nginx
 - 来源一定是 `127.0.0.1`，所以**绝不按来源 IP 当桌面本机**：
   - 不给公网请求下发桌面管理 token 的 Cookie（`/ui/` 也一样）；
   - 设备管理（`/api/v1/devices`）、生成配对码、撤销设备、
-    花费确认（`/api/v1/cost/*`）、更新（`/api/v1/update/*`）、诊断、
-    中转状态、平台交互式登录，一律 403；
+    花费确认（`/api/v1/cost/*`）、诊断、中转状态、平台交互式登录，一律 403；
+  - 更新入口仅对已认证设备开放，手机可更新自身或桌面端；
   - 配对兑换限流：60 秒内最多 20 次。
-- 业务接口仍然需要设备 token；撤销设备后 token 立即 401。
-- P2P 的未配对对端只能看到公开接口（health / 配对），配对码一次有效、10 分钟过期。
+- 除配对兑换与中转自检两个 bootstrap 接口外，所有接口都要设备 token；
+  撤销设备后 token 立即 401。health、OpenAPI 和静态 UI 在公网入口也要求鉴权。
+- P2P 的未配对对端不能读取 health/OpenAPI/UI；`POST /devices/pair` 只接受格式正确、
+  一次有效且未过期的配对码，`/relay/echo` 只接受带本机 proof 的请求。
+- 协调服务的 `/announce`、`/health` 和链路池的 `/new`、`/health` 都校验
+  enrollment Bearer token；手机在配对前调用的 `/lookup` 只接受有效配对码。
 
 中转这条路的 TLS 在跳板机 nginx 终止，所以**跳板机能看到设备 token 级别的明文**
 （设备 token，不是桌面管理 token；管理接口已被硬拒绝）。要端到端 TLS 就用 P2P。
@@ -112,8 +116,10 @@ nginx/sdw-links.conf       # 生成的 map（由 sdw-link 覆盖）
 2. DNS 加 `relay.example.com A 203.0.113.10`（DNS only）。
 3. `/etc/sdw-relay/registry.json` 的 `backends` 加
    `"relay.example.com": "127.0.0.1:8446"`（sdw-relay 3 秒内热加载）。
-4. 协调服务：`sdw-coord → /usr/local/bin/`，`systemctl enable --now sdw-coord`；
-   nginx 加 `location /sdw-coord/ { proxy_pass http://127.0.0.1:8100/; }`。
+4. 协调服务：`sdw-coord → /usr/local/bin/`，确保 `/etc/sdw-relay/enroll.token` 存在
+   （或配置 `SDW_COORD_TOKEN_FILE` / `SDW_COORD_TOKEN`），再
+   `systemctl enable --now sdw-coord`；nginx 加
+   `location /sdw-coord/ { proxy_pass http://127.0.0.1:8100/; }`。
 5. 链路 nginx：`nginx/sdw-links.site → /etc/nginx/sites-enabled/`，
    `nginx/sdw-links.conf → /etc/nginx/conf.d/sdw-links-map.conf`，
    `nginx -t && nginx -s reload`。

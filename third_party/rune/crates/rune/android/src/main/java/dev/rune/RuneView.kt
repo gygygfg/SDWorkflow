@@ -13,7 +13,6 @@ import android.content.ContextWrapper
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ApplicationInfo
-import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.database.ContentObserver
 import android.graphics.PixelFormat
@@ -914,9 +913,10 @@ open class RuneView @JvmOverloads constructor(
 
     private fun hasTouchControls(config: Configuration = resources.configuration): Boolean {
         val isTv = (config.uiMode and Configuration.UI_MODE_TYPE_MASK) == Configuration.UI_MODE_TYPE_TELEVISION
-        if (isTv) return false
-        return context.packageManager.hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN)
-            || config.touchscreen != Configuration.TOUCHSCREEN_NOTOUCH
+        // Redroid and emulator images can omit FEATURE_TOUCHSCREEN and report
+        // TOUCHSCREEN_NOTOUCH while still accepting real and injected touch events. Keep
+        // touch disabled on TV hosts only so phone/tablet hosts remain interactive.
+        return !isTv
     }
 
     private fun syncTouchControls(config: Configuration = resources.configuration) {
@@ -2000,6 +2000,20 @@ open class RuneView @JvmOverloads constructor(
             e.message ?: e.javaClass.simpleName
         }
     }
+
+    /**
+     * Host-registered Android package installer. Called by Rust on its API worker thread; the
+     * handler is responsible for dispatching any Activity launch onto the main thread.
+     */
+    @Volatile
+    var installPackageHandler: ((String) -> String?)? = null
+
+    /**
+     * Called by Rust (via JNI) with an already downloaded and hash-verified local APK path.
+     * Returns `null` when the system installer was launched, or an error string.
+     */
+    fun installPackage(path: String): String? =
+        installPackageHandler?.invoke(path) ?: "当前宿主未注册安装器处理器"
 
     /**
      * Forwards an incoming URL (custom scheme or Android App Link) to `App::on_open_url`.

@@ -161,17 +161,7 @@ def main() -> int:
     vid = [a["id"] for a in assets["video"]]
     aud = [a["id"] for a in assets["audio"]]
 
-    # 标签 + 审阅状态：素材库/审阅台都能看到真实分布。
-    for index, asset_id in enumerate(img):
-        api.post(
-            f"/api/v1/assets/{asset_id}/labels",
-            {"key": "auto", "value": "演示导入", "source": "demo"},
-        )
-        if index % 2 == 0:
-            api.post(
-                f"/api/v1/assets/{asset_id}/labels",
-                {"key": "style", "value": ["电影感", "雨夜", "霓虹"][index % 3], "source": "demo"},
-            )
+    # 素材标签由系统自动维护；这里只通过审阅动作生成 review 标签分布。
     # 第一张图保持待审（审阅台能看到图片卡片），其余分布到通过/打回/返工。
     for index, asset_id in enumerate(img):
         action = [None, "approve", "reject", "rework"][index % 4]

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 构建 SDWorkflow Android WebView 壳 APK。
+# 构建 SDWorkflow Android Rune 客户端 APK。
 #
 #   scripts/android/build-apk.sh              # release APK（自动生成本地自签发布密钥）
 #   scripts/android/build-apk.sh --release    # 同上；已有 android/keystore.properties 时复用它
@@ -9,7 +9,31 @@ set -euo pipefail
 
 cd "$(dirname "$0")/../.."
 ROOT="$(pwd)"
-VERSION="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2 || echo 2.0.0-alpha.1)"
+# 仓库自带 Android 构建工具链时优先复用，避免调用方还要手工导出环境变量。
+if [ -z "${RUSTUP_HOME:-}" ] && [ -d "$ROOT/target/sdw-rustup/toolchains" ]; then
+  export RUSTUP_HOME="$ROOT/target/sdw-rustup"
+fi
+if [ -z "${GRADLE_USER_HOME:-}" ] && [ -d "$ROOT/target/sdw-gradle-home" ]; then
+  export GRADLE_USER_HOME="$ROOT/target/sdw-gradle-home"
+fi
+if [ -z "${ANDROID_PREFS_ROOT:-}" ]; then
+  export ANDROID_PREFS_ROOT="$ROOT/target/android-user-home"
+fi
+mkdir -p "$ANDROID_PREFS_ROOT"
+BASE_VERSION="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2 || echo 2.0.0-alpha.1)"
+if [ -n "${SDW_VERSION:-}" ]; then
+  VERSION="$SDW_VERSION"
+else
+  if [ -z "${SDW_BUILD_STAMP:-}" ]; then
+    export SDW_BUILD_STAMP="$(date -u +%Y%m%d%H%M%S)"
+  fi
+  VERSION="$(scripts/update/version.sh "$BASE_VERSION")"
+fi
+case "$VERSION" in
+  "$BASE_VERSION"|"$BASE_VERSION"+*) ;;
+  *) echo "Android 版本必须复用工作区版本 $BASE_VERSION，当前为 $VERSION" >&2; exit 2 ;;
+esac
+export SDW_VERSION="$VERSION"
 MODE="release"
 INSTALL=0
 while [ $# -gt 0 ]; do
@@ -25,6 +49,42 @@ fail() {
   echo "ANDROID BUILD FAIL: $*" >&2
   exit 1
 }
+
+rust_target_for_abi() {
+  case "$1" in
+    arm64-v8a) echo "aarch64-linux-android" ;;
+    armeabi-v7a) echo "armv7-linux-androideabi" ;;
+    x86_64) echo "x86_64-linux-android" ;;
+    *) return 1 ;;
+  esac
+}
+
+clang_prefix_for_abi() {
+  case "$1" in
+    arm64-v8a) echo "aarch64-linux-android" ;;
+    armeabi-v7a) echo "armv7a-linux-androideabi" ;;
+    x86_64) echo "x86_64-linux-android" ;;
+    *) return 1 ;;
+  esac
+}
+
+RAW_ABIS="${SDW_ANDROID_ABIS:-}"
+ABIS=()
+if [ -n "$RAW_ABIS" ]; then
+  for abi in $(printf '%s' "$RAW_ABIS" | tr ',;' '  '); do
+    rust_target_for_abi "$abi" >/dev/null || fail "不支持的 Android ABI: $abi（可选 arm64-v8a, armeabi-v7a, x86_64）"
+    ABIS+=("$abi")
+  done
+else
+  if [ "$MODE" = "debug" ]; then
+    ABIS=(arm64-v8a armeabi-v7a x86_64)
+  else
+    ABIS=(arm64-v8a)
+  fi
+fi
+[ "${#ABIS[@]}" -gt 0 ] || fail "Android ABI 列表为空"
+SDW_ANDROID_ABIS="$(IFS=,; printf '%s' "${ABIS[*]}")"
+export SDW_ANDROID_ABIS
 
 prop_value() {
   local file="$1" key="$2"
@@ -88,6 +148,105 @@ export ANDROID_HOME="$SDK"
 export ANDROID_SDK_ROOT="$SDK"
 export PATH="$SDK/platform-tools:$SDK/cmdline-tools/latest/bin:$PATH"
 
+NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+if [ -z "$NDK" ] && [ -d "$SDK/ndk" ]; then
+  NDK="$(ls -1d "$SDK"/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)"
+fi
+if [ -z "$NDK" ]; then
+  NDK="$(find "$ROOT/target" -maxdepth 1 -type d -name 'android-ndk-*' -print 2>/dev/null \
+    | sort -V | tail -n 1 || true)"
+fi
+if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
+  fail "缺少 Android NDK；设置 ANDROID_NDK_HOME，或用 sdkmanager 安装 NDK 后再打包"
+fi
+export ANDROID_NDK_HOME="$NDK"
+export ANDROID_NDK_LATEST_HOME="$NDK"
+
+NDK_HOST=""
+case "$(uname -s)" in
+  Linux)
+    for candidate in linux-x86_64; do
+      if [ -d "$NDK/toolchains/llvm/prebuilt/$candidate/bin" ]; then
+        NDK_HOST="$NDK/toolchains/llvm/prebuilt/$candidate/bin"
+        break
+      fi
+    done
+    ;;
+  Darwin)
+    for candidate in darwin-aarch64 darwin-x86_64; do
+      if [ -d "$NDK/toolchains/llvm/prebuilt/$candidate/bin" ]; then
+        NDK_HOST="$NDK/toolchains/llvm/prebuilt/$candidate/bin"
+        break
+      fi
+    done
+    ;;
+  *)
+    fail "不支持当前宿主系统打包 Android：$(uname -s)"
+    ;;
+esac
+[ -n "$NDK_HOST" ] || fail "NDK 里找不到 LLVM 工具链：$NDK/toolchains/llvm/prebuilt"
+
+MIN_API=26
+MISSING_TARGETS=()
+for abi in "${ABIS[@]}"; do
+  target="$(rust_target_for_abi "$abi")"
+  if command -v rustup >/dev/null 2>&1 && ! rustup target list --installed | grep -qx "$target"; then
+    MISSING_TARGETS+=("$target")
+  fi
+done
+if [ "${#MISSING_TARGETS[@]}" -gt 0 ]; then
+  fail "缺少 Rust Android target：${MISSING_TARGETS[*]}；先执行 rustup target add ${MISSING_TARGETS[*]}"
+fi
+
+build_native_libraries() {
+  local out_dir="$ROOT/target/android/jniLibs"
+  mkdir -p "$out_dir"
+  for abi in "${ABIS[@]}"; do
+    local target prefix cc cxx ar ranlib target_env target_upper profile_flag profile_dir so dest
+    target="$(rust_target_for_abi "$abi")"
+    prefix="$(clang_prefix_for_abi "$abi")"
+    cc="$NDK_HOST/${prefix}${MIN_API}-clang"
+    cxx="$NDK_HOST/${prefix}${MIN_API}-clang++"
+    ar="$NDK_HOST/llvm-ar"
+    ranlib="$NDK_HOST/llvm-ranlib"
+    [ -x "$cc" ] || fail "NDK 缺少 $cc"
+    [ -x "$cxx" ] || fail "NDK 缺少 $cxx"
+    [ -x "$ar" ] || fail "NDK 缺少 $ar"
+
+    target_env="${target//-/_}"
+    target_upper="$(printf '%s' "$target_env" | tr '[:lower:]' '[:upper:]')"
+    export "CC_${target_env}=$cc"
+    export "CXX_${target_env}=$cxx"
+    export "AR_${target_env}=$ar"
+    export "RANLIB_${target_env}=$ranlib"
+    export "CARGO_TARGET_${target_upper}_LINKER=$cc"
+    # NDK r27 及更早版本不会默认生成 16 KB 页对齐 ELF；显式指定以适配 Android 15+。
+    export "CARGO_TARGET_${target_upper}_RUSTFLAGS=-C link-arg=-Wl,-z,max-page-size=16384"
+
+    profile_flag=()
+    profile_dir="debug"
+    if [ "$MODE" = "release" ]; then
+      profile_flag=(--profile android-release)
+      profile_dir="android-release"
+    fi
+    echo "编译 sdw-android ($abi / $target / $profile_dir)…"
+    cargo build -p sdw-android --lib --target "$target" "${profile_flag[@]}"
+
+    so="$ROOT/target/$target/$profile_dir/libsdw_android.so"
+    [ -f "$so" ] || fail "Rust 构建结束但没找到 $so"
+    dest="$out_dir/$abi/libsdw_android.so"
+    mkdir -p "$(dirname "$dest")"
+    if [ -x "$NDK_HOST/llvm-strip" ]; then
+      "$NDK_HOST/llvm-strip" --strip-debug -o "$dest" "$so"
+    else
+      cp -f "$so" "$dest"
+    fi
+    [ -f "$dest" ] || fail "没有生成 $dest"
+    "$NDK_HOST/llvm-nm" -D --defined-only "$dest" | grep -q ' JNI_OnLoad$' \
+      || fail "$dest 没有导出 JNI_OnLoad"
+  done
+}
+
 [ -d "$SDK/platforms/android-34" ] || {
   echo "缺少 Android SDK Platform 34：sdkmanager \"platforms;android-34\"" >&2
   exit 1
@@ -123,11 +282,13 @@ else
   KEY_PASSWORD="android"
 fi
 
+build_native_libraries
+
 printf 'sdk.dir=%s\n' "$SDK" > android/local.properties
 
 cd android
 TASK="assembleRelease"
-GRADLE_ARGS=(--no-daemon)
+GRADLE_ARGS=(--no-daemon "-Pkotlin.compiler.execution.strategy=in-process")
 if [ "$MODE" = "debug" ]; then
   TASK="assembleDebug"
   GRADLE_ARGS+=("-PsdwAndroidDebug=1")
@@ -148,7 +309,7 @@ mkdir -p "$OUT"
 DEST="$OUT/SDWorkflow-${VERSION}-${MODE}.apk"
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sdw-android-apk.XXXXXX")"
 cleanup() {
-  rm -f "$TMP_DIR/aligned.apk" "$TMP_DIR/signed.apk" "$TMP_DIR/badging.txt"
+  rm -f "$TMP_DIR/aligned.apk" "$TMP_DIR/signed.apk" "$TMP_DIR/badging.txt" "$TMP_DIR/apk-list.txt"
   rmdir "$TMP_DIR" 2>/dev/null || true
 }
 trap cleanup EXIT
@@ -175,6 +336,10 @@ if [ "$MODE" = "release" ]; then
   if grep -q '^application-debuggable' "$BADGING"; then
     fail "release APK 仍带 android:debuggable"
   fi
+  APK_LIST="$TMP_DIR/apk-list.txt"
+  "$BUILD_TOOLS/aapt" list -v "$SIGNED" >"$APK_LIST"
+  awk '$2 == "Stored" && $8 ~ /^lib\/.*\.so$/ { bad = 1 } END { exit bad }' "$APK_LIST" \
+    || fail "release APK 原生库未压缩；请检查 packaging.jniLibs.useLegacyPackaging"
 fi
 install -m 0644 "$SIGNED" "$DEST"
 

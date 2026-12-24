@@ -32,6 +32,13 @@ impl ListJobsQuery {
     }
 }
 
+/// 删除作业记录必须显式二次确认；运行中的作业要先取消。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct DeleteJobQuery {
+    #[serde(default)]
+    pub confirm: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct JobResponse {
     pub id: JobId,

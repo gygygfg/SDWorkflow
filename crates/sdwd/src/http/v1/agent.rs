@@ -5,11 +5,12 @@ use axum::http::StatusCode;
 use axum::Json;
 
 use sdw_contract::dto::{
-    AgentCancelResponse, AgentChatRequest, AgentChatResponse, AgentMessageResponse,
-    AgentSessionDetailResponse, AgentSessionResponse, AgentToolResponse, AgentUserAskAnswerRequest,
-    AgentUserAskAnswerResponse, AgentUserAskOptionResponse, AgentUserAskResponse,
-    CreateAgentSessionRequest, ListAgentMessagesQuery, ListAgentSessionsQuery, ToolAskResponse,
-    ToolDecisionRequest, ToolDecisionResponse, UpdateAgentSessionRequest,
+    AgentCancelResponse, AgentChatRequest, AgentChatResponse, AgentExecuteRequest,
+    AgentExecuteResponse, AgentMessageResponse, AgentSessionDetailResponse, AgentSessionResponse,
+    AgentToolResponse, AgentUserAskAnswerRequest, AgentUserAskAnswerResponse,
+    AgentUserAskOptionResponse, AgentUserAskResponse, CreateAgentSessionRequest,
+    ListAgentMessagesQuery, ListAgentSessionsQuery, ToolAskResponse, ToolDecisionRequest,
+    ToolDecisionResponse, UpdateAgentSessionRequest,
 };
 use sdw_contract::envelope::{Data, List};
 use sdw_domain::ids::AgentSessionId;
@@ -163,6 +164,25 @@ pub async fn cancel_chat(
         AgentCancelResponse { accepted },
         req.0,
     ))
+}
+
+pub async fn execute_code_block(
+    State(state): State<Arc<AppState>>,
+    IdPath(id): IdPath<AgentSessionId>,
+    req: ReqId,
+    ApiJson(body): ApiJson<AgentExecuteRequest>,
+) -> Result<Json<Data<AgentExecuteResponse>>, HttpError> {
+    let result = state
+        .agent
+        .execute_code_block(id, &body.language, &body.code)
+        .map_err(|error| from_app(error, &req.0))?;
+    Ok(Json(Data::with_request_id(
+        AgentExecuteResponse {
+            language: body.language.trim().to_ascii_lowercase(),
+            result,
+        },
+        req.0,
+    )))
 }
 
 pub async fn tool_approvals_pending(

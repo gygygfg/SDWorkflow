@@ -35,7 +35,7 @@
 - [x] 统一配置存储：全局/工程作用域、revision、版本历史、配置页
 - [x] 配置读取优先级（默认 → 全局 → 工程）与 YAML 默认值
 - [x] 素材标签：追加/移除、前端 chips
-- [x] 审阅：通过/打回/返工 + review_note + 前端操作；批量审阅 + 汇总计数
+- [x] 审阅：通过/打回/修改 + review_note + 前端操作；批量审阅 + 汇总计数
 - [x] OpenAPI/TS 契约生成 + 生成物 diff 门禁
 - [x] 工程打包 `.sdwpack`（manifest + 素材 + 下载）
 - [x] 导出 MP4（时间轴图片/视频 clip → ffmpeg）
@@ -122,8 +122,8 @@
 - [x] Windows Rune 原生桌面端 + NSIS 安装包（无 WebView/wry/tao 依赖）
 - [x] `SDWorkflow.exe` 先渲染完整启动骨架，再由后台线程连接/拉起 `sdwd.exe --service`
 - [x] 彻底移除 Windows WebView2 桌面壳、`sdwd --desktop`、`WebView2Loader.dll` 与 CDP 验收
-- [x] Android 局域网 WebView 客户端 + release 自签 APK + 16 KB 页对齐
-- [x] Android 模拟器自动验收（安装/启动/React 挂载/截图，已跑通）
+- [x] Android Rune 原生客户端（扫码/配对/P2P/中转 + 共享窄屏界面）+ release 自签 APK + 16 KB 页对齐
+- [x] Android 模拟器自动验收（APK/原生库/连接/`ui_ready`/截图，已跑通）
 - [x] Windows Rune 原生 UI 验收（UIA：安装/启动/骨架/窗口/同源 API/功能与截图）
 - [x] 原生窗口上传、拖放与队列/时间轴/审阅/工作流全链路验收
 - [x] 单实例（第二次启动聚焦已有 Rune 窗口并退出）

@@ -206,11 +206,7 @@ mod tests {
             let rows = self.rows.lock().unwrap();
             Ok(rows
                 .values()
-                .filter(|p| {
-                    after
-                        .map(|a| p.id.to_string() > a.to_string())
-                        .unwrap_or(true)
-                })
+                .filter(|p| after.map(|a| p.id.to_string().as_str() > a).unwrap_or(true))
                 .take(limit)
                 .cloned()
                 .collect())

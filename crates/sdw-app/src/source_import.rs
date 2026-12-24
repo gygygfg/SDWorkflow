@@ -335,7 +335,7 @@ sites:
         }
     }
 
-    fn service<'a>(
+    fn service(
         downloader: Arc<Downloader>,
         sink: Arc<Sink>,
         labels: Arc<Labels>,

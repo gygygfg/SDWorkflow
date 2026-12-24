@@ -216,7 +216,7 @@ fn install_project_scope(
         ),
         format!(
             "CREATE TEMP VIEW review_note AS \
-             SELECT id, asset_id, action, note, created_at \
+             SELECT id, asset_id, action, note, parameters_json, created_at \
              FROM main.review_note WHERE asset_id IN ({asset_ids})"
         ),
         format!(

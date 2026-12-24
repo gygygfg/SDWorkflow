@@ -762,7 +762,7 @@ async function uploadPng(
 	const bytes = new Uint8Array(bin.length);
 	for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
 	const file = new File([bytes], name, { type: "image/png" });
-	const result = await projectsApi.uploadAsset(projectId, file);
+	const result = await projectsApi.uploadAsset(projectId, file, false);
 	return result.data.id;
 }
 

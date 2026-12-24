@@ -2,8 +2,8 @@
 
 v2 桌面端使用 Rune 原生 GPU 视图，直接通过 HTTP 连接 `sdwd --service` 的 `/api/v1`，
 不经过 WebView。Windows 安装包默认入口是 `SDWorkflow.exe`；原 Windows WebView2 回退壳
-已彻底移除，`sdwd.exe` 只承担后台服务 / CLI。Web `/ui/` 与 `/api/v1` 契约继续供浏览器和
-Android 客户端使用。
+已彻底移除，`sdwd.exe` 只承担后台服务 / CLI。Web `/ui/` 继续供浏览器使用；Android
+客户端同样运行共享的 Rune 原生界面（`crates/sdw-android`），只连接服务端 `/api/v1`。
 
 ## 运行
 
@@ -72,7 +72,7 @@ sdwd.exe         # 后台服务 / CLI
   可用 `SDW_FONT_PATH`）、提亮/压暗/对比度/灰度/反相/翻转/旋转、撤销/重做/恢复、
   导出新素材 PNG（`POST /api/v1/projects/:id/assets`）与分层 PSD
   （`POST /api/v1/projects/:id/adobe/psd`）；工具快捷键 `B/E/L/R/O/U/G/I/T/C`。
-- 审阅：按状态过滤、搜索、批量通过/返工/打回、单素材详情与审阅动作。
+- 审阅：按状态过滤、搜索、批量通过/修改/打回、单素材详情与审阅动作。
 - 任务：状态过滤、新建文本/图像/视频/音频/ASR/视觉作业、取消、详情。
 - 3D：**原生白模视口**（透视投影 + 方向光着色 + 网格/坐标轴）替代 WebGL；拖动环绕机位
   并写回 `scene.camera`，增删 box/plane/cylinder，调整位置/尺寸/旋转，重置机位，保存
@@ -112,9 +112,9 @@ sdwd.exe         # 后台服务 / CLI
 - 交互快捷键：`Alt+1…9` 切换工作台、`Esc` 关闭审阅详情/Adobe 对话框/片段选择；
   后台每 8 秒刷新一次。
 
-原生端现已覆盖此前占位的编辑器，并作为 Windows 安装包唯一桌面入口；Web `/ui/` 只供浏览器
-和 Android 客户端访问。原生端已接入单实例、托盘、启动骨架与关闭行为；后台服务通过 WinRT
-发送作业完成/失败通知。
+原生端现已覆盖此前占位的编辑器，并作为 Windows 安装包唯一桌面入口；Android 端复用同一份
+Rune 界面与状态代码。Web `/ui/` 只供浏览器访问。原生端已接入单实例、托盘、启动骨架与
+关闭行为；后台服务通过 WinRT 发送作业完成/失败通知。
 
 ## 测试（Rune headless 测试框架）
 

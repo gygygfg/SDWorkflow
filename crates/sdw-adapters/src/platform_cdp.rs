@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use base64::Engine;
@@ -79,6 +79,76 @@ const SUCCESS_HINTS: &[&str] = &[
     "审核中",
     "作品已提交",
 ];
+
+const LOGIN_URL_MARKERS: &[&str] = &["/login", "passport", "signin", "sign-in"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LoginVerdict {
+    login_page: bool,
+    verify_page: bool,
+    excluded: bool,
+    logged_in: bool,
+}
+
+fn classify_login_page(
+    spec: &PlatformSpec,
+    url: &str,
+    text: &str,
+    matched_cookies: &[String],
+) -> LoginVerdict {
+    let lower_url = url.to_ascii_lowercase();
+    let strong_login_url = LOGIN_URL_MARKERS
+        .iter()
+        .any(|marker| lower_url.contains(marker));
+    let url_marker = spec
+        .content_url_markers
+        .iter()
+        .any(|marker| !marker.is_empty() && url.contains(marker));
+    let text_marker = spec
+        .content_text_markers
+        .iter()
+        .any(|marker| !marker.is_empty() && text.contains(marker));
+    let login_text = LOGIN_TEXTS.iter().any(|marker| text.contains(marker));
+    let verify_text = VERIFY_TEXTS.iter().any(|marker| text.contains(marker));
+    let excluded_text = spec
+        .exclude_text_markers
+        .iter()
+        .any(|marker| !marker.is_empty() && text.contains(marker));
+    let strong_content_url = url_marker && !strong_login_url;
+    let login_hint = login_text || verify_text || excluded_text;
+    // A concrete management-page URL wins over generic footer/marketing words. Broad text
+    // markers alone do not: login landing pages often mention the site's subject too.
+    let content_evidence = strong_content_url || (text_marker && !login_hint);
+    let login_page = strong_login_url || (!content_evidence && (login_text || excluded_text));
+    // Creator dashboards can legitimately mention "验证码" (for example in account settings).
+    // Explicit content markers win; otherwise a verification marker still means the login
+    // browser is waiting for the user.
+    let verify_page = !content_evidence && verify_text;
+    let excluded = excluded_text && !strong_content_url;
+    let logged_in = !strong_login_url
+        && !login_page
+        && !verify_page
+        && !excluded
+        && (content_evidence || (!matched_cookies.is_empty() && !login_hint));
+    LoginVerdict {
+        login_page,
+        verify_page,
+        excluded,
+        logged_in,
+    }
+}
+
+fn collect_cookie_names(result: &Value, out: &mut HashSet<String>) {
+    if let Some(cookies) = result.get("cookies").and_then(Value::as_array) {
+        for cookie in cookies {
+            if let Some(name) = cookie.get("name").and_then(Value::as_str) {
+                if !name.is_empty() {
+                    out.insert(name.to_string());
+                }
+            }
+        }
+    }
+}
 
 /// 极简 CDP 客户端：请求/响应 + 事件缓冲。
 pub struct Cdp {
@@ -155,7 +225,7 @@ impl Cdp {
         self.pending.lock().await.insert(id, tx);
         let payload = json!({"id": id, "method": method, "params": params});
         self.tx
-            .send(Message::Text(payload.to_string().into()))
+            .send(Message::Text(payload.to_string()))
             .map_err(|_| "Chrome CDP 连接已关闭".to_string())?;
         match tokio::time::timeout(Duration::from_secs(30), rx).await {
             Ok(Ok(Ok(value))) => {
@@ -233,22 +303,76 @@ impl Cdp {
             .unwrap_or_default()
     }
 
+    async fn bring_to_front(&self) {
+        let _ = self.send("Page.bringToFront", json!({})).await;
+    }
+
+    /// Wait until the document is complete and the top-level URL has been stable for a short
+    /// window. Login pages commonly redirect once after their SPA bootstraps.
+    async fn wait_for_stable_page(&self, timeout: Duration) -> String {
+        const MIN_SETTLE: Duration = Duration::from_millis(900);
+        let deadline = Instant::now() + timeout;
+        let started = Instant::now();
+        let mut last_url = String::new();
+        let mut stable_since: Option<Instant> = None;
+        loop {
+            let url = self.current_url().await;
+            let ready = self
+                .eval("document.readyState")
+                .await
+                .ok()
+                .and_then(|value| value.as_str().map(str::to_string))
+                .unwrap_or_default();
+            let has_body = self
+                .eval("document.body ? document.body.innerText.trim().length > 0 : false")
+                .await
+                .ok()
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false);
+            if ready == "complete" && has_body && !url.is_empty() {
+                if url == last_url {
+                    if started.elapsed() >= MIN_SETTLE
+                        && stable_since.is_some_and(|at| at.elapsed() >= Duration::from_millis(500))
+                    {
+                        return url;
+                    }
+                } else {
+                    last_url = url;
+                    stable_since = Some(Instant::now());
+                }
+            } else {
+                stable_since = None;
+            }
+            if Instant::now() >= deadline {
+                return last_url;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
     /// 只返回 cookie 名，不返回值（不把登录 token 带回服务端/日志）。
-    async fn cookie_names(&self) -> Vec<String> {
-        let Ok(result) = self.send("Network.getCookies", json!({})).await else {
-            return Vec::new();
-        };
-        result
-            .get("cookies")
-            .and_then(Value::as_array)
-            .map(|cookies| {
-                cookies
-                    .iter()
-                    .filter_map(|c| c.get("name").and_then(Value::as_str))
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default()
+    ///
+    /// 同时按当前页面和整个浏览器上下文查询：登录页跳转后，目标站 cookie
+    /// 可能已经写入 profile，但当前文档所在域名不一定能直接看到它。
+    async fn cookie_names(&self, page_url: &str) -> Vec<String> {
+        let mut names = HashSet::new();
+        if !page_url.is_empty() {
+            let target = json!({"urls": [page_url]});
+            if let Ok(result) = self.send("Network.getCookies", target).await {
+                collect_cookie_names(&result, &mut names);
+            }
+        }
+        if let Ok(result) = self.send("Network.getAllCookies", json!({})).await {
+            collect_cookie_names(&result, &mut names);
+        }
+        if names.is_empty() {
+            if let Ok(result) = self.send("Storage.getCookies", json!({})).await {
+                collect_cookie_names(&result, &mut names);
+            }
+        }
+        let mut names: Vec<String> = names.into_iter().collect();
+        names.sort();
+        names
     }
 
     async fn clear_events(&self) {
@@ -685,13 +809,9 @@ impl PlatformCdp {
             .unwrap_or(false);
         if !reuse {
             sessions.remove(platform);
-            let browser = Browser::launch(profile_dir, headless).await.map_err(|e| {
-                if e.contains("没有图形界面") || e.contains("SDW_PLATFORM_HEADLESS") {
-                    BrowserError::Unavailable(e)
-                } else {
-                    BrowserError::Unavailable(e)
-                }
-            })?;
+            let browser = Browser::launch(profile_dir, headless)
+                .await
+                .map_err(BrowserError::Unavailable)?;
             sessions.insert(platform.to_string(), LiveBrowser { browser });
         }
         Ok(&mut sessions.get_mut(platform).expect("刚插入的会话").browser)
@@ -700,7 +820,7 @@ impl PlatformCdp {
     async fn probe(spec: &PlatformSpec, cdp: &Cdp) -> BrowserResultAlias<LoginProbe> {
         let url = cdp.current_url().await;
         let text = cdp.body_text().await;
-        let cookies = cdp.cookie_names().await;
+        let cookies = cdp.cookie_names(&url).await;
         let matched: Vec<String> = cookies
             .iter()
             .filter(|name| {
@@ -710,30 +830,14 @@ impl PlatformCdp {
             })
             .cloned()
             .collect();
-        let login_page = url.contains("/login")
-            || url.contains("passport")
-            || url.contains("signin")
-            || LOGIN_TEXTS.iter().any(|m| text.contains(m));
-        let excluded = spec
-            .exclude_text_markers
-            .iter()
-            .any(|marker| !marker.is_empty() && text.contains(marker));
-        let url_marker = !url.is_empty()
-            && spec
-                .content_url_markers
-                .iter()
-                .any(|marker| !marker.is_empty() && url.contains(marker));
-        let text_marker = spec
-            .content_text_markers
-            .iter()
-            .any(|marker| !marker.is_empty() && text.contains(marker));
-        let logged_in =
-            !login_page && !excluded && (url_marker || text_marker || !matched.is_empty());
-        let message = if logged_in {
+        let verdict = classify_login_page(spec, &url, &text, &matched);
+        let message = if verdict.logged_in {
             "已检测到登录态".to_string()
-        } else if login_page {
+        } else if verdict.login_page {
             "还在登录/验证页，请在浏览器里完成扫码或验证码".to_string()
-        } else if excluded {
+        } else if verdict.verify_page {
+            "平台要求安全验证，请在浏览器里完成滑块或验证码".to_string()
+        } else if verdict.excluded {
             "页面出现登录/营销提示，尚未进入作品管理页".to_string()
         } else if url.is_empty() {
             "登录窗口还没有加载出页面".to_string()
@@ -744,7 +848,7 @@ impl PlatformCdp {
             )
         };
         Ok(LoginProbe {
-            logged_in,
+            logged_in: verdict.logged_in,
             url,
             cookie_count: cookies.len() as i64,
             matched_cookies: matched,
@@ -759,6 +863,7 @@ impl PlatformBrowser for PlatformCdp {
         &self,
         spec: &PlatformSpec,
         profile_dir: &Path,
+        login_script: Option<&Path>,
     ) -> BrowserResult<LoginOpen> {
         let force_headless = std::env::var("SDW_PLATFORM_HEADLESS")
             .map(|v| v.trim() == "1")
@@ -798,7 +903,20 @@ impl PlatformBrowser for PlatformCdp {
         cdp.navigate(&spec.login_url)
             .await
             .map_err(BrowserError::Failed)?;
-        tokio::time::sleep(Duration::from_millis(1200)).await;
+        cdp.wait_for_stable_page(Duration::from_secs(5)).await;
+        cdp.bring_to_front().await;
+        if let Some(path) = login_script {
+            let source = tokio::fs::read_to_string(path).await.map_err(|error| {
+                BrowserError::Failed(format!("读取登录脚本失败（{}）：{error}", path.display()))
+            })?;
+            if !source.trim().is_empty() {
+                cdp.eval(&source).await.map_err(|error| {
+                    BrowserError::Failed(format!("执行登录脚本失败（{}）：{error}", path.display()))
+                })?;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        cdp.bring_to_front().await;
         let url = cdp.current_url().await;
         Ok(LoginOpen {
             url,
@@ -1353,7 +1471,7 @@ mod tests {
                 };
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.as_bytes().len()
+                    body.len()
                 );
                 let _ = stream.write_all(response.as_bytes());
             }
@@ -1440,6 +1558,69 @@ mod tests {
             remote_id_from_url("https://creator.xiaohongshu.com/publish"),
             None
         );
+    }
+
+    #[test]
+    fn creator_dashboard_with_verification_word_still_counts_as_logged_in() {
+        let mut spec =
+            sdw_app::platform::PlatformCatalog::from_yaml(sdw_app::platform::EMBEDDED_PLATFORMS)
+                .unwrap()
+                .get("douyin")
+                .unwrap()
+                .clone();
+        spec.content_url_markers = vec!["/creator/content".into()];
+        let verdict = classify_login_page(
+            &spec,
+            "https://creator.douyin.com/creator/content",
+            "作品管理 · 账号安全验证码设置",
+            &[],
+        );
+        assert!(verdict.logged_in, "{verdict:?}");
+        assert!(!verdict.verify_page);
+    }
+
+    #[test]
+    fn login_and_verification_pages_are_not_misread_as_logged_in() {
+        let spec =
+            sdw_app::platform::PlatformCatalog::from_yaml(sdw_app::platform::EMBEDDED_PLATFORMS)
+                .unwrap()
+                .get("shortdramas")
+                .unwrap()
+                .clone();
+        let login = classify_login_page(
+            &spec,
+            "https://www.shortdramas.com/page/login",
+            "扫码登录 短剧 数据",
+            &[],
+        );
+        assert!(!login.logged_in, "{login:?}");
+        assert!(login.login_page);
+
+        let verify = classify_login_page(
+            &spec,
+            "https://www.shortdramas.com/",
+            "请完成安全验证 滑块验证",
+            &[],
+        );
+        assert!(!verify.logged_in, "{verify:?}");
+        assert!(verify.verify_page);
+    }
+
+    #[test]
+    fn management_url_wins_over_generic_marketing_footer() {
+        let spec =
+            sdw_app::platform::PlatformCatalog::from_yaml(sdw_app::platform::EMBEDDED_PLATFORMS)
+                .unwrap()
+                .get("kuaishou")
+                .unwrap()
+                .clone();
+        let verdict = classify_login_page(
+            &spec,
+            "https://cp.kuaishou.com/article/manage/video",
+            "作品管理 素材库",
+            &[],
+        );
+        assert!(verdict.logged_in, "{verdict:?}");
     }
 
     #[test]

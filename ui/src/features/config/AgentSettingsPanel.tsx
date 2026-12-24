@@ -3,12 +3,21 @@ import { useEffect, useMemo, useState } from "react";
 
 import { agentApi } from "../../shared/api/agent";
 import { configApi } from "../../shared/api/config";
+import {
+	type AgentSendMode,
+	desktopConfigRecord,
+	readAgentSendMode,
+	useDesktopConfig,
+} from "../../shared/desktop";
 
 type Mode = "none" | "all" | "tools";
 
 /** 配置 → Agent 审批：普通用户用勾选/单选，不需要写 JSON。 */
 export function AgentSettingsPanel() {
 	const queryClient = useQueryClient();
+	const desktop = useDesktopConfig();
+	const initialSendMode = readAgentSendMode(desktop.data);
+	const [sendMode, setSendMode] = useState<AgentSendMode>(initialSendMode);
 	const resolved = useQuery({
 		queryKey: ["config", "agent", "approval", "resolve"],
 		queryFn: async () =>
@@ -44,6 +53,24 @@ export function AgentSettingsPanel() {
 		setPicked(initial.picked);
 	}, [initial]);
 
+	useEffect(() => {
+		setSendMode(initialSendMode);
+	}, [initialSendMode]);
+
+	const saveSendMode = useMutation({
+		mutationFn: (input: { mode: AgentSendMode; previous: AgentSendMode }) =>
+			configApi.set("desktop", "default", "global", null, {
+				...desktopConfigRecord(desktop.data),
+				agent_send_mode: input.mode,
+			}),
+		onSuccess: () => {
+			void queryClient.invalidateQueries({ queryKey: ["desktop-config"] });
+		},
+		onError: (_error, input) => {
+			setSendMode(input.previous);
+		},
+	});
+
 	const save = useMutation({
 		mutationFn: (input: { mode: Mode; picked: string[] }) =>
 			configApi.set("agent", "approval", "global", null, {
@@ -75,6 +102,12 @@ export function AgentSettingsPanel() {
 	};
 
 	const saveNow = () => save.mutate({ mode, picked });
+	const chooseSendMode = (next: AgentSendMode) => {
+		if (next === sendMode || saveSendMode.isPending) return;
+		const previous = sendMode;
+		setSendMode(next);
+		saveSendMode.mutate({ mode: next, previous });
+	};
 
 	return (
 		<main className="main agent-settings">
@@ -93,6 +126,58 @@ export function AgentSettingsPanel() {
 							: `${picked.length} 个工具`}
 				</span>
 			</header>
+
+			<section className="panel">
+				<div className="section-title">
+					输入框发送方式
+					<span>
+						{sendMode === "enter" ? "Enter 发送" : "Ctrl+Enter 发送"}
+					</span>
+				</div>
+				<div
+					className="choice-cards"
+					role="radiogroup"
+					aria-label="Agent 输入框发送方式"
+				>
+					<label
+						className={`choice-card ${sendMode === "ctrl_enter" ? "on" : ""}`}
+					>
+						<input
+							type="radio"
+							name="agent-send-mode"
+							value="ctrl_enter"
+							checked={sendMode === "ctrl_enter"}
+							data-testid="agent-send-mode-ctrl-enter"
+							onChange={() => chooseSendMode("ctrl_enter")}
+							disabled={saveSendMode.isPending}
+						/>
+						<span className="choice-card-body">
+							<b>Ctrl+Enter 发送</b>
+							<span>Enter 换行，Ctrl+Enter 发送；适合连续输入多行消息。</span>
+						</span>
+					</label>
+					<label
+						className={`choice-card ${sendMode === "enter" ? "on" : ""}`}
+					>
+						<input
+							type="radio"
+							name="agent-send-mode"
+							value="enter"
+							checked={sendMode === "enter"}
+							data-testid="agent-send-mode-enter"
+							onChange={() => chooseSendMode("enter")}
+							disabled={saveSendMode.isPending}
+						/>
+						<span className="choice-card-body">
+							<b>Enter 直接发送</b>
+							<span>Enter 直接发送，Shift+Enter 换行；适合快速对话。</span>
+						</span>
+					</label>
+				</div>
+				{saveSendMode.error instanceof Error ? (
+					<p className="form-error">{saveSendMode.error.message}</p>
+				) : null}
+			</section>
 
 			<section className="panel">
 				<div className="section-title">审批范围</div>

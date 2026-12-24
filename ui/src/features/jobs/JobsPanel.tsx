@@ -28,6 +28,7 @@ export function JobsPanel({ projectId }: { projectId: string }) {
 	const [maskId, setMaskId] = useState("");
 	const [aiRefine, setAiRefine] = useState(true);
 	const [aiRefineRounds, setAiRefineRounds] = useState(2);
+	const [deleteArmedId, setDeleteArmedId] = useState<string | null>(null);
 
 	const project = useQuery({
 		queryKey: ["project", projectId],
@@ -65,7 +66,8 @@ export function JobsPanel({ projectId }: { projectId: string }) {
 	const [stateFilter, setStateFilter] = useState<"all" | JobState>("all");
 
 	const invalidate = () => {
-		void queryClient.invalidateQueries({ queryKey: ["jobs", projectId] });
+		void queryClient.invalidateQueries({ queryKey: ["jobs"] });
+		void queryClient.invalidateQueries({ queryKey: ["jobs-summary"] });
 	};
 
 	const create = useMutation({
@@ -128,7 +130,17 @@ export function JobsPanel({ projectId }: { projectId: string }) {
 	});
 	const cancel = useMutation({
 		mutationFn: (id: string) => jobsApi.cancel(id),
-		onSuccess: invalidate,
+		onSuccess: () => {
+			setDeleteArmedId(null);
+			invalidate();
+		},
+	});
+	const remove = useMutation({
+		mutationFn: (id: string) => jobsApi.remove(id),
+		onSuccess: () => {
+			setDeleteArmedId(null);
+			invalidate();
+		},
 	});
 	const applyAsr = useMutation({
 		mutationFn: async (id: string) => {
@@ -147,9 +159,11 @@ export function JobsPanel({ projectId }: { projectId: string }) {
 				? claim.error.message
 				: cancel.error instanceof ApiError
 					? cancel.error.message
-					: applyAsr.error instanceof ApiError
-						? applyAsr.error.message
-						: null;
+					: remove.error instanceof ApiError
+						? remove.error.message
+						: applyAsr.error instanceof ApiError
+							? applyAsr.error.message
+							: null;
 
 	const refresh = jobs.refetch;
 	const rows = jobs.data?.data ?? [];
@@ -166,9 +180,10 @@ export function JobsPanel({ projectId }: { projectId: string }) {
 			<div className="config-actions">
 				<select
 					value={stateFilter}
-					onChange={(event) =>
-						setStateFilter(event.target.value as "all" | JobState)
-					}
+					onChange={(event) => {
+						setStateFilter(event.target.value as "all" | JobState);
+						setDeleteArmedId(null);
+					}}
 				>
 					<option value="all">全部状态</option>
 					<option value="queued">排队中</option>
@@ -386,6 +401,30 @@ export function JobsPanel({ projectId }: { projectId: string }) {
 									取消
 								</button>
 							) : null}
+							<button
+								type="button"
+								className={
+									deleteArmedId === job.id
+										? "danger small"
+										: "ghost small danger-text"
+								}
+								onClick={() => {
+									if (deleteArmedId === job.id) remove.mutate(job.id);
+									else setDeleteArmedId(job.id);
+								}}
+								disabled={remove.isPending || job.state === "running"}
+								title={
+									job.state === "running"
+										? "运行中的作业请先取消，再删除"
+										: undefined
+								}
+							>
+								{remove.isPending
+									? "删除中…"
+									: deleteArmedId === job.id
+										? "确认删除"
+										: "删除…"}
+							</button>
 							{job.kind === "asr" && job.state === "succeeded" ? (
 								<button
 									type="button"

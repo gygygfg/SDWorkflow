@@ -11,7 +11,6 @@ import { UsagePanel } from "../cost/UsagePanel";
 import { DiagnosticsPanel } from "../diagnostics/DiagnosticsPanel";
 import { EffectTemplatesPanel } from "../effects/EffectTemplatesPanel";
 import { ProjectCreativePanel } from "../projects/ProjectCreativePanel";
-import { PromptPanel } from "../prompts/PromptPanel";
 import { StyleCardsPanel } from "../styles/StyleCardsPanel";
 import { UpdatePanel } from "../update/UpdatePanel";
 import { WorkflowsPanel } from "../workflows/WorkflowsPanel";
@@ -19,6 +18,7 @@ import { AgentSettingsPanel } from "./AgentSettingsPanel";
 import { DesktopSettingsPanel } from "./DesktopSettingsPanel";
 import { LayoutSettingsPanel } from "./LayoutSettingsPanel";
 import { MobilePairingPanel } from "./MobilePairingPanel";
+import { ReviewSettingsPanel } from "./ReviewSettingsPanel";
 import {
 	ModelSettingsPanel,
 	ProviderSettingsPanel,
@@ -41,7 +41,7 @@ export function ConfigDesk({ projectId, category, onCategoryChange }: Props) {
 	const groups = Array.from(
 		new Set(CONFIG_CATEGORIES.map((item) => item.group)),
 	);
-	const needsProject = cat === "prompts" || cat === "creative";
+	const needsProject = cat === "creative";
 	const categoryMeta = CONFIG_CATEGORIES.find((item) => item.id === cat);
 
 	const content =
@@ -50,14 +50,12 @@ export function ConfigDesk({ projectId, category, onCategoryChange }: Props) {
 				<div>
 					<h1>先选一个工程</h1>
 					<p className="muted">
-						提示词编译和项目设定需要绑定工程；工作流、角色卡、风格卡和特效模板可先浏览全局资源。
+						项目设定需要绑定工程；工作流、角色卡、风格卡和特效模板可先浏览全局资源。
 					</p>
 				</div>
 			</div>
 		) : cat === "creative" ? (
 			<ProjectCreativePanel projectId={projectId as string} />
-		) : cat === "prompts" ? (
-			<PromptPanel projectId={projectId} />
 		) : cat === "workflows" ? (
 			<WorkflowsPanel projectId={projectId} />
 		) : cat === "characters" ? (
@@ -81,6 +79,8 @@ export function ConfigDesk({ projectId, category, onCategoryChange }: Props) {
 			</main>
 		) : cat === "desktop" ? (
 			<DesktopSettingsPanel />
+		) : cat === "review" ? (
+			<ReviewSettingsPanel />
 		) : cat === "agent" ? (
 			<AgentSettingsPanel />
 		) : cat === "layout" ? (

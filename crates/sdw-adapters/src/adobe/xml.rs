@@ -113,7 +113,7 @@ fn start_node(start: &BytesStart<'_>) -> Result<XNode, String> {
     Ok(node)
 }
 
-fn attach(stack: &mut Vec<XNode>, root: &mut XNode, node: XNode) {
+fn attach(stack: &mut [XNode], root: &mut XNode, node: XNode) {
     if let Some(parent) = stack.last_mut() {
         parent.children.push(node);
     } else {

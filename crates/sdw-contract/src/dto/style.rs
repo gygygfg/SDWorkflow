@@ -44,6 +44,9 @@ pub struct StyleCardResponse {
     pub project_id: Option<ProjectId>,
     pub name: String,
     pub en: String,
+    /// 高频爆款；界面用 ★ 标记并排在同家族前面。
+    #[serde(default)]
+    pub hot: bool,
     /// 9 个视觉家族之一：film / chinese / anime / sci_fi / painting / craft_3d / retro_print / graphic / experimental
     pub family: String,
     pub tags: Vec<String>,
@@ -85,6 +88,8 @@ pub struct StyleCardInput {
     pub name: String,
     #[serde(default)]
     pub en: String,
+    #[serde(default)]
+    pub hot: bool,
     #[serde(default)]
     pub family: String,
     #[serde(default)]

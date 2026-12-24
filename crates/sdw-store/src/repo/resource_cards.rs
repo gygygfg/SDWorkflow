@@ -26,7 +26,7 @@ fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<ResourceCardRecord
     })?;
     let project_id = row
         .get::<_, Option<String>>(3)?
-        .map(|raw| parse_id::<ProjectId>(raw))
+        .map(parse_id::<ProjectId>)
         .transpose()?;
     Ok(ResourceCardRecord {
         id: row.get(0)?,

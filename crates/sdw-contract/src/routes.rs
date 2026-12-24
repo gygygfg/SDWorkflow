@@ -115,6 +115,12 @@ pub const ROUTES: &[RouteInfo] = &[
     },
     RouteInfo {
         method: "GET",
+        path: "/api/v1/assets/:id/versions",
+        feature: "assets",
+        auth: true,
+    },
+    RouteInfo {
+        method: "GET",
         path: "/api/v1/assets/:id/file",
         feature: "assets",
         auth: true,
@@ -134,18 +140,6 @@ pub const ROUTES: &[RouteInfo] = &[
     RouteInfo {
         method: "GET",
         path: "/api/v1/assets/:id/labels",
-        feature: "assets",
-        auth: true,
-    },
-    RouteInfo {
-        method: "POST",
-        path: "/api/v1/assets/:id/labels",
-        feature: "assets",
-        auth: true,
-    },
-    RouteInfo {
-        method: "POST",
-        path: "/api/v1/assets/:id/labels/remove",
         feature: "assets",
         auth: true,
     },
@@ -229,6 +223,12 @@ pub const ROUTES: &[RouteInfo] = &[
     },
     RouteInfo {
         method: "GET",
+        path: "/api/v1/jobs/:id",
+        feature: "jobs",
+        auth: true,
+    },
+    RouteInfo {
+        method: "DELETE",
         path: "/api/v1/jobs/:id",
         feature: "jobs",
         auth: true,
@@ -469,6 +469,12 @@ pub const ROUTES: &[RouteInfo] = &[
     },
     RouteInfo {
         method: "POST",
+        path: "/api/v1/agent/sessions/:id/execute",
+        feature: "agent",
+        auth: true,
+    },
+    RouteInfo {
+        method: "POST",
         path: "/api/v1/agent/sessions/:id/cancel",
         feature: "agent",
         auth: true,
@@ -696,6 +702,12 @@ pub const ROUTES: &[RouteInfo] = &[
         auth: true,
     },
     RouteInfo {
+        method: "GET",
+        path: "/api/v1/update/mobile.apk",
+        feature: "system",
+        auth: true,
+    },
+    RouteInfo {
         method: "POST",
         path: "/api/v1/logs/upload",
         feature: "system",
@@ -740,6 +752,12 @@ pub const ROUTES: &[RouteInfo] = &[
     RouteInfo {
         method: "PUT",
         path: "/api/v1/projects/:id/blockout",
+        feature: "blockout",
+        auth: true,
+    },
+    RouteInfo {
+        method: "POST",
+        path: "/api/v1/projects/:id/blockout/frames",
         feature: "blockout",
         auth: true,
     },

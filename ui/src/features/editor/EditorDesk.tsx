@@ -23,6 +23,7 @@ type Props = {
 	onGoConfig: () => void;
 	focusAssetId?: string | null;
 	onFocusConsumed?: () => void;
+	onOpenReview: (assetId: string) => void;
 };
 
 type TimelineApi = ReturnType<typeof useTimeline>;
@@ -153,6 +154,7 @@ export function EditorDesk({
 	onGoConfig,
 	focusAssetId,
 	onFocusConsumed,
+	onOpenReview,
 }: Props) {
 	const queryClient = useQueryClient();
 	const [dropping, setDropping] = useState(false);
@@ -304,6 +306,11 @@ export function EditorDesk({
 		setSelectedAssetId(asset.id);
 		setMode("asset");
 		if (asset.kind === "video") setPlaying(false);
+		if (window.matchMedia("(max-width: 800px)").matches) {
+			// 窄屏把素材栏、预览和时间轴纵向排开，避免双击误入 P 图后遮住时间轴。
+			setPhotoAsset(null);
+			return;
+		}
 		if (asset.rel_path.toLowerCase().endsWith(".psd")) {
 			void openPsd(asset);
 			return;
@@ -379,6 +386,7 @@ export function EditorDesk({
 					setMode("timeline");
 				}}
 				onOpen={openAsset}
+				onOpenReview={onOpenReview}
 			/>
 
 			<ComponentScope

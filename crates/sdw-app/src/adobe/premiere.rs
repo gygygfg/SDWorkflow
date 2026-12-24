@@ -150,9 +150,9 @@ pub fn build_fcp_xml(spec: &PremiereSequenceSpec<'_>) -> String {
         .collect();
     if !audio_tracks.is_empty() {
         out.push_str("      <audio>\n");
-        out.push_str(&format!(
-            "        <format><samplecharacteristics><depth>16</depth><samplerate>48000</samplerate></samplecharacteristics></format>\n"
-        ));
+        out.push_str(
+            "        <format><samplecharacteristics><depth>16</depth><samplerate>48000</samplerate></samplecharacteristics></format>\n",
+        );
         for (track_index, track) in audio_tracks.iter().enumerate() {
             out.push_str("        <track>\n");
             for (clip_index, clip) in track.clips.iter().enumerate() {

@@ -6,8 +6,8 @@ use axum::Json;
 
 use sdw_contract::dto::{
     ApplyAsrRequest, BatchCancelJobItemResponse, BatchCancelJobsRequest, BatchCancelJobsResponse,
-    CompleteJobRequest, CreateJobRequest, FailJobRequest, JobResponse, ListJobsQuery,
-    RetryJobRequest, TimelineResponse,
+    CompleteJobRequest, CreateJobRequest, DeleteJobQuery, FailJobRequest, JobResponse,
+    ListJobsQuery, RetryJobRequest, TimelineResponse,
 };
 use sdw_contract::envelope::{Data, List};
 use sdw_domain::ids::JobId;
@@ -61,6 +61,19 @@ pub async fn get_job(
 ) -> Result<Json<Data<JobResponse>>, HttpError> {
     let job = state.jobs.get(id).map_err(|e| from_app(e, &req.0))?;
     Ok(Json(Data::with_request_id(JobResponse::from(job), req.0)))
+}
+
+pub async fn delete(
+    State(state): State<Arc<AppState>>,
+    IdPath(id): IdPath<JobId>,
+    ApiQuery(query): ApiQuery<DeleteJobQuery>,
+    req: ReqId,
+) -> Result<StatusCode, HttpError> {
+    state
+        .jobs
+        .delete(id, query.confirm)
+        .map_err(|e| from_app(e, &req.0))?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn claim(

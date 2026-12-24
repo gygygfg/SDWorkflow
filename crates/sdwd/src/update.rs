@@ -5,8 +5,8 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use sdw_adapters::{UpdateClient, UpdateError, UpdateInfo};
-use sdw_contract::dto::{UpdateApplyResponse, UpdateStatusResponse};
+use sdw_adapters::{MobileUpdatePackage, UpdateClient, UpdateError, UpdateInfo};
+use sdw_contract::dto::{UpdateApplyResponse, UpdateMobilePackageResponse, UpdateStatusResponse};
 
 /// 静默安装参数：`/SDWAUTOSTART` 让安装器在新版本落盘后自行拉起桌面端。
 /// 旧 sdwd 进程会被覆盖前的 CloseRunningApp 结束，不能依赖旧进程里的线程重启。
@@ -65,6 +65,7 @@ impl UpdateService {
                 configured: self.configured,
                 available: info.available,
                 latest_version: Some(info.latest_version),
+                mobile: info.mobile.as_ref().map(mobile_response),
                 notes: (!info.notes.is_empty()).then_some(info.notes),
                 published_at: (!info.published_at.is_empty()).then_some(info.published_at),
                 checked_at_ms: Some(info.checked_at_ms),
@@ -76,6 +77,7 @@ impl UpdateService {
                 configured: self.configured,
                 available: false,
                 latest_version: None,
+                mobile: None,
                 notes: None,
                 published_at: None,
                 checked_at_ms: None,
@@ -168,6 +170,62 @@ impl UpdateService {
         }
     }
 
+    /// 校验并返回清单中的 Android 安装包信息。
+    ///
+    /// 移动端只接受经过桌面端公钥验签的清单，避免它在未验签的地址上直接下载安装。
+    pub async fn apply_mobile(&self) -> Result<UpdateApplyResponse, String> {
+        let mobile = self.verified_mobile_package().await?;
+        Ok(UpdateApplyResponse {
+            started: false,
+            dry_run: false,
+            version: mobile.version,
+            signature: "manifest_verified".into(),
+        })
+    }
+
+    /// 下载、校验并返回移动端 APK；仅由已认证的桌面服务接口调用。
+    pub async fn mobile_apk(&self) -> Result<(String, Vec<u8>), String> {
+        let mobile = self.verified_mobile_package().await?;
+        let client = self
+            .client
+            .as_ref()
+            .ok_or_else(|| self.apply_config_error())?;
+        let path = client
+            .download_mobile(&mobile, &self.home.join("updates"))
+            .await
+            .map_err(|error| format!("下载移动端安装包失败：{error}"))?;
+        let bytes = tokio::fs::read(&path)
+            .await
+            .map_err(|error| format!("读取移动端安装包失败：{error}"))?;
+        Ok((mobile.version, bytes))
+    }
+
+    async fn verified_mobile_package(&self) -> Result<sdw_adapters::MobileUpdatePackage, String> {
+        let client = self
+            .client
+            .as_ref()
+            .ok_or_else(|| self.apply_config_error())?;
+        if !client.requires_manifest_signature() {
+            return Err(
+                "移动端更新必须启用桌面端公钥校验（请在 .env 配置 SDW_UPDATE_PUBKEY）".into(),
+            );
+        }
+        let status = self.check().await;
+        if let Some(error) = status.error {
+            return Err(format!("桌面端更新校验失败：{error}"));
+        }
+        let mobile = status
+            .mobile
+            .map(|package| sdw_adapters::MobileUpdatePackage {
+                version: package.version,
+                url: package.url,
+                sha256: package.sha256,
+                size: package.size,
+            })
+            .ok_or_else(|| "更新清单里没有移动端安装包".to_string())?;
+        Ok(mobile)
+    }
+
     fn apply_config_error(&self) -> String {
         match &self.config_error {
             Some((message, _)) => message.clone(),
@@ -175,6 +233,15 @@ impl UpdateService {
                 "更新源已关闭：未配置 SDW_UPDATE_URL（在 .env 中设置，显式设为空则关闭）".into()
             }
         }
+    }
+}
+
+fn mobile_response(package: &MobileUpdatePackage) -> UpdateMobilePackageResponse {
+    UpdateMobilePackageResponse {
+        version: package.version.clone(),
+        url: package.url.clone(),
+        sha256: package.sha256.clone(),
+        size: package.size,
     }
 }
 
@@ -248,6 +315,29 @@ fn launch_installer(setup: &std::path::Path) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn mobile_apply_requires_desktop_manifest_signature_verification() {
+        let client =
+            UpdateClient::with_options("https://updates.example/manifest.json", None, false, 1024)
+                .unwrap();
+        let service = UpdateService {
+            client: Some(client),
+            current: "2.0.0-alpha.1".into(),
+            current_build_at: "2026-12-24T00:00:00Z".into(),
+            home: std::env::temp_dir(),
+            configured: true,
+            config_error: None,
+            cache: Mutex::new(None),
+            last_error: Mutex::new(None),
+            apply_lock: tokio::sync::Mutex::new(()),
+        };
+        let error = service.apply_mobile().await.unwrap_err();
+        assert!(
+            error.contains("SDW_UPDATE_PUBKEY"),
+            "未启用桌面端公钥时不能直接下载安装移动端更新：{error}"
+        );
+    }
+
     #[test]
     fn installer_is_launched_with_silent_autostart() {
         assert_eq!(UPDATE_INSTALLER_ARGS, ["/S", "/SDWAUTOSTART"]);
@@ -264,6 +354,7 @@ mod tests {
             sha256: "0".repeat(64),
             size: 1,
             signer_sha256: None,
+            mobile: None,
             checked_at_ms: 0,
         }
     }
@@ -305,5 +396,24 @@ mod tests {
         assert!(!status.configured);
         assert!(!status.available);
         assert!(status.latest_version.is_none());
+    }
+
+    #[test]
+    fn status_exposes_the_mobile_package_independently() {
+        let service = UpdateService::from_env(std::env::temp_dir(), "2.0.0-alpha.1");
+        let mut info = update_info("2.0.0-alpha.1", "2.0.0-alpha.1", "2026-12-21T04:00:00Z");
+        info.available = false;
+        info.mobile = Some(MobileUpdatePackage {
+            version: "2.0.0-alpha.1".into(),
+            url: "https://updates.example/SDWorkflow-mobile.apk".into(),
+            sha256: "a".repeat(64),
+            size: 2048,
+        });
+        *service.cache.lock().unwrap() = Some(info);
+        let status = service.status();
+        assert!(!status.available);
+        let mobile = status.mobile.expect("mobile package");
+        assert_eq!(mobile.version, "2.0.0-alpha.1");
+        assert_eq!(mobile.size, 2048);
     }
 }

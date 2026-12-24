@@ -52,8 +52,9 @@ pub struct ModelManifest {
 }
 
 /// 下载优先站。默认 ModelScope，可用 `SDW_MODEL_MIRROR=hf` 改成 hf-mirror 优先。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Mirror {
+    #[default]
     ModelScope,
     HfMirror,
 }
@@ -65,12 +66,6 @@ impl Mirror {
             "hf" | "hf-mirror" | "huggingface" => Some(Self::HfMirror),
             _ => None,
         }
-    }
-}
-
-impl Default for Mirror {
-    fn default() -> Self {
-        Self::ModelScope
     }
 }
 

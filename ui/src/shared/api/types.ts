@@ -128,6 +128,7 @@ export type AgentMessage = Schemas["AgentMessageResponse"];
 export type AgentSession = Schemas["AgentSessionResponse"];
 export type AgentSessionDetail = Schemas["AgentSessionDetailResponse"];
 export type AgentChatResponse = Schemas["AgentChatResponse"];
+export type AgentExecuteResponse = Schemas["AgentExecuteResponse"];
 export type AgentTool = Schemas["AgentToolResponse"];
 export type ToolAsk = Schemas["ToolAskResponse"];
 export type ToolDecision = Schemas["ToolDecision"];

@@ -553,12 +553,13 @@ fn model_route_score(
     if model.source == "preset" {
         score += 100;
     }
-    if requirement.kind == JobKind::Image && !requirement.inputs.contains(&ModelModality::Image) {
-        if provider.id == "ark" {
-            let order = seedream_model_order(requirement.style_family);
-            if let Some(rank) = order.iter().position(|id| *id == model.id) {
-                score += 4000 - rank as i32 * 100;
-            }
+    if requirement.kind == JobKind::Image
+        && !requirement.inputs.contains(&ModelModality::Image)
+        && provider.id == "ark"
+    {
+        let order = seedream_model_order(requirement.style_family);
+        if let Some(rank) = order.iter().position(|id| *id == model.id) {
+            score += 4000 - rank as i32 * 100;
         }
     }
     score
@@ -946,9 +947,11 @@ mod tests {
             &asr,
             |provider| (provider.id == "bailian").then(|| "DASHSCOPE_API_KEY".into()),
             |provider| {
-                (provider.id == "bailian")
-                    .then(|| vec![discovered("bailian", "paraformer-v2")])
-                    .unwrap_or_default()
+                if provider.id == "bailian" {
+                    vec![discovered("bailian", "paraformer-v2")]
+                } else {
+                    Default::default()
+                }
             },
         )
         .expect("语音转写自动路由");
@@ -960,9 +963,11 @@ mod tests {
             &vision,
             |provider| (provider.id == "bailian").then(|| "DASHSCOPE_API_KEY".into()),
             |provider| {
-                (provider.id == "bailian")
-                    .then(|| vec![discovered("bailian", "qwen-vl-max")])
-                    .unwrap_or_default()
+                if provider.id == "bailian" {
+                    vec![discovered("bailian", "qwen-vl-max")]
+                } else {
+                    Default::default()
+                }
             },
         )
         .expect("视觉理解自动路由");

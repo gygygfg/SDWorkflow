@@ -1,6 +1,6 @@
-# ADR-0019：Windows 桌面壳与 Android 最小 WebView 客户端（Windows 部分已废止）
+# ADR-0019：Windows 桌面壳与 Android 最小客户端（两侧均已改用 Rune）
 
-- 状态：Windows 部分已废止（2026-12-22 起由 Rune 原生桌面端取代）；Android 部分继续有效
+- 状态：Windows 部分已废止（2026-12-22 起由 Rune 原生桌面端取代）；Android WebView 部分已废止（2026-12-23 起由共享 Rune 原生客户端取代）
 - 日期：2026-12-07
 
 ## 背景
@@ -61,4 +61,16 @@ Android 需要一个能连到桌面端的客户端。v1 的桌面壳、配对、
   `sdwd.exe --service`；连接失败时在骨架内显示原因和重试入口。
 - 单实例、系统托盘、关闭行为、WinRT Toast 与快捷方式均由原生端/后台服务承担；
   Windows 真机界面验收改用 `scripts/windows/ux-gui-test.ps1` 的 UIAutomation 流程。
-- Android 仍使用最小 WebView 客户端访问 `/ui/`，不属于本次 Windows 桌面端清理范围。
+- 当时 Android 仍使用最小 WebView 客户端访问 `/ui/`，不属于本次 Windows 桌面端清理范围。
+
+## 补充：Android 端也改为 Rune 原生（2026-12-23）
+
+- `MainActivity` 保留扫码配对、设备 token、iroh P2P、局域网/公网中转和自动重新打洞；
+  连接验证成功后，把实际 `api_base` 与 token 原子写入应用私有目录的
+  `rune-runtime.json`，再切换到 `dev.rune.RuneView`。
+- Android 端由 `crates/sdw-android` 生成 `libsdw_android.so`，通过源码复用桌面端同一份
+  API 客户端、状态、布局、时间轴、审阅、Agent、相册和窄屏适配；视频预览走 Rune
+  MediaCodec 原生表面，不再加载 `/ui/`。
+- `scripts/android/build-apk.sh` 交叉编译各 ABI 的 Rune 原生库并校验 `JNI_OnLoad`；
+  `scripts/android/acceptance.sh` 检查 APK 内的 `lib/<abi>/libsdw_android.so`、logcat
+  `ui_ready text=<n>` 和真实截图。

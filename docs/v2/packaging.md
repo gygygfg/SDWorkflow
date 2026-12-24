@@ -58,7 +58,7 @@ sdwd.exe                        # 只启动 HTTP 服务（兼容旧命令）
 - 素材库分支范围：`GET /api/v1/projects/:id/branch-assets?branch_id=` 返回
   当前分支 / 其它分支用到的素材 id；界面默认只显示「当前分支用过 + 全工程没用过」的
   素材，只在其它分支用过的折叠展开。
-- 文件/审阅/任务/3D/素材源/平台/导出都改为左列表 + 主区；审阅支持待审/返工/打回/通过
+- 文件/审阅/任务/3D/素材源/平台/导出都改为左列表 + 主区；审阅支持待审/修改/打回/通过
   分组与批量操作，任务按工程分组并支持批量取消。
 - 配置：左分类导航按「制作 / 模型 / 系统」分开：提示词、工作流、角色卡；
   模型与供应商；用量与账单、设备配对、桌面、Agent 审批、更新、诊断。
@@ -72,7 +72,7 @@ sdwd.exe                        # 只启动 HTTP 服务（兼容旧命令）
 - 系统集成：后台服务通过 WinRT 发送作业完成/失败 Toast；Rune 原生端提供系统托盘、
   单实例和关闭到托盘/退出进程配置。安装器默认快捷方式直接启动 `SDWorkflow.exe`（无参数）。
 - 浏览器 UI 不注入旧桌面桥：`window.sdwNative`、CDP 注入和 WebView2 主题脚本已删除；
-  `/ui/` 只作为浏览器 / Android 客户端页面使用。
+  `/ui/` 只作为浏览器页面使用；Android 端直接运行共享的 Rune 原生界面。
 - 图标：`sdwd` 与 `sdw-desktop` 的 `build.rs` 都把 `scripts/windows/app.ico` 嵌进 exe；
   NSIS 用 `MUI_ICON`/`MUI_UNICON`，安装包、欢迎页、完成页、卸载器、桌面快捷方式和托盘都用同一张图标。
   原生入口通过 `rune::set_app_icon_resource(1)` 使用 exe 图标资源。
@@ -111,7 +111,7 @@ sdwd.exe                        # 只启动 HTTP 服务（兼容旧命令）
   `SDW_TOKEN` 或显式加 `--insecure-lan`。`--insecure-lan` 是明文且无鉴权的本地测试开关，
   禁止用于生产；没有 TLS 时还会打印明文警告。
   需要 token 时设置 `SDW_TOKEN`：**本机回环打开 `/ui/` 会自动下发 Cookie**，
-  桌面壳/本机浏览器直接可用；手机 WebView 当前不会自动带 token，远程仍需 Bearer。
+  桌面壳/本机浏览器直接可用；Android Rune 客户端通过设备 token 发送 Bearer。
 - 启动失败（端口被占用、数据库损坏、配置缺失）：后台服务非零退出并输出错误；原生端在
   启动骨架的错误面板显示原因、提供重试，不会停在空白窗口。
 
@@ -136,6 +136,8 @@ Windows 打包对 `sdw-desktop` 使用 `--no-default-features`，关闭仅供本
 截图钩子使用的 `rune-inspect`（Rune headless inspect）工具链，保持交付二进制精简。
 `scripts/build-installers.sh` 默认执行同样检查并拒绝缺少该开关的 Windows 构建，
 `BUILD.txt` 会记录 `windows_test_tools: excluded`。
+NSIS 安装器使用 solid LZMA 和 64 MB 字典压缩完整安装载荷，`scripts/check-packaging.sh`
+会检查该配置，避免交付包退回默认压缩率。
 
 `scripts/build-installers.sh` 在 Windows 安装包构建完成后默认调用
 `scripts/update/publish.sh` 自动发布。需要 `.env` 配置更新地址
@@ -565,27 +567,44 @@ Windows 11 用官方 en-US Consumer ISO + `--version-url` 安装（本地 zh-CN 
 ### 产物
 
 ```text
-dist/android/SDWorkflow-<version>-release.apk
-dist/android/SDWorkflow-<version>-debug.apk          (仅本地调试，不用于交付)
+dist/android/SDWorkflow-<SDW_VERSION>-release.apk
+dist/android/SDWorkflow-<SDW_VERSION>-debug.apk      (仅本地调试，不用于交付)
 ```
 
-v2 手机端是一个最小 WebView 壳：
+`SDW_VERSION` 与桌面端完全一致，例如
+`2.0.0-alpha.1+sdworkflow.94558fed`。APK 的 `versionName`、Rune Android 客户端内嵌版本、
+更新清单顶层 `version` 和 `mobile.version` 全部复用这一值，不再保留独立的
+`SDW_ANDROID_VERSION_NAME`。
 
-- 输入电脑的局域网地址（例如 `http://192.168.1.10:18765`），保存后加载 `/ui/`；
+v2 手机端是原生 Rune 客户端，连接阶段保留独立的配对/地址设置页，连接成功后切到
+`dev.rune.RuneView`，与桌面端共用同一份 Rust 界面代码：
+
+- 输入电脑的局域网地址（例如 `http://192.168.1.10:18765`），或扫码/输入配对码；
 - 桌面端需要用 `--lan` 监听局域网；
+- 连接成功后把实际 `api_base` 与设备 token 写入应用私有目录的 `rune-runtime.json`，
+  Rune 的 API 客户端只读取该文件，不在安装包或日志里保存 token；
+- 窄屏按安全区和键盘高度留白，侧栏与主区上下堆叠；媒体预览走 Android MediaCodec
+  `RuneMediaPlayer`，不再依赖 `ffmpeg` 命令；剪映草稿与文件管理器操作明确提示到电脑端完成；
+- 不加载 WebView，也不需要 `/ui/` 静态资源；
 - 支持验收/调试用 intent extra：`adb shell am start -n com.sdworkflow.app/.MainActivity -e server_url http://10.0.2.2:18765`；
-- 日志标记：`connect <url>` / `connect_error invalid_url` / `page_loaded <url>` / `page_error <desc>` / `ui_probe ui_ready text=<n>`；
-- 支持配对码换 iroh P2P ticket，失败回落中转地址；设备 token 保存在本机并注入 WebView Cookie；
+- 日志标记：`connect <url>` / `connect_error invalid_url` / `rune_ready base=<url>` /
+  `Rune: ui_ready text=<n>`；
+- 支持配对码换 iroh P2P ticket，失败回落中转地址；连接健康检查失败会自动用设备 token
+  请求新 ticket 并重新打洞；设备 token 保存在本机；
 - 设置页提供「扫码配对」入口，扫描桌面端二维码后提取一次性配对码并走 P2P 优先连接；
 - 当前没有平台扫码登录、CA 指纹或客户端证书；
 - 只允许 http/https：显式写 `ftp://` 等其它 scheme 直接拒绝，缺 scheme 时补 `http://`；
 - 桌面端配好 `SDW_TLS_*` 后可直接填 `https://<证书域名>:8443`；Let's Encrypt 证书无需额外信任；
   地址非法会停在设置页提示；
-- 主框架加载失败会回到设置页并显示错误。
+- 原生库初始化或连接失败会回到设置页并显示错误。
 
 ### 构建
 
-依赖：Android SDK Platform 34 + Build-Tools 35.0.0 + JDK 17。
+依赖：Android SDK Platform 34 + Build-Tools 35.0.0 + JDK 17、Android NDK，以及：
+
+```bash
+rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+```
 
 ```bash
 scripts/android/build-apk.sh              # release（默认）
@@ -595,12 +614,20 @@ scripts/android/build-apk.sh --install    # 构建并 adb install -r
 scripts/build-installers.sh --android-only # 默认交付 release
 ```
 
-release 会优先复用 `android/keystore.properties`；没有时自动生成
+`scripts/android/build-apk.sh` 会先按 `SDW_ANDROID_ABIS` / 模式映射 ABI，用 NDK clang
+交叉编译 `crates/sdw-android` 生成 `libsdw_android.so`，裁掉调试符号并校验 `JNI_OnLoad`，
+输出到 `target/android/jniLibs/<abi>/` 供 Gradle 打包。release 会优先复用
+`android/keystore.properties`；没有时自动生成
 `android/keystore/sdworkflow-release.jks` 和随机密码配置（均已被 gitignore）。
-构建后用 `zipalign -P 16` 对齐未压缩 `.so`，再用 `apksigner` 重新签名，并校验
-`zipalign -c -P 16 4`、APK 签名以及 release 不包含 `application-debuggable`。
+release 原生库使用独立的 `android-release` profile（Fat LTO、`panic=abort`、单代码生成单元），
+并关闭移动端不用的 Rune 无障碍桥接/CPU 首帧渲染与 HTTP multipart/stream 特性；
+`libiroh_ffi.so` 来自上游 AAR，脚本保持其完整符号与 P2P 能力，不做有损裁剪。
+APK 内的 `.so` 以 Deflate 压缩，安装时由系统解压；ELF 段仍由 NDK 按 16 KB 页对齐。
+构建后用 `zipalign -P 16` 对齐 APK，再用 `apksigner` 重新签名，并校验
+`zipalign -c -P 16 4`、APK 签名、release 不包含 `application-debuggable` 以及所有
+原生库都不是 `Stored`。
 release 默认只交付 `arm64-v8a`，避免把模拟器 `x86_64` 和旧机 `armeabi-v7a` 的
-iroh 原生库一起塞进安装包；`--debug` 仍包含三套 ABI 供模拟器验收。需要覆盖旧机时
+iroh / Rune 原生库一起塞进安装包；`--debug` 仍包含三套 ABI 供模拟器验收。需要覆盖旧机时
 可用 `SDW_ANDROID_ABIS=arm64-v8a,armeabi-v7a` 显式指定。同时排除 `computer.iroh`
 通用 JAR 里携带的 macOS/Linux/Windows 宿主库，避免把约 11 MB 无关桌面包塞进 APK。
 
@@ -666,13 +693,13 @@ scripts/android/acceptance.sh --apk dist/android/xxx.apk --no-server
 2. 需要时无窗口启动 AVD（默认 `sdw-test`），等 `sys.boot_completed=1`；
 3. `adb install -r -t`；
 4. 边界：先用 `server_url=ftp://bad` 启动，必须出现 `connect_error invalid_url`
-   且不能加载页面；
-5. 优先 `adb reverse tcp:<port> tcp:<port>`，默认打开 `http://127.0.0.1:<port>/ui/`
+   且不能切到 Rune；
+5. 优先 `adb reverse tcp:<port> tcp:<port>`，默认连接 `http://127.0.0.1:<port>`
    （支持 reverse 的真机也能直接用）；不支持 reverse 的模拟器退回 `10.0.2.2`；
 6. `am start -e server_url <url>`；
-7. 等 logcat `ui_ready text=<n>`（React 已挂载且页面有文字），
-   遇到 `page_error` 直接失败；
-8. `screencap` 多抓几次取最大，存 `dist/acceptance/android/android-webview.png`；
+7. 等 logcat `ui_ready text=<n>`（Rune 已连接服务并渲染出内容），
+   遇到 `rune_init_failed` / `p2p_recovery_failed` / `connect_error` 直接失败；
+8. `screencap` 多抓几次取最大，存 `dist/acceptance/android/android-rune.png`；
 9. 停本地服务、移除 reverse、关掉自己启动的模拟器。
 
 `--url` 可覆盖地址（例如真机走局域网 `http://192.168.1.10:18765`）；
@@ -713,7 +740,9 @@ Code Signing 证书给 `frpc.exe` 做 Authenticode 签名（含 PE checksum）�
   （修复前 `rcgen: Invalid IA5String` 直接退出）；中转自检 `probe_ok=true`（553 ms）
 
 安全边界：公网入口（P2P 隧道和 frpc 共用的 18466）不下发管理 token Cookie；
-设备管理/生成配对码/撤销/花费确认/更新/诊断/中转状态一律 403；配对兑换限流。
+设备管理/生成配对码/撤销/花费确认/诊断/中转状态一律 403；更新入口仅对已认证设备开放，
+手机可更新自身或桌面端；除配对兑换和中转自检外，health/OpenAPI/UI 与业务接口都要 token，
+配对兑换限流。协调服务发布配对码和链路池探活也校验 enrollment token。
 中转的 TLS 在跳板机 nginx 终止（跳板机可见设备 token 级明文），要端到端加密走 P2P。
 
 
@@ -723,8 +752,8 @@ Code Signing 证书给 `frpc.exe` 做 Authenticode 签名（含 PE checksum）�
 - Windows VM 验收覆盖安装/启动/Rune 原生窗口与 UIA/同源 API；上传、拖放的极端手势仍需真机复核。
 - Windows 11 25H2 ISO 的 unattend 会被 Setup 忽略（停产品密钥页），VM 验收先用 Win10 22H2 或 dockur 支持的 Win11 ISO。
 - noVNC 录制可能漏掉硬件合成窗口，窗口证据以 guest 内 `windows-desktop.png` 为准。
-- Android WebView 的上传/拖放手势仍需人工在真机点一次；自动化只覆盖
-  安装、启动、页面挂载、同源 API 和截图。
+- Android Rune 端的手势交互仍需人工在真机点一次；自动化只覆盖
+  安装、连接、原生界面挂载和截图。
 - Android 端是 v2 的远程客户端，不运行 `sdwd`，也不支持离线。
 - 打包脚本不下载 ComfyUI / Python / ffmpeg / Whisper 本体，也不下载模型权重；
   权重由 `sdwd models install` 在目标机器上下载或离线导入。

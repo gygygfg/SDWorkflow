@@ -3,7 +3,7 @@
 
 监听 127.0.0.1:8099，只由本机 nginx（443 上的 /sdw-link/）反代出去：
 
-  GET  /health          → 探活（不需要 token）
+  GET  /health          → 探活（带 Authorization: Bearer <enroll.token>）
   POST /new             → 申请链路，body {"machine_id","note","version"}
                           带 Authorization: Bearer <enroll.token>
                           → 链路包 JSON（和 `sdw-link add` 输出完全一样）
@@ -25,7 +25,8 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 BASE = "/etc/sdw-relay"
-TOKEN = f"{BASE}/enroll.token"
+ENROLL_TOKEN_OVERRIDE = os.environ.get("SDW_POOL_ENROLL_TOKEN", "").strip()
+TOKEN = os.environ.get("SDW_POOL_TOKEN_FILE", f"{BASE}/enroll.token")
 LINKS = f"{BASE}/links.json"
 SDW_LINK = "/usr/local/bin/sdw-link"
 LISTEN = os.environ.get("SDW_POOL_LISTEN", "127.0.0.1:8099")
@@ -46,6 +47,8 @@ def log(msg, **fields):
 
 
 def enroll_token():
+    if ENROLL_TOKEN_OVERRIDE:
+        return ENROLL_TOKEN_OVERRIDE
     try:
         with open(TOKEN) as f:
             return f.read().strip()
@@ -97,17 +100,21 @@ class Handler(BaseHTTPRequestHandler):
     def _authed(self):
         want = enroll_token()
         if not want:
-            log("拒绝：/etc/sdw-relay/enroll.token 为空或不存在")
-            return False
+            log("拒绝：enrollment token 为空或不存在")
+            return 503
         got = self.headers.get("authorization", "")
         prefix = "Bearer "
         if not got.startswith(prefix):
-            return False
-        return hmac.compare_digest(got[len(prefix):].strip(), want)
+            return 401
+        return 200 if hmac.compare_digest(got[len(prefix):].strip(), want) else 401
 
     def do_GET(self):
         path = urllib.parse.urlparse(self.path).path
         if path in ("/health", "/healthz"):
+            status = self._authed()
+            if status != 200:
+                return self._json(status, {"code": "unauthorized",
+                                           "message": "enrollment token 不正确或未配置"})
             return self._json(200, {"ok": True, "links": count_links(),
                                     "uptime": int(time.time() - _started)})
         return self._json(404, {"code": "not_found"})
@@ -117,10 +124,13 @@ class Handler(BaseHTTPRequestHandler):
         if path != "/new":
             return self._json(404, {"code": "not_found"})
         ip = self._client_ip()
-        if not self._authed():
+        auth_status = self._authed()
+        if auth_status != 200:
             log("申请被拒：token 不对", ip=ip)
-            return self._json(401, {"code": "unauthorized",
-                                    "message": "enrollment token 不正确"})
+            return self._json(auth_status, {
+                "code": "unauthorized",
+                "message": "enrollment token 不正确或未配置",
+            })
         if not rate_ok(ip):
             log("申请被拒：限流", ip=ip)
             return self._json(429, {"code": "rate_limited",

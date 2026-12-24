@@ -191,6 +191,27 @@ impl AssetRepo for Db {
         .map_err(Into::into)
     }
 
+    fn list_by_slot(&self, project_id: &ProjectId, slot_id: &SlotId) -> RepoResult<Vec<Asset>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {COLUMNS} FROM asset WHERE project_id = ?1 AND slot_id = ?2 \
+                 AND NOT EXISTS (SELECT 1 FROM asset_label l WHERE l.asset_id = asset.id \
+                 AND l.key = 'trash' AND l.removed_at IS NULL) \
+                 ORDER BY created_at ASC, id ASC LIMIT 200"
+            ))?;
+            let rows = stmt.query_map(
+                params![project_id.to_string(), slot_id.to_string()],
+                row_to_asset,
+            )?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+        .map_err(Into::into)
+    }
+
     fn find_by_hash(&self, project_id: &ProjectId, hash: &str) -> RepoResult<Option<Asset>> {
         self.with_conn(|conn| {
             Ok(conn
@@ -585,5 +606,36 @@ mod tests {
         let a = asset(ProjectId::new(), "orphan");
         let err = AssetRepo::insert(&db, &a).unwrap_err();
         assert!(matches!(err, RepoError::Conflict(_) | RepoError::Other(_)));
+    }
+
+    #[test]
+    fn list_by_slot_orders_versions_and_filters_trash() {
+        let db = Db::open_in_memory().unwrap();
+        let p = make_project(&db, "versions");
+        let slot = SlotId::new();
+        let mut first = asset(p.id, "v1");
+        first.slot_id = Some(slot);
+        first.created_at = 10;
+        let mut trashed = asset(p.id, "trashed");
+        trashed.slot_id = Some(slot);
+        trashed.created_at = 20;
+        let mut second = asset(p.id, "v2");
+        second.slot_id = Some(slot);
+        second.created_at = 30;
+        for item in [&first, &trashed, &second] {
+            AssetRepo::insert(&db, item).unwrap();
+        }
+        AssetRepo::add_label(
+            &db,
+            &trashed.id,
+            &AssetLabel::new("trash", "deleted", "user").unwrap(),
+        )
+        .unwrap();
+
+        let versions = AssetRepo::list_by_slot(&db, &p.id, &slot).unwrap();
+        assert_eq!(
+            versions.iter().map(|item| item.id).collect::<Vec<_>>(),
+            vec![first.id, second.id]
+        );
     }
 }

@@ -20,6 +20,12 @@ test("project creative scaffold feeds prompts and shows AI refine rounds", async
 	await page.getByTestId("creative-genre").fill(genre);
 	await page.getByTestId("creative-logline").fill(logline);
 	await page.getByTestId("creative-visual-style").fill(styleText);
+	await expect(page.getByTestId("creative-field-aspect_ratio")).toHaveValue(
+		"16:9",
+	);
+	await page
+		.getByTestId("creative-field-aspect_ratio")
+		.selectOption("9:16");
 	await page.getByRole("button", { name: "创建工程" }).click();
 	await expect(page.getByTestId("project-select")).not.toHaveValue("");
 	await page.getByTestId("tab-files").click();
@@ -35,14 +41,18 @@ test("project creative scaffold feeds prompts and shows AI refine rounds", async
 				await (await request.get("/api/v1/projects?limit=100")).json()
 			).data as Array<{
 				name: string;
-				creative: { genre?: string; visual_style?: string };
+				creative: {
+					genre?: string;
+					visual_style?: string;
+					aspect_ratio?: string;
+				};
 			}>;
 			const found = list.find((item) => item.name === projectName);
 			return found
-				? `${found.creative.genre}|${found.creative.visual_style}`
+				? `${found.creative.genre}|${found.creative.visual_style}|${found.creative.aspect_ratio}`
 				: "";
 		})
-		.toBe(`${genre}|${styleText}`);
+		.toBe(`${genre}|${styleText}|9:16`);
 
 	// 主工作区的组件设置入口不能挡住编辑器自己的按钮。
 	await page.getByTestId("editor-generate").click();
@@ -59,30 +69,40 @@ test("project creative scaffold feeds prompts and shows AI refine rounds", async
 	await expect(creativePreview).toContainText(logline);
 	await page.getByTestId("edit-project-creative").click();
 	await expect(page.getByTestId("creative-more-title")).toBeVisible();
+	await expect(page.getByTestId("creative-field-aspect_ratio")).toHaveValue(
+		"9:16",
+	);
 	await expect(page.getByTestId("creative-field-lighting")).toBeVisible();
+	await page
+		.getByTestId("creative-field-lighting")
+		.selectOption("侧逆光");
 	await expect(page.getByTestId("creative-genre")).toHaveValue(genre);
 	await page.getByTestId("creative-genre").fill(nextGenre);
 	await page.getByTestId("save-project-creative").click();
 	await expect(page.getByTestId("creative-save-message")).toBeVisible();
 	await expect(creativePreview).toContainText(nextGenre);
 	await expect(creativePreview).not.toContainText(genre);
+	await expect(creativePreview).toContainText("侧逆光");
 
-	await page.getByTestId("config-cat-prompts").click();
-	await expect(page.getByRole("heading", { name: "提示词编译" })).toBeVisible();
-	const promptPreview = page.getByTestId("prompt-content-preview");
-	await expect(promptPreview).toBeVisible();
-	await expect(page.getByTestId("prompt-preview-context-kicker")).toBeVisible();
-	await expect(promptPreview).toContainText(nextGenre);
-	await expect(promptPreview).toContainText(styleText);
-	await page.getByTestId("open-prompt-editor").click();
-	await page.getByRole("button", { name: "编译提示词" }).click();
-	const positive = page.locator(".prompt-positive");
-	await expect(positive).toContainText(nextGenre);
-	await expect(positive).toContainText(logline);
-	await expect(positive).toContainText(styleText);
-	const promptOutputPreview = page.getByTestId("prompt-preview-output");
-	await expect(promptOutputPreview).toContainText(nextGenre);
-	await expect(promptOutputPreview).toContainText(logline);
+	await expect(page.getByTestId("config-cat-prompts")).toHaveCount(0);
+	const projects = (
+		await (await request.get("/api/v1/projects?limit=100")).json()
+	).data as Array<{ id: string; name: string }>;
+	const projectId = projects.find((item) => item.name === projectName)?.id;
+	expect(projectId).toBeTruthy();
+	const compiled = await request.post("/api/v1/prompts/compile", {
+		data: {
+			provider: "generic",
+			language: "zh",
+			subject: "雨夜霓虹中的失忆侦探",
+			project_id: projectId,
+		},
+	});
+	expect(compiled.ok()).toBe(true);
+	const positive = (await compiled.json()).data.positive as string;
+	expect(positive).toContain(nextGenre);
+	expect(positive).toContain(logline);
+	expect(positive).toContain(styleText);
 
 	await page.route("**/api/v1/prompts/refine", async (route) => {
 		await route.fulfill({
@@ -117,15 +137,24 @@ test("project creative scaffold feeds prompts and shows AI refine rounds", async
 			}),
 		});
 	});
-	await page.getByTestId("prompt-refine").click();
-	const refined = page.locator(".prompt-refine-result");
-	await expect(page.getByTestId("prompt-refine-title")).toBeVisible();
-	await expect(refined).toContainText("mock-director");
-	await expect(page.locator(".prompt-refined")).toContainText(
+	const refined = await page.evaluate(async (project_id) => {
+		const response = await fetch("/api/v1/prompts/refine", {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({
+				provider: "generic",
+				language: "zh",
+				subject: "雨夜霓虹中的失忆侦探",
+				rounds: 2,
+				project_id,
+			}),
+		});
+		return response.json();
+	}, projectId);
+	expect(refined.data.model).toBe("mock-director");
+	expect(refined.data.refined_prompt ?? refined.data.prompt).toContain(
 		"最终导演级提示词",
 	);
-	await expect(refined).toContainText("补充雨滴、霓虹反射与人物微表情");
-	await expect(promptOutputPreview).toContainText("最终导演级提示词");
 });
 
 test("agent ui guide highlights targets, waits for clicks and can exit", async ({

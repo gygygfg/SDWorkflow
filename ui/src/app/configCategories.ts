@@ -1,6 +1,5 @@
 export type ConfigCategory =
 	| "creative"
-	| "prompts"
 	| "workflows"
 	| "characters"
 	| "styles"
@@ -10,6 +9,7 @@ export type ConfigCategory =
 	| "cost"
 	| "devices"
 	| "desktop"
+	| "review"
 	| "agent"
 	| "layout"
 	| "update"
@@ -26,13 +26,7 @@ export const CONFIG_CATEGORIES: ConfigCategoryMeta[] = [
 	{
 		id: "creative",
 		label: "项目设定",
-		hint: "画风 / 人物 / 场景 / 约束",
-		group: "制作",
-	},
-	{
-		id: "prompts",
-		label: "提示词",
-		hint: "编译 / 细化 / 风格卡",
+		hint: "画风 / 人物 / 场景 / 提示词约束",
 		group: "制作",
 	},
 	{ id: "workflows", label: "工作流", hint: "DAG、运行记录", group: "制作" },
@@ -54,7 +48,13 @@ export const CONFIG_CATEGORIES: ConfigCategoryMeta[] = [
 	{ id: "cost", label: "用量与账单", hint: "花费 / 对账", group: "系统" },
 	{ id: "devices", label: "设备配对", hint: "手机 / 公网", group: "系统" },
 	{ id: "desktop", label: "桌面", hint: "关窗行为 / 后台服务", group: "系统" },
-	{ id: "agent", label: "Agent 审批", hint: "工具确认", group: "系统" },
+	{
+		id: "review",
+		label: "审阅",
+		hint: "手动导入 / 自动通过",
+		group: "系统",
+	},
+	{ id: "agent", label: "Agent", hint: "发送方式 / 工具确认", group: "系统" },
 	{
 		id: "layout",
 		label: "布局",

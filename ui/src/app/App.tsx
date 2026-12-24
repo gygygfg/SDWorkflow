@@ -73,6 +73,9 @@ export function App() {
 	const [mobileAgent, setMobileAgent] = useState(false);
 	// 文件页点最近素材 → 剪辑页直接选中它。
 	const [pendingAssetId, setPendingAssetId] = useState<string | null>(null);
+	const [pendingReviewAssetId, setPendingReviewAssetId] = useState<
+		string | null
+	>(null);
 	const [layoutOpen, setLayoutOpen] = useState(false);
 	const [configCategory, setConfigCategory] = useState<ConfigCategory | null>(
 		null,
@@ -123,19 +126,33 @@ export function App() {
 	useDrawerKeyboardAndResize(setMobileSidebar, setMobileAgent);
 	useSidebarMobileAutoClose(mobileSidebar, setMobileSidebar);
 
-	const adobeQueue = useAdobeQueue();
-	const { dropping, uploadError } = useGlobalFileDrop(
-		selectedId,
-		adobeQueue.addFiles,
-	);
-	useAdobeFileEvents(adobeQueue.addFile);
-
 	const selectView = useCallback((next: View) => {
 		if (next === "files") setFilesMode("project");
 		setView(next);
 		setMobileSidebar(false);
 		setMobileAgent(false);
 	}, []);
+	const handleOpenReview = useCallback(
+		(assetId: string) => {
+			setPendingReviewAssetId(assetId);
+			selectView("review");
+		},
+		[selectView],
+	);
+	const handleReviewFocusConsumed = useCallback(
+		() => setPendingReviewAssetId(null),
+		[],
+	);
+	const adobeQueue = useAdobeQueue();
+	const { dropping, uploadError } = useGlobalFileDrop(
+		selectedId,
+		adobeQueue.addFiles,
+		(asset) => {
+			if (asset.review_state !== "approved") handleOpenReview(asset.id);
+		},
+	);
+	useAdobeFileEvents(adobeQueue.addFile);
+
 	const openExports = useCallback(() => {
 		setFilesMode("exports");
 		setView("files");
@@ -203,6 +220,7 @@ export function App() {
 	};
 
 	const layoutClasses = ["layout with-agent agent-drawer"];
+	layoutClasses.push(`view-${view}`);
 	if (agentCollapsed) layoutClasses.push("agent-collapsed");
 	if (mobileSidebar) layoutClasses.push("sidebar-open");
 	if (mobileAgent) layoutClasses.push("agent-open");
@@ -240,6 +258,9 @@ export function App() {
 					onOpenEditor={handleOpenEditor}
 					pendingAssetId={pendingAssetId}
 					onFocusConsumed={() => setPendingAssetId(null)}
+					onOpenReview={handleOpenReview}
+					pendingReviewAssetId={pendingReviewAssetId}
+					onReviewFocusConsumed={handleReviewFocusConsumed}
 					onAdobeFile={adobeQueue.addFile}
 					configCategory={configCategory}
 					onConfigCategoryChange={setConfigCategory}

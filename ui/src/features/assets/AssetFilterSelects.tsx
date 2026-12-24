@@ -17,7 +17,7 @@ export function ReviewFilterSelect({
 			<option value="pending">待审</option>
 			<option value="approved">通过</option>
 			<option value="rejected">打回</option>
-			<option value="rework">返工</option>
+			<option value="rework">修改</option>
 		</select>
 	);
 }

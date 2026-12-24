@@ -1,7 +1,38 @@
 import { expect, type Locator, type Page, type Route } from "@playwright/test";
 
+export async function setManualImportAutoApprove(
+	page: Page,
+	autoApprove: boolean,
+) {
+	const response = await page.request.put(
+		"/api/v1/config/review/manual_import?scope=global",
+		{ data: { value: { auto_approve: autoApprove } } },
+	);
+	expect(response.ok()).toBeTruthy();
+}
+
+export async function setReviewAutoCheck(page: Page, enabled: boolean) {
+	const response = await page.request.put(
+		"/api/v1/config/review/auto_check?scope=global",
+		{ data: { value: { enabled } } },
+	);
+	expect(response.ok()).toBeTruthy();
+}
+
 /** 在已打开的 /ui/ 页面创建工程并等待编辑器就绪。 */
-export async function createProject(page: Page, name: string) {
+export async function createProject(
+	page: Page,
+	name: string,
+	options: {
+		manualImportAutoApprove?: boolean;
+		reviewAutoCheck?: boolean;
+	} = {},
+) {
+	await setManualImportAutoApprove(
+		page,
+		options.manualImportAutoApprove ?? true,
+	);
+	await setReviewAutoCheck(page, options.reviewAutoCheck ?? false);
 	await page.getByTestId("tab-files").click();
 	await page.getByLabel("新工程").fill(name);
 	await page.getByRole("button", { name: "创建工程" }).click();
@@ -16,6 +47,17 @@ export async function uploadPngFile(page: Page, name: string, buffer: Buffer) {
 		mimeType: "image/png",
 		buffer,
 	});
+	await expect
+		.poll(async () => {
+			if (await page.locator(".review-desk").count()) return "review";
+			if (await page.locator(".asset-list li").count()) return "editor";
+			return "";
+		})
+		.not.toBe("");
+	if (await page.locator(".review-desk").count()) {
+		await page.getByTestId("tab-editor").click();
+		await page.locator(".asset-list .asset").first().click();
+	}
 	await expect(page.locator(".asset-list li")).toHaveCount(1);
 }
 

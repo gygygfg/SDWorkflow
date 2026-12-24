@@ -19,7 +19,7 @@ const ALPN: &[u8] = b"sdw/tcp/1";
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
-    let raw = args.next().unwrap_or_else(|| usage());
+    let raw = args.next().unwrap_or_else(usage);
     let path = args.next().unwrap_or_else(|| "/api/v1/health".to_string());
     let raw = if std::path::Path::new(&raw).is_file() {
         std::fs::read_to_string(&raw)?

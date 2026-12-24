@@ -372,7 +372,9 @@ mod android_runtime {
             |gpu| gpu.is_lost(),
             |gpu| {
                 // SAFETY: caller guarantees `native_window` is a valid `ANativeWindow*`.
-                unsafe { crate::platform::embed::create_android_surface(&gpu.instance, native_window) }
+                unsafe {
+                    crate::platform::embed::create_android_surface(&gpu.instance, native_window)
+                }
             },
             |gpu, surface| gpu.adapter.is_surface_supported(surface),
             || {
@@ -383,7 +385,9 @@ mod android_runtime {
             Gpu::wgpu_instance_for,
             |instance, _| {
                 // SAFETY: caller guarantees `native_window` is a valid `ANativeWindow*`.
-                unsafe { crate::platform::embed::create_android_surface(instance, native_window) }
+                unsafe {
+                    crate::platform::embed::create_android_surface(instance, native_window)
+                }
             },
             |instance, surface, _| {
                 let gpu = Gpu::try_with_surface(

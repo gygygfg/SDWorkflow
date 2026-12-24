@@ -17,7 +17,8 @@ test("new shell: tabs, asset sidebar and editor workspace", async ({
 	// 顶部标签切换时左侧栏跟着变。
 	await page.getByTestId("tab-config").click();
 	await expect(page.locator(".config-sidebar")).toBeVisible();
-	await expect(page.getByTestId("config-cat-prompts")).toBeVisible();
+	await expect(page.getByTestId("config-cat-creative")).toBeVisible();
+	await expect(page.getByTestId("config-cat-prompts")).toHaveCount(0);
 	await page.getByTestId("tab-editor").click();
 	await expect(page.locator(".asset-sidebar")).toBeVisible();
 

@@ -54,6 +54,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/update/status", get(update::status))
         .route("/update/check", post(update::check))
         .route("/update/apply", post(update::apply))
+        .route("/update/mobile.apk", get(update::mobile_apk))
         .route("/openapi.json", get(system::openapi))
         .route("/projects", get(projects::list).post(projects::create))
         .route(
@@ -99,6 +100,10 @@ pub fn router() -> Router<Arc<AppState>> {
         .route(
             "/projects/:id/blockout",
             get(blockout::get).put(blockout::save),
+        )
+        .route(
+            "/projects/:id/blockout/frames",
+            post(blockout::upload_frame),
         )
         .route(
             "/projects/:id/blockout/video",
@@ -166,6 +171,7 @@ pub fn router() -> Router<Arc<AppState>> {
         )
         .route("/projects/:id/assets/search", get(assets::search))
         .route("/assets/:id", get(assets::get_asset))
+        .route("/assets/:id/versions", get(assets::versions))
         .route("/assets/:id/trash", post(assets::trash))
         .route("/assets/:id/restore", post(assets::restore))
         .route("/assets/:id/purge", post(assets::purge))
@@ -181,11 +187,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/adobe/assets/:id/download", get(adobe::download))
         .route("/assets/:id/thumb", get(assets::thumb))
         .route("/assets/:id/shots", post(assets::shots))
-        .route(
-            "/assets/:id/labels",
-            get(assets::labels).post(assets::add_label),
-        )
-        .route("/assets/:id/labels/remove", post(assets::remove_label))
+        .route("/assets/:id/labels", get(assets::labels))
         .route("/assets/review", post(review::batch))
         .route("/assets/:id/review", post(review::review))
         .route("/projects/:id/review-summary", get(review::summary))
@@ -200,7 +202,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/prompts/compile", post(prompts::compile))
         .route("/prompts/refine", post(prompts::refine))
         .route("/jobs", get(jobs::list).post(jobs::create))
-        .route("/jobs/:id", get(jobs::get_job))
+        .route("/jobs/:id", get(jobs::get_job).delete(jobs::delete))
         .route("/jobs/:id/claim", post(jobs::claim))
         .route("/jobs/:id/complete", post(jobs::complete))
         .route("/jobs/:id/fail", post(jobs::fail))
@@ -230,6 +232,10 @@ pub fn router() -> Router<Arc<AppState>> {
         .route(
             "/agent/sessions/:id/messages",
             get(agent::messages).post(agent::chat),
+        )
+        .route(
+            "/agent/sessions/:id/execute",
+            post(agent::execute_code_block),
         )
         .route("/agent/sessions/:id/cancel", post(agent::cancel_chat))
         .route("/agent/tools", get(agent::tools))

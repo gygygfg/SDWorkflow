@@ -53,6 +53,8 @@ pub struct Asset {
     #[serde(default)]
     pub project_id: String,
     #[serde(default)]
+    pub slot_id: Option<String>,
+    #[serde(default)]
     pub kind: String,
     #[serde(default)]
     pub rel_path: String,
@@ -63,9 +65,25 @@ pub struct Asset {
     #[serde(default)]
     pub media_state: String,
     #[serde(default)]
+    pub ai_review: Option<String>,
+    #[serde(default)]
     pub size_bytes: u64,
     #[serde(default)]
     pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct AssetLabel {
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub value: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub removed_at: Option<i64>,
 }
 
 impl Asset {
@@ -528,6 +546,34 @@ pub struct PlatformWorks {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+pub struct PlatformLoginStart {
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub login_url: String,
+    #[serde(default)]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct PlatformLoginStatus {
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub cookie_count: i64,
+    #[serde(default)]
+    pub matched_cookies: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct PublishRecord {
     #[serde(default)]
     pub id: String,
@@ -942,6 +988,14 @@ pub struct AgentChatResponse {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+pub struct AgentExecuteResponse {
+    #[serde(default)]
+    pub language: String,
+    #[serde(default)]
+    pub result: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct AgentUserAskOption {
     #[serde(default)]
     pub value: String,
@@ -1151,28 +1205,6 @@ pub struct WorkflowRun {
     pub started_at: Option<i64>,
     #[serde(default)]
     pub finished_at: Option<i64>,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct PromptPlan {
-    #[serde(default)]
-    pub provider: String,
-    #[serde(default)]
-    pub positive: String,
-    #[serde(default)]
-    pub negative: String,
-    #[serde(default)]
-    pub sections: Vec<PromptSection>,
-    #[serde(default)]
-    pub truncated: bool,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct PromptSection {
-    #[serde(default)]
-    pub key: String,
-    #[serde(default)]
-    pub text: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

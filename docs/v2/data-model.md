@@ -212,10 +212,11 @@ PRIMARY KEY (project_id, branch_id)
 id INTEGER PK AUTOINCREMENT,
 asset_id → asset,
 action(approve|reject|rework),
-note, created_at
+note, parameters_json, created_at
 ```
 
 - 审阅状态事实源仍是 `asset_label(review=...)`；这里只记录动作和原因。
+- `parameters_json` 只在修改（`rework`）时保存详细的生成参数对象；旧记录为 NULL。
 - 工程/素材删除级联删除审阅记录。
 
 ### `project_pack`（0005）

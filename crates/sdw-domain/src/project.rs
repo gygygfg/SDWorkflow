@@ -169,52 +169,52 @@ impl ProjectCreative {
         self
     }
 
-    /// Agent 系统提示词使用的项目环境变量。列表值用 `,` 连接，空值保留为空字符串，
+    /// Agent 系统提示词使用的工作空间环境变量。列表值用 `,` 连接，空值保留为空字符串，
     /// 方便模型明确知道该设定当前未填写。
     pub fn environment_variables(&self) -> Vec<(&'static str, String)> {
         vec![
-            ("PROJECT_GENRE", self.genre.clone()),
-            ("PROJECT_LOGLINE", self.logline.clone()),
-            ("PROJECT_PREMISE", self.premise.clone()),
-            ("PROJECT_THEME", self.theme.clone()),
-            ("PROJECT_TONE", self.tone.clone()),
-            ("PROJECT_AUDIENCE", self.audience.clone()),
-            ("PROJECT_ERA", self.era.clone()),
-            ("PROJECT_REGION", self.region.clone()),
-            ("PROJECT_WORLD_RULES", self.world_rules.clone()),
-            ("PROJECT_VISUAL_STYLE_ID", self.visual_style_id.clone()),
-            ("PROJECT_VISUAL_STYLE", self.visual_style.clone()),
-            ("PROJECT_COLOR_PALETTE", self.color_palette.clone()),
-            ("PROJECT_LIGHTING", self.lighting.clone()),
-            ("PROJECT_CAMERA_LANGUAGE", self.camera_language.clone()),
-            ("PROJECT_COMPOSITION", self.composition.clone()),
-            ("PROJECT_TEXTURE", self.texture.clone()),
-            ("PROJECT_ASPECT_RATIO", self.aspect_ratio.clone()),
-            ("PROJECT_PACING", self.pacing.clone()),
-            ("PROJECT_TARGET_DURATION", self.target_duration.clone()),
-            ("PROJECT_LANGUAGE", self.language.clone()),
-            ("PROJECT_STRUCTURE", self.structure.clone()),
-            ("PROJECT_MOOD_CURVE", self.mood_curve.clone()),
-            ("PROJECT_CONFLICT", self.conflict.clone()),
+            ("WORKSPACE_GENRE", self.genre.clone()),
+            ("WORKSPACE_LOGLINE", self.logline.clone()),
+            ("WORKSPACE_PREMISE", self.premise.clone()),
+            ("WORKSPACE_THEME", self.theme.clone()),
+            ("WORKSPACE_TONE", self.tone.clone()),
+            ("WORKSPACE_AUDIENCE", self.audience.clone()),
+            ("WORKSPACE_ERA", self.era.clone()),
+            ("WORKSPACE_REGION", self.region.clone()),
+            ("WORKSPACE_WORLD_RULES", self.world_rules.clone()),
+            ("WORKSPACE_VISUAL_STYLE_ID", self.visual_style_id.clone()),
+            ("WORKSPACE_VISUAL_STYLE", self.visual_style.clone()),
+            ("WORKSPACE_COLOR_PALETTE", self.color_palette.clone()),
+            ("WORKSPACE_LIGHTING", self.lighting.clone()),
+            ("WORKSPACE_CAMERA_LANGUAGE", self.camera_language.clone()),
+            ("WORKSPACE_COMPOSITION", self.composition.clone()),
+            ("WORKSPACE_TEXTURE", self.texture.clone()),
+            ("WORKSPACE_ASPECT_RATIO", self.aspect_ratio.clone()),
+            ("WORKSPACE_PACING", self.pacing.clone()),
+            ("WORKSPACE_TARGET_DURATION", self.target_duration.clone()),
+            ("WORKSPACE_LANGUAGE", self.language.clone()),
+            ("WORKSPACE_STRUCTURE", self.structure.clone()),
+            ("WORKSPACE_MOOD_CURVE", self.mood_curve.clone()),
+            ("WORKSPACE_CONFLICT", self.conflict.clone()),
             (
-                "PROJECT_CHARACTER_IDS",
+                "WORKSPACE_CHARACTER_IDS",
                 self.character_ids
                     .iter()
                     .map(ToString::to_string)
                     .collect::<Vec<_>>()
                     .join(","),
             ),
-            ("PROJECT_CAST", self.cast.clone()),
-            ("PROJECT_SCENES", self.scenes.join(",")),
-            ("PROJECT_PROPS", self.props.clone()),
-            ("PROJECT_COSTUME", self.costume.clone()),
-            ("PROJECT_SOUND", self.sound.clone()),
-            ("PROJECT_DIALOGUE_STYLE", self.dialogue_style.clone()),
-            ("PROJECT_REFERENCES", self.references.clone()),
-            ("PROJECT_CONSTRAINTS", self.constraints.clone()),
-            ("PROJECT_NEGATIVE", self.negative.clone()),
-            ("PROJECT_NOTES", self.notes.clone()),
-            ("PROJECT_KEYWORDS", self.keywords.join(",")),
+            ("WORKSPACE_CAST", self.cast.clone()),
+            ("WORKSPACE_SCENES", self.scenes.join(",")),
+            ("WORKSPACE_PROPS", self.props.clone()),
+            ("WORKSPACE_COSTUME", self.costume.clone()),
+            ("WORKSPACE_SOUND", self.sound.clone()),
+            ("WORKSPACE_DIALOGUE_STYLE", self.dialogue_style.clone()),
+            ("WORKSPACE_REFERENCES", self.references.clone()),
+            ("WORKSPACE_CONSTRAINTS", self.constraints.clone()),
+            ("WORKSPACE_NEGATIVE", self.negative.clone()),
+            ("WORKSPACE_NOTES", self.notes.clone()),
+            ("WORKSPACE_KEYWORDS", self.keywords.join(",")),
         ]
     }
 
@@ -504,8 +504,10 @@ mod tests {
         assert_eq!(p.creative.scenes, vec!["雨夜天台"]);
         assert_eq!(p.revision, before + 1);
 
-        let mut bad = ProjectCreative::default();
-        bad.aspect_ratio = "wide".into();
+        let bad = ProjectCreative {
+            aspect_ratio: "wide".into(),
+            ..Default::default()
+        };
         assert!(p.update_creative(bad).is_err());
     }
 

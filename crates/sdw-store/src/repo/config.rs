@@ -180,7 +180,7 @@ pub fn backfill_model_config(db: &Db) -> Result<(), StoreError> {
     })
 }
 
-fn sync_model_config_row(
+pub(crate) fn sync_model_config_row(
     conn: &Connection,
     role: &str,
     scope: &str,
@@ -365,7 +365,7 @@ impl ConfigRepo for Db {
             if changed == 0 {
                 return Err(StoreError::NotFound(format!("{}/{}", key.kind, key.name)));
             }
-            remove_model_config(conn, &key)?;
+            remove_model_config(conn, key)?;
             Ok(())
         })
         .map_err(Into::into)

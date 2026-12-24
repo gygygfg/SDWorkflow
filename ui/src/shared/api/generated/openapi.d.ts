@@ -143,6 +143,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/agent/sessions/{id}/execute": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** POST /api/v1/agent/sessions/:id/execute */
+        post: operations["post_api_v1_agent_sessions__id_execute"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/agent/sessions/{id}/messages": {
         parameters: {
             query?: never;
@@ -307,25 +324,7 @@ export interface paths {
         /** GET /api/v1/assets/:id/labels */
         get: operations["get_api_v1_assets__id_labels"];
         put?: never;
-        /** POST /api/v1/assets/:id/labels */
-        post: operations["post_api_v1_assets__id_labels"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/assets/{id}/labels/remove": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** POST /api/v1/assets/:id/labels/remove */
-        post: operations["post_api_v1_assets__id_labels_remove"];
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -445,6 +444,23 @@ export interface paths {
         put?: never;
         /** POST /api/v1/assets/:id/trash */
         post: operations["post_api_v1_assets__id_trash"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/assets/{id}/versions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET /api/v1/assets/:id/versions */
+        get: operations["get_api_v1_assets__id_versions"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1069,7 +1085,8 @@ export interface paths {
         get: operations["get_api_v1_jobs__id"];
         put?: never;
         post?: never;
-        delete?: never;
+        /** DELETE /api/v1/jobs/:id */
+        delete: operations["delete_api_v1_jobs__id"];
         options?: never;
         head?: never;
         patch?: never;
@@ -1692,6 +1709,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/projects/{id}/blockout/frames": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** POST /api/v1/projects/:id/blockout/frames */
+        post: operations["post_api_v1_projects__id_blockout_frames"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/projects/{id}/blockout/video": {
         parameters: {
             query?: never;
@@ -2280,6 +2314,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/update/mobile.apk": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET /api/v1/update/mobile.apk */
+        get: operations["get_api_v1_update_mobile_apk"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/update/status": {
         parameters: {
             query?: never;
@@ -2463,11 +2514,6 @@ export interface components {
          * @enum {string}
          */
         AccountStatus: "waiting_user" | "logged_in" | "logged_out" | "failed" | "expired";
-        AddAssetLabelRequest: {
-            key: string;
-            source?: string | null;
-            value: string;
-        };
         AdobeBitmapResponse: {
             asset_id: string;
             /** Format: int32 */
@@ -2595,6 +2641,15 @@ export interface components {
             messages: components["schemas"]["AgentMessageResponse"][];
             session: components["schemas"]["AgentSessionResponse"];
         };
+        AgentExecuteRequest: {
+            code: string;
+            /** @description 允许 `sql`/`sqlite`（数据库副本）、`python` 或 `shell`（当前工作空间）。 */
+            language: string;
+        };
+        AgentExecuteResponse: {
+            language: string;
+            result: Record<string, never>;
+        };
         AgentMessageId: string;
         AgentMessageResponse: {
             content: string;
@@ -2679,6 +2734,8 @@ export interface components {
             value: string;
         };
         AssetResponse: {
+            /** @description 系统自动检查状态：`checking` / `passed` / `needs_attention` / `failed` / `cancelled`。 */
+            ai_review?: string | null;
             /** Format: int64 */
             created_at: number;
             hash: string;
@@ -2734,6 +2791,8 @@ export interface components {
             /** @description 1–100 个不重复素材。 */
             asset_ids: components["schemas"]["AssetId"][];
             note?: string;
+            /** @description 批量修改时应用到每个素材的详细生成参数。 */
+            parameters?: Record<string, never> | null;
             project_id?: null | components["schemas"]["ProjectId"];
         };
         BatchReviewResponse: {
@@ -2791,6 +2850,23 @@ export interface components {
             target: number[];
             /** Format: double */
             time_s: number;
+        };
+        /** @description 前端渲染出的白模帧上传参数。标签由后端按这些参数生成，不接受直接传 key/value。 */
+        BlockoutFrameQuery: {
+            /** @description rgb / depth / normal，默认 rgb。 */
+            channel?: string | null;
+            filename: string;
+            /**
+             * Format: int64
+             * @description keys/sequence 模式下的帧序号。
+             */
+            index?: number | null;
+            /** @description current / keys / sequence */
+            mode: string;
+            /** Format: int64 */
+            revision?: number | null;
+            /** Format: int64 */
+            time_ms?: number | null;
         };
         BlockoutLight: {
             color?: string | null;
@@ -3140,6 +3216,10 @@ export interface components {
         CreateWorkflowRequest: {
             doc: components["schemas"]["WorkflowDoc"];
             name: string;
+        };
+        /** @description 删除作业记录必须显式二次确认；运行中的作业要先取消。 */
+        DeleteJobQuery: {
+            confirm?: boolean;
         };
         DeviceId: string;
         DeviceResponse: {
@@ -3669,6 +3749,9 @@ export interface components {
             profile_dir: string;
             status: components["schemas"]["AccountStatus"];
         };
+        PlatformLoginRequest: {
+            project_id?: null | components["schemas"]["ProjectId"];
+        };
         PlatformResponse: {
             account?: null | components["schemas"]["PlatformAccountResponse"];
             connected: boolean;
@@ -3979,10 +4062,6 @@ export interface components {
             /** Format: int32 */
             remote_port: number;
         };
-        RemoveAssetLabelRequest: {
-            key: string;
-            value: string;
-        };
         ResolvedConfigResponse: {
             sources: string[];
             value: Record<string, never>;
@@ -4002,10 +4081,13 @@ export interface components {
             /** Format: int64 */
             created_at: number;
             note: string;
+            parameters?: Record<string, never> | null;
         };
         ReviewRequest: {
             action: components["schemas"]["ReviewAction"];
             note?: string;
+            /** @description 修改素材时提交的详细生成参数；留空沿用原素材参数。 */
+            parameters?: Record<string, never> | null;
         };
         /** @enum {string} */
         ReviewState: "pending" | "approved" | "rejected" | "rework";
@@ -4155,6 +4237,7 @@ export interface components {
             en?: string;
             family?: string;
             fonts?: components["schemas"]["StyleFontsResponse"];
+            hot?: boolean;
             id?: string | null;
             image_model_order?: string[];
             image_prompt?: string;
@@ -4183,6 +4266,8 @@ export interface components {
             fonts: components["schemas"]["StyleFontsResponse"];
             /** @description 这张卡能找到真实首帧（随包内置、用户生成或已安装参考包）。 */
             has_frame?: boolean;
+            /** @description 高频爆款；界面用 ★ 标记并排在同家族前面。 */
+            hot?: boolean;
             id: string;
             /** @description 生图模型次序（`provider:model`）；严格按顺序选择并备用。 */
             image_model_order?: string[];
@@ -4395,6 +4480,13 @@ export interface components {
             /** @description 日志收集服务地址，仅支持 http/https。 */
             url?: string;
         };
+        UpdateMobilePackageResponse: {
+            sha256: string;
+            /** Format: int64 */
+            size: number;
+            url: string;
+            version: string;
+        };
         UpdateProjectRequest: {
             creative?: null | components["schemas"]["ProjectCreative"];
             name?: string | null;
@@ -4410,6 +4502,7 @@ export interface components {
             error?: string | null;
             error_code?: string | null;
             latest_version?: string | null;
+            mobile?: null | components["schemas"]["UpdateMobilePackageResponse"];
             notes?: string | null;
             published_at?: string | null;
         };
@@ -4421,6 +4514,8 @@ export interface components {
         };
         UploadAssetQuery: {
             filename: string;
+            /** @description 手动导入默认 true；应用内另存生成物可显式传 false，避免套用导入审阅策略。 */
+            manual?: boolean | null;
         };
         /** @description 用量/对账查询参数。`days` 默认 30，限制在 1..=366。 */
         UsageQuery: {
@@ -5271,6 +5366,66 @@ export interface operations {
             };
         };
     };
+    post_api_v1_agent_sessions__id_execute: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     get_api_v1_agent_sessions__id_messages: {
         parameters: {
             query?: never;
@@ -5931,126 +6086,6 @@ export interface operations {
             };
         };
     };
-    post_api_v1_assets__id_labels: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description OK */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Bad Request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Not Found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Conflict */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Unprocessable Entity */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Internal Server Error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-        };
-    };
-    post_api_v1_assets__id_labels_remove: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description OK */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Bad Request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Not Found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Conflict */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Unprocessable Entity */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Internal Server Error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-        };
-    };
     post_api_v1_assets__id_purge: {
         parameters: {
             query?: never;
@@ -6412,6 +6447,66 @@ export interface operations {
         };
     };
     post_api_v1_assets__id_trash: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    get_api_v1_assets__id_versions: {
         parameters: {
             query?: never;
             header?: never;
@@ -9351,6 +9446,66 @@ export interface operations {
             };
         };
     };
+    delete_api_v1_jobs__id: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     post_api_v1_jobs__id_asr_apply: {
         parameters: {
             query?: never;
@@ -11752,6 +11907,66 @@ export interface operations {
         };
     };
     put_api_v1_projects__id_blockout: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    post_api_v1_projects__id_blockout_frames: {
         parameters: {
             query?: never;
             header?: never;
@@ -14392,6 +14607,66 @@ export interface operations {
         };
     };
     post_api_v1_update_check: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    get_api_v1_update_mobile_apk: {
         parameters: {
             query?: never;
             header?: never;

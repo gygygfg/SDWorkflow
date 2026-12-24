@@ -4283,7 +4283,6 @@ dependencies = [
 [[package]]
 name = "rune-media"
 version = "0.0.1"
-source = "git+https://github.com/anomalyco/rune?rev=a62478cae0c205a4cf28b81a6b234e56e10c5cb6#a62478cae0c205a4cf28b81a6b234e56e10c5cb6"
 dependencies = [
  "ash",
  "block2",
@@ -4313,6 +4312,27 @@ dependencies = [
 name = "rune-motion"
 version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=a62478cae0c205a4cf28b81a6b234e56e10c5cb6#a62478cae0c205a4cf28b81a6b234e56e10c5cb6"
+
+[[package]]
+name = "rune-notify"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=a62478cae0c205a4cf28b81a6b234e56e10c5cb6#a62478cae0c205a4cf28b81a6b234e56e10c5cb6"
+dependencies = [
+ "async-channel",
+ "async-io",
+ "block2",
+ "futures-lite",
+ "jni-sys 0.3.1",
+ "js-sys",
+ "objc2",
+ "rune-core",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
+ "windows-registry 0.6.1",
+ "zbus",
+]
 
 [[package]]
 name = "rune-paint"
@@ -4691,6 +4711,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "sdw-android"
+version = "2.0.0-alpha.1"
+dependencies = [
+ "base64 0.22.1",
+ "image",
+ "qrcode",
+ "reqwest 0.12.28",
+ "rune",
+ "rune-kit-core",
+ "rune-notify",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "skrifa",
+ "tiny-skia",
+ "uuid",
+ "zip",
+]
+
+[[package]]
 name = "sdw-app"
 version = "2.0.0-alpha.1"
 dependencies = [
@@ -4732,8 +4773,11 @@ dependencies = [
  "reqwest 0.12.28",
  "rune",
  "rune-kit-core",
+ "rune-notify",
+ "semver",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "skrifa",
  "tiny-skia",
  "uuid",
@@ -6262,7 +6306,6 @@ dependencies = [
 [[package]]
 name = "wgpu-hal"
 version = "30.0.1"
-source = "git+https://github.com/anomalyco/rune?rev=a62478cae0c205a4cf28b81a6b234e56e10c5cb6#a62478cae0c205a4cf28b81a6b234e56e10c5cb6"
 dependencies = [
  "android_system_properties",
  "arrayvec",

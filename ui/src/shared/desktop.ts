@@ -4,14 +4,24 @@ import { ApiError } from "./api/client";
 import { configApi } from "./api/config";
 
 export type CloseBehavior = "tray" | "exit";
+export type AgentSendMode = "enter" | "ctrl_enter";
+
+export function desktopConfigRecord(value: unknown): Record<string, unknown> {
+	return value && typeof value === "object" && !Array.isArray(value)
+		? (value as Record<string, unknown>)
+		: {};
+}
 
 /** 只接受 tray / exit；缺省、旧配置或损坏值都回落到默认的 tray。 */
 export function readCloseBehavior(value: unknown): CloseBehavior {
-	if (value && typeof value === "object") {
-		const mode = (value as { close_behavior?: unknown }).close_behavior;
-		if (mode === "exit") return "exit";
-	}
+	if (desktopConfigRecord(value).close_behavior === "exit") return "exit";
 	return "tray";
+}
+
+export function readAgentSendMode(value: unknown): AgentSendMode {
+	return desktopConfigRecord(value).agent_send_mode === "enter"
+		? "enter"
+		: "ctrl_enter";
 }
 
 /** 全局唯一的桌面配置查询：App 和配置页共用同一个 key/形状，避免缓存串味。 */

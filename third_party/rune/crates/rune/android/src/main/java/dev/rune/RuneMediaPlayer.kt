@@ -486,12 +486,17 @@ class RuneMediaPlayer private constructor(
                 val vMime = vFmt.getString(MediaFormat.KEY_MIME)
                     ?: throw IOException("video track missing MIME type")
                 extractor.selectTrack(tracks.videoIndex)
-                val reader = ImageReader.newInstance(w, h, ImageFormat.YUV_420_888, 3)
-                if (!registerImageReader(reader)) return
-                imageReader = reader
                 val vCodec = MediaCodec.createDecoderByType(vMime)
                 if (!registerVideoCodec(vCodec)) return
                 videoCodec = vCodec
+                val reader = ImageReader.newInstance(
+                    w,
+                    h,
+                    imageReaderFormatFor(vCodec),
+                    3,
+                )
+                if (!registerImageReader(reader)) return
+                imageReader = reader
                 vCodec.configure(vFmt, reader.surface, null, 0)
                 vCodec.start()
             }
@@ -543,6 +548,38 @@ class RuneMediaPlayer private constructor(
                 }
 
                 if (seekTarget >= 0L) {
+                    // Scrubbing can emit seeks faster than a long-GOP decode can land them.
+                    // Coalesce a short fixed window without extending it on every new target,
+                    // so preview frames continue to update while never flushing once per event.
+                    if (seekExact && rateSnapshot <= 0f) {
+                        val deadlineNanos = System.nanoTime() +
+                            TimeUnit.MILLISECONDS.toNanos(SEEK_COALESCE_MS)
+                        var interrupted = false
+                        stateLock.withLock {
+                            while (!closed.get()) {
+                                val remaining = deadlineNanos - System.nanoTime()
+                                if (remaining <= 0L) break
+                                try {
+                                    stateChanged.awaitNanos(remaining)
+                                } catch (_: InterruptedException) {
+                                    interrupted = true
+                                    break
+                                }
+                            }
+                            if (pendingSeekUs >= 0L || pendingRestart) {
+                                seekTarget = if (pendingSeekUs >= 0L) pendingSeekUs else 0L
+                                seekExact = pendingSeekExact
+                                pendingSeekUs = -1L
+                                pendingRestart = false
+                            }
+                            rateSnapshot = targetRate
+                        }
+                        if (closed.get()) break
+                        if (interrupted) {
+                            Thread.currentThread().interrupt()
+                            break
+                        }
+                    }
                     if (audioPlaying) {
                         audioTrack?.pause()
                         audioPlaying = false
@@ -747,7 +784,7 @@ class RuneMediaPlayer private constructor(
                             val image = imageReader?.acquireLatestImage()
                             if (image != null) {
                                 try {
-                                    val packet = extractYuvFramePacket(
+                                    val packet = extractFramePacket(
                                         image,
                                         rotationDegrees,
                                         pts,
@@ -855,6 +892,7 @@ class RuneMediaPlayer private constructor(
         private const val SOURCE_URI = 1
         private const val SOURCE_STREAM = 2
 
+        private const val SEEK_COALESCE_MS = 24L
         private const val FLAG_READY = 1L shl 0
         private const val FLAG_ENDED = 1L shl 1
         private const val FLAG_SEEKING = 1L shl 2
@@ -966,8 +1004,13 @@ class RuneMediaPlayer private constructor(
                 if (targetUs > 0L) {
                     opened.extractor.seekTo(targetUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
                 }
-                reader = ImageReader.newInstance(w, h, ImageFormat.YUV_420_888, 2)
                 videoCodec = MediaCodec.createDecoderByType(vMime)
+                reader = ImageReader.newInstance(
+                    w,
+                    h,
+                    imageReaderFormatFor(videoCodec),
+                    2,
+                )
                 videoCodec.configure(vFmt, reader.surface, null, 0)
                 videoCodec.start()
 
@@ -1022,7 +1065,7 @@ class RuneMediaPlayer private constructor(
                             val image = reader.acquireLatestImage()
                             if (image != null) {
                                 try {
-                                    lastPacket = extractYuvFramePacket(
+                                    lastPacket = extractFramePacket(
                                         image,
                                         tracks.rotationDegrees,
                                         pts,
@@ -1262,6 +1305,48 @@ class RuneMediaPlayer private constructor(
             }
         }
 
+        private fun imageReaderFormatFor(codec: MediaCodec): Int {
+            // AOSP's OMX.google software renderer writes RGB565 to the decoder surface while
+            // hardware codecs normally expose flexible YUV. Match the ImageReader to the codec
+            // instead of failing on every software-decoded frame.
+            return if (codec.name.startsWith("OMX.google.")) {
+                ImageFormat.RGB_565
+            } else {
+                ImageFormat.YUV_420_888
+            }
+        }
+
+        private fun extractFramePacket(
+            image: Image,
+            rotationDegrees: Int,
+            ptsUs: Long,
+            colorStandard: Int,
+            colorRange: Int,
+            colorTransfer: Int,
+        ): Array<Any> {
+            return when (image.format) {
+                ImageFormat.YUV_420_888 -> extractYuvFramePacket(
+                    image,
+                    rotationDegrees,
+                    ptsUs,
+                    colorStandard,
+                    colorRange,
+                    colorTransfer,
+                )
+                ImageFormat.RGB_565 -> extractRgb565FramePacket(
+                    image,
+                    rotationDegrees,
+                    ptsUs,
+                    colorStandard,
+                    colorRange,
+                    colorTransfer,
+                )
+                else -> throw IOException(
+                    "unsupported decoded video frame format 0x${image.format.toString(16)}",
+                )
+            }
+        }
+
         private fun extractYuvFramePacket(
             image: Image,
             rotationDegrees: Int,
@@ -1296,8 +1381,72 @@ class RuneMediaPlayer private constructor(
                 uPlane.pixelStride.toLong(),
                 vPlane.rowStride.toLong(),
                 vPlane.pixelStride.toLong(),
+                0L,
             )
             return arrayOf<Any>(meta, yBytes, uBytes, vBytes)
+        }
+
+        private fun extractRgb565FramePacket(
+            image: Image,
+            rotationDegrees: Int,
+            ptsUs: Long,
+            colorStandard: Int,
+            colorRange: Int,
+            colorTransfer: Int,
+        ): Array<Any> {
+            val w = image.width
+            val h = image.height
+            validateDimensions(w, h)
+            val planes = image.planes
+            if (planes.size != 1) {
+                throw IOException("RGB_565 image must contain exactly one plane")
+            }
+            val plane = planes[0]
+            val rowStride = plane.rowStride
+            val pixelStride = plane.pixelStride
+            if (pixelStride != 2 || rowStride < w * 2) {
+                throw IOException(
+                    "invalid RGB_565 plane strides (row=$rowStride pixel=$pixelStride)",
+                )
+            }
+            val packed = readBoundedPlane(plane)
+            val needed = rowStride.toLong() * h.toLong()
+            if (needed > MAX_PLANE_BYTES || packed.size.toLong() < needed) {
+                throw IOException("RGB_565 image plane is truncated")
+            }
+            val rgba = ByteArray(w * h * 4)
+            var dstOffset = 0
+            for (y in 0 until h) {
+                val rowOffset = y * rowStride
+                for (x in 0 until w) {
+                    val srcOffset = rowOffset + x * 2
+                    val color = (packed[srcOffset].toInt() and 0xFF) or
+                        ((packed[srcOffset + 1].toInt() and 0xFF) shl 8)
+                    val r5 = (color shr 11) and 0x1F
+                    val g6 = (color shr 5) and 0x3F
+                    val b5 = color and 0x1F
+                    rgba[dstOffset++] = ((r5 shl 3) or (r5 shr 2)).toByte()
+                    rgba[dstOffset++] = ((g6 shl 2) or (g6 shr 4)).toByte()
+                    rgba[dstOffset++] = ((b5 shl 3) or (b5 shr 2)).toByte()
+                    rgba[dstOffset++] = 0xFF.toByte()
+                }
+            }
+            val meta = longArrayOf(
+                w.toLong(),
+                h.toLong(),
+                rotationDegrees.toLong(),
+                ptsUs,
+                colorStandard.toLong(),
+                colorRange.toLong(),
+                colorTransfer.toLong(),
+                (w * 4).toLong(),
+                0L,
+                0L,
+                0L,
+                0L,
+                1L,
+            )
+            return arrayOf<Any>(meta, rgba)
         }
 
         private fun readBoundedPlane(plane: Image.Plane): ByteArray {

@@ -755,7 +755,11 @@ impl NodeWrapper<'_> {
             Role::Navigation => UIA_NavigationLandmarkTypeId,
             Role::Search => UIA_SearchLandmarkTypeId,
             Role::Form if self.node.label().is_some() => UIA_FormLandmarkTypeId,
-            Role::Banner | Role::Header | Role::Complementary | Role::ContentInfo | Role::Footer => UIA_CustomLandmarkTypeId,
+            Role::Banner
+            | Role::Header
+            | Role::Complementary
+            | Role::ContentInfo
+            | Role::Footer => UIA_CustomLandmarkTypeId,
             Role::Region if self.node.label().is_some() => UIA_CustomLandmarkTypeId,
             _ => return None,
         };
@@ -964,7 +968,10 @@ impl PlatformNode {
 
     /// Rune: if this node is a long field ([`long_text`]), its range `f` picks, in its value's
     /// bytes.
-    fn long_range(&self, f: impl FnOnce(Text, &TextSelection) -> (usize, usize)) -> Result<Option<ITextRangeProvider>> {
+    fn long_range(
+        &self,
+        f: impl FnOnce(Text, &TextSelection) -> (usize, usize),
+    ) -> Result<Option<ITextRangeProvider>> {
         self.resolve_with_context(|node, context| {
             context.mark_tree_traversed();
             Ok(long_text(&node).map(|(text, selection)| {
@@ -1106,8 +1113,7 @@ impl PlatformNode {
                     });
                 }
                 if let Some((action, unit)) = vert {
-                    if !wrapper.is_vertically_scrollable()
-                        || !node.supports_action(action, &filter)
+                    if !wrapper.is_vertically_scrollable() || !node.supports_action(action, &filter)
                     {
                         return Err(invalid_operation());
                     }
@@ -1198,13 +1204,8 @@ impl PlatformNode {
                     } else {
                         let snap_x = node.scroll_x().filter(|v| v.is_finite()).unwrap_or(0.0);
                         let snap_y = node.scroll_y().filter(|v| v.is_finite()).unwrap_or(0.0);
-                        let point = context.resolve_pending_scroll_offset(
-                            node.id(),
-                            x,
-                            y,
-                            snap_x,
-                            snap_y,
-                        );
+                        let point =
+                            context.resolve_pending_scroll_offset(node.id(), x, y, snap_x, snap_y);
                         Dispatch::Action(ActionRequest {
                             action: Action::SetScrollOffset,
                             target_tree,
@@ -1596,7 +1597,10 @@ fn is_table_role(role: Role) -> bool {
 }
 
 fn is_cell_role(role: Role) -> bool {
-    matches!(role, Role::Cell | Role::GridCell | Role::ColumnHeader | Role::RowHeader)
+    matches!(
+        role,
+        Role::Cell | Role::GridCell | Role::ColumnHeader | Role::RowHeader
+    )
 }
 
 fn is_table_cell(node: &NodeRef) -> bool {
@@ -1605,11 +1609,17 @@ fn is_table_cell(node: &NodeRef) -> bool {
 
 /// A cell's row index, else its row's: ARIA's `aria-rowindex` on a row applies to its cells.
 fn cell_row(node: &NodeRef) -> Option<usize> {
-    node.data().row_index().or_else(|| node.filtered_parent(&filter).filter(|p| p.role() == Role::Row).and_then(|p| p.data().row_index()))
+    node.data().row_index().or_else(|| {
+        node.filtered_parent(&filter)
+            .filter(|p| p.role() == Role::Row)
+            .and_then(|p| p.data().row_index())
+    })
 }
 
 fn is_table(node: &NodeRef) -> bool {
-    is_table_role(node.role()) && node.data().row_count().is_some() && node.data().column_count().is_some()
+    is_table_role(node.role())
+        && node.data().row_count().is_some()
+        && node.data().column_count().is_some()
 }
 
 /// The table a cell belongs to: its nearest table, grid or tree grid, when that one has its row
@@ -1631,11 +1641,17 @@ fn grid_item<'a>(node: &NodeRef<'a>, row: usize, column: usize) -> Option<NodeRe
         if is_table_cell(&child) {
             let d = child.data();
             let (r, c) = (cell_row(&child).unwrap_or(0), d.column_index().unwrap_or(0));
-            let (h, w) = (d.row_span().unwrap_or(1).max(1), d.column_span().unwrap_or(1).max(1));
-            if (r..r.saturating_add(h)).contains(&row) && (c..c.saturating_add(w)).contains(&column) {
+            let (h, w) = (
+                d.row_span().unwrap_or(1).max(1),
+                d.column_span().unwrap_or(1).max(1),
+            );
+            if (r..r.saturating_add(h)).contains(&row) && (c..c.saturating_add(w)).contains(&column)
+            {
                 return Some(child);
             }
-        } else if !is_table(&child) && let Some(found) = grid_item(&child, row, column) {
+        } else if !is_table(&child)
+            && let Some(found) = grid_item(&child, row, column)
+        {
             return Some(found);
         }
     }
@@ -1694,7 +1710,11 @@ fn cell_column_headers<'a>(cell: &NodeRef<'a>) -> Vec<NodeRef<'a>> {
         if header.id() == cell_id {
             return false;
         }
-        if is_col_header && cell_row(header).zip(cell_r).is_some_and(|(hr, cr)| hr >= cr) {
+        if is_col_header
+            && cell_row(header)
+                .zip(cell_r)
+                .is_some_and(|(hr, cr)| hr >= cr)
+        {
             return false;
         }
         let Some(hdr_col) = header.data().column_index() else {
@@ -1727,7 +1747,13 @@ fn cell_row_headers<'a>(cell: &NodeRef<'a>) -> Vec<NodeRef<'a>> {
         if header.id() == cell_id {
             return false;
         }
-        if is_row_header && header.data().column_index().zip(cell_col).is_some_and(|(hc, cc)| hc >= cc) {
+        if is_row_header
+            && header
+                .data()
+                .column_index()
+                .zip(cell_col)
+                .is_some_and(|(hc, cc)| hc >= cc)
+        {
             return false;
         }
         let Some(hdr_row) = cell_row(header) else {
@@ -2410,24 +2436,60 @@ fn item_size_of_set_overrides_container_without_leaking_onto_containers() {
     let size_of = |key: &str| {
         let node = find(t.state().root(), key).unwrap();
         let mut buf = Vec::new();
-        NodeWrapper { node: &node, string_buffer: &mut buf }.size_of_set()
+        NodeWrapper {
+            node: &node,
+            string_buffer: &mut buf,
+        }
+        .size_of_set()
     };
 
-    assert_eq!(size_of("tree"), None, "tree container must not report its own children count");
-    assert_eq!(size_of("level1"), Some(2), "level-1 treeitem reads its own size");
-    assert_eq!(size_of("level2"), Some(3), "level-2 treeitem overrides the tree container's size");
-    assert_eq!(size_of("listbox"), None, "listbox container must not report its own children count");
-    assert_eq!(size_of("option"), Some(4), "unlevelled option falls back to container size");
-    assert_eq!(size_of("treegrid"), None, "treegrid container must not report its own children count");
-    assert_eq!(size_of("row"), Some(5), "levelled treegrid row reads its own size");
-    assert_eq!(size_of("group"), None, "group container must not report its own children count");
+    assert_eq!(
+        size_of("tree"),
+        None,
+        "tree container must not report its own children count"
+    );
+    assert_eq!(
+        size_of("level1"),
+        Some(2),
+        "level-1 treeitem reads its own size"
+    );
+    assert_eq!(
+        size_of("level2"),
+        Some(3),
+        "level-2 treeitem overrides the tree container's size"
+    );
+    assert_eq!(
+        size_of("listbox"),
+        None,
+        "listbox container must not report its own children count"
+    );
+    assert_eq!(
+        size_of("option"),
+        Some(4),
+        "unlevelled option falls back to container size"
+    );
+    assert_eq!(
+        size_of("treegrid"),
+        None,
+        "treegrid container must not report its own children count"
+    );
+    assert_eq!(
+        size_of("row"),
+        Some(5),
+        "levelled treegrid row reads its own size"
+    );
+    assert_eq!(
+        size_of("group"),
+        None,
+        "group container must not report its own children count"
+    );
 }
 
 #[cfg(test)]
 mod table_tests {
     use super::*;
-    use accesskit::{Node, TreeInfo, TreeUpdate};
     use crate::{context::ActionHandlerNoMut, window_handle::WindowHandle};
+    use accesskit::{Node, TreeInfo, TreeUpdate};
     use windows::Win32::System::Ole::{
         SafeArrayDestroy, SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound,
     };
@@ -2481,7 +2543,11 @@ mod table_tests {
                 ubound.and_then(|ub| {
                     for i in lb..=ub {
                         let mut raw: *mut core::ffi::c_void = std::ptr::null_mut();
-                        SafeArrayGetElement(sa, &i, (&mut raw as *mut *mut core::ffi::c_void).cast())?;
+                        SafeArrayGetElement(
+                            sa,
+                            &i,
+                            (&mut raw as *mut *mut core::ffi::c_void).cast(),
+                        )?;
                         assert!(!raw.is_null(), "SAFEARRAY element {i} must not be null");
                         // SafeArrayGetElement AddRefs the VT_UNKNOWN pointer; IUnknown::from_raw adopts it.
                         let unk = IUnknown::from_raw(raw);
@@ -2561,15 +2627,42 @@ mod table_tests {
             (NodeId(4), row0),
             (NodeId(5), row1),
             (NodeId(6), row2),
-            (NodeId(10), cell_node(Role::ColumnHeader, "ch_item", None, 0, None, None)),
-            (NodeId(11), cell_node(Role::ColumnHeader, "ch_qty", None, 1, None, None)),
-            (NodeId(12), cell_node(Role::ColumnHeader, "ch_price", None, 2, None, None)),
-            (NodeId(13), cell_node(Role::RowHeader, "rh_apples", None, 0, None, None)),
-            (NodeId(14), cell_node(Role::Cell, "c_apples_qty", None, 1, None, None)),
-            (NodeId(15), cell_node(Role::Cell, "c_apples_price", None, 2, None, None)),
-            (NodeId(16), cell_node(Role::RowHeader, "rh_bananas", None, 0, None, None)),
-            (NodeId(17), cell_node(Role::Cell, "c_bananas_qty", None, 1, None, None)),
-            (NodeId(18), cell_node(Role::Cell, "c_bananas_price", None, 2, None, None)),
+            (
+                NodeId(10),
+                cell_node(Role::ColumnHeader, "ch_item", None, 0, None, None),
+            ),
+            (
+                NodeId(11),
+                cell_node(Role::ColumnHeader, "ch_qty", None, 1, None, None),
+            ),
+            (
+                NodeId(12),
+                cell_node(Role::ColumnHeader, "ch_price", None, 2, None, None),
+            ),
+            (
+                NodeId(13),
+                cell_node(Role::RowHeader, "rh_apples", None, 0, None, None),
+            ),
+            (
+                NodeId(14),
+                cell_node(Role::Cell, "c_apples_qty", None, 1, None, None),
+            ),
+            (
+                NodeId(15),
+                cell_node(Role::Cell, "c_apples_price", None, 2, None, None),
+            ),
+            (
+                NodeId(16),
+                cell_node(Role::RowHeader, "rh_bananas", None, 0, None, None),
+            ),
+            (
+                NodeId(17),
+                cell_node(Role::Cell, "c_bananas_qty", None, 1, None, None),
+            ),
+            (
+                NodeId(18),
+                cell_node(Role::Cell, "c_bananas_price", None, 2, None, None),
+            ),
         ]);
 
         let table_el = provider_for(&context, "table");
@@ -2601,10 +2694,11 @@ mod table_tests {
             Err(Error::empty()),
             "cell must not expose UIA_TablePatternId"
         );
-        let cell_pat: ITableItemProvider = unsafe { cell_el.GetPatternProvider(UIA_TableItemPatternId) }
-            .expect("cell must expose UIA_TableItemPatternId")
-            .cast()
-            .expect("cast to ITableItemProvider");
+        let cell_pat: ITableItemProvider =
+            unsafe { cell_el.GetPatternProvider(UIA_TableItemPatternId) }
+                .expect("cell must expose UIA_TableItemPatternId")
+                .cast()
+                .expect("cast to ITableItemProvider");
         assert_eq!(
             unpack_provider_ids(unsafe { cell_pat.GetColumnHeaderItems() }.unwrap()),
             vec!["ch_qty"]
@@ -2614,11 +2708,12 @@ mod table_tests {
             vec!["rh_apples"]
         );
 
-        let cell2_pat: ITableItemProvider =
-            unsafe { provider_for(&context, "c_bananas_price").GetPatternProvider(UIA_TableItemPatternId) }
-                .unwrap()
-                .cast()
-                .unwrap();
+        let cell2_pat: ITableItemProvider = unsafe {
+            provider_for(&context, "c_bananas_price").GetPatternProvider(UIA_TableItemPatternId)
+        }
+        .unwrap()
+        .cast()
+        .unwrap();
         assert_eq!(
             unpack_provider_ids(unsafe { cell2_pat.GetColumnHeaderItems() }.unwrap()),
             vec!["ch_price"]
@@ -2637,11 +2732,12 @@ mod table_tests {
         assert!(unpack_provider_ids(unsafe { ch_pat.GetColumnHeaderItems() }.unwrap()).is_empty());
         assert!(unpack_provider_ids(unsafe { ch_pat.GetRowHeaderItems() }.unwrap()).is_empty());
 
-        let rh_pat: ITableItemProvider =
-            unsafe { provider_for(&context, "rh_apples").GetPatternProvider(UIA_TableItemPatternId) }
-                .unwrap()
-                .cast()
-                .unwrap();
+        let rh_pat: ITableItemProvider = unsafe {
+            provider_for(&context, "rh_apples").GetPatternProvider(UIA_TableItemPatternId)
+        }
+        .unwrap()
+        .cast()
+        .unwrap();
         assert_eq!(
             unpack_provider_ids(unsafe { rh_pat.GetColumnHeaderItems() }.unwrap()),
             vec!["ch_item"]
@@ -2676,14 +2772,38 @@ mod table_tests {
             (NodeId(3), r1),
             (NodeId(4), r2),
             (NodeId(5), r3),
-            (NodeId(10), cell_node(Role::ColumnHeader, "ch_metric", Some(0), 0, Some(2), None)),
-            (NodeId(11), cell_node(Role::ColumnHeader, "ch_q1", Some(0), 1, None, Some(2))),
-            (NodeId(12), cell_node(Role::ColumnHeader, "ch_jan", Some(1), 1, None, None)),
-            (NodeId(13), cell_node(Role::ColumnHeader, "ch_feb", Some(1), 2, None, None)),
-            (NodeId(14), cell_node(Role::RowHeader, "rh_sales", Some(2), 0, Some(2), None)),
-            (NodeId(15), cell_node(Role::GridCell, "c_jan", Some(2), 1, None, None)),
-            (NodeId(16), cell_node(Role::GridCell, "c_feb", Some(2), 2, None, None)),
-            (NodeId(17), cell_node(Role::GridCell, "c_total", Some(3), 1, None, Some(2))),
+            (
+                NodeId(10),
+                cell_node(Role::ColumnHeader, "ch_metric", Some(0), 0, Some(2), None),
+            ),
+            (
+                NodeId(11),
+                cell_node(Role::ColumnHeader, "ch_q1", Some(0), 1, None, Some(2)),
+            ),
+            (
+                NodeId(12),
+                cell_node(Role::ColumnHeader, "ch_jan", Some(1), 1, None, None),
+            ),
+            (
+                NodeId(13),
+                cell_node(Role::ColumnHeader, "ch_feb", Some(1), 2, None, None),
+            ),
+            (
+                NodeId(14),
+                cell_node(Role::RowHeader, "rh_sales", Some(2), 0, Some(2), None),
+            ),
+            (
+                NodeId(15),
+                cell_node(Role::GridCell, "c_jan", Some(2), 1, None, None),
+            ),
+            (
+                NodeId(16),
+                cell_node(Role::GridCell, "c_feb", Some(2), 2, None, None),
+            ),
+            (
+                NodeId(17),
+                cell_node(Role::GridCell, "c_total", Some(3), 1, None, Some(2)),
+            ),
         ]);
 
         let grid_pat: ITableProvider =
@@ -2805,26 +2925,48 @@ mod table_tests {
             (NodeId(1), outer),
             (NodeId(2), outer_r0),
             (NodeId(3), outer_r1),
-            (NodeId(4), cell_node(Role::ColumnHeader, "outer_ch", Some(0), 1, None, None)),
-            (NodeId(5), cell_node(Role::RowHeader, "outer_rh", Some(1), 0, None, None)),
+            (
+                NodeId(4),
+                cell_node(Role::ColumnHeader, "outer_ch", Some(0), 1, None, None),
+            ),
+            (
+                NodeId(5),
+                cell_node(Role::RowHeader, "outer_rh", Some(1), 0, None, None),
+            ),
             (NodeId(6), outer_cell),
             (NodeId(10), inner),
             (NodeId(11), inner_r0),
             (NodeId(12), inner_r1),
-            (NodeId(13), cell_node(Role::ColumnHeader, "inner_ch", Some(0), 1, None, None)),
-            (NodeId(14), cell_node(Role::RowHeader, "inner_rh", Some(1), 0, None, None)),
-            (NodeId(15), cell_node(Role::Cell, "inner_cell", Some(1), 1, None, None)),
+            (
+                NodeId(13),
+                cell_node(Role::ColumnHeader, "inner_ch", Some(0), 1, None, None),
+            ),
+            (
+                NodeId(14),
+                cell_node(Role::RowHeader, "inner_rh", Some(1), 0, None, None),
+            ),
+            (
+                NodeId(15),
+                cell_node(Role::Cell, "inner_cell", Some(1), 1, None, None),
+            ),
             (NodeId(20), uncounted_table),
-            (NodeId(21), cell_node(Role::Cell, "uncounted_cell", Some(0), 0, None, None)),
+            (
+                NodeId(21),
+                cell_node(Role::Cell, "uncounted_cell", Some(0), 0, None, None),
+            ),
             (NodeId(30), button),
-            (NodeId(31), cell_node(Role::Cell, "orphan_cell", Some(0), 0, None, None)),
+            (
+                NodeId(31),
+                cell_node(Role::Cell, "orphan_cell", Some(0), 0, None, None),
+            ),
         ]);
 
-        let outer_pat: ITableProvider =
-            unsafe { provider_for(&context, "outer_treegrid").GetPatternProvider(UIA_TablePatternId) }
-                .unwrap()
-                .cast()
-                .unwrap();
+        let outer_pat: ITableProvider = unsafe {
+            provider_for(&context, "outer_treegrid").GetPatternProvider(UIA_TablePatternId)
+        }
+        .unwrap()
+        .cast()
+        .unwrap();
         assert_eq!(
             unpack_provider_ids(unsafe { outer_pat.GetColumnHeaders() }.unwrap()),
             vec!["outer_ch"]
@@ -2848,11 +2990,12 @@ mod table_tests {
             vec!["inner_rh"]
         );
 
-        let inner_cell_pat: ITableItemProvider =
-            unsafe { provider_for(&context, "inner_cell").GetPatternProvider(UIA_TableItemPatternId) }
-                .unwrap()
-                .cast()
-                .unwrap();
+        let inner_cell_pat: ITableItemProvider = unsafe {
+            provider_for(&context, "inner_cell").GetPatternProvider(UIA_TableItemPatternId)
+        }
+        .unwrap()
+        .cast()
+        .unwrap();
         assert_eq!(
             unpack_provider_ids(unsafe { inner_cell_pat.GetColumnHeaderItems() }.unwrap()),
             vec!["inner_ch"]
@@ -2891,7 +3034,10 @@ mod table_tests {
         let context = make_context(vec![
             (NodeId(0), root),
             (NodeId(1), table),
-            (NodeId(2), cell_node(Role::Cell, "c", Some(0), 0, None, None)),
+            (
+                NodeId(2),
+                cell_node(Role::Cell, "c", Some(0), 0, None, None),
+            ),
         ]);
 
         let table_pat: ITableProvider =
@@ -2907,11 +3053,26 @@ mod table_tests {
 
         context.mark_disconnected();
 
-        assert_eq!(unsafe { table_pat.RowOrColumnMajor() }, Err(element_not_available()));
-        assert_eq!(unsafe { table_pat.GetColumnHeaders() }, Err(element_not_available()));
-        assert_eq!(unsafe { table_pat.GetRowHeaders() }, Err(element_not_available()));
-        assert_eq!(unsafe { cell_pat.GetColumnHeaderItems() }, Err(element_not_available()));
-        assert_eq!(unsafe { cell_pat.GetRowHeaderItems() }, Err(element_not_available()));
+        assert_eq!(
+            unsafe { table_pat.RowOrColumnMajor() },
+            Err(element_not_available())
+        );
+        assert_eq!(
+            unsafe { table_pat.GetColumnHeaders() },
+            Err(element_not_available())
+        );
+        assert_eq!(
+            unsafe { table_pat.GetRowHeaders() },
+            Err(element_not_available())
+        );
+        assert_eq!(
+            unsafe { cell_pat.GetColumnHeaderItems() },
+            Err(element_not_available())
+        );
+        assert_eq!(
+            unsafe { cell_pat.GetRowHeaderItems() },
+            Err(element_not_available())
+        );
     }
 
     #[test]
@@ -2929,11 +3090,11 @@ mod table_tests {
 #[cfg(test)]
 mod scroll_tests {
     use super::*;
-    use accesskit::{Node, Rect, TreeInfo, TreeUpdate};
     use crate::{
         context::{ActionBatchHandler, ActionHandlerNoMut, ScrollOffsetHandler},
         window_handle::WindowHandle,
     };
+    use accesskit::{Node, Rect, TreeInfo, TreeUpdate};
     use std::sync::Mutex;
 
     struct RecordingActions(Arc<Mutex<Vec<ActionRequest>>>);
@@ -3190,9 +3351,18 @@ mod scroll_tests {
 
         // Vertical pane properties & actions.
         let pane_pat = scroll_pattern(&context, "pane");
-        assert_eq!(unsafe { pane_pat.HorizontallyScrollable() }.unwrap(), BOOL::from(false));
-        assert_eq!(unsafe { pane_pat.VerticallyScrollable() }.unwrap(), BOOL::from(true));
-        assert_eq!(unsafe { pane_pat.HorizontalScrollPercent() }.unwrap(), UIA_ScrollPatternNoScroll);
+        assert_eq!(
+            unsafe { pane_pat.HorizontallyScrollable() }.unwrap(),
+            BOOL::from(false)
+        );
+        assert_eq!(
+            unsafe { pane_pat.VerticallyScrollable() }.unwrap(),
+            BOOL::from(true)
+        );
+        assert_eq!(
+            unsafe { pane_pat.HorizontalScrollPercent() }.unwrap(),
+            UIA_ScrollPatternNoScroll
+        );
         assert_eq!(unsafe { pane_pat.VerticalScrollPercent() }.unwrap(), 25.0);
         assert_eq!(unsafe { pane_pat.HorizontalViewSize() }.unwrap(), 100.0);
         assert_eq!(unsafe { pane_pat.VerticalViewSize() }.unwrap(), 20.0);
@@ -3224,11 +3394,26 @@ mod scroll_tests {
 
         // Horizontal strip properties & actions.
         let strip_pat = scroll_pattern(&context, "strip");
-        assert_eq!(unsafe { strip_pat.HorizontallyScrollable() }.unwrap(), BOOL::from(true));
-        assert_eq!(unsafe { strip_pat.VerticallyScrollable() }.unwrap(), BOOL::from(false));
-        assert_eq!(unsafe { strip_pat.HorizontalScrollPercent() }.unwrap(), 50.0);
-        assert_eq!(unsafe { strip_pat.VerticalScrollPercent() }.unwrap(), UIA_ScrollPatternNoScroll);
-        assert!((unsafe { strip_pat.HorizontalViewSize() }.unwrap() - (300.0 / 900.0 * 100.0)).abs() < 1e-9);
+        assert_eq!(
+            unsafe { strip_pat.HorizontallyScrollable() }.unwrap(),
+            BOOL::from(true)
+        );
+        assert_eq!(
+            unsafe { strip_pat.VerticallyScrollable() }.unwrap(),
+            BOOL::from(false)
+        );
+        assert_eq!(
+            unsafe { strip_pat.HorizontalScrollPercent() }.unwrap(),
+            50.0
+        );
+        assert_eq!(
+            unsafe { strip_pat.VerticalScrollPercent() }.unwrap(),
+            UIA_ScrollPatternNoScroll
+        );
+        assert!(
+            (unsafe { strip_pat.HorizontalViewSize() }.unwrap() - (300.0 / 900.0 * 100.0)).abs()
+                < 1e-9
+        );
         assert_eq!(unsafe { strip_pat.VerticalViewSize() }.unwrap(), 100.0);
 
         unsafe { strip_pat.Scroll(ScrollAmount_LargeIncrement, ScrollAmount_NoAmount) }.unwrap();
@@ -3241,16 +3426,27 @@ mod scroll_tests {
         // Dual-axis board: back-to-back single-axis SetScrollPercent preserves the first axis
         // even before the next tree update; dual Scroll dispatches both axes.
         let board_pat = scroll_pattern(&context, "board");
-        assert_eq!(unsafe { board_pat.HorizontallyScrollable() }.unwrap(), BOOL::from(true));
-        assert_eq!(unsafe { board_pat.VerticallyScrollable() }.unwrap(), BOOL::from(true));
-        assert_eq!(unsafe { board_pat.HorizontalScrollPercent() }.unwrap(), 25.0);
+        assert_eq!(
+            unsafe { board_pat.HorizontallyScrollable() }.unwrap(),
+            BOOL::from(true)
+        );
+        assert_eq!(
+            unsafe { board_pat.VerticallyScrollable() }.unwrap(),
+            BOOL::from(true)
+        );
+        assert_eq!(
+            unsafe { board_pat.HorizontalScrollPercent() }.unwrap(),
+            25.0
+        );
         assert_eq!(unsafe { board_pat.VerticalScrollPercent() }.unwrap(), 25.0);
         assert_eq!(unsafe { board_pat.HorizontalViewSize() }.unwrap(), 50.0);
         assert_eq!(unsafe { board_pat.VerticalViewSize() }.unwrap(), 20.0);
-        unsafe { board_pat.Scroll(ScrollAmount_SmallDecrement, ScrollAmount_LargeIncrement) }.unwrap();
+        unsafe { board_pat.Scroll(ScrollAmount_SmallDecrement, ScrollAmount_LargeIncrement) }
+            .unwrap();
         unsafe { board_pat.SetScrollPercent(50.0, UIA_ScrollPatternNoScroll) }.unwrap();
         unsafe { board_pat.SetScrollPercent(UIA_ScrollPatternNoScroll, 50.0) }.unwrap();
-        unsafe { board_pat.SetScrollPercent(UIA_ScrollPatternNoScroll, UIA_ScrollPatternNoScroll) }.unwrap();
+        unsafe { board_pat.SetScrollPercent(UIA_ScrollPatternNoScroll, UIA_ScrollPatternNoScroll) }
+            .unwrap();
 
         // Disabled ScrollView rejects Scroll and SetScrollPercent with UIA_E_ELEMENTNOTENABLED.
         let disabled_pat = scroll_pattern(&context, "disabled");
@@ -3265,7 +3461,10 @@ mod scroll_tests {
 
         // Scrollable ListBox exposes ScrollPattern too.
         let list_pat = scroll_pattern(&context, "list");
-        assert_eq!(unsafe { list_pat.VerticallyScrollable() }.unwrap(), BOOL::from(true));
+        assert_eq!(
+            unsafe { list_pat.VerticallyScrollable() }.unwrap(),
+            BOOL::from(true)
+        );
         assert_eq!(unsafe { list_pat.VerticalViewSize() }.unwrap(), 25.0);
 
         let recorded = actions.lock().unwrap().clone();
@@ -3331,7 +3530,10 @@ mod scroll_tests {
 
         // Disconnected context returns UIA_E_ELEMENTNOTAVAILABLE.
         context.mark_disconnected();
-        assert_eq!(unsafe { pane_pat.VerticalScrollPercent() }, Err(element_not_available()));
+        assert_eq!(
+            unsafe { pane_pat.VerticalScrollPercent() },
+            Err(element_not_available())
+        );
         assert_eq!(
             unsafe { pane_pat.Scroll(ScrollAmount_NoAmount, ScrollAmount_LargeIncrement) },
             Err(element_not_available())
@@ -3459,7 +3661,9 @@ mod scroll_tests {
     fn scroll_view_size_avoids_finite_overflow() {
         assert_eq!(scroll_view_size(Some(1e308), 0.0, 1e308), 50.0);
         assert!((scroll_view_size(Some(1e308), -1e308, 1e308) - (100.0 / 3.0)).abs() < 1e-12);
-        assert!((scroll_view_size(Some(f64::MAX), -f64::MAX, f64::MAX) - (100.0 / 3.0)).abs() < 1e-12);
+        assert!(
+            (scroll_view_size(Some(f64::MAX), -f64::MAX, f64::MAX) - (100.0 / 3.0)).abs() < 1e-12
+        );
         assert_eq!(scroll_view_size(Some(1e308), 0.0, 1.0), 100.0);
         assert_eq!(scroll_view_size(None, 0.0, 100.0), 0.0);
         assert_eq!(scroll_view_size(Some(0.0), 0.0, 100.0), 0.0);

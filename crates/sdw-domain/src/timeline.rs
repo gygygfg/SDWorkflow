@@ -483,17 +483,25 @@ mod tests {
             next.tracks[1].clips[0].transform = Some(transform);
             next.validate()
         };
-        let mut bad = ClipTransform::default();
-        bad.x = 1.5;
+        let bad = ClipTransform {
+            x: 1.5,
+            ..Default::default()
+        };
         assert!(set(bad).is_err());
-        let mut bad = ClipTransform::default();
-        bad.scale = 0.0;
+        let bad = ClipTransform {
+            scale: 0.0,
+            ..Default::default()
+        };
         assert!(set(bad).is_err());
-        let mut bad = ClipTransform::default();
-        bad.opacity = 1.5;
+        let bad = ClipTransform {
+            opacity: 1.5,
+            ..Default::default()
+        };
         assert!(set(bad).is_err());
-        let mut bad = ClipTransform::default();
-        bad.y = f64::NAN;
+        let bad = ClipTransform {
+            y: f64::NAN,
+            ..Default::default()
+        };
         assert!(set(bad).is_err());
 
         let json = serde_json::to_value(&doc).unwrap();

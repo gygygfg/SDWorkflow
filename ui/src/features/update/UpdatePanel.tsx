@@ -1,4 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useState } from "react";
 
 import { systemApi } from "../../shared/api/system";
 import type { UpdateStatus } from "../../shared/api/types";
@@ -9,8 +10,35 @@ function errorText(error: unknown): string | null {
 	return null;
 }
 
-function UpdateBanner({ data }: { data?: UpdateStatus }) {
-	if (!data) return <p className="muted">加载更新状态…</p>;
+type AndroidUpdateBridge = {
+	downloadMobileUpdate?: (url: string) => void;
+};
+
+function androidUpdateBridge(): AndroidUpdateBridge | undefined {
+	return (
+		window as Window & { SDWorkflowAndroid?: AndroidUpdateBridge }
+	).SDWorkflowAndroid;
+}
+
+function isMobileClient(): boolean {
+	if (androidUpdateBridge()?.downloadMobileUpdate) return true;
+	return typeof navigator !== "undefined" && /Android/i.test(navigator.userAgent);
+}
+
+function UpdateBanner({
+	data,
+	loading,
+	error,
+}: {
+	data?: UpdateStatus;
+	loading: boolean;
+	error: string | null;
+}) {
+	if (!data) {
+		if (loading) return <p className="muted">加载更新状态…</p>;
+		if (error) return null;
+		return <p className="muted">没有可用的更新状态</p>;
+	}
 	if (data.configured) return null;
 	return (
 		<p className="muted">
@@ -23,35 +51,65 @@ function UpdateActions({
 	data,
 	pending,
 	checking,
-	applying,
+	applyingTarget,
+	retryingStatus,
+	statusFailed,
+	mobileClient,
 	onCheck,
-	onApply,
+	onRetryStatus,
+	onApplyDesktop,
+	onApplyMobile,
 }: {
 	data?: UpdateStatus;
 	pending: boolean;
 	checking: boolean;
-	applying: boolean;
+	applyingTarget: "desktop" | "mobile" | null;
+	retryingStatus: boolean;
+	statusFailed: boolean;
+	mobileClient: boolean;
 	onCheck: () => void;
-	onApply: () => void;
+	onRetryStatus: () => void;
+	onApplyDesktop: () => void;
+	onApplyMobile: () => void;
 }) {
 	const ready = Boolean(data?.configured);
 	const latest =
 		data?.configured && !data.available && data.checked_at_ms ? (
-			<span className="muted">已经是最新版本</span>
+			<span className="muted">桌面端已经是最新版本</span>
 		) : null;
 	return (
 		<div className="config-actions">
-			<button
-				type="button"
-				className="ghost"
-				onClick={onCheck}
-				disabled={pending || !ready}
-			>
-				{checking ? "检查中…" : "检查更新"}
-			</button>
+			{statusFailed ? (
+				<button
+					type="button"
+					className="ghost"
+					onClick={onRetryStatus}
+					disabled={retryingStatus}
+				>
+					{retryingStatus ? "重试中…" : "重试加载"}
+				</button>
+			) : (
+				<button
+					type="button"
+					className="ghost"
+					onClick={onCheck}
+					disabled={pending || !ready}
+				>
+					{checking ? "检查中…" : "检查更新"}
+				</button>
+			)}
 			{data?.available ? (
-				<button type="button" onClick={onApply} disabled={pending}>
-					{applying ? "下载中…" : `下载并安装 v${data.latest_version}`}
+				<button type="button" onClick={onApplyDesktop} disabled={pending}>
+					{applyingTarget === "desktop"
+						? "更新桌面端中…"
+						: `更新桌面端 v${data.latest_version}`}
+				</button>
+			) : null}
+			{mobileClient && data?.mobile ? (
+				<button type="button" onClick={onApplyMobile} disabled={pending}>
+					{applyingTarget === "mobile"
+						? "准备移动端下载…"
+						: `更新移动端 v${data.mobile.version}`}
 				</button>
 			) : null}
 			{latest}
@@ -63,11 +121,20 @@ function UpdateApplyResult({
 	started,
 	hasResult,
 	signature,
+	target,
 }: {
 	started: boolean;
 	hasResult: boolean;
 	signature?: string;
+	target: "desktop" | "mobile" | null;
 }) {
+	if (target === "mobile" && hasResult) {
+		return (
+			<p className="muted">
+				已通过桌面端校验移动端安装包，正在下载并请求系统安装；失败时改用浏览器。
+			</p>
+		);
+	}
 	if (started) {
 		return (
 			<p className="muted">
@@ -126,22 +193,51 @@ function UpdateErrorBlock({
 
 export function UpdatePanel() {
 	const queryClient = useQueryClient();
+	const mobileClient = isMobileClient();
+	const [applyTarget, setApplyTarget] = useState<"desktop" | "mobile" | null>(
+		null,
+	);
 	const status = useQuery({
 		queryKey: ["update-status"],
 		queryFn: () => updateApi.status(),
+		retry: false,
 	});
 	const check = useMutation({
 		mutationFn: () => updateApi.check(),
 		onSuccess: (result) => queryClient.setQueryData(["update-status"], result),
 	});
-	const apply = useMutation({ mutationFn: () => updateApi.apply() });
+	const apply = useMutation({
+		mutationFn: (target: "desktop" | "mobile") => updateApi.apply(target),
+		onMutate: (target) => setApplyTarget(target),
+		onSettled: () => setApplyTarget(null),
+	});
 	const uploadLogs = useMutation({
 		mutationFn: (note: string) => systemApi.uploadLogs(note),
 	});
 
 	const data = status.data?.data;
-	const error = data?.error ?? errorText(check.error) ?? errorText(apply.error);
+	const statusError = errorText(status.error);
+	const error =
+		data?.error ?? statusError ?? errorText(check.error) ?? errorText(apply.error);
 	const pending = check.isPending || apply.isPending;
+	const applyDesktop = () => apply.mutate("desktop");
+	const applyMobile = () => {
+		const url = data?.mobile?.url;
+		if (!url) return;
+		apply.mutate("mobile", {
+			onSuccess: () => {
+				const bridge = androidUpdateBridge();
+				if (bridge?.downloadMobileUpdate) {
+					bridge.downloadMobileUpdate(url);
+					return;
+				}
+				const link = document.createElement("a");
+				link.href = url;
+				link.rel = "noopener";
+				link.click();
+			},
+		});
+	};
 
 	return (
 		<section className="panel update-panel">
@@ -149,14 +245,25 @@ export function UpdatePanel() {
 				更新
 				<span>{data ? `v${data.current_version}` : "…"}</span>
 			</div>
-			<UpdateBanner data={data} />
+			<UpdateBanner
+				data={data}
+				loading={status.isPending}
+				error={statusError}
+			/>
 			<UpdateActions
 				data={data}
 				pending={pending}
 				checking={check.isPending}
-				applying={apply.isPending}
+				applyingTarget={applyTarget}
+				retryingStatus={status.isFetching}
+				statusFailed={Boolean(statusError)}
+				mobileClient={mobileClient}
 				onCheck={() => check.mutate()}
-				onApply={() => apply.mutate()}
+				onRetryStatus={() => {
+					void queryClient.invalidateQueries({ queryKey: ["update-status"] });
+				}}
+				onApplyDesktop={applyDesktop}
+				onApplyMobile={applyMobile}
 			/>
 			{data?.available && data.notes ? (
 				<p className="muted update-notes">{data.notes}</p>
@@ -165,6 +272,7 @@ export function UpdatePanel() {
 				started={Boolean(apply.data?.data.started)}
 				hasResult={Boolean(apply.data)}
 				signature={apply.data?.data.signature}
+				target={applyTarget ?? apply.variables ?? null}
 			/>
 			{error ? (
 				<UpdateErrorBlock

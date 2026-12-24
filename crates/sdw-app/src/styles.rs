@@ -364,6 +364,9 @@ pub struct StyleCard {
     pub name: String,
     #[serde(default)]
     pub en: String,
+    /// 高频爆款；界面用 ★ 标记并排在同家族前面。
+    #[serde(default)]
+    pub hot: bool,
     /// 9 个视觉家族之一；旧版 `mg` / `drama` 仍可读取并自动映射。
     #[serde(default)]
     pub family: String,
@@ -725,6 +728,14 @@ impl StyleCatalog {
             }
             styles.push(card);
         }
+        styles.sort_by_key(|card| {
+            let family = StyleFamily::from_card(card);
+            let rank = StyleFamily::ALL
+                .iter()
+                .position(|candidate| *candidate == family)
+                .unwrap_or(usize::MAX);
+            (rank, !card.hot)
+        });
         if styles.is_empty() {
             return Err("风格库为空".into());
         }
@@ -874,10 +885,11 @@ mod tests {
     #[test]
     fn embedded_catalog_is_valid_and_has_styles() {
         let catalog = StyleCatalog::from_yaml(EMBEDDED_STYLES).unwrap();
-        assert!(catalog.styles().len() >= 10);
+        assert!(catalog.styles().len() >= 90);
         let flat = catalog.get("flat-vector").unwrap();
         assert_eq!(flat.family, "graphic");
         assert_eq!(StyleFamily::from_card(flat), StyleFamily::Graphic);
+        assert!(flat.hot);
         assert_eq!(flat.fonts.title, "Fredoka");
         assert_eq!(flat.motion.bpm, 120);
         assert_eq!(flat.scope, ResourceScope::Global);
@@ -903,6 +915,21 @@ mod tests {
                 "内置风格库缺少家族 {}",
                 family.code()
             );
+            let mut saw_cold = false;
+            for style in catalog
+                .styles()
+                .iter()
+                .filter(|style| StyleFamily::from_card(style) == family)
+            {
+                if !style.hot {
+                    saw_cold = true;
+                }
+                assert!(
+                    !saw_cold || !style.hot,
+                    "家族 {} 的爆款没有排在普通样式前面",
+                    family.code()
+                );
+            }
         }
     }
 

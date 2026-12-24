@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use sdw_domain::events::EventTopic;
-use sdw_domain::ids::{AssetId, JobId, PlatformAccountId, PlatformSyncRunId, PublishRecordId};
+use sdw_domain::ids::{
+    AssetId, JobId, PlatformAccountId, PlatformSyncRunId, ProjectId, PublishRecordId,
+};
 use sdw_domain::job::JobKind;
 use sdw_domain::platform::{
     normalize_work, parse_work_list, AccountStatus, LoginSession, LoginStatus, PlatformAccount,
@@ -24,9 +26,10 @@ use serde_json::json;
 use crate::error::AppError;
 use crate::job::{JobService, NewJob};
 use crate::ports::{
-    AssetRepo, BrowserError, PlatformBrowser, PlatformRepo, PublishOutcome, PublishRequest,
-    PublishSelectors, SharedEventSink,
+    AssetRepo, BrowserError, PlatformBrowser, PlatformRepo, PlatformSyncFinish, PublishOutcome,
+    PublishRequest, PublishSelectors, SharedEventSink,
 };
+use crate::workspace::ensure_platform_login_script;
 
 pub const EMBEDDED_PLATFORMS: &str = include_str!("../../../config/platforms.yaml");
 
@@ -441,15 +444,23 @@ impl PlatformService {
         self.home.join("platforms").join(platform).join("profile")
     }
 
-    pub async fn start_login(&self, platform: &str) -> Result<LoginOpenView, AppError> {
+    pub async fn start_login(
+        &self,
+        platform: &str,
+        project_id: Option<ProjectId>,
+    ) -> Result<LoginOpenView, AppError> {
         let spec = self.spec(platform)?;
         let profile_dir = self.profile_dir(platform);
         std::fs::create_dir_all(&profile_dir)
             .map_err(|e| AppError::internal(format!("创建平台 profile 目录失败: {}", e)))?;
+        let login_script = project_id
+            .map(|project_id| ensure_platform_login_script(&self.home, &project_id, platform))
+            .transpose()
+            .map_err(AppError::internal)?;
 
         let open = self
             .browser
-            .open_login(&spec, &profile_dir)
+            .open_login(&spec, &profile_dir, login_script.as_deref())
             .await
             .map_err(browser_error)?;
 
@@ -909,12 +920,14 @@ impl PlatformService {
                 let message = error.to_string();
                 let _ = self.repo.finish_sync_run(
                     &run_id,
-                    SyncStatus::Failed.as_str(),
-                    "",
-                    0,
-                    "",
-                    Some(&message),
-                    now_ms(),
+                    PlatformSyncFinish {
+                        status: SyncStatus::Failed.as_str(),
+                        source: "",
+                        items: 0,
+                        note: "",
+                        error: Some(&message),
+                        finished_at: now_ms(),
+                    },
                 );
                 self.events.publish(EventTopic::Platforms, None);
                 return Err(browser_error(error));
@@ -942,12 +955,14 @@ impl PlatformService {
             );
             self.repo.finish_sync_run(
                 &run_id,
-                SyncStatus::Failed.as_str(),
-                &fetch.source,
-                0,
-                &fetch.note,
-                Some(&message),
-                now_ms(),
+                PlatformSyncFinish {
+                    status: SyncStatus::Failed.as_str(),
+                    source: &fetch.source,
+                    items: 0,
+                    note: &fetch.note,
+                    error: Some(&message),
+                    finished_at: now_ms(),
+                },
             )?;
             self.events.publish(EventTopic::Platforms, None);
             return Err(AppError::upstream(message));
@@ -961,12 +976,14 @@ impl PlatformService {
         let items = self.repo.upsert_works(platform, &works)?;
         self.repo.finish_sync_run(
             &run_id,
-            SyncStatus::Ok.as_str(),
-            &fetch.source,
-            items as i64,
-            &fetch.note,
-            None,
-            synced_at,
+            PlatformSyncFinish {
+                status: SyncStatus::Ok.as_str(),
+                source: &fetch.source,
+                items: items as i64,
+                note: &fetch.note,
+                error: None,
+                finished_at: synced_at,
+            },
         )?;
         self.events.publish(EventTopic::Platforms, None);
         Ok(SyncOutcome {
@@ -1195,12 +1212,7 @@ mod service_tests {
         fn finish_sync_run(
             &self,
             _id: &sdw_domain::ids::PlatformSyncRunId,
-            _status: &str,
-            _source: &str,
-            _items: i64,
-            _note: &str,
-            _error: Option<&str>,
-            _finished_at: i64,
+            _finish: PlatformSyncFinish<'_>,
         ) -> RepoResult<()> {
             Ok(())
         }
@@ -1311,6 +1323,7 @@ mod service_tests {
             &self,
             spec: &PlatformSpec,
             _profile_dir: &Path,
+            _login_script: Option<&Path>,
         ) -> BrowserResult<LoginOpen> {
             Ok(LoginOpen {
                 url: spec.login_url.clone(),
@@ -1383,7 +1396,7 @@ mod service_tests {
     #[tokio::test]
     async fn account_is_written_only_after_login_markers_match() {
         let (service, repo, browser) = service();
-        let open = service.start_login("douyin").await.unwrap();
+        let open = service.start_login("douyin", None).await.unwrap();
         assert_eq!(open.status, LoginStatus::WaitingUser);
         assert!(repo.get_account("douyin").unwrap().is_none());
 
@@ -1419,9 +1432,39 @@ mod service_tests {
     }
 
     #[tokio::test]
+    async fn project_login_creates_an_agent_editable_script_before_opening_browser() {
+        let (service, _, _) = service();
+        let project_id = ProjectId::new();
+        let open = service
+            .start_login("douyin", Some(project_id))
+            .await
+            .unwrap();
+        assert_eq!(open.status, LoginStatus::WaitingUser);
+        let script = Path::new("/tmp/sdw-platform-test")
+            .join("agent-workspaces")
+            .join(project_id.as_str())
+            .join("platforms")
+            .join("douyin")
+            .join("login.js");
+        assert!(
+            script.is_file(),
+            "missing workspace login script: {}",
+            script.display()
+        );
+        assert!(std::fs::read_to_string(&script)
+            .unwrap()
+            .contains("window.__sdwLoginHelper"));
+        let _ = std::fs::remove_dir_all(
+            Path::new("/tmp/sdw-platform-test")
+                .join("agent-workspaces")
+                .join(project_id.as_str()),
+        );
+    }
+
+    #[tokio::test]
     async fn logout_marks_account_logged_out() {
         let (service, repo, browser) = service();
-        let open = service.start_login("douyin").await.unwrap();
+        let open = service.start_login("douyin", None).await.unwrap();
         browser.logged_in.store(true, Ordering::SeqCst);
         service
             .login_status("douyin", &open.session_id)

@@ -28,8 +28,9 @@ assets:
 styles:
   # ------------------------------------------------------------------ MG 整片
   - id: flat-vector
-    name: 扁平矢量
+    name: 极简扁平 / 苹果极简
     en: Flat / Vector 2D
+    hot: true
     family: graphic
     tags:
       - style.use:product
@@ -100,7 +101,7 @@ styles:
     source: { repo: "Vincentwei1021/mg-styles-15", license: "MIT", url: "https://github.com/Vincentwei1021/mg-styles-15/blob/main/prompts/02-line-art.md" }
 
   - id: isometric
-    name: 等轴 2.5D
+    name: 等距 2.5D Isometric
     en: Isometric 2.5D
     family: craft_3d
     tags:
@@ -208,7 +209,7 @@ styles:
     source: { repo: "Vincentwei1021/mg-styles-15", license: "MIT", url: "https://github.com/Vincentwei1021/mg-styles-15/blob/main/prompts/06-collage.md" }
 
   - id: liquid
-    name: 液态流动
+    name: 液态流动 / 有机渐变
     en: Liquid Motion
     family: experimental
     tags:
@@ -317,7 +318,7 @@ styles:
     source: { repo: "Vincentwei1021/mg-styles-15", license: "MIT", url: "https://github.com/Vincentwei1021/mg-styles-15/blob/main/prompts/09-bauhaus.md" }
 
   - id: synthwave
-    name: 复古合成波
+    name: 合成波 Outrun / 复古合成波
     en: Synthwave / Y2K
     family: sci_fi
     tags:
@@ -354,7 +355,7 @@ styles:
     source: { repo: "Vincentwei1021/mg-styles-15", license: "MIT", url: "https://github.com/Vincentwei1021/mg-styles-15/blob/main/prompts/10-synthwave.md" }
 
   - id: aurora-glass
-    name: 极光玻璃
+    name: 玻璃拟态 UI / Aurora Glass
     en: Aurora / Glassmorphism
     family: sci_fi
     tags:
@@ -465,7 +466,7 @@ styles:
     source: { repo: "Vincentwei1021/mg-styles-15", license: "MIT", url: "https://github.com/Vincentwei1021/mg-styles-15/blob/main/prompts/19-paperclip.md" }
 
   - id: pixel-art
-    name: 像素 8-bit
+    name: 像素风 / 16-bit 街机
     en: Pixel Art / 8-bit
     family: anime
     tags:
@@ -541,9 +542,10 @@ styles:
     source: { repo: "Vincentwei1021/mg-styles-15", license: "MIT", url: "https://github.com/Vincentwei1021/mg-styles-15/blob/main/prompts/22-hud.md" }
 
   - id: ink-wash
-    name: 水墨写意
+    name: 水墨写意 / 新中式水墨
     en: Chinese Ink Wash
     family: chinese
+    hot: true
     tags:
       - style.use:culture
       - style.use:story
@@ -655,9 +657,10 @@ styles:
     source: { repo: "", license: "本项目自有", url: "" }
 
   - id: neon-cyber
-    name: 赛博霓虹
+    name: 赛博朋克
     en: Neon Cyber
     family: sci_fi
+    hot: true
     tags:
       - style.use:drama
       - style.genre:scifi
@@ -763,3 +766,98 @@ styles:
     negative: "高饱和，霓虹，现代建筑，卡通，文字，水印"
     checks: ["画面有留白", "朱红只做点缀", "雾气不吞掉主体"]
     source: { repo: "", license: "本项目自有", url: "" }
+
+  # ------------------------------------------------------------------ 完整风格总表（去重合并）
+  # 写实影像
+  - { id: film-35mm, name: "35mm 电影胶片 / 电影感", en: "35mm Cinematic Film", family: film, hot: true, summary: "宽画幅、浅景深、自然胶片颗粒与克制的电影布光", image_prompt: "35mm 电影胶片剧照，宽画幅构图，浅景深，自然肤色，细腻胶片颗粒，柔和高光与真实环境光", video_prompt: "电影摄影机平稳推进，浅景深焦点随人物移动，自然胶片颗粒与轻微高光溢散，保持镜头语言克制", negative: "数码锐化，塑料皮肤，过度 HDR，文字，水印" }
+  - { id: film-japanese-healing, name: "日系治愈胶片", en: "Japanese Healing Film", family: film, hot: true, summary: "低饱和暖黄、窗边柔光、空气感与日常治愈气息", image_prompt: "日系治愈胶片摄影，低饱和暖黄色调，窗边柔光，轻薄空气感，人物与日常环境自然融合，浅景深", video_prompt: "窗边柔光缓缓移动，人物动作轻缓自然，低饱和暖黄胶片色调，镜头安静不炫技", negative: "高对比，强霓虹，冷硬工业感，文字，水印" }
+  - { id: film-commercial-product, name: "商业产品写实", en: "Commercial Product Photography", family: film, summary: "纯白极简、无影柔光与锐利材质展示", image_prompt: "高端商业产品摄影，纯白极简背景，无影柔光棚拍，材质边缘锐利，表面细微反光真实，产品居中留白", video_prompt: "产品缓慢旋转，柔光箱高光沿材质表面滑动，固定机位，干净无杂物，展示细节与轮廓", negative: "杂乱背景，强阴影，廉价塑料感，文字，水印" }
+  - { id: film-documentary, name: "纪实人文 / 纪录片质感", en: "Documentary Humanism", family: film, summary: "手持呼吸感、自然光与真实生活痕迹", image_prompt: "纪实人文摄影，真实自然光，手持摄影轻微呼吸感，人物皮肤与环境细节真实，低干预构图，纪录片质感", video_prompt: "手持跟拍保持轻微呼吸晃动，自然光变化真实，人物不看镜头，记录生活瞬间与环境声场", negative: "棚拍美颜，强烈摆拍，霓虹，卡通，文字，水印" }
+  - { id: film-photoreal-cg, name: "写实电影 CG / 半写实精致 CG", en: "Photoreal Cinematic CG", family: film, summary: "真实物理材质与半写实精修画面的平衡", image_prompt: "写实电影 CG 画面，半写实角色与真实材质，物理光照，细腻皮肤与布料纹理，电影级构图，微细节丰富", video_prompt: "写实电影 CG 镜头运动，布料与头发遵循真实物理，光线和反射连续稳定，角色动作自然", negative: "卡通化，廉价游戏感，塑料材质，文字，水印" }
+  - { id: film-hk-90s, name: "90 年代港风胶片", en: "90s Hong Kong Film", family: film, summary: "橙暖霓虹、密集招牌与轻微胶片划痕", image_prompt: "90 年代香港街头电影画面，橙暖霓虹招牌，潮湿街道，人物穿复古服装，胶片划痕与轻微色彩偏移，怀旧港片构图", video_prompt: "霓虹招牌与车灯形成流动光斑，手持镜头缓慢跟拍，胶片划痕与轻微闪烁，90 年代港片节奏", negative: "现代摩天楼，冷白数字感，高清无颗粒，文字，水印" }
+  - { id: film-warm-fade, name: "复古暖调 / 低饱和胶片感", en: "Faded Warm Film", family: film, summary: "褪色暖调、奶油高光与旧相册质感", image_prompt: "复古暖调胶片摄影，低饱和色彩，奶油色高光，暗部轻微褪色，柔和自然光，旧相册般的怀旧质感", video_prompt: "固定或缓慢移动镜头，色调保持低饱和暖黄，画面有细微胶片闪烁与柔和漏光，动作从容", negative: "高饱和，赛博霓虹，锐利数码，文字，水印" }
+  - { id: film-monochrome, name: "黑白单色 / 高级灰黑白", en: "Fine-Art Monochrome", family: film, summary: "高级灰层次、强几何光影与纯粹质感", image_prompt: "高级灰黑白摄影，清晰的黑白灰层次，强方向光形成几何阴影，人物或建筑轮廓明确，极简高级质感", video_prompt: "黑白高反差影像，光线缓慢扫过主体，镜头平稳推进，保留暗部细节与几何阴影变化", negative: "彩色，低对比灰雾，卡通，文字，水印" }
+  - { id: film-tilt-shift, name: "移轴微缩写实", en: "Tilt-Shift Miniature", family: film, summary: "浅焦把实景拍成精致微缩模型", image_prompt: "移轴摄影，把真实城市或生活场景拍成微缩模型质感，上下强虚化，中央清晰，色彩略微提纯，高机位俯视", video_prompt: "高机位俯视真实场景，移轴浅焦保持上下虚化，车辆与行人呈现模型般的微缩运动", negative: "全画面清晰，低机位，卡通建模，文字，水印" }
+  - { id: film-found-footage, name: "伪纪录片 / Found Footage", en: "Found Footage", family: film, summary: "手持粗糙、真实证据感与偶然构图", image_prompt: "伪纪录片画面，手持 DV 质感，粗糙自然光，偶然构图与轻微运动模糊，真实粗糙的环境细节，证据影像感", video_prompt: "手持 DV 持续晃动，变焦犹豫，曝光偶尔变化，镜头像真实拍摄者记录到的影像，不做精致调度", negative: "棚拍完美构图，电影级锐利，卡通，文字，水印" }
+  - { id: film-vlog-fisheye, name: "第一人称伪纪录 / Vlog 鱼眼视角", en: "First-Person Fisheye Vlog", family: film, summary: "鱼眼广角、第一人称距离与真实互动感", image_prompt: "第一人称 Vlog 鱼眼画面，超广角边缘弯曲，人物贴近镜头，日常真实光线，随手记录感，生机勃勃", video_prompt: "第一人称手持移动与转身，鱼眼广角持续畸变，镜头靠近物件与人物，真实反应与临场节奏", negative: "第三人称棚拍，长焦压缩，电影颗粒，文字，水印" }
+  - { id: film-action-cam, name: "Action-Cam 运动相机质感", en: "Action Camera", family: film, summary: "超广角、高快门、强运动感与户外实录", image_prompt: "运动相机实拍画面，超广角畸变，高快门冻结动作，户外强自然光，清晰运动细节，第一人称运动视角", video_prompt: "运动相机固定在头部或装备上，高速移动产生稳定广角画面，强风与环境运动明显，高快门清晰", negative: "棚拍摆拍，超浅景深，柔和电影感，文字，水印" }
+
+  # 国风传统
+  - { id: chinese-blue-green, name: "千里江山青绿", en: "Blue-Green Landscape", family: chinese, summary: "石青石绿、工笔山水与金线勾勒", image_prompt: "千里江山图青绿山水，石青与石绿矿物色，工笔山峦层叠，细金线勾勒，留白云雾，古雅绢本质感", video_prompt: "青绿山水画卷缓慢展开，云雾在群山间流动，镜头横移巡视层峦与江河，矿物色光感稳定", negative: "现代摄影，霓虹，卡通，文字，水印" }
+  - { id: chinese-dunhuang, name: "敦煌壁画", en: "Dunhuang Mural", family: chinese, summary: "鎏金朱砂、飞天飘带与斑驳矿物壁画", image_prompt: "敦煌壁画质感，鎏金与朱砂矿物色，飞天神女飘带扬起，墙面斑驳岁月痕迹，繁复藻井纹样，古朴厚重", video_prompt: "壁画人物与飘带缓缓苏醒，金粉在光中闪动，镜头沿石窟壁画横向移动，斑驳质感保持", negative: "现代城市，数码光滑，3D 卡通，文字，水印" }
+  - { id: chinese-xianxia, name: "仙侠写实", en: "Xianxia Realism", family: chinese, summary: "云海丁达尔光、清冷青蓝与古装写实", image_prompt: "写实仙侠电影画面，云海与山峰，清冷青蓝色调，丁达尔光束穿过薄雾，古装人物御风而立，衣袂与发丝真实", video_prompt: "云海缓慢翻涌，丁达尔光穿过山隙，古装人物衣袂飘动，镜头宏大缓慢推进，写实电影质感", negative: "现代服装，霓虹城市，卡通，文字，水印" }
+  - { id: chinese-gongbi, name: "工笔重彩 / 国风厚涂", en: "Gongbi Heavy Color", family: chinese, hot: true, summary: "泥金勾线、矿物重彩与精细厚涂", image_prompt: "国风工笔重彩插画，泥金细线勾勒，矿物朱砂石青厚涂，层层晕染，人物服饰与花鸟精细，复古绢本底色", video_prompt: "工笔人物与花枝在画面中缓慢生长，金线逐段亮起，矿物色层叠铺开，镜头细微推近", negative: "粗糙涂鸦，霓虹，照片，文字，水印" }
+  - { id: chinese-period-court, name: "古风宅斗 / 民国复古", en: "Period Court Drama", family: chinese, summary: "深宅庭院、旗袍旧上海与克制戏剧光影", image_prompt: "古风宅斗电影画面，深宅庭院与木雕屏风，人物服饰精致，克制侧光，低饱和暖暗色调，等级感与压迫感", video_prompt: "庭院中人物缓慢转身，屏风与纱帘随风轻动，镜头冷静推进，暗部保留层次，戏剧张力克制", negative: "现代家具，高饱和霓虹，卡通，文字，水印" }
+  - { id: chinese-guochao-3d, name: "国潮 3D / 国潮混搭", en: "Guochao 3D Mix", family: chinese, hot: true, summary: "传统纹样与荧光撞色的立体国潮", image_prompt: "国潮 3D 主视觉，传统戏曲与瑞兽造型，精细 3D 材质，朱红青绿与荧光撞色，现代街头构图，强烈视觉冲击", video_prompt: "国潮立体角色转身，传统纹样沿表面流动，荧光色块随节拍弹出，镜头环绕并快速推近", negative: "平淡写实，灰暗低饱和，廉价贴纸，文字，水印" }
+  - { id: chinese-shadow-puppet, name: "皮影戏 / 剪纸 / 窗花纸雕", en: "Shadow Puppet Papercut", family: chinese, summary: "透光皮影、红色剪纸与层叠窗花纸雕", image_prompt: "中国皮影戏画面，暖光透过半透明皮革，人物关节清晰，红色剪纸窗花，层叠纸雕阴影，传统戏台构图", video_prompt: "皮影人物在幕后按节奏摆动关节，透光色彩随移动变化，剪纸花纹前后层叠，固定戏台视角", negative: "3D 写实，霓虹赛博，现代摄影，文字，水印" }
+  - { id: chinese-ukiyoe, name: "浮世绘木版画", en: "Ukiyo-e Woodblock", family: chinese, summary: "平涂色块、粗轮廓、浪纹与木版套印", image_prompt: "日本浮世绘木版画，平涂矿物色，清晰粗轮廓，层叠海浪与云纹，木版套印纹理，复古纸张底色", video_prompt: "浮世绘海浪逐层涌动，云纹与人物平移，套印色块保持平涂，镜头像卷轴般横向展开", negative: "3D 渲染，照片，霓虹，文字，水印" }
+  - { id: chinese-gold-manuscript, name: "泥金手抄本 / 工笔仙侠", en: "Illuminated Gold Manuscript", family: chinese, summary: "古卷泥金、繁复边饰与仙侠人物工笔", image_prompt: "泥金手抄本插画，古老羊皮纸与金色边饰，工笔仙侠人物，朱砂与青金细节，繁复对称纹章，庄重神秘", video_prompt: "金色纹饰沿古卷边缘逐段亮起，仙侠人物在云雾中缓慢显现，镜头从纹章细节拉远到全页", negative: "现代印刷，霓虹科技，卡通，文字，水印" }
+
+  # 二次元 · 动漫
+  - { id: anime-ghibli, name: "吉卜力手绘", en: "Ghibli Hand-Painted", family: anime, hot: true, summary: "水彩分层、马卡龙色与温柔自然风", image_prompt: "吉卜力手绘动画画面，水彩背景分层，马卡龙般柔和色彩，自然植物与云朵细节，人物表情温暖，手绘笔触清晰", video_prompt: "手绘动画自然运动，云朵缓慢移动，草木随风摆动，人物动作温柔，背景水彩纹理稳定", negative: "3D 写实，硬边矢量，暗黑废土，文字，水印" }
+  - { id: anime-shinkai, name: "新海诚日漫", en: "Shinkai-Style Anime", family: anime, hot: true, summary: "高饱和天空、镜头光晕与细腻云层", image_prompt: "新海诚风格日漫画面，高饱和蓝天与积云，镜头光晕，电线杆与城市细节，光线层次细腻，青春电影构图", video_prompt: "云层被风缓慢吹动，阳光穿过建筑形成镜头光晕，镜头沿城市高架移动，人物发丝轻摆", negative: "粗糙低清，灰暗单调，3D 写实，文字，水印" }
+  - { id: anime-cel, name: "日系赛璐璐", en: "Japanese Cel Animation", family: anime, hot: true, summary: "平涂、清晰轮廓线与标准赛璐璐层次", image_prompt: "日系赛璐璐动画画面，干净清晰轮廓线，平涂色块，两层阴影，明亮通透配色，人物与背景层次分明", video_prompt: "标准日系动画帧率，人物动作干净流畅，头发与衣摆分层摆动，镜头推拉清晰，平涂阴影稳定", negative: "厚涂笔触，写实皮肤，3D 渲染，文字，水印" }
+  - { id: anime-thick-paint, name: "日系厚涂 / 半厚涂", en: "Japanese Thick Paint", family: anime, summary: "精致半厚涂、柔化线稿与复杂光影", image_prompt: "日系半厚涂插画，柔化线稿，细腻皮肤与发丝高光，丰富环境光，复杂服饰层次，精致人物特写", video_prompt: "人物回头与发丝慢动作飘动，环境光在面部流动，半厚涂笔触保持，镜头柔和推近", negative: "平涂赛璐璐，照片，廉价 3D，文字，水印" }
+  - { id: anime-shoujo-shonen, name: "少女漫·乙女 / 少年热血漫", en: "Shoujo / Shonen Manga", family: anime, summary: "花与光效的少女浪漫或速度线少年热血", image_prompt: "少女漫画与少年热血漫画融合画面，干净线稿，夸张情绪光效与速度线，人物眼神鲜明，青春漫画面貌", video_prompt: "漫画人物快速冲刺或回眸，速度线向镜头拉出，花瓣与光点飞散，镜头做热血式切入", negative: "写实照片，暗黑恐怖，低清模糊，文字，水印" }
+  - { id: anime-showa, name: "昭和复古动画", en: "Showa Retro Anime", family: anime, summary: "粗黑线、复古配色与旧电视赛璐璐", image_prompt: "昭和年代日本动画，粗黑轮廓线，有限复古配色，轻微胶片噪点，简单明亮背景，怀旧赛璐璐质感", video_prompt: "复古赛璐璐角色按有限帧动作，画面有轻微划痕和色彩抖动，镜头简单推拉，昭和动画节奏", negative: "现代高清 3D，复杂粒子，霓虹渐变，文字，水印" }
+  - { id: anime-dark-beauty, name: "暗黑美型", en: "Dark Glamour Anime", family: anime, summary: "冷艳美人、黑色氛围与高对比金属光泽", image_prompt: "暗黑美型动漫插画，冷艳角色，黑色与酒红配色，锐利眼神，金属与皮革复杂装饰，戏剧逆光，高对比", video_prompt: "暗黑美型角色缓慢抬眼，长发与金属饰物反光，黑色雾气流动，镜头低角度缓慢推进", negative: "明亮可爱，低饱和灰雾，塑料玩具，文字，水印" }
+  - { id: anime-pixar-disney, name: "皮克斯 / 迪士尼 3D 卡通", en: "Pixar / Disney 3D Cartoon", family: anime, hot: true, summary: "圆润造型、次表面散射与温暖表情", image_prompt: "皮克斯迪士尼风格 3D 卡通角色，圆润造型，清澈大眼睛，皮肤次表面散射，温暖网格光，丰富表情，电影构图", video_prompt: "三维卡通角色夸张但自然表演，眼神与眉毛细微变化，柔和体积光，镜头流畅跟拍", negative: "平面赛璐璐，恐怖写实，粗糙低模，文字，水印" }
+  - { id: anime-3d-to-2d, name: "三渲二", en: "3D Cel-Shaded", family: anime, summary: "实体体积加清晰描边与平涂阴影", image_prompt: "三渲二角色画面，具有真实三维体积，清晰黑色描边，平涂二分阴影，鲜艳动漫配色，干净空间光照", video_prompt: "三维角色以动漫动作表演，实体转动仍保持清晰描边和平涂阴影，镜头大幅环绕不露破绽", negative: "纯平面，照片写实，柔和厚涂，文字，水印" }
+  - { id: anime-western, name: "欧美 3D 卡通 / 美式卡通", en: "Western Cartoon", family: anime, summary: "夸张比例、粗线条与高能美式表演", image_prompt: "欧美 3D 卡通角色，夸张头身比例，粗线条表情，高饱和配色，卡通城市背景，明亮美式动画风", video_prompt: "欧美卡通角色大幅挤压拉伸，动作节奏夸张，背景快速变化，固定喜剧机位，表演直接有冲击力", negative: "安静文艺，写实摄影，日系细线，文字，水印" }
+  - { id: anime-chibi, name: "日系 Q 版 / Kawaii 甜美粉彩", en: "Kawaii Chibi", family: anime, summary: "小比例 Q 版、粉彩与圆润可爱装饰", image_prompt: "日系 Q 版角色，头大身小，圆润眼睛，马卡龙粉彩色，糖果与星星装饰，柔软高光，可爱贴纸构图", video_prompt: "Q 版角色蹦跳挥手，脸颊与眼睛表情夸张，粉彩星星随动作弹出，背景轻轻弹跳", negative: "恐怖写实，暗黑低饱和，尖锐棱角，文字，水印" }
+  - { id: anime-comic-panel, name: "漫画分镜 / 半调波普漫画格", en: "Comic Panels & Halftone", family: anime, summary: "漫画格、速度线、半调网点与波普撞色", image_prompt: "波普漫画分镜页面，多个漫画格，半调网点，速度线与粗黑边框，高对比撞色，人物动作跨格冲击", video_prompt: "漫画格依次弹出，角色动作与速度线跨越分镜，半调网点随镜头闪动，节奏像动态漫画页面", negative: "写实照片，柔和渐变，3D 渲染，文字，水印" }
+  - { id: anime-motion-comic, name: "动态漫 / 漫剧解说风", en: "Motion Comic Drama", family: anime, summary: "漫剧构图、分层推拉与适合解说的画面节奏", image_prompt: "竖屏漫剧画面，精致人物立绘与漫画背景分层，构图紧凑，强情绪表情，清楚主体与留白，适合解说剪辑", video_prompt: "人物立绘与背景分层缓慢移动，关键表情推近，漫画特效线闪入，镜头按解说节奏切换", negative: "实拍电影，凌乱背景，暗淡无重点，文字，水印" }
+
+  # 科幻 · 潮流 · 未来
+  - { id: scifi-vaporwave-y2k, name: "蒸汽波 Vaporwave / Y2K 千禧", en: "Vaporwave Y2K", family: sci_fi, summary: "粉紫渐变、CRT、罗马雕像与千禧界面", image_prompt: "蒸汽波 Y2K 画面，粉紫与青色渐变，复古电脑窗口，罗马雕像与棕榈树，CRT 扫描线，千禧金属质感", video_prompt: "复古电脑窗口弹跳出现，罗马雕像缓慢旋转，粉紫渐变流动，CRT 扫描线和故障错位循环", negative: "自然纪实，低饱和黑白，粗糙手绘，文字，水印" }
+  - { id: scifi-steampunk, name: "蒸汽朋克", en: "Steampunk", family: sci_fi, summary: "黄铜齿轮、维多利亚机械与蒸汽管线", image_prompt: "蒸汽朋克场景，黄铜齿轮与铆钉机械，维多利亚服饰，铜管和钟表结构，暖棕金属光，烟囱蒸汽", video_prompt: "黄铜齿轮层层咬合运转，蒸汽从管道喷出，镜头沿机械结构推进，暖色炉火与蒸汽光影", negative: "现代电子产品，霓虹赛博，简约纯白，文字，水印" }
+  - { id: scifi-wasteland, name: "废土末日 / Mad Max", en: "Post-Apocalyptic Wasteland", family: sci_fi, summary: "荒漠、锈蚀、褪色与高速改装车", image_prompt: "废土末日电影画面，荒漠公路，生锈改装车，破旧皮革与防毒面具，烈日尘土，褪色高反差色调", video_prompt: "改装车在荒漠高速追逐，尘土与碎片飞扬，手持镜头贴近车体，阳光过曝，动作粗粝直接", negative: "整洁未来城市，柔和粉彩，卡通，文字，水印" }
+  - { id: scifi-solarpunk, name: "太阳朋克", en: "Solarpunk", family: sci_fi, summary: "绿植加太阳能、明亮生态与乐观未来", image_prompt: "太阳朋克未来城市，白色太阳能建筑与垂直森林，明亮自然光，清澈水体，人与植物和谐，乐观生态科技", video_prompt: "未来生态街区在晨光中苏醒，太阳能叶片展开，植物随风摆动，镜头沿空中花园平滑前进", negative: "废土荒凉，阴暗赛博，污染烟尘，文字，水印" }
+  - { id: scifi-hard-industrial, name: "重工业硬核科幻", en: "Hard Industrial Sci-Fi", family: sci_fi, summary: "星舰、等离子引擎与厚重机械结构", image_prompt: "重工业硬核科幻画面，巨大星舰与等离子引擎，厚重金属装甲，警示涂装，冷白工业照明，压迫尺度感", video_prompt: "巨大引擎点火，机械结构层层锁定，镜头沿星舰外壁缓慢滑行，金属震动与蒸汽喷发", negative: "轻巧塑料玩具，粉彩卡通，乡村田园，文字，水印" }
+  - { id: scifi-tech-noir, name: "Tech Noir 科技黑色", en: "Tech Noir", family: sci_fi, summary: "黑色电影打光叠加未来都市与冷雾", image_prompt: "科技黑色电影画面，黑色电影硬阴影与未来都市，冷雾中的霓虹，风衣人物剪影，低机位，潮湿反光", video_prompt: "人物穿过冷雾与霓虹，镜头从低角度缓慢跟拍，百叶窗阴影扫过面部，未来城市背景压低亮度", negative: "明亮日光，轻松喜剧，柔和粉彩，文字，水印" }
+  - { id: scifi-win95-terminal, name: "Win95 桌面 / 荧光终端 UI", en: "Retro OS & Phosphor Terminal", family: sci_fi, summary: "像素窗口、灰色桌面与绿色荧光终端", image_prompt: "复古操作系统界面合成，Windows 95 灰色窗口与像素图标，绿色荧光终端字符，扫描线和微弱屏幕发光，概念主视觉", video_prompt: "像素窗口依次弹出并拖动，终端字符逐行刷新，绿色荧光扫描线闪烁，鼠标指针快速移动", negative: "现代玻璃 UI，写实照片，柔和插画，文字，水印" }
+
+  # 手绘 · 绘画 · 艺术
+  - { id: painting-watercolor, name: "水彩手绘 / 日式水彩", en: "Watercolor Illustration", family: painting, hot: true, summary: "通透晕染、纸纹与清澈留白", image_prompt: "日式水彩插画，通透颜料晕染，水痕边缘自然，粗纹水彩纸质感，清澈留白，柔和自然色彩", video_prompt: "水彩颜料在纸面缓慢晕开，颜色由浅至深叠加，纸纹保持清晰，镜头轻柔推近画作细节", negative: "数码光滑渐变，厚涂油画，3D 渲染，文字，水印" }
+  - { id: painting-colored-pencil, name: "彩铅肌理", en: "Colored Pencil Texture", family: painting, summary: "细密排线、纸面颗粒与柔和叠色", image_prompt: "彩铅手绘插画，清晰细密排线，纸面颗粒，多层叠色，边缘保留铅笔触感，温暖细腻", video_prompt: "彩铅笔触逐笔绘出轮廓，排线按方向叠加，纸面颗粒闪动，镜头缓慢记录绘制过程", negative: "光滑矢量，照片，厚涂油画，文字，水印" }
+  - { id: painting-oil-impasto, name: "油画厚涂 / 法式古典油画", en: "Impasto Oil Painting", family: painting, hot: true, summary: "颜料肌理、莫兰迪色与古典油画光", image_prompt: "法式古典油画厚涂，明显颜料堆叠肌理，莫兰迪柔和色调，侧窗古典光，人物与静物层次丰富", video_prompt: "油画笔触在画布上逐层堆叠，侧光掠过厚涂起伏，色彩从暗到亮显现，镜头缓慢移动", negative: "扁平矢量，数码通透，卡通描边，文字，水印" }
+  - { id: painting-pastel, name: "粉彩 / 色粉画", en: "Pastel Painting", family: painting, summary: "粉质颗粒、柔软擦染与雾感边缘", image_prompt: "色粉画质感，柔软粉质颗粒，手指擦染形成的雾感边缘，低对比柔和配色，纸张底纹明显", video_prompt: "粉彩色块以擦染方式缓慢铺开，边缘柔化，纸面颗粒持续可见，镜头安静推近", negative: "锐利线稿，高光金属，3D，文字，水印" }
+  - { id: painting-whiteboard, name: "白板讲解 / 黑板课堂 / 餐巾纸草图", en: "Whiteboard & Blackboard Explainer", family: painting, summary: "手绘讲解、课堂粉笔与随手草图感", image_prompt: "白板手绘讲解画面，马克笔线条与便签，简单箭头和几何图形，干净讲解布局，画面留出说明区", video_prompt: "白板线条与箭头依次画出，图形随讲解弹出，镜头固定，像课堂现场逐步解释概念", negative: "写实摄影，复杂材质，霓虹，文字，水印" }
+  - { id: painting-night-lightpaint, name: "厚涂夜景 / 光绘 / 热成像", en: "Night Light Painting", family: painting, summary: "厚涂夜景叠加光轨与热成像伪色", image_prompt: "厚涂夜景绘画与光绘结合，长曝光光轨穿过城市，热成像橙蓝伪色点缀，粗犷笔触，强烈明暗对比", video_prompt: "光轨在空中连续绘制，厚涂夜色缓慢流动，热成像色彩随热度变化，镜头穿过城市夜景", negative: "白天写实，粉彩可爱，平面矢量，文字，水印" }
+  - { id: painting-tarot-zine, name: "塔罗牌插画 / 杂志评论拼贴", en: "Tarot & Zine Collage", family: painting, summary: "象征符号、对称牌面与编辑拼贴感", image_prompt: "塔罗牌插画与杂志评论拼贴，中央对称象征图案，复古纸张与剪报碎片，神秘几何边框，有限色彩", video_prompt: "塔罗牌翻开，象征图案逐层出现，剪报文字块滑入构图，镜头缓慢俯视牌面", negative: "3D 写实，霓虹游戏，极简商务，文字，水印" }
+  - { id: painting-psychedelic, name: "迷幻海报 / 宇宙星图", en: "Psychedelic Poster & Star Map", family: painting, summary: "高饱和波纹、宇宙星图与复古迷幻海报", image_prompt: "迷幻海报插画，流动波纹与高饱和撞色，宇宙星图和轨道符号，复古丝网印刷颗粒，中央强视觉符号", video_prompt: "波纹持续扭动，星图轨道旋转，高饱和色块呼吸变化，镜头缓慢穿入宇宙图案", negative: "商务极简，低饱和，写实摄影，文字，水印" }
+  - { id: painting-glass-deco, name: "教堂彩窗 / 装饰艺术烫金 / 构成主义宣传画", en: "Stained Glass & Deco Constructivism", family: painting, summary: "几何彩窗、烫金纹饰与构成主义版式", image_prompt: "装饰艺术与构成主义海报，教堂彩窗式几何色块，烫金线条，强烈斜向构图，红黑金与青绿对比", video_prompt: "彩窗色块逐片点亮，烫金线条沿几何路径延伸，构成主义图形随节奏重组，镜头缓慢俯拍", negative: "写实照片，柔和粉彩，自然风景，文字，水印" }
+  - { id: painting-ebru-type, name: "Ebru 湿拓画 / 生成艺术字体", en: "Ebru Marbling & Generative Type", family: painting, summary: "水面湿拓纹路与流动生成字体", image_prompt: "Ebru 湿拓画，水面颜料拉出大理石流纹，生成艺术字体轮廓穿插其中，丰富有机曲线，东方手工纸张质感", video_prompt: "颜料在水面缓慢扩散并被梳针拉起，流纹形成动态字体轮廓，颜色层叠漂移，俯拍稳定", negative: "硬边矢量，工业机械，写实摄影，文字，水印" }
+
+  # 立体 · 手工 · 定格
+  - { id: craft-clay, name: "黏土定格 / 柔和 3D 黏土", en: "Clay Stop-Motion", family: craft_3d, hot: true, summary: "哑光手塑感、指印细节与柔软体积", image_prompt: "黏土定格动画场景，哑光手塑角色，表面有细微指印和工具痕，圆润柔软体积，暖色棚拍光，手工道具", video_prompt: "黏土角色按定格节拍移动，每次位移有轻微形状变化，布景手工感明显，固定镜头", negative: "光滑塑料，写实照片，锋利机械，文字，水印" }
+  - { id: craft-designer-toy, name: "潮玩盲盒渲染", en: "Designer Toy Render", family: craft_3d, summary: "搪胶树脂、圆润比例与精致包装感", image_prompt: "潮玩盲盒角色 3D 渲染，搪胶与树脂表面，圆润比例，精致服装配件，柔和棚拍光，高饱和但不过曝", video_prompt: "潮玩角色缓慢旋转展示，表面柔和高光移动，配件轻微弹动，镜头围绕角色平滑展示", negative: "粗糙手绘，真实皮肤，脏污废土，文字，水印" }
+  - { id: craft-felt-origami, name: "毛毡拼布 / 纸模型 / 折纸 / 剪纸立体", en: "Felt, Papercraft & Origami", family: craft_3d, summary: "纤维毛毡、折纸棱线与层叠纸雕", image_prompt: "立体手工拼贴场景，羊毛毡纤维与折纸棱线结合，层叠剪纸，柔软与锐利材质对比，手工温度，柔和侧光", video_prompt: "纸模型逐层折起，毛毡部件轻轻落下，剪纸背景错层移动，定格动画节拍", negative: "光滑 CG，金属机械，写实皮肤，文字，水印" }
+  - { id: craft-lowpoly-voxel, name: "低多边形切面 / 体素 Voxel", en: "Low-Poly & Voxel", family: craft_3d, summary: "切面几何、体素方块与等距游戏场景", image_prompt: "低多边形与体素结合的立体场景，清晰几何切面，方块模块构成地形和建筑，有限色板，柔和等距光", video_prompt: "体素方块逐块升起组成场景，低多边形物体旋转展示，镜头等距缓慢环绕，动作有网格节拍", negative: "高面数写实，复杂纹理，照片，文字，水印" }
+  - { id: craft-miniature-tokusatsu, name: "微缩模型特摄", en: "Miniature Tokusatsu", family: craft_3d, summary: "昭和特摄、微缩城市与仰拍怪兽感", image_prompt: "昭和特摄微缩模型场景，手作城市建筑与怪兽模型，明显接缝和喷漆纹理，低机位仰拍，暖色片场灯，胶片颗粒", video_prompt: "低机位仰拍微缩城市，怪兽模型缓慢移动并震动摄影棚，建筑小比例塌落，霓虹招牌闪烁，特摄胶片质感", negative: "写实巨兽，现代高楼，光滑 3D，文字，水印" }
+
+  # 印刷 · 复古介质
+  - { id: retro-newspaper, name: "复古印刷 / 老报纸做旧 / 打字机字", en: "Vintage Newspaper Print", family: retro_print, summary: "泛黄纸张、油墨扩散与打字机字块", image_prompt: "老报纸做旧印刷画面，泛黄纸张和折痕，粗粝油墨扩散，黑白照片与打字机字块拼贴，编辑部档案感", video_prompt: "旧报纸页面在桌面翻动，油墨印痕逐个显现，纸张边缘磨损，镜头俯拍缓慢移动", negative: "现代高清屏幕，霓虹渐变，光滑矢量，文字，水印" }
+  - { id: retro-printmaking, name: "孔版印刷 / 木刻版画 / 麻胶版画 / 铜版画", en: "Printmaking", family: retro_print, summary: "刀刻木纹、铜版细线与套色偏移", image_prompt: "木刻与铜版画结合，粗粝刀刻线条，密集团块阴影，套色轻微偏移，油墨肌理，手工纸底", video_prompt: "版画滚轮压过纸面，墨线逐层显现，套色印版轻微错位，镜头靠近刻痕和纸纤维", negative: "3D 渲染，照片，霓虹电子，文字，水印" }
+  - { id: retro-halftone, name: "半调网点 / 波普圆点", en: "Halftone & Pop Dots", family: retro_print, summary: "大颗粒网点、高对比波普与套印色", image_prompt: "波普艺术半调网点画面，放大的圆点网屏，高对比红黄蓝套印，人物或物件重复排列，粗黑轮廓", video_prompt: "半调网点密度随光变化，波普色块逐格跳切，套印边缘轻微晃动，画面像动态印刷机", negative: "连续色调摄影，柔和渐变，3D，文字，水印" }
+  - { id: retro-vhs, name: "VHS 老录像带", en: "VHS Tape", family: retro_print, summary: "扫描线、色彩失真与录像带时间码", image_prompt: "VHS 老录像带画面，低清晰度扫描线，RGB 色差，色彩溢出，录像时间码与跟踪线噪声，90 年代家用录像质感", video_prompt: "画面持续出现 VHS 跟踪噪声与色彩偏移，偶尔跳帧，时间码在角落闪动，手持拍摄感", negative: "4K 锐利，纯净矢量，现代广告，文字，水印" }
+  - { id: retro-crt-vector, name: "CRT 荧光屏 / 示波器矢量艺术", en: "CRT Oscilloscope Vector", family: retro_print, summary: "荧光拖影、矢量曲线与示波器网格", image_prompt: "CRT 示波器矢量艺术，黑底绿色荧光曲线，辉光拖影，细密网格，简单几何与坐标线，复古电子屏幕", video_prompt: "荧光曲线连续振荡并留下短暂拖影，网格与坐标扫描，镜头缓慢推近屏幕，电子噪点轻微", negative: "自然光写实，粉彩手绘，高饱和广告，文字，水印" }
+  - { id: retro-lightleak, name: "胶片漏光 / 颗粒噪点夜景", en: "Film Light Leak Night", family: retro_print, summary: "暖橙漏光、粗颗粒与夜间闪光灯", image_prompt: "胶片夜景摄影，暖橙漏光扫过画面边缘，粗颗粒噪点，闪光灯直打人物，深蓝夜色与真实街景", video_prompt: "夜间手持拍摄，漏光忽明忽暗，闪光灯瞬间照亮主体，胶片颗粒持续流动，镜头轻微晃动", negative: "纯净棚拍，平滑数字夜景，卡通，文字，水印" }
+
+  # 极简 · 图形 · 信息
+  - { id: graphic-wabi-sabi, name: "日式侘寂极简", en: "Japanese Wabi-Sabi", family: graphic, summary: "非对称、中性自然色与静默留白", image_prompt: "日式侘寂极简构图，非对称留白，中性自然色，粗糙陶器与枯枝，柔和侧光，安静空间，克制细节", video_prompt: "固定机位拍摄安静空间，光线缓慢移动，尘埃在光束中漂浮，物体保持静止，极慢推近", negative: "高饱和，复杂装饰，霓虹，文字，水印" }
+  - { id: graphic-memphis, name: "孟菲斯几何拼贴", en: "Memphis Geometry", family: graphic, summary: "彩色几何、波浪线与俏皮拼贴", image_prompt: "孟菲斯几何拼贴画面，鲜艳色块，波点与锯齿线，不规则几何组合，平面拼贴层次，轻松俏皮", video_prompt: "几何色块依次弹入并旋转，波点与波浪线随节拍切换，镜头固定，动态拼贴节奏", negative: "古典写实，暗黑电影，柔和摄影，文字，水印" }
+  - { id: graphic-brutalist, name: "粗野主义 Brutalist", en: "Brutalist Graphic", family: graphic, summary: "粗边框、高对比与原始网页排版", image_prompt: "粗野主义平面设计，粗黑边框，高对比黑白与荧光点色，原始等宽字块，直角色块，压迫式网格", video_prompt: "粗野主义色块与文字块硬切跳入，边框闪动，鼠标指针高速移动，画面不添加柔和缓动", negative: "精致渐变，柔和插画，自然摄影，文字，水印" }
+  - { id: graphic-swiss, name: "瑞士动态排版 / 网格系统", en: "Swiss Grid Typography", family: graphic, summary: "严格网格、无衬线排版与秩序感", image_prompt: "瑞士国际主义平面设计，严格网格系统，无衬线字块，红黑米白配色，大面积留白，精确对齐的几何图形", video_prompt: "网格线逐条出现，字块沿网格精确移动，色彩块硬切对齐，镜头固定，节奏清晰", negative: "杂乱拼贴，手写涂鸦，复古做旧，文字，水印" }
+  - { id: graphic-infographic, name: "信息画报 Infographic / 数据叙事", en: "Infographic Data Story", family: graphic, summary: "图表、箭头与数据叙事的视觉层次", image_prompt: "信息画报与数据叙事设计，清晰图表层级，箭头路径，编号模块，有限高识别色，留白充分，编辑设计感", video_prompt: "图表依次生长，数字滚动并锁定，箭头沿路径连接关键点，镜头缓慢拉远展示完整信息结构", negative: "写实摄影，暗黑奇幻，复杂装饰，文字，水印" }
+  - { id: graphic-transit, name: "地铁线路图 / ISOTYPE 象形图", en: "Transit Map & Isotype", family: graphic, summary: "线路换乘、象形符号与公共信息秩序", image_prompt: "地铁线路图与 ISOTYPE 象形图结合，清晰彩色线路与站点圆点，简洁人物与交通图标，米白底高识别布局", video_prompt: "彩色线路逐段延伸，站点依次点亮，象形图标按类别滑入，镜头沿线路平稳移动", negative: "写实照片，复杂纹理，霓虹，文字，水印" }
+  - { id: graphic-blueprint, name: "工程蓝图 / 白板手绘", en: "Blueprint & Whiteboard Sketch", family: graphic, summary: "蓝底白线工程草图与手绘标注", image_prompt: "工程蓝图设计，深蓝底白色细线，正交结构图与尺寸标注，网格和手绘修订痕迹，技术感与原始草稿感", video_prompt: "白色结构线在蓝图上逐段绘制，尺寸标注弹出，视图在平面与轴测之间切换，镜头平稳推进", negative: "写实照片，柔和渐变，卡通，文字，水印" }
+  - { id: graphic-meme, name: "沙雕表情包 / 魔性粗线", en: "Meme & Bold Doodle", family: graphic, summary: "夸张表情、魔性粗线与低门槛传播感", image_prompt: "沙雕表情包画面，夸张表情，粗黑手绘线，简单高对比色块，动作滑稽，构图直接，贴纸传播感", video_prompt: "粗线角色做夸张重复动作，表情突然放大切近，节奏卡点重复，镜头轻微抖动增强魔性", negative: "严肃写实，精致油画，复杂光影，文字，水印" }
+
+  # 混合 · 实验 · 先锋
+  - { id: experimental-mixed-media, name: "2D 线稿 + 实拍混合媒介", en: "Mixed Media Line & Live Action", family: experimental, summary: "真实摄影上叠加二维线稿、图形与手写标记", image_prompt: "2D 线稿与实拍照片混合媒介，真实场景上叠加手绘轮廓、箭头和色块，拼贴纸张纹理，视觉层次丰富", video_prompt: "真实人物与场景保持实拍运动，二维线稿沿主体轮廓逐帧描出，图形箭头随动作弹出并停留", negative: "纯 3D 卡通，单一滤镜，干净商业棚拍，文字，水印" }
+  - { id: experimental-dreamcore, name: "超现实波普 / 千禧梦核", en: "Surreal Pop & Dreamcore", family: experimental, summary: "日常空间的超现实错位与千禧梦境感", image_prompt: "超现实波普与千禧梦核，熟悉室内空间发生不可能错位，柔和粉彩与强饱和物件并置，空旷感，记忆梦境", video_prompt: "镜头穿过空荡房间，门与家具发生超现实位移，光线和尺度逐渐失真，环境声安静", negative: "严谨纪实，工业硬科幻，低饱和黑白，文字，水印" }
+  - { id: experimental-glitch, name: "故障艺术 Glitch / 失真实验影像", en: "Glitch Art", family: experimental, summary: "数据损坏、切片错位与 RGB 分离", image_prompt: "故障艺术画面，图像横向切片错位，RGB 通道分离，像素损坏与扫描线，锐利实验视觉，数字噪声", video_prompt: "画面周期性压缩损坏，图像切片上下错位，色彩噪点闪烁，镜头运动被数码故障打断", negative: "自然温柔，手工纸纹，古典绘画，文字，水印" }
+  - { id: experimental-cctv-dv, name: "监控摄像头画质 / DV 家用机质感", en: "CCTV & DV Camcorder", family: experimental, summary: "固定监控视角、时间戳与家用 DV 色散", image_prompt: "监控摄像头画面，固定广角高机位，低分辨率噪点，时间戳叠层，偏色与压缩痕迹，真实空间被冷静记录", video_prompt: "监控固定机位长时间静止，偶发运动触发画面，时间跳动，压缩块与夜视切换，家用 DV 轻微晃动", negative: "电影大片光效，精致构图，4K 锐利，文字，水印" }
+  - { id: experimental-soft-focus, name: "柔光朦胧失焦 / 过曝梦幻", en: "Soft-Focus Dream", family: experimental, summary: "失焦光斑、高光过曝与朦胧梦幻空气", image_prompt: "柔光朦胧梦幻画面，人物与场景轻微失焦，高光过曝形成柔和光斑，乳白色雾气，低对比，空气通透", video_prompt: "镜头呼吸式失焦再合焦，高光光斑缓慢飘动，人物运动柔和如梦境，画面微过曝", negative: "硬光锐利，高对比暗黑，粗颗粒，文字，水印" }
+  - { id: experimental-game-cg, name: "交互式电影游戏 CG 感", en: "Interactive Cinematic Game CG", family: experimental, summary: "次世代 3A 过场、实时角色与电影运镜", image_prompt: "交互式电影游戏 CG 画面，次世代 3A 角色建模，实时皮肤与服装材质，电影化构图，环境细节丰富，戏剧光影", video_prompt: "第三人称电影运镜跟随角色，实时环境变化与粒子效果，面部表情细腻，镜头自然衔接游戏场景", negative: "平面卡通，粗糙低模，手机小游戏，文字，水印" }

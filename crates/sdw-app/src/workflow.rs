@@ -172,7 +172,7 @@ impl WorkflowService {
                 items.extend(self.workflows.list(Some(&project_id), fetch, cursor)?);
             }
         }
-        items.sort_by(|left, right| right.id.cmp(&left.id));
+        items.sort_by_key(|left| std::cmp::Reverse(left.id));
         items.dedup_by(|left, right| left.id == right.id);
         Ok(finish(items, limit, |workflow| workflow.id.to_string()))
     }

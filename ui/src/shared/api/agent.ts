@@ -1,6 +1,7 @@
 import { api, type Data, type List, queryString } from "./client";
 import type {
 	AgentChatResponse,
+	AgentExecuteResponse,
 	AgentMessage,
 	AgentSession,
 	AgentSessionDetail,
@@ -45,6 +46,11 @@ export const agentApi = {
 		api.post<Data<AgentChatResponse>>(
 			`/api/v1/agent/sessions/${encodeURIComponent(id)}/messages`,
 			{ content },
+		),
+	execute: (id: string, language: string, code: string) =>
+		api.post<Data<AgentExecuteResponse>>(
+			`/api/v1/agent/sessions/${encodeURIComponent(id)}/execute`,
+			{ language, code },
 		),
 	tools: () => api.get<List<AgentTool>>("/api/v1/agent/tools"),
 	costPending: () => api.get<List<CostAsk>>("/api/v1/cost/pending"),

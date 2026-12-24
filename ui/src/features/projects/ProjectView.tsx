@@ -6,6 +6,7 @@ import type { List } from "../../shared/api/client";
 import { jobsApi } from "../../shared/api/jobs";
 import { assetsApi, projectsApi } from "../../shared/api/projects";
 import type {
+	Asset,
 	AssetKind,
 	Project,
 	Quality,
@@ -26,6 +27,7 @@ import {
 	assetDropFiles,
 } from "../assets/assetDrag";
 import { ReviewActions } from "../assets/ReviewActions";
+import { ReviewReworkDialog } from "../assets/ReviewReworkDialog";
 import { promptReviewNote } from "../assets/reviewAction";
 import { CharacterPanel } from "../characters/CharacterPanel";
 import { ExportPanel } from "../exports/ExportPanel";
@@ -37,9 +39,10 @@ import { ProjectCreativePanel } from "./ProjectCreativePanel";
 type Props = {
 	projectId: string;
 	onDeleted: () => void;
+	onOpenReview?: (assetId: string) => void;
 };
 
-export function ProjectView({ projectId, onDeleted }: Props) {
+export function ProjectView({ projectId, onDeleted, onOpenReview }: Props) {
 	const queryClient = useQueryClient();
 	const [dragging, setDragging] = useState(false);
 	const [shots, setShots] = useState<Record<string, VideoShots>>({});
@@ -49,6 +52,7 @@ export function ProjectView({ projectId, onDeleted }: Props) {
 	const [reviewFilter, setReviewFilter] = useState<"all" | ReviewState>("all");
 	const [qualityFilter, setQualityFilter] = useState<"all" | Quality>("all");
 	const [showTrash, setShowTrash] = useState(false);
+	const [batchReworkOpen, setBatchReworkOpen] = useState(false);
 
 	useEffect(() => {
 		void projectId;
@@ -97,11 +101,18 @@ export function ProjectView({ projectId, onDeleted }: Props) {
 
 	const upload = useMutation({
 		mutationFn: async (files: File[]) => {
+			const imported: Asset[] = [];
 			for (const file of files) {
-				await projectsApi.uploadAsset(projectId, file);
+				const result = await projectsApi.uploadAsset(projectId, file);
+				imported.push(result.data);
 			}
+			return imported;
 		},
-		onSuccess: () => {
+		onSuccess: (imported) => {
+			const pending = [...imported]
+				.reverse()
+				.find((asset) => asset.review_state !== "approved");
+			if (pending) onOpenReview?.(pending.id);
 			invalidateProjectAssets(queryClient, projectId);
 		},
 	});
@@ -167,15 +178,21 @@ export function ProjectView({ projectId, onDeleted }: Props) {
 	};
 
 	const batchReview = useMutation({
-		mutationFn: (input: { action: ReviewAction; note: string }) =>
+		mutationFn: (input: {
+			action: ReviewAction;
+			note: string;
+			parameters?: Record<string, unknown>;
+		}) =>
 			assetsApi.batchReview({
 				assetIds: selectedAssets,
 				action: input.action,
 				note: input.note,
+				parameters: input.parameters,
 				projectId,
 			}),
 		onSuccess: () => {
 			setSelectedAssets([]);
+			setBatchReworkOpen(false);
 			invalidateProjectAssets(queryClient, projectId);
 			void queryClient.invalidateQueries({ queryKey: ["asset-reviews"] });
 			void queryClient.invalidateQueries({ queryKey: ["export-check"] });
@@ -183,6 +200,10 @@ export function ProjectView({ projectId, onDeleted }: Props) {
 	});
 
 	const batchAct = (action: ReviewAction) => {
+		if (action === "rework") {
+			setBatchReworkOpen(true);
+			return;
+		}
 		const note = promptReviewNote(action);
 		if (note === null) return;
 		batchReview.mutate({ action, note });
@@ -355,7 +376,7 @@ export function ProjectView({ projectId, onDeleted }: Props) {
 							<span className="muted review-summary">
 								待审 {reviewSummary.data.data.pending} · 通过{" "}
 								{reviewSummary.data.data.approved} · 打回{" "}
-								{reviewSummary.data.data.rejected} · 返工{" "}
+								{reviewSummary.data.data.rejected} · 修改{" "}
 								{reviewSummary.data.data.rework}
 							</span>
 						) : null}
@@ -385,7 +406,7 @@ export function ProjectView({ projectId, onDeleted }: Props) {
 								onClick={() => batchAct("rework")}
 								disabled={batchReview.isPending}
 							>
-								批量返工
+								批量修改
 							</button>
 							<button
 								type="button"
@@ -506,7 +527,7 @@ export function ProjectView({ projectId, onDeleted }: Props) {
 										</>
 									) : (
 										<>
-											<ReviewActions assetId={asset.id} />
+											<ReviewActions asset={asset} />
 											<button
 												type="button"
 												className="ghost small"
@@ -594,6 +615,23 @@ export function ProjectView({ projectId, onDeleted }: Props) {
 			>
 				<ExportPanel projectId={projectId} />
 			</ComponentScope>
+			{batchReworkOpen ? (
+				<ReviewReworkDialog
+					assets={(assets.data?.data ?? []).filter((asset) =>
+						selectedAssets.includes(asset.id),
+					)}
+					pending={batchReview.isPending}
+					error={batchReview.error}
+					onCancel={() => setBatchReworkOpen(false)}
+					onSubmit={(input) =>
+						batchReview.mutate({
+							action: "rework",
+							note: input.note,
+							parameters: input.parameters,
+						})
+					}
+				/>
+			) : null}
 		</main>
 	);
 }

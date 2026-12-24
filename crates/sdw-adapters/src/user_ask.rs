@@ -217,7 +217,7 @@ mod tests {
         assert!(!answer.cancelled);
         assert!(hub.pending().await.is_empty());
         assert!(
-            hub.answer(
+            !hub.answer(
                 &pending[0].id,
                 UserAskAnswer {
                     selected: vec!["a".into()],
@@ -225,7 +225,6 @@ mod tests {
                 },
             )
             .await
-                == false
         );
     }
 

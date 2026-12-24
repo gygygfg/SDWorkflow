@@ -179,10 +179,10 @@ pub fn set_position(doc: &mut Value, id: &str, x: f32, y: f32) -> bool {
 }
 
 pub fn clear_position(doc: &mut Value, id: &str) {
-    if let Some(node) = nodes_mut(doc).iter_mut().find(|n| node_id(n) == id) {
-        if let Some(object) = node.as_object_mut() {
-            object.remove("position");
-        }
+    if let Some(node) = nodes_mut(doc).iter_mut().find(|n| node_id(n) == id)
+        && let Some(object) = node.as_object_mut()
+    {
+        object.remove("position");
     }
 }
 
@@ -265,7 +265,7 @@ pub fn set_discussion(
 }
 
 pub fn parse_string_list(raw: &str) -> Vec<String> {
-    raw.split(|ch: char| matches!(ch, ',' | '，' | '\n' | '\r'))
+    raw.split([',', '，', '\n', '\r'])
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_owned)

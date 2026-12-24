@@ -84,7 +84,9 @@ test("review card opens a detail drawer with history and safe purge", async ({
 	page,
 }) => {
 	await page.goto("/ui/");
-	await newProject(page, `REVDETAIL-${Date.now()}`);
+	await createProject(page, `REVDETAIL-${Date.now()}`, {
+		manualImportAutoApprove: false,
+	});
 	await page.getByLabel("导入素材").setInputFiles([
 		{ name: "keep.png", mimeType: "image/png", buffer: PNG },
 		{
@@ -93,9 +95,7 @@ test("review card opens a detail drawer with history and safe purge", async ({
 			buffer: Buffer.from("第二段字幕"),
 		},
 	]);
-	await expect(page.locator(".asset-list li")).toHaveCount(2);
 
-	await page.getByTestId("tab-review").click();
 	await expect(page.locator(".review-card")).toHaveCount(2);
 	const card = page.locator(".review-card").first();
 	expect(await card.evaluate((node) => getComputedStyle(node).display)).toBe(
@@ -110,6 +110,7 @@ test("review card opens a detail drawer with history and safe purge", async ({
 	expect(must(cardBox).height).toBeLessThan(220);
 	expect(must(infoBox).x).toBeGreaterThan(must(shotBox).x + 80);
 	await expect(card.locator(".label-form")).toHaveCount(0);
+	await expect(card.locator(".chip-x")).toHaveCount(0);
 
 	// 在「全部」里通过，素材不会从当前列表消失，方便确认状态立即回写。
 	await page.getByTestId("review-filter-all").click();
@@ -121,6 +122,8 @@ test("review card opens a detail drawer with history and safe purge", async ({
 	const detail = page.locator(".review-detail");
 	await expect(detail).toBeVisible();
 	await expect(detail).toContainText("image");
+	await expect(detail.locator(".label-form")).toHaveCount(0);
+	await expect(detail.locator(".chip-x")).toHaveCount(0);
 
 	// 详情里通过 → 状态立即更新。
 	await detail.getByRole("button", { name: "通过", exact: true }).click();
@@ -130,13 +133,12 @@ test("review card opens a detail drawer with history and safe purge", async ({
 	await page.keyboard.press("Escape");
 	await expect(page.locator(".review-detail")).toHaveCount(0);
 
-	// 打回需要原因；已打回的素材才出现「彻底删除」，且要二次确认。
+	// 打回直接生效；已打回的素材才出现「彻底删除」，且要二次确认。
 	await page.getByTestId("review-filter-pending").click();
 	await expect(page.locator(".review-card")).toHaveCount(1);
 	const peak = page.locator(".review-card").first();
 	const filename = (await peak.locator(".asset-path").textContent()) ?? "";
 	await peak.getByRole("button", { name: "详情" }).click();
-	page.once("dialog", (dialog) => dialog.accept("构图不对"));
 	await page
 		.locator(".review-detail")
 		.getByRole("button", { name: "打回", exact: true })
@@ -205,7 +207,9 @@ test("job desk lists workflow runs with input and state", async ({
 	await expect(page.locator(".jobs-desk .desk-head h2")).toHaveText(
 		"任务页流程",
 	);
-	await expect(page.locator(".jobs-desk")).toContainText('"topic": "猫"');
+	await expect(
+		page.locator('.jobs-desk input[data-field-path="topic"]'),
+	).toHaveValue("猫");
 });
 
 test("files desk recent asset opens the editor with that asset selected", async ({
@@ -250,6 +254,28 @@ test("desktop settings persist tray / exit close behavior", async ({
 	// 改回默认，避免影响同一轮 E2E 的其它用例。
 	await page.getByTestId("close-behavior-tray").click();
 	await expect.poll(resolved).toBe("tray");
+});
+
+test("Agent settings persist Enter / Ctrl+Enter send mode", async ({
+	page,
+	request,
+}) => {
+	await page.goto("/ui/");
+	await page.getByTestId("tab-config").click();
+	await page.getByTestId("config-cat-agent").click();
+
+	const resolved = async () =>
+		(await (await request.get("/api/v1/config/desktop/default/resolve")).json())
+			.data.value.agent_send_mode as string;
+
+	await expect(page.getByTestId("agent-send-mode-ctrl-enter")).toBeChecked();
+	await page.getByTestId("agent-send-mode-enter").click();
+	await expect(page.getByTestId("agent-send-mode-enter")).toBeChecked();
+	await expect.poll(resolved).toBe("enter");
+
+	await page.getByTestId("agent-send-mode-ctrl-enter").click();
+	await expect(page.getByTestId("agent-send-mode-ctrl-enter")).toBeChecked();
+	await expect.poll(resolved).toBe("ctrl_enter");
 });
 
 test("model settings page removes auto-configured role cards", async ({
@@ -341,18 +367,23 @@ test("global resources are inherited by projects and built-ins save as editable 
 	// 风格卡：工程自动包含全局；编辑内置卡并保存到项目会生成自定义副本。
 	await page.getByTestId("config-cat-styles").click();
 	await page.getByRole("button", { name: "全局", exact: true }).click();
-	await expect(page.locator(".style-library-card")).toHaveCount(20);
+	await page.getByRole("button", { name: "全部展开", exact: true }).click();
+	expect(
+		await page.locator(".style-library-card").count(),
+	).toBeGreaterThanOrEqual(90);
 	await expect(page.locator(".style-library-card svg")).toHaveCount(0);
-	await expect(page.locator(".style-library-card img")).toHaveCount(20);
+	const styleCardCount = await page.locator(".style-library-card").count();
+	await expect(page.locator(".style-library-card img")).toHaveCount(styleCardCount);
 	await expect
 		.poll(() =>
 			page
 				.locator(".style-library-card img")
-				.first()
-				.evaluate((image: HTMLImageElement) => image.naturalWidth),
+				.evaluateAll((images: HTMLImageElement[]) =>
+					images.every((image) => image.complete && image.naturalWidth > 0),
+				),
 		)
-		.toBeGreaterThan(0);
-	await page.getByRole("button", { name: "扁平矢量", exact: true }).click();
+		.toBe(true);
+	await page.getByRole("button", { name: /极简扁平/ }).click();
 	const styleDialog = page.locator(".style-edit-modal");
 	await expect(styleDialog).toBeVisible();
 	await expect(page.locator(".styles-panel > section.panel")).toHaveCount(1);
@@ -406,7 +437,7 @@ test("global resources are inherited by projects and built-ins save as editable 
 	).toContainText("MiniMax-Hailuo-2.3-Fast");
 	await savedStyleDialog.getByTestId("style-close-editor").click();
 	await expect(
-		page.getByRole("button", { name: "扁平矢量", exact: true }),
+		page.getByRole("button", { name: /极简扁平/ }),
 	).toBeVisible();
 	await page.getByRole("button", { name: "全局", exact: true }).click();
 	await expect(

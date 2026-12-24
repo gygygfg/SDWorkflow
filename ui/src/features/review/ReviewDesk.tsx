@@ -1,22 +1,30 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { ComponentScope } from "../../app/ComponentScope";
 import { assetsApi, projectsApi } from "../../shared/api/projects";
 import type { Asset, ReviewAction, ReviewState } from "../../shared/api/types";
 import { must } from "../../shared/must";
 import { invalidateProjectAssets } from "../../shared/query";
 import { AssetLabels } from "../assets/AssetLabels";
+import {
+	AssetVersionPicker,
+	useAssetVersions,
+} from "../assets/AssetVersionPicker";
 import { ReviewActions } from "../assets/ReviewActions";
+import { ReviewReworkDialog } from "../assets/ReviewReworkDialog";
 import { promptReviewNote } from "../assets/reviewAction";
+import { StructuredJobFields } from "../jobs/jobsShared";
 
 type Props = {
 	projectId: string | null;
+	focusAssetId?: string | null;
+	onFocusConsumed?: () => void;
 };
 
 const FILTERS: { id: "all" | ReviewState; label: string }[] = [
 	{ id: "all", label: "全部" },
 	{ id: "pending", label: "待审" },
-	{ id: "rework", label: "返工" },
+	{ id: "rework", label: "修改" },
 	{ id: "rejected", label: "打回" },
 	{ id: "approved", label: "通过" },
 ];
@@ -29,12 +37,21 @@ function fileSize(bytes: number): string {
 }
 
 /** 审阅：左分组，右素材宫格与批量操作；点卡片打开右侧详情。 */
-export function ReviewDesk({ projectId }: Props) {
+export function ReviewDesk({
+	projectId,
+	focusAssetId,
+	onFocusConsumed,
+}: Props) {
 	const queryClient = useQueryClient();
 	const [filter, setFilter] = useState<"all" | ReviewState>("pending");
 	const [query, setQuery] = useState("");
 	const [selected, setSelected] = useState<string[]>([]);
 	const [detailId, setDetailId] = useState<string | null>(null);
+	const [focusTarget, setFocusTarget] = useState<string | null>(null);
+	const [batchReworkOpen, setBatchReworkOpen] = useState(false);
+	const [versionSelection, setVersionSelection] = useState<
+		Record<string, string>
+	>({});
 
 	const summary = useQuery({
 		queryKey: ["review-summary", projectId],
@@ -56,15 +73,21 @@ export function ReviewDesk({ projectId }: Props) {
 	});
 
 	const batch = useMutation({
-		mutationFn: (input: { action: ReviewAction; note: string }) =>
+		mutationFn: (input: {
+			action: ReviewAction;
+			note: string;
+			parameters?: Record<string, unknown>;
+		}) =>
 			assetsApi.batchReview({
 				assetIds: selected,
 				action: input.action,
 				note: input.note,
+				parameters: input.parameters,
 				projectId: must(projectId),
 			}),
 		onSuccess: () => {
 			setSelected([]);
+			setBatchReworkOpen(false);
 			void queryClient.invalidateQueries({
 				queryKey: ["review-assets", projectId],
 			});
@@ -89,12 +112,49 @@ export function ReviewDesk({ projectId }: Props) {
 	);
 
 	const detail = rows.find((asset) => asset.id === detailId) ?? null;
-
-	// 过滤/搜索后详情项不在了就自动关闭，避免抽屉里挂着上一组的素材。
+	const selectVersion = useCallback((key: string, assetId: string) => {
+		setVersionSelection((current) => ({ ...current, [key]: assetId }));
+	}, []);
 	useEffect(() => {
-		if (detailId && !rows.some((asset) => asset.id === detailId))
+		setVersionSelection({});
+	}, [projectId]);
+
+	const handlePurged = (assetId: string) => {
+		setDetailId((current) => (current === assetId ? null : current));
+		setSelected((current) => current.filter((id) => id !== assetId));
+		void queryClient.invalidateQueries({
+			queryKey: ["review-assets", projectId],
+		});
+		void queryClient.invalidateQueries({
+			queryKey: ["review-summary", projectId],
+		});
+		invalidateProjectAssets(queryClient, projectId);
+	};
+
+	useEffect(() => {
+		if (!focusAssetId) return;
+		setFilter("pending");
+		setQuery("");
+		setSelected([focusAssetId]);
+		setDetailId(focusAssetId);
+		setFocusTarget(focusAssetId);
+		onFocusConsumed?.();
+	}, [focusAssetId, onFocusConsumed]);
+
+	// 等目标素材进入新列表后再保留详情；过滤/搜索后不在了就自动关闭。
+	useEffect(() => {
+		if (focusTarget && rows.some((asset) => asset.id === focusTarget)) {
+			setDetailId(focusTarget);
+			setFocusTarget(null);
+			return;
+		}
+		if (
+			detailId &&
+			!focusTarget &&
+			!rows.some((asset) => asset.id === detailId)
+		)
 			setDetailId(null);
-	}, [detailId, rows]);
+	}, [detailId, focusTarget, rows]);
 
 	// 详情打开时：Esc 关闭，↑/↓ 在当前列表里换一张。
 	useEffect(() => {
@@ -124,6 +184,10 @@ export function ReviewDesk({ projectId }: Props) {
 		);
 
 	const act = (action: ReviewAction) => {
+		if (action === "rework") {
+			setBatchReworkOpen(true);
+			return;
+		}
 		const note = promptReviewNote(action);
 		if (note === null) return;
 		batch.mutate({ action, note });
@@ -147,6 +211,7 @@ export function ReviewDesk({ projectId }: Props) {
 							data-testid={`review-filter-${item.id}`}
 							onClick={() => {
 								setFilter(item.id);
+								setFocusTarget(null);
 								setSelected([]);
 							}}
 						>
@@ -156,8 +221,8 @@ export function ReviewDesk({ projectId }: Props) {
 					))}
 				</div>
 				<p className="muted review-note">
-					通过 = 可进剪辑；返工/打回会要求填写原因，素材文件不会删除。
-					点素材卡片可打开右侧详情，↑/↓ 切换，Esc 关闭。
+					通过 = 可进剪辑；打回会直接生效；修改可填写要求与准确参数，只有已打回素材可二次确认彻底删除。
+					标签由系统按生成参数自动管理。点卡片打开详情，↑/↓ 切换，Esc 关闭。
 				</p>
 			</aside>
 
@@ -227,7 +292,7 @@ export function ReviewDesk({ projectId }: Props) {
 									onClick={() => act("rework")}
 									disabled={selected.length === 0 || batch.isPending}
 								>
-									批量返工
+									批量修改
 								</button>
 								<button
 									type="button"
@@ -264,7 +329,10 @@ export function ReviewDesk({ projectId }: Props) {
 											key={asset.id}
 											className={`review-card ${
 												selected.includes(asset.id) ? "picked" : ""
-											} ${detailId === asset.id ? "detail-on" : ""}`}
+											} ${detailId === asset.id ? "detail-on" : ""} ${
+												asset.ai_review === "checking" ? "ai-checking" : ""
+											}`}
+											aria-busy={asset.ai_review === "checking"}
 											onClick={(event) => {
 												if (
 													(event.target as HTMLElement).closest(
@@ -333,8 +401,24 @@ export function ReviewDesk({ projectId }: Props) {
 												>
 													详情
 												</button>
-												<ReviewActions assetId={asset.id} />
+												{asset.review_state === "rejected" ? (
+													<ReviewCardPurge
+														asset={asset}
+														onPurged={() => handlePurged(asset.id)}
+													/>
+												) : null}
+												<ReviewActions asset={asset} />
 											</div>
+											{asset.ai_review === "checking" ? (
+												<div
+													className="review-checking-mask"
+													role="status"
+													aria-label="正在自动检查"
+												>
+													<span className="review-checking-spinner" />
+													<span>正在自动检查</span>
+												</div>
+											) : null}
 										</li>
 									))}
 								</ul>
@@ -343,37 +427,108 @@ export function ReviewDesk({ projectId }: Props) {
 							{detail ? (
 								<ReviewDetail
 									asset={detail}
+									selectedVersionId={
+										versionSelection[detail.slot_id ?? detail.id]
+									}
+									onSelectVersion={selectVersion}
 									onClose={() => setDetailId(null)}
-									onPurged={() => {
-										setDetailId(null);
-										setSelected((current) =>
-											current.filter((id) => id !== detail.id),
-										);
-										void queryClient.invalidateQueries({
-											queryKey: ["review-assets", projectId],
-										});
-										invalidateProjectAssets(queryClient, projectId);
-									}}
+									onPurged={() => handlePurged(detail.id)}
 								/>
 							) : null}
 						</div>
 					</>
 				)}
 			</ComponentScope>
+			{batchReworkOpen ? (
+				<ReviewReworkDialog
+					assets={rows.filter((asset) => selected.includes(asset.id))}
+					pending={batch.isPending}
+					error={batch.error}
+					onCancel={() => setBatchReworkOpen(false)}
+					onSubmit={(input) =>
+						batch.mutate({
+							action: "rework",
+							note: input.note,
+							parameters: input.parameters,
+						})
+					}
+				/>
+			) : null}
+		</>
+	);
+}
+
+function ReviewCardPurge({
+	asset,
+	onPurged,
+}: {
+	asset: Asset;
+	onPurged: () => void;
+}) {
+	const [armed, setArmed] = useState(false);
+	const purge = useMutation({
+		mutationFn: () => assetsApi.purge(asset.id),
+		onSuccess: onPurged,
+	});
+	useEffect(() => {
+		void asset.id;
+		setArmed(false);
+	}, [asset.id]);
+
+	return (
+		<>
+			<button
+				type="button"
+				className={armed ? "danger small" : "ghost small danger-text"}
+				onClick={() => {
+					if (armed) purge.mutate();
+					else setArmed(true);
+				}}
+				disabled={purge.isPending}
+			>
+				{purge.isPending ? "删除中…" : armed ? "确认删除" : "删除…"}
+			</button>
+			{purge.error instanceof Error ? (
+				<span className="form-error">{purge.error.message}</span>
+			) : null}
 		</>
 	);
 }
 
 function ReviewDetail({
-	asset,
+	asset: sourceAsset,
+	selectedVersionId,
+	onSelectVersion,
 	onClose,
 	onPurged,
 }: {
 	asset: Asset;
+	selectedVersionId?: string;
+	onSelectVersion: (key: string, assetId: string) => void;
 	onClose: () => void;
 	onPurged: () => void;
 }) {
 	const [armed, setArmed] = useState(false);
+	const versionKey = sourceAsset.slot_id ?? sourceAsset.id;
+	const versionState = useAssetVersions(sourceAsset);
+	const asset =
+		versionState.versions.find((item) => item.id === selectedVersionId) ??
+		(versionState.ready
+			? versionState.versions[versionState.versions.length - 1]
+			: undefined) ??
+		sourceAsset;
+	useEffect(() => {
+		if (!versionState.ready || versionState.versions.length === 0) return;
+		if (
+			selectedVersionId &&
+			versionState.versions.some((item) => item.id === selectedVersionId)
+		) {
+			return;
+		}
+		const latest = versionState.versions[versionState.versions.length - 1];
+		if (latest) onSelectVersion(versionKey, latest.id);
+	}, [onSelectVersion, selectedVersionId, versionKey, versionState]);
+
 	const reviews = useQuery({
 		queryKey: ["asset-reviews", asset.id],
 		queryFn: () => assetsApi.reviews(asset.id),
@@ -396,7 +551,7 @@ function ReviewDetail({
 	const actionLabel: Record<ReviewAction, string> = {
 		approve: "通过",
 		reject: "打回",
-		rework: "返工",
+		rework: "修改",
 	};
 
 	return (
@@ -419,6 +574,12 @@ function ReviewDetail({
 					×
 				</button>
 			</header>
+				<AssetVersionPicker
+					versions={versionState.versions}
+					selectedId={asset.id}
+					onSelect={(assetId) => onSelectVersion(versionKey, assetId)}
+					testId="review-detail-versions"
+				/>
 
 			<div className="review-detail-shot">
 				{asset.kind === "image" ? (
@@ -499,13 +660,24 @@ function ReviewDetail({
 								{new Date(item.created_at).toLocaleString()}
 							</span>
 							{item.note ? <p>{item.note}</p> : null}
+							{item.parameters ? (
+								<details className="review-history-params">
+									<summary>详细参数</summary>
+									<StructuredJobFields value={item.parameters} />
+								</details>
+							) : null}
 						</li>
 					))}
 				</ul>
 			</section>
 
 			<div className="review-detail-actions">
-				<ReviewActions assetId={asset.id} />
+					<ReviewActions
+						asset={asset}
+						onVersionSelected={(assetId) =>
+							onSelectVersion(versionKey, assetId)
+						}
+					/>
 			</div>
 
 			{asset.review_state === "rejected" ? (

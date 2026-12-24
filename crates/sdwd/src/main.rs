@@ -358,8 +358,8 @@ fn run_models(args: &[String]) -> anyhow::Result<()> {
                 .list(preset.as_deref())
                 .map_err(|error| anyhow::anyhow!(error.to_string()))?;
             println!(
-                "{:<28} {:<34} {:>10}  {:<8} {}",
-                "ID", "TITLE", "SIZE", "STATE", "TARGET"
+                "{:<28} {:<34} {:>10}  {:<8} TARGET",
+                "ID", "TITLE", "SIZE", "STATE"
             );
             for item in &items {
                 println!(
@@ -506,7 +506,8 @@ fn main() -> anyhow::Result<()> {
         let draft_name = args
             .get(index + 1)
             .ok_or_else(|| anyhow::anyhow!("--activate-jianying-draft 缺少草稿名"))?;
-        sdwd::jianying_focus::open_draft(draft_name, Duration::from_secs(20))
+        let direct_launch = args.iter().any(|arg| arg == "--direct-launch");
+        sdwd::jianying_focus::open_draft(draft_name, Duration::from_secs(20), direct_launch)
             .map_err(|error| anyhow::anyhow!(error))?;
         return Ok(());
     }
@@ -702,19 +703,19 @@ async fn run_server(
         home.clone(),
         tls_port,
     ));
-    let state = sdwd::bootstrap::build_state(
-        Arc::new(db),
+    let state = sdwd::bootstrap::build_state(sdwd::bootstrap::BuildStateArgs {
+        db: Arc::new(db),
         events,
         blobs,
-        thumbs,
+        thumbnails: thumbs,
         pack_writer,
         video_composer,
-        defaults,
+        config_defaults: defaults,
         token,
-        &home,
+        home: &home,
         device_env,
-        matches!(tls_plan, sdwd::tls::TlsPlan::SelfSigned(_)),
-    )?;
+        require_device_auth_remote: matches!(tls_plan, sdwd::tls::TlsPlan::SelfSigned(_)),
+    })?;
 
     // 系统通知：轮询本地作业表，谁跑的作业都能看到
     //（内部 worker、HTTP worker 或外部执行器），不依赖 SDW_WORKER_AUTO。
@@ -1015,7 +1016,7 @@ fn set_if_unset(key: &str, value: PathBuf) {
 #[cfg(windows)]
 fn spawn_native_monitor(jobs: std::sync::Arc<sdw_app::job::JobService>) {
     use sdw_domain::job::JobState;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
 
     tokio::spawn(async move {
         let mut known: HashMap<String, JobState> = HashMap::new();
@@ -1030,6 +1031,12 @@ fn spawn_native_monitor(jobs: std::sync::Arc<sdw_app::job::JobService>) {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis() as i64)
                 .unwrap_or(0);
+            let auto_checked_assets: HashSet<String> = page
+                .items
+                .iter()
+                .filter(|job| sdw_app::review_check::is_auto_check_job(job))
+                .filter_map(review_check_asset_id)
+                .collect();
             for job in &page.items {
                 let id = job.id.to_string();
                 let prev = known.insert(id.clone(), job.state);
@@ -1042,23 +1049,9 @@ fn spawn_native_monitor(jobs: std::sync::Arc<sdw_app::job::JobService>) {
                 if !changed && !fresh {
                     continue;
                 }
-                match job.state {
-                    JobState::Succeeded => {
-                        sdwd::winrt::notify(
-                            "任务完成",
-                            &format!("{} 已完成", native_job_kind(job.kind)),
-                            &id,
-                        );
-                    }
-                    JobState::Failed => {
-                        let error = job.error.clone().unwrap_or_else(|| "执行失败".into());
-                        sdwd::winrt::notify(
-                            "任务失败",
-                            &format!("{} · {error}", native_job_kind(job.kind)),
-                            &id,
-                        );
-                    }
-                    _ => {}
+                if let Some(notification) = native_terminal_notification(job, &auto_checked_assets)
+                {
+                    sdwd::winrt::notify(&notification.title, &notification.body, &notification.tag);
                 }
             }
             primed = true;
@@ -1071,7 +1064,139 @@ fn spawn_native_monitor(jobs: std::sync::Arc<sdw_app::job::JobService>) {
     });
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NativeTerminalNotification {
+    title: String,
+    body: String,
+    tag: String,
+}
+
+#[cfg(any(windows, test))]
+fn native_terminal_notification(
+    job: &sdw_domain::job::Job,
+    auto_checked_assets: &std::collections::HashSet<String>,
+) -> Option<NativeTerminalNotification> {
+    use sdw_domain::job::JobState;
+
+    if sdw_app::review_check::is_auto_check_job(job) {
+        let asset_id = review_check_asset_id(job).unwrap_or_default();
+        let asset_hint = native_asset_hint(&asset_id);
+        let (title, body) = match job.state {
+            JobState::Succeeded => {
+                let passed = job
+                    .output
+                    .as_ref()
+                    .and_then(|output| output.get("status"))
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|status| status == "passed");
+                if passed {
+                    (
+                        "自动检查完成",
+                        format!("{asset_hint}自动检查通过，点击到审阅页查看"),
+                    )
+                } else {
+                    (
+                        "自动检查完成",
+                        format!("{asset_hint}需要人工关注，点击到审阅页查看"),
+                    )
+                }
+            }
+            JobState::Failed => {
+                let reason = job
+                    .error
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or("视觉模型执行失败");
+                (
+                    "自动检查失败",
+                    format!("{asset_hint}{reason}，点击到审阅页查看"),
+                )
+            }
+            _ => return None,
+        };
+        return Some(NativeTerminalNotification {
+            title: title.to_string(),
+            body,
+            tag: format!("review-check-{}", job.id),
+        });
+    }
+
+    let checked_by_ai = native_job_output_asset_ids(job)
+        .iter()
+        .any(|asset_id| auto_checked_assets.contains(asset_id));
+    if checked_by_ai {
+        return None;
+    }
+    let (title, body) = match job.state {
+        JobState::Succeeded => (
+            "任务完成".to_string(),
+            format!("{} 已完成", native_job_kind(job.kind)),
+        ),
+        JobState::Failed => {
+            let error = job.error.clone().unwrap_or_else(|| "执行失败".into());
+            (
+                "任务失败".to_string(),
+                format!("{} · {error}", native_job_kind(job.kind)),
+            )
+        }
+        _ => return None,
+    };
+    Some(NativeTerminalNotification {
+        title,
+        body,
+        tag: job.id.to_string(),
+    })
+}
+
+#[cfg(any(windows, test))]
+fn native_job_output_asset_ids(job: &sdw_domain::job::Job) -> Vec<String> {
+    let mut ids = Vec::new();
+    if let Some(asset_id) = job
+        .output
+        .as_ref()
+        .and_then(|output| output.get("asset_id"))
+        .and_then(serde_json::Value::as_str)
+    {
+        ids.push(asset_id.to_string());
+    }
+    if let Some(items) = job
+        .output
+        .as_ref()
+        .and_then(|output| output.get("asset_ids"))
+        .and_then(serde_json::Value::as_array)
+    {
+        ids.extend(
+            items
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_string),
+        );
+    }
+    ids
+}
+
+#[cfg(any(windows, test))]
+fn review_check_asset_id(job: &sdw_domain::job::Job) -> Option<String> {
+    job.input
+        .get("asset_id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+#[cfg(any(windows, test))]
+fn native_asset_hint(asset_id: &str) -> String {
+    if asset_id.is_empty() {
+        String::new()
+    } else {
+        let short: String = asset_id.chars().take(8).collect();
+        format!("素材 {short}：")
+    }
+}
+
+#[cfg(any(windows, test))]
 fn native_job_kind(kind: sdw_domain::job::JobKind) -> &'static str {
     use sdw_domain::job::JobKind;
     match kind {
@@ -1148,5 +1273,59 @@ mod tests {
         assert_eq!(worker_concurrency_value(Some("0")), 1);
         assert_eq!(worker_concurrency_value(Some("99")), 8);
         assert_eq!(worker_concurrency_value(Some("bad")), 3);
+    }
+
+    #[test]
+    fn native_monitor_defers_source_job_notification_until_auto_check_finishes() {
+        use sdw_domain::ids::{AssetId, JobId, ProjectId};
+        use sdw_domain::job::{Job, JobKind};
+        use std::collections::HashSet;
+
+        let project_id = ProjectId::new();
+        let asset_id = AssetId::new().to_string();
+
+        let mut source = Job::new(
+            JobId::new(),
+            project_id,
+            JobKind::Image,
+            serde_json::json!({"prompt": "cat"}),
+        )
+        .unwrap();
+        source.claim().unwrap();
+        source
+            .succeed(serde_json::json!({"asset_id": asset_id}))
+            .unwrap();
+
+        let mut check = Job::new(
+            JobId::new(),
+            project_id,
+            JobKind::Vision,
+            serde_json::json!({
+                "asset_id": asset_id,
+                "review_auto_check": true,
+                "review_session_id": sdw_domain::ids::AgentSessionId::new().to_string()
+            }),
+        )
+        .unwrap();
+        check.claim().unwrap();
+        check
+            .succeed(serde_json::json!({
+                "status": "needs_attention",
+                "summary": "手部异常"
+            }))
+            .unwrap();
+
+        let auto_checked_assets = HashSet::from([asset_id]);
+        assert!(
+            native_terminal_notification(&source, &auto_checked_assets).is_none(),
+            "源任务完成通知应等待自动检查结果"
+        );
+
+        let notification = native_terminal_notification(&check, &auto_checked_assets)
+            .expect("自动检查完成应发送一条通知");
+        assert_eq!(notification.title, "自动检查完成");
+        assert!(notification.body.contains("素材"));
+        assert!(notification.body.contains("人工关注"));
+        assert!(notification.tag.starts_with("review-check-"));
     }
 }

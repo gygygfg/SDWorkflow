@@ -286,3 +286,19 @@ mod tests {
         std::fs::remove_dir_all(home).ok();
     }
 }
+
+    #[test]
+    fn every_embedded_style_card_has_a_real_reference_frame() {
+        let catalog = catalog();
+        let home = std::env::temp_dir().join(format!(
+            "sdw-style-frames-empty-{}",
+            uuid::Uuid::new_v4()
+        ));
+        for style in catalog.styles() {
+            assert!(
+                frame_path(catalog.assets(), &home, style).is_some(),
+                "风格卡 {} 缺少真实参考帧",
+                style.id
+            );
+        }
+    }

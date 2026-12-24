@@ -82,12 +82,13 @@ async function postBytes<T>(
 	path: string,
 	file: Blob,
 	filename: string,
+	params: Record<string, string | number | undefined | null> = {},
 ): Promise<T> {
 	const headers = new Headers();
 	headers.set("content-type", "application/octet-stream");
 	if (token) headers.set("authorization", `Bearer ${token}`);
 
-	const res = await fetch(`${path}?filename=${encodeURIComponent(filename)}`, {
+	const res = await fetch(`${path}${queryString({ ...params, filename })}`, {
 		method: "POST",
 		headers,
 		body: file,
@@ -132,8 +133,12 @@ export const api = {
 	put: <T>(path: string, body: unknown) => request<T>("PUT", path, body),
 	patch: <T>(path: string, body: unknown) => request<T>("PATCH", path, body),
 	delete: <T = void>(path: string) => request<T>("DELETE", path),
-	postBytes: <T>(path: string, file: Blob, filename: string) =>
-		postBytes<T>(path, file, filename),
+	postBytes: <T>(
+		path: string,
+		file: Blob,
+		filename: string,
+		params?: Record<string, string | number | undefined | null>,
+	) => postBytes<T>(path, file, filename, params),
 	postFile: <T>(path: string, file: Blob) => postFile<T>(path, file),
 	getText: (path: string, limit?: number) => getText(path, limit),
 };

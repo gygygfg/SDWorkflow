@@ -33,6 +33,7 @@ use sdw_app::ports::{
 use sdw_app::project::ProjectService;
 use sdw_app::prompt::{PromptRefiner, PromptService};
 use sdw_app::review::ReviewService;
+use sdw_app::review_check::{ReviewAutoCheckService, ReviewAutoCheckTracker};
 use sdw_app::source_import::SourceImportService;
 use sdw_app::source_search::SourceSearchService;
 use sdw_app::sources::{SourceCatalog, SourceService};
@@ -50,20 +51,35 @@ pub const VERSION: &str = env!("SDW_VERSION");
 /// 本次构建时间（UTC ISO8601），用于忽略发布时间早于当前构建的旧更新清单。
 pub const BUILD_AT: &str = env!("SDW_BUILD_AT");
 
+pub struct BuildStateArgs<'a> {
+    pub db: Arc<Db>,
+    pub events: Arc<EventBus>,
+    pub blobs: Arc<dyn BlobStore>,
+    pub thumbnails: Arc<dyn Thumbnailer>,
+    pub pack_writer: Arc<dyn PackWriter>,
+    pub video_composer: Arc<dyn VideoComposer>,
+    pub config_defaults: Arc<BTreeMap<String, Value>>,
+    pub token: Option<String>,
+    pub home: &'a Path,
+    pub device_env: Arc<dyn DeviceEnvironment>,
+    pub require_device_auth_remote: bool,
+}
+
 /// 组合根：数据库、事件总线、二进制存储、各域服务在这里装配。
-pub fn build_state(
-    db: Arc<Db>,
-    events: Arc<EventBus>,
-    blobs: Arc<dyn BlobStore>,
-    thumbnails: Arc<dyn Thumbnailer>,
-    pack_writer: Arc<dyn PackWriter>,
-    video_composer: Arc<dyn VideoComposer>,
-    config_defaults: Arc<BTreeMap<String, Value>>,
-    token: Option<String>,
-    home: &Path,
-    device_env: Arc<dyn DeviceEnvironment>,
-    require_device_auth_remote: bool,
-) -> Result<Arc<AppState>, StoreError> {
+pub fn build_state(args: BuildStateArgs<'_>) -> Result<Arc<AppState>, StoreError> {
+    let BuildStateArgs {
+        db,
+        events,
+        blobs,
+        thumbnails,
+        pack_writer,
+        video_composer,
+        config_defaults,
+        token,
+        home,
+        device_env,
+        require_device_auth_remote,
+    } = args;
     let schema_version = db.schema_version()?;
     let builtins = Arc::new(BuiltinLibrary::load().map_err(StoreError::Data)?);
 
@@ -77,20 +93,15 @@ pub fn build_state(
         ProjectService::new(db.clone(), db.clone(), db.clone(), events.clone())
             .with_default_root(home.join("projects")),
     );
-    let assets = Arc::new(AssetService::new(
+    let review_check_tracker = Arc::new(ReviewAutoCheckTracker::new(
         db.clone(),
         db.clone(),
-        blobs.clone(),
-        thumbnails,
-        Arc::new(sdw_adapters::FfmpegMediaProbe::new()),
         events.clone(),
     ));
-    let analysis = Arc::new(AnalysisService::new(
-        db.clone(),
-        assets.clone(),
-        Arc::new(sdw_adapters::FfmpegShotDetector::new()),
-    ));
-    let jobs = Arc::new(JobService::new(db.clone(), events.clone()));
+    let jobs = Arc::new(
+        JobService::new(db.clone(), events.clone())
+            .with_terminal_hook(review_check_tracker.clone()),
+    );
     let episodes = Arc::new(EpisodeService::new(db.clone(), db.clone(), events.clone()));
     let model_mirror = std::env::var("SDW_MODEL_MIRROR")
         .ok()
@@ -108,6 +119,29 @@ pub fn build_state(
         db.clone(),
         events.clone(),
         config_defaults,
+    ));
+    let review_auto_check = Arc::new(ReviewAutoCheckService::new(
+        config.clone(),
+        jobs.clone(),
+        db.clone(),
+        db.clone(),
+        events.clone(),
+    ));
+    let assets = Arc::new(
+        AssetService::new(
+            db.clone(),
+            db.clone(),
+            blobs.clone(),
+            thumbnails,
+            Arc::new(sdw_adapters::FfmpegMediaProbe::new()),
+            events.clone(),
+        )
+        .with_review_auto_check(review_auto_check.clone()),
+    );
+    let analysis = Arc::new(AnalysisService::new(
+        db.clone(),
+        assets.clone(),
+        Arc::new(sdw_adapters::FfmpegShotDetector::new()),
     ));
     let timeline = Arc::new(TimelineService::new(
         db.clone(),
@@ -165,6 +199,7 @@ pub fn build_state(
         prompts.clone(),
         config.clone(),
         db.clone(),
+        home,
     ));
     let source_catalog = load_source_catalog();
     let source_search = Arc::new(SourceSearchService::new(
@@ -242,11 +277,10 @@ pub fn build_state(
                 Arc::new(sdw_adapters::FfmpegFrameExtractor::new()),
             ),
     );
-    let worker = Arc::new(JobWorker::new(
-        db.clone(),
-        model_executor.clone(),
-        events.clone(),
-    ));
+    let worker = Arc::new(
+        JobWorker::new(db.clone(), model_executor.clone(), events.clone())
+            .with_terminal_hook(review_check_tracker),
+    );
     let workflow_executor: Arc<dyn JobExecutor> = model_executor.clone();
     let workflows = Arc::new(
         WorkflowService::new(
@@ -353,22 +387,22 @@ pub fn test_state_with_device(
     let thumbs = Arc::new(ThumbnailCache::new(&root));
     let pack_writer = Arc::new(LocalPackWriter::new(&root));
     let video_composer = Arc::new(FfmpegComposer::new(&root));
-    let mut state = build_state(
+    let mut state = build_state(BuildStateArgs {
         db,
         events,
         blobs,
-        thumbs,
+        thumbnails: thumbs,
         pack_writer,
         video_composer,
-        Arc::new(BTreeMap::new()),
-        token.map(str::to_string),
-        &root,
-        Arc::new(TestDeviceEnvironment {
+        config_defaults: Arc::new(BTreeMap::new()),
+        token: token.map(str::to_string),
+        home: &root,
+        device_env: Arc::new(TestDeviceEnvironment {
             fingerprint: fingerprint.map(str::to_string),
             https_base_url: https_base_url.map(str::to_string),
         }),
-        false,
-    )
+        require_device_auth_remote: false,
+    })
     .expect("test state");
     Arc::get_mut(&mut state)
         .expect("new test state is uniquely owned")

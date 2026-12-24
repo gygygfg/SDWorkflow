@@ -8,6 +8,7 @@ use sdw_domain::job::{Job, JobKind, JobState};
 use crate::error::AppError;
 use crate::page::{clamp_limit, finish, Page};
 use crate::ports::{JobRepo, SharedEventSink};
+use crate::worker::JobTerminalHook;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewJob {
@@ -46,14 +47,38 @@ pub struct BatchCancelOutcome {
 pub struct JobService {
     repo: Arc<dyn JobRepo>,
     events: SharedEventSink,
+    terminal_hook: Option<Arc<dyn JobTerminalHook>>,
 }
 
 impl JobService {
     pub fn new(repo: Arc<dyn JobRepo>, events: SharedEventSink) -> Self {
-        Self { repo, events }
+        Self {
+            repo,
+            events,
+            terminal_hook: None,
+        }
+    }
+
+    pub fn with_terminal_hook(mut self, hook: Arc<dyn JobTerminalHook>) -> Self {
+        self.terminal_hook = Some(hook);
+        self
     }
 
     pub fn create(&self, input: NewJob) -> Result<Job, AppError> {
+        if has_review_internal_keys(&input.input) {
+            return Err(AppError::Domain(sdw_domain::DomainError::validation(
+                "作业输入包含系统保留字段，不能由外部创建",
+            )));
+        }
+        self.insert_new(input)
+    }
+
+    /// 系统内部任务入口（例如审阅自动检查）。这些输入字段不接受用户或 Agent 写入。
+    pub fn create_internal(&self, input: NewJob) -> Result<Job, AppError> {
+        self.insert_new(input)
+    }
+
+    fn insert_new(&self, input: NewJob) -> Result<Job, AppError> {
         let input_value = prepare_job_input(input.kind, input.input)?;
         let job = Job::new(JobId::new(), input.project_id, input.kind, input_value)?;
         self.repo.insert(&job)?;
@@ -171,6 +196,30 @@ impl JobService {
         Ok(job)
     }
 
+    /// 删除作业记录。必须显式二次确认；运行中的作业要先取消，避免和 worker 竞争。
+    pub fn delete(&self, id: JobId, confirm: bool) -> Result<(), AppError> {
+        if !confirm {
+            return Err(AppError::Domain(sdw_domain::DomainError::validation(
+                "删除作业需要二次确认",
+            )));
+        }
+        let job = self.get(id)?;
+        if has_review_internal_keys(&job.input) {
+            return Err(AppError::conflict("自动检查作业由系统管理，不能手动删除"));
+        }
+        if job.state == JobState::Running {
+            return Err(AppError::conflict("运行中的作业请先取消，再删除"));
+        }
+        if !self.repo.delete(&id)? {
+            return Err(AppError::conflict(format!(
+                "作业 {id} 状态已变化或不存在，请刷新后重试"
+            )));
+        }
+        self.events
+            .publish(EventTopic::Jobs, Some(job.project_id.to_string()));
+        Ok(())
+    }
+
     /// 失败作业重做：保留原失败记录，创建一条新的 queued 作业。
     pub fn retry(
         &self,
@@ -235,12 +284,82 @@ impl JobService {
         })
     }
 
+    /// Agent 修改作业：把改动合并进原输入，并自动重新排队。
+    ///
+    /// 原作业仍在排队或执行时先置为 cancelled；旧 worker 的结果会因终态保护被丢弃。
+    /// 已结束的作业保留原记录，新版本作为 queued 作业进入队列。
+    pub fn revise(
+        &self,
+        project_id: ProjectId,
+        id: JobId,
+        patch: serde_json::Value,
+    ) -> Result<(Job, Job), AppError> {
+        let original = self.get(id)?;
+        if original.project_id != project_id {
+            return Err(AppError::not_found(format!("作业 {id} 不存在")));
+        }
+        if has_review_internal_keys(&original.input) {
+            return Err(AppError::Domain(sdw_domain::DomainError::validation(
+                "自动检查作业由系统管理，不能通过 Agent 修改",
+            )));
+        }
+        let patch = patch
+            .as_object()
+            .ok_or_else(|| {
+                AppError::Domain(sdw_domain::DomainError::validation(
+                    "作业修改内容必须是 JSON 对象",
+                ))
+            })?
+            .clone();
+        if patch.keys().any(|key| is_review_internal_key(key)) {
+            return Err(AppError::Domain(sdw_domain::DomainError::validation(
+                "作业修改包含系统保留字段，已拒绝",
+            )));
+        }
+        let mut input = original.input.as_object().cloned().unwrap_or_default();
+        let old_prompt = input.get("prompt").cloned();
+        input.extend(patch);
+        let new_prompt = input
+            .get("prompt")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|prompt| !prompt.is_empty());
+        if new_prompt.is_some() && input.get("prompt").cloned() != old_prompt {
+            input.insert(
+                "revision_request".into(),
+                serde_json::Value::String(new_prompt.unwrap_or_default().to_string()),
+            );
+        }
+        let mut input = serde_json::Value::Object(input);
+        if input != original.input {
+            if let Some(object) = input.as_object_mut() {
+                object.insert(
+                    "revision_of".into(),
+                    serde_json::Value::String(original.id.to_string()),
+                );
+            }
+        }
+        input = prepare_job_input(original.kind, input)?;
+        let queued = Job::new(JobId::new(), project_id, original.kind, input)?;
+        if !original.state.is_terminal() {
+            self.cancel(id)?;
+        }
+        self.repo.insert(&queued)?;
+        self.publish(&queued);
+        Ok((queued, original))
+    }
+
     fn save(&self, job: &Job) -> Result<(), AppError> {
         if !self.repo.update(job)? {
             return Err(AppError::conflict(format!(
                 "作业 {} 状态已变化（可能已完成/取消），请刷新后重试",
                 job.id
             )));
+        }
+        if job.state.is_terminal() {
+            if let Some(hook) = &self.terminal_hook {
+                hook.on_terminal(job);
+            }
         }
         self.publish(job);
         Ok(())
@@ -250,6 +369,21 @@ impl JobService {
         self.events
             .publish(EventTopic::Jobs, Some(job.project_id.to_string()));
     }
+}
+
+fn has_review_internal_keys(input: &serde_json::Value) -> bool {
+    input
+        .as_object()
+        .is_some_and(|object| object.keys().any(|key| is_review_internal_key(key)))
+}
+
+fn is_review_internal_key(key: &str) -> bool {
+    matches!(
+        key,
+        crate::review_check::REVIEW_AUTO_CHECK_KEY
+            | crate::review_check::REVIEW_SESSION_ID_KEY
+            | crate::review_check::REVIEW_SAMPLE_INTERVAL_KEY
+    )
 }
 
 fn prepare_job_input(
@@ -275,6 +409,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::Mutex;
 
+    use sdw_domain::ids::AssetId;
     use sdw_domain::job::JobState;
     use serde_json::json;
 
@@ -305,11 +440,7 @@ mod tests {
             Ok(rows
                 .values()
                 .filter(|j| project_id.map(|p| j.project_id == *p).unwrap_or(true))
-                .filter(|j| {
-                    after
-                        .map(|a| j.id.to_string() > a.to_string())
-                        .unwrap_or(true)
-                })
+                .filter(|j| after.map(|a| j.id.to_string().as_str() > a).unwrap_or(true))
                 .take(limit)
                 .cloned()
                 .collect())
@@ -341,6 +472,18 @@ mod tests {
                 .map_err(|e| crate::ports::RepoError::Other(e.to_string()))?;
             rows.insert(job.id.to_string(), job.clone());
             Ok(Some(job))
+        }
+
+        fn delete(&self, id: &JobId) -> RepoResult<bool> {
+            let mut rows = self.rows.lock().unwrap();
+            let Some(job) = rows.get(&id.to_string()) else {
+                return Ok(false);
+            };
+            if job.state == JobState::Running {
+                return Ok(false);
+            }
+            rows.remove(&id.to_string());
+            Ok(true)
         }
     }
 
@@ -376,6 +519,42 @@ mod tests {
         assert_eq!(running.state, JobState::Running);
         let done = svc.complete(job.id, json!({"asset_id": "a"})).unwrap();
         assert_eq!(done.state, JobState::Succeeded);
+    }
+
+    #[test]
+    fn external_jobs_cannot_set_review_internal_fields_or_revise_checks() {
+        let (svc, _) = service();
+        let project_id = ProjectId::new();
+        let error = svc
+            .create(NewJob {
+                project_id,
+                kind: JobKind::Vision,
+                input: json!({
+                    "asset_id": AssetId::new().to_string(),
+                    "review_auto_check": true
+                }),
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("系统保留字段"));
+
+        let internal = svc
+            .create_internal(NewJob {
+                project_id,
+                kind: JobKind::Vision,
+                input: json!({
+                    "asset_id": AssetId::new().to_string(),
+                    "review_auto_check": true,
+                    "review_session_id": AgentSessionId::new().to_string(),
+                    "sample_interval_s": 0.2
+                }),
+            })
+            .unwrap();
+        let error = svc
+            .revise(project_id, internal.id, json!({"prompt": "篡改检查"}))
+            .unwrap_err();
+        assert!(error.to_string().contains("自动检查作业"));
+        let error = svc.delete(internal.id, true).unwrap_err();
+        assert!(error.to_string().contains("不能手动删除"));
     }
 
     #[test]
@@ -436,6 +615,29 @@ mod tests {
     }
 
     #[test]
+    fn delete_requires_confirmation_and_rejects_running() {
+        let (svc, _) = service();
+        let job = svc
+            .create(NewJob {
+                project_id: ProjectId::new(),
+                kind: JobKind::Text,
+                input: json!({"prompt": "delete me"}),
+            })
+            .unwrap();
+
+        assert!(svc.delete(job.id, false).is_err());
+        assert_eq!(svc.get(job.id).unwrap().state, JobState::Queued);
+
+        svc.claim(job.id).unwrap();
+        assert!(svc.delete(job.id, true).is_err());
+        assert_eq!(svc.get(job.id).unwrap().state, JobState::Running);
+
+        svc.cancel(job.id).unwrap();
+        svc.delete(job.id, true).unwrap();
+        assert!(svc.get(job.id).is_err());
+    }
+
+    #[test]
     fn retry_only_attaches_a_new_revision_when_the_prompt_changes() {
         let (svc, _) = service();
         let job = svc
@@ -486,5 +688,33 @@ mod tests {
             plain_retry.input["prompt_session_id"],
             job.input["prompt_session_id"]
         );
+    }
+
+    #[test]
+    fn revise_cancels_running_job_and_queues_modified_replacement() {
+        let (svc, _) = service();
+        let project = ProjectId::new();
+        let job = svc
+            .create(NewJob {
+                project_id: project,
+                kind: JobKind::Image,
+                input: json!({"prompt": "running", "seed": 1}),
+            })
+            .unwrap();
+        svc.claim(job.id).unwrap();
+
+        let (next, previous) = svc
+            .revise(project, job.id, json!({"prompt": "new", "seed": 2}))
+            .unwrap();
+        assert_eq!(previous.id, job.id);
+        assert_eq!(svc.get(job.id).unwrap().state, JobState::Cancelled);
+        assert_eq!(next.state, JobState::Queued);
+        assert_eq!(next.input["prompt"], "new");
+        assert_eq!(next.input["seed"], 2);
+        assert_eq!(next.input["revision_of"], job.id.to_string());
+        assert_eq!(next.input["revision_request"], "new");
+        assert!(svc
+            .revise(ProjectId::new(), next.id, json!({"prompt": "x"}))
+            .is_err());
     }
 }

@@ -6,16 +6,20 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::Json;
 
+use sdw_app::error::AppError;
 use sdw_contract::dto::{
-    AssetResponse, BlockoutResponse, BlockoutSaveRequest, BlockoutScene, BlockoutVideoRequest,
-    BlockoutVideoResponse,
+    AssetResponse, BlockoutFrameQuery, BlockoutResponse, BlockoutSaveRequest, BlockoutScene,
+    BlockoutVideoRequest, BlockoutVideoResponse,
 };
 use sdw_contract::envelope::Data;
 use sdw_domain::ids::ProjectId;
+use sdw_domain::DomainError;
 
 use crate::http::error::{from_app, HttpError};
-use crate::http::extractors::{ApiJson, IdPath, ReqId};
+use crate::http::extractors::{ApiBytes, ApiJson, ApiQuery, IdPath, ReqId};
 use crate::state::AppState;
+
+use super::assets::asset_response;
 
 pub async fn get(
     State(state): State<Arc<AppState>>,
@@ -69,6 +73,84 @@ pub async fn save(
     )))
 }
 
+/// 白模帧由前端 WebGL 渲染，标签参数只接受结构化帧字段，并由后端生成标签。
+pub async fn upload_frame(
+    State(state): State<Arc<AppState>>,
+    IdPath(project_id): IdPath<ProjectId>,
+    ApiQuery(query): ApiQuery<BlockoutFrameQuery>,
+    req: ReqId,
+    ApiBytes(bytes): ApiBytes,
+) -> Result<(StatusCode, Json<Data<AssetResponse>>), HttpError> {
+    let labels = blockout_frame_labels(&query).map_err(|e| from_app(e, &req.0))?;
+    let outcome = state
+        .assets
+        .import(project_id, &query.filename, &bytes)
+        .map_err(|e| from_app(e, &req.0))?;
+    state
+        .assets
+        .add_system_labels(outcome.asset.id, "blockout", &labels)
+        .map_err(|e| from_app(e, &req.0))?;
+    let status = if outcome.deduplicated {
+        StatusCode::OK
+    } else {
+        StatusCode::CREATED
+    };
+    let asset = asset_response(&state, &outcome.asset).map_err(|e| from_app(e, &req.0))?;
+    Ok((status, Json(Data::with_request_id(asset, req.0))))
+}
+
+fn blockout_frame_labels(query: &BlockoutFrameQuery) -> Result<Vec<(String, String)>, AppError> {
+    let mode = query.mode.as_str();
+    if !matches!(mode, "current" | "keys" | "sequence") {
+        return Err(AppError::Domain(DomainError::validation(
+            "白模出图模式必须是 current、keys 或 sequence",
+        )));
+    }
+    let channel = query.channel.as_deref().unwrap_or("rgb");
+    if !matches!(channel, "rgb" | "depth" | "normal") {
+        return Err(AppError::Domain(DomainError::validation(
+            "白模出图通道必须是 rgb、depth 或 normal",
+        )));
+    }
+    if query.revision.is_some_and(|revision| revision < 0) {
+        return Err(AppError::Domain(DomainError::validation(
+            "白模 revision 不能为负数",
+        )));
+    }
+
+    let mut labels = vec![
+        ("origin".to_string(), "blockout".to_string()),
+        ("blockout_channel".to_string(), channel.to_string()),
+    ];
+    if let Some(revision) = query.revision.filter(|revision| *revision > 0) {
+        labels.push(("blockout_revision".to_string(), revision.to_string()));
+    }
+    if mode == "current" {
+        return Ok(labels);
+    }
+    let index = query.index.ok_or_else(|| {
+        AppError::Domain(DomainError::validation(
+            "白模关键帧或序列出图必须提供 index",
+        ))
+    })?;
+    labels.push((
+        "blockout_anim".to_string(),
+        if mode == "keys" { "key" } else { "sequence" }.to_string(),
+    ));
+    labels.push((
+        if mode == "keys" {
+            "blockout_key_index".to_string()
+        } else {
+            "blockout_frame_index".to_string()
+        },
+        index.to_string(),
+    ));
+    if let Some(time_ms) = query.time_ms {
+        labels.push(("blockout_time_ms".to_string(), time_ms.to_string()));
+    }
+    Ok(labels)
+}
+
 /// 白模运镜序列 → MP4：帧按顺序等比采样，合成结果作为视频素材入库。
 pub async fn compose_video(
     State(state): State<Arc<AppState>>,
@@ -89,11 +171,12 @@ pub async fn compose_video(
             body.revision,
         )
         .map_err(|e| from_app(e, &req.0))?;
+    let asset = asset_response(&state, &outcome.asset).map_err(|e| from_app(e, &req.0))?;
     Ok((
         StatusCode::CREATED,
         Json(Data::with_request_id(
             BlockoutVideoResponse {
-                asset: AssetResponse::from(&outcome.asset),
+                asset,
                 fps: outcome.fps,
                 frames: outcome.frames,
                 duration_ms: outcome.duration_ms,

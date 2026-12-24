@@ -337,7 +337,7 @@ pub fn add_track(doc: &mut Value, kind: &str) -> String {
     id
 }
 
-fn ensure_track<'a>(doc: &'a mut Value, kind: &str) -> usize {
+fn ensure_track(doc: &mut Value, kind: &str) -> usize {
     normalize(doc);
     let existing = tracks(doc)
         .iter()
@@ -502,7 +502,57 @@ fn neighbor_bounds(track: &Value, clip_id: &str) -> (Option<i64>, Option<i64>) {
     (prev_end, next_start)
 }
 
-/// 拖动移动片段；会限制在轨道内且不与其它片段重叠。返回实际是否移动。
+fn nearest_gap_start(track: &Value, ignore: Option<&str>, duration: i64, desired: i64) -> i64 {
+    let duration = duration.max(MIN_CLIP_MS);
+    let limit = MAX_CLIP_MS.max(duration);
+    let desired = desired.clamp(0, limit - duration);
+    let mut occupied: Vec<(i64, i64)> = track
+        .get("clips")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|clip| ignore != clip.get("id").and_then(Value::as_str))
+        .map(|clip| {
+            let start = clip_start(clip).clamp(0, limit);
+            let end = (start + clip_duration(clip).max(MIN_CLIP_MS)).clamp(start, limit);
+            (start, end)
+        })
+        .collect();
+    occupied.sort_by_key(|(start, end)| (*start, *end));
+
+    let mut gaps = Vec::new();
+    let mut cursor = 0;
+    for (start, end) in occupied {
+        if start > cursor {
+            gaps.push((cursor, start));
+        }
+        cursor = cursor.max(end);
+    }
+    if cursor < limit {
+        gaps.push((cursor, limit));
+    }
+
+    gaps.into_iter()
+        .filter(|(start, end)| end.saturating_sub(*start) >= duration)
+        .map(|(start, end)| {
+            let latest = end - duration;
+            desired.clamp(start, latest)
+        })
+        .min_by_key(|candidate| candidate.abs_diff(desired))
+        .unwrap_or(0)
+}
+
+/// 轨道内最靠近目标时间的可用空位；不要求落在原片段前后邻接区间内。
+fn nearest_gap_start_for_clip(
+    track: &Value,
+    clip_id: &str,
+    duration: i64,
+    desired_start: i64,
+) -> i64 {
+    nearest_gap_start(track, Some(clip_id), duration, desired_start)
+}
+
+/// 拖动移动片段：按目标时间寻找最近空位，允许越过已有片段落到后方。
 pub fn move_clip(doc: &mut Value, clip_id: &str, desired_start: i64) -> bool {
     let Some((ti, ci)) = find_clip(doc, clip_id) else {
         return false;
@@ -514,18 +564,8 @@ pub fn move_clip(doc: &mut Value, clip_id: &str, desired_start: i64) -> bool {
     let clip = &track["clips"][ci];
     let duration = clip_duration(clip);
     let current = clip_start(clip);
-    let (prev, next) = neighbor_bounds(track, clip_id);
-    let min_start = prev.unwrap_or(0);
-    let max_start = next.map(|n| n - duration).unwrap_or(MAX_CLIP_MS - duration);
-    let mut target = desired_start.max(min_start).min(max_start.max(min_start));
-    if target < 0 {
-        target = 0;
-    }
-    // 如果因为邻接片段约束无法移动到期望位置（并且与原位置冲突），保持原位。
+    let target = nearest_gap_start_for_clip(track, clip_id, duration, desired_start);
     if target == current {
-        return false;
-    }
-    if overlaps(track, target, duration, Some(clip_id)) {
         return false;
     }
     if let Some(c) = find_clip_mut(doc, clip_id) {
@@ -571,10 +611,10 @@ pub fn trim_left(doc: &mut Value, clip_id: &str, desired_start: i64) -> bool {
             }
         }
         // 转场时长不超过片段时长
-        if let Some(tr) = c.get_mut("transition").and_then(Value::as_object_mut) {
-            if tr.get("duration_ms").and_then(Value::as_i64).unwrap_or(0) > new_duration {
-                tr.insert("duration_ms".into(), json!(new_duration));
-            }
+        if let Some(tr) = c.get_mut("transition").and_then(Value::as_object_mut)
+            && tr.get("duration_ms").and_then(Value::as_i64).unwrap_or(0) > new_duration
+        {
+            tr.insert("duration_ms".into(), json!(new_duration));
         }
         true
     } else {
@@ -609,10 +649,10 @@ pub fn trim_right(doc: &mut Value, clip_id: &str, desired_duration: i64) -> bool
                 c[key] = json!(target);
             }
         }
-        if let Some(tr) = c.get_mut("transition").and_then(Value::as_object_mut) {
-            if tr.get("duration_ms").and_then(Value::as_i64).unwrap_or(0) > target {
-                tr.insert("duration_ms".into(), json!(target));
-            }
+        if let Some(tr) = c.get_mut("transition").and_then(Value::as_object_mut)
+            && tr.get("duration_ms").and_then(Value::as_i64).unwrap_or(0) > target
+        {
+            tr.insert("duration_ms".into(), json!(target));
         }
         true
     } else {
@@ -681,9 +721,10 @@ pub fn set_text(doc: &mut Value, clip_id: &str, text: &str) -> bool {
         return false;
     };
     c["text"] = json!(text);
-    if c.get("label").is_none() || c.get("kind").is_none() || c.get("asset_id").is_none() {
-        c["label"] = json!(text);
-    } else if c.get("asset_id").map(Value::is_null).unwrap_or(false) {
+    if c.get("label").is_none()
+        || c.get("kind").is_none()
+        || c.get("asset_id").is_none_or(Value::is_null)
+    {
         c["label"] = json!(text);
     }
     true
@@ -838,7 +879,7 @@ pub fn ripple_delete(doc: &mut Value, clip_id: &str) -> bool {
     true
 }
 
-/// 跨轨移动：目标轨道类型不匹配或锁定时退化为同轨移动。
+/// 跨轨移动：在目标轨道寻找离释放位置最近的可用空位。
 pub fn move_clip_to_track(
     doc: &mut Value,
     clip_id: &str,
@@ -848,30 +889,55 @@ pub fn move_clip_to_track(
     let Some((ti, ci)) = find_clip(doc, clip_id) else {
         return false;
     };
-    if ti == target_track || target_track >= tracks(doc).len() {
-        return move_clip(doc, clip_id, desired_start);
-    }
     if track_flag(&tracks(doc)[ti], "locked")
+        || target_track >= tracks(doc).len()
         || track_flag(&tracks(doc)[target_track], "locked")
         || track_kind(&tracks(doc)[ti]) != track_kind(&tracks(doc)[target_track])
     {
+        return false;
+    }
+    if ti == target_track {
         return move_clip(doc, clip_id, desired_start);
     }
     let mut clip = tracks(doc)[ti]["clips"][ci].clone();
     let duration = clip_duration(&clip);
-    let mut start = desired_start.max(0);
-    if overlaps(&tracks(doc)[target_track], start, duration, None) {
-        start = track_end(&tracks(doc)[target_track]);
-    }
+    let start = nearest_gap_start(&tracks(doc)[target_track], None, duration, desired_start);
     clip["start_ms"] = json!(start);
     if let Some(clips) = doc["tracks"][ti]["clips"].as_array_mut() {
         clips.remove(ci);
     }
     if let Some(clips) = doc["tracks"][target_track]["clips"].as_array_mut() {
         clips.push(clip);
-        clips.sort_by_key(|clip| clip_start(clip));
+        clips.sort_by_key(clip_start);
     }
     true
+}
+
+/// 按垂直拖动距离找最近的同类型未锁定轨道；超出容差返回 `None`，松开时应移除片段。
+pub fn nearest_track_for_vertical_delta(
+    doc: &Value,
+    source_track: usize,
+    delta_y: f32,
+    row_pitch: f32,
+    tolerance: f32,
+) -> Option<usize> {
+    let source = tracks(doc).get(source_track)?;
+    let kind = track_kind(source);
+    tracks(doc)
+        .iter()
+        .enumerate()
+        .filter(|(_, track)| track_kind(track) == kind && !track_flag(track, "locked"))
+        .map(|(index, _)| {
+            let expected = (index as i32 - source_track as i32) as f32 * row_pitch;
+            (index, (delta_y - expected).abs())
+        })
+        .filter(|(_, distance)| *distance <= tolerance)
+        .min_by(|left, right| {
+            left.1
+                .total_cmp(&right.1)
+                .then_with(|| left.0.cmp(&right.0))
+        })
+        .map(|(index, _)| index)
 }
 
 /// 吸附候选时间点：0、播放头以及其它片段的首尾。
@@ -920,10 +986,11 @@ pub fn split_all(doc: &mut Value, at_ms: i64) -> usize {
         {
             let start = clip_start(clip);
             let end = start + clip_duration(clip);
-            if at_ms > start + MIN_CLIP_MS && at_ms < end - MIN_CLIP_MS {
-                if let Some(id) = clip.get("id").and_then(Value::as_str) {
-                    ids.push(id.to_string());
-                }
+            if at_ms > start + MIN_CLIP_MS
+                && at_ms < end - MIN_CLIP_MS
+                && let Some(id) = clip.get("id").and_then(Value::as_str)
+            {
+                ids.push(id.to_string());
             }
         }
     }
@@ -970,7 +1037,7 @@ mod tests {
         assert_eq!(clip_count(&doc), 2);
         let text_id = add_text_clip(&mut doc, "字幕", 0).unwrap();
         assert_eq!(track_kind_of_clip(&doc, &text_id).as_deref(), Some("text"));
-        assert_eq!(set_text(&mut doc, &text_id, "新字幕"), true);
+        assert!(set_text(&mut doc, &text_id, "新字幕"));
     }
 
     #[test]
@@ -1037,6 +1104,50 @@ mod tests {
         let (ti, _) = find_clip(&doc, &c2).unwrap();
         assert_eq!(ti, 1);
         assert_eq!(clip_start(&clip_value(&doc, &c2).unwrap()), 3000);
+    }
+
+    #[test]
+    fn move_clip_can_cross_neighbors_and_choose_the_nearest_gap() {
+        let mut doc = sample_doc();
+        let c2 = add_asset_clip(&mut doc, "a2", "video", "two", 3000).unwrap();
+        assert_eq!(clip_start(&clip_value(&doc, &c2).unwrap()), 3000);
+
+        assert!(move_clip(&mut doc, "c1", 4000));
+        assert_eq!(
+            clip_start(&clip_value(&doc, "c1").unwrap()),
+            6000,
+            "the gap after c2 is closer than the gap before it"
+        );
+
+        assert!(move_clip(&mut doc, "c1", 0));
+        assert_eq!(
+            clip_start(&clip_value(&doc, "c1").unwrap()),
+            0,
+            "the now-empty leading gap is an exact fit"
+        );
+    }
+
+    #[test]
+    fn nearest_track_uses_vertical_distance_and_ignores_other_track_kinds() {
+        let doc = json!({
+            "tracks": [
+                { "id": "v1", "kind": "video", "clips": [] },
+                { "id": "a1", "kind": "audio", "clips": [] },
+                { "id": "v2", "kind": "video", "clips": [] }
+            ]
+        });
+        assert_eq!(
+            nearest_track_for_vertical_delta(&doc, 0, 40.0, 65.0, 44.0),
+            Some(0)
+        );
+        assert_eq!(
+            nearest_track_for_vertical_delta(&doc, 0, 90.0, 65.0, 44.0),
+            Some(2)
+        );
+        assert_eq!(
+            nearest_track_for_vertical_delta(&doc, 0, 190.0, 65.0, 44.0),
+            None
+        );
     }
 
     #[test]

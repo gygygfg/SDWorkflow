@@ -27,7 +27,13 @@
   "size": 3641428,
   "signer_sha256": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
   "notes": "修复……",
-  "published_at": "2026-12-07T00:00:00Z"
+  "published_at": "2026-12-07T00:00:00Z",
+  "mobile": {
+    "version": "2.0.0-alpha.2+sdworkflow.a1b2c3d4",
+    "url": "https://updates.example.com/SDWorkflow-2.0.0-alpha.2-a1b2c3d4.apk",
+    "sha256": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+    "size": 43000000
+  }
 }
 ```
 
@@ -39,6 +45,9 @@
 - `signer_sha256`：可选，签名证书叶子 SHA-256（64 位十六进制）。发布脚本会自动写入
   当前安装包的签名指纹；用于在系统不信任自签证书链时做固定指纹校验。
 - `notes` / `published_at`：可选，只用于展示。
+- `mobile`：可选，Android 安装包信息；`version` 必须与顶层桌面端版本一致。
+  Android `versionName`、客户端内嵌版本和安装包文件名复用同一个 `SDW_VERSION`，
+  不再提供独立的移动端版本号覆盖。
 
 清单本身不受 `size` 限制之外的约束，最大 64 KB。
 
@@ -134,14 +143,17 @@ sdwd update apply
 |---|---|---|
 | GET | `/api/v1/update/status` | 最近一次缓存状态；不联网 |
 | POST | `/api/v1/update/check` | 拉清单并更新缓存 |
-| POST | `/api/v1/update/apply` | 重新检查、下载、校验并启动安装器 |
+| POST | `/api/v1/update/apply?target=desktop` | 重新检查、下载、校验并启动桌面安装器（默认） |
+| POST | `/api/v1/update/apply?target=mobile` | 校验移动端 APK 信息；由手机端自行下载安装 |
 
 全部需要鉴权（与其它业务接口一致）。请求体为空，不接受 URL/版本参数。
+已配对移动端可以触发桌面端更新，也可以拉取自身 APK 信息；桌面端只提供桌面端更新入口。
 
 ### UI
 
-“配置”页底部有“更新”面板：显示当前版本、检查更新、下载并安装。
-只有显式 `SDW_UPDATE_URL=` 关闭时才显示提示，不报错。
+“配置 → 更新”面板：桌面端只显示桌面端更新；Android 端显示“更新桌面端”和
+“更新移动端”，可分别更新电脑和手机自身。只有显式 `SDW_UPDATE_URL=` 关闭时才显示提示，
+不报错。
 
 ## 安全边界
 
@@ -172,9 +184,10 @@ sdwd update apply
    （`SDW_CODESIGN_PFX` 或 `SDW_CODESIGN_CERT` + `SDW_CODESIGN_KEY`）、清单签名密钥
    （`SDW_UPDATE_SIGNING_KEY` / `SDW_UPDATE_PUBKEY_FILE`）。发布站点目录可用
    `SDW_UPDATE_SITE` 指定，默认 `/srv/sdw-update`。
-2. 执行 `scripts/build-installers.sh --notes "…"`。脚本构建并签名 Windows 安装包
-   （版本已带打包时间哈希），把版本/哈希/校验和写入 `dist/installers/BUILD.txt` 与
-   `SHA256SUMS.txt`，随后自动调用 `scripts/update/publish.sh`。
+2. 执行 `scripts/build-installers.sh --notes "…"`。脚本构建并签名 Windows 安装包与
+   Android APK（版本已带打包时间哈希），把版本/哈希/校验和写入
+   `dist/installers/BUILD.txt` 与 `SHA256SUMS.txt`，随后自动调用
+   `scripts/update/publish.sh` 并把 APK 写入清单的 `mobile` 字段。
 3. `publish.sh` 先强制校验安装包 Authenticode 证书链与叶子证书指纹，再计算
    `sha256`/`size`、写入 `signer_sha256`，用 Ed25519 私钥签清单并用公钥回验；
    校验通过后才写入站点的 `releases/<version>/` 和稳定入口，成功后

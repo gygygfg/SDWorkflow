@@ -434,6 +434,46 @@ pub(crate) struct AndroidSurface {
 
 #[cfg(target_os = "android")]
 impl AndroidSurface {
+    fn present_busy(&self) -> bool {
+        self.present
+            .as_ref()
+            .is_some_and(crate::frame::present_worker::PresentWorker::is_busy)
+    }
+
+    fn retry_timeout_without_backoff(&self, missed: Missed) -> bool {
+        matches!(missed, Missed::Timeout) && self.is_vulkan && Self::gpu_is_software(&self.gpu)
+    }
+
+    fn gpu_is_software(gpu: &Gpu) -> bool {
+        let info = gpu.adapter.get_info();
+        matches!(info.device_type, wgpu::DeviceType::Cpu) || {
+            let name = info.name.to_ascii_lowercase();
+            ["swiftshader", "lavapipe", "llvmpipe", "softpipe", "swrast", "warp"]
+                .iter()
+                .any(|needle| name.contains(needle))
+        }
+    }
+
+    fn effective_scale(gpu: &Gpu, scale: f32) -> f32 {
+        let scale = if scale.is_finite() && scale > 0.0 {
+            scale.max(1.0)
+        } else {
+            1.0
+        };
+        if Self::gpu_is_software(gpu) { 1.0 } else { scale }
+    }
+
+    fn cap_vulkan_acquire_timeout(
+        surface: &wgpu::Surface<'static>,
+        timeout: Option<Duration>,
+    ) {
+        // SAFETY: stages a one-shot timeout on the active HAL Vulkan swapchain; no handles escape.
+        let _ = unsafe { surface.as_hal::<wgpu::hal::api::Vulkan>() }.is_some_and(|surface| {
+            let surface: &wgpu::hal::vulkan::Surface = &surface;
+            surface.set_next_acquire_timeout(timeout)
+        });
+    }
+
     /// Creates the shared GPU/surface wrapper from an `ANativeWindow *`.
     ///
     /// # Safety
@@ -504,13 +544,15 @@ impl AndroidSurface {
         transparent: bool,
         present_mode: Option<wgpu::PresentMode>,
     ) -> Result<(wgpu::SurfaceConfiguration, Option<crate::render::surface_alpha::AlphaSurface>, bool, (f32, f32), f32), String> {
-        let scale = scale.max(1.0);
+        let scale = Self::effective_scale(gpu, scale);
         let max_dim = gpu.device.limits().max_texture_dimension_2d.max(1);
         let px_w = ((viewport.0.max(1.0) * scale).round() as u32).clamp(1, max_dim);
         let px_h = ((viewport.1.max(1.0) * scale).round() as u32).clamp(1, max_dim);
         let (mut config, translucent) = crate::window::surface_config_with_present_mode(
             surface, &gpu.adapter, (px_w, px_h), srgb_blend, ANDROID_FRAME_CALLBACK_PACED,
-            false, crate::WideColorBlend::Linear, true, present_mode, crate::window::FRAME_LATENCY,
+            false, crate::WideColorBlend::Linear, true,
+            Some(present_mode.unwrap_or(wgpu::PresentMode::Fifo)),
+            crate::window::FRAME_LATENCY,
         )
         .ok_or_else(|| "Android ANativeWindow has no supported wgpu surface configuration".to_owned())?;
         let alpha = select_surface_alpha(
@@ -737,7 +779,7 @@ impl AndroidSurface {
             self.suspended = true;
             return None;
         }
-        let scale = scale.max(1.0);
+        let scale = Self::effective_scale(&self.gpu, scale);
         let max_dim = self.gpu.device.limits().max_texture_dimension_2d.max(1);
         let px_w = ((viewport.0 * scale).round() as u32).clamp(1, max_dim);
         let px_h = ((viewport.1 * scale).round() as u32).clamp(1, max_dim);

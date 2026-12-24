@@ -29,6 +29,24 @@ pub struct BlockoutResponse {
     pub template: BlockoutScene,
 }
 
+/// 前端渲染出的白模帧上传参数。标签由后端按这些参数生成，不接受直接传 key/value。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct BlockoutFrameQuery {
+    pub filename: String,
+    /// current / keys / sequence
+    pub mode: String,
+    /// rgb / depth / normal，默认 rgb。
+    #[serde(default)]
+    pub channel: Option<String>,
+    #[serde(default)]
+    pub revision: Option<i64>,
+    /// keys/sequence 模式下的帧序号。
+    #[serde(default)]
+    pub index: Option<u64>,
+    #[serde(default)]
+    pub time_ms: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct BlockoutVideoRequest {
     /// 按播放顺序排列的运镜帧（必须是本工程的图片素材）。

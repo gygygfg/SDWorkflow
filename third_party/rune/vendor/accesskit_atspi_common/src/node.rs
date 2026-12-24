@@ -122,12 +122,7 @@ fn advance_past_occupied(
     }
 }
 
-fn scan_table_row(
-    node: NodeRef<'_>,
-    row_idx: usize,
-    col_cursor: &mut usize,
-    scan: &mut TableScan,
-) {
+fn scan_table_row(node: NodeRef<'_>, row_idx: usize, col_cursor: &mut usize, scan: &mut TableScan) {
     for child in node.filtered_children(&filter) {
         let role = child.role();
         if is_table_role(role) {
@@ -679,7 +674,10 @@ impl NodeWrapper<'_> {
         // reads ("heading level 2") and its heading-by-level keys go by. Rune sets AccessKit's
         // level one less (`a11y/node.rs`), and ARIA's default is 2.
         if self.0.role() == Role::Heading {
-            attributes.insert("level", self.0.level().map_or(2, |l| l + 1).clamp(1, 9).to_string());
+            attributes.insert(
+                "level",
+                self.0.level().map_or(2, |l| l + 1).clamp(1, 9).to_string(),
+            );
         }
 
         attributes
@@ -2210,12 +2208,8 @@ impl PlatformNode {
             });
             Ok((
                 result,
-                run_start
-                    .try_into()
-                    .map_err(|_| Error::TooManyCharacters)?,
-                run_end
-                    .try_into()
-                    .map_err(|_| Error::TooManyCharacters)?,
+                run_start.try_into().map_err(|_| Error::TooManyCharacters)?,
+                run_end.try_into().map_err(|_| Error::TooManyCharacters)?,
             ))
         })
     }
@@ -2698,15 +2692,50 @@ mod tests {
             NodeWrapper(&node).attributes()
         };
 
-        assert_eq!(attrs("tree").get("setsize"), None, "tree container must not report its own children count");
-        assert_eq!(attrs("level1").get("setsize").map(String::as_str), Some("2"), "level-1 treeitem reads its own size");
-        assert_eq!(attrs("level2").get("setsize").map(String::as_str), Some("3"), "level-2 treeitem overrides the tree container's size");
-        assert_eq!(attrs("level2").get("posinset").map(String::as_str), Some("3"));
-        assert_eq!(attrs("listbox").get("setsize"), None, "listbox container must not report its own children count");
-        assert_eq!(attrs("option").get("setsize").map(String::as_str), Some("4"), "unlevelled option falls back to container size");
-        assert_eq!(attrs("treegrid").get("setsize"), None, "treegrid container must not report its own children count");
-        assert_eq!(attrs("row").get("setsize").map(String::as_str), Some("5"), "levelled treegrid row reads its own size");
-        assert_eq!(attrs("group").get("setsize"), None, "group container must not report its own children count");
+        assert_eq!(
+            attrs("tree").get("setsize"),
+            None,
+            "tree container must not report its own children count"
+        );
+        assert_eq!(
+            attrs("level1").get("setsize").map(String::as_str),
+            Some("2"),
+            "level-1 treeitem reads its own size"
+        );
+        assert_eq!(
+            attrs("level2").get("setsize").map(String::as_str),
+            Some("3"),
+            "level-2 treeitem overrides the tree container's size"
+        );
+        assert_eq!(
+            attrs("level2").get("posinset").map(String::as_str),
+            Some("3")
+        );
+        assert_eq!(
+            attrs("listbox").get("setsize"),
+            None,
+            "listbox container must not report its own children count"
+        );
+        assert_eq!(
+            attrs("option").get("setsize").map(String::as_str),
+            Some("4"),
+            "unlevelled option falls back to container size"
+        );
+        assert_eq!(
+            attrs("treegrid").get("setsize"),
+            None,
+            "treegrid container must not report its own children count"
+        );
+        assert_eq!(
+            attrs("row").get("setsize").map(String::as_str),
+            Some("5"),
+            "levelled treegrid row reads its own size"
+        );
+        assert_eq!(
+            attrs("group").get("setsize"),
+            None,
+            "group container must not report its own children count"
+        );
     }
 
     #[test]
@@ -2725,20 +2754,39 @@ mod tests {
         item.set_author_id("item");
         item.set_level(1);
         let update = TreeUpdate {
-            nodes: vec![(NodeId(0), root), (NodeId(1), h1), (NodeId(2), h6), (NodeId(3), plain), (NodeId(4), item)],
+            nodes: vec![
+                (NodeId(0), root),
+                (NodeId(1), h1),
+                (NodeId(2), h6),
+                (NodeId(3), plain),
+                (NodeId(4), item),
+            ],
             tree: Some(TreeInfo::new(NodeId(0))),
             tree_id: TreeId::ROOT,
             focus: NodeId(0),
         };
         let t = Tree::new(update, false);
         let attrs = |key: &str| {
-            let node = t.state().root().children().find(|c| c.author_id() == Some(key)).unwrap();
+            let node = t
+                .state()
+                .root()
+                .children()
+                .find(|c| c.author_id() == Some(key))
+                .unwrap();
             NodeWrapper(&node).attributes()
         };
         assert_eq!(attrs("h1").get("level").map(String::as_str), Some("1"));
         assert_eq!(attrs("h6").get("level").map(String::as_str), Some("6"));
-        assert_eq!(attrs("plain").get("level").map(String::as_str), Some("2"), "ARIA's default heading level");
-        assert_eq!(attrs("item").get("level"), None, "only headings report a level");
+        assert_eq!(
+            attrs("plain").get("level").map(String::as_str),
+            Some("2"),
+            "ARIA's default heading level"
+        );
+        assert_eq!(
+            attrs("item").get("level"),
+            None,
+            "only headings report a level"
+        );
     }
 
     #[test]
@@ -2754,7 +2802,11 @@ mod tests {
             ("true", Some(AriaCurrent::True), Some("true")),
         ];
         let mut root = Node::new(Role::Window);
-        root.set_children((1..=cases.len()).map(|i| NodeId(i as u64)).collect::<Vec<_>>());
+        root.set_children(
+            (1..=cases.len())
+                .map(|i| NodeId(i as u64))
+                .collect::<Vec<_>>(),
+        );
         let mut nodes = vec![(NodeId(0), root)];
         for (idx, (key, cur, _)) in cases.iter().enumerate() {
             let mut n = Node::new(Role::Link);
@@ -2772,9 +2824,18 @@ mod tests {
         };
         let t = Tree::new(update, false);
         for (key, _, expected) in cases {
-            let node = t.state().root().children().find(|c| c.author_id() == Some(key)).unwrap();
+            let node = t
+                .state()
+                .root()
+                .children()
+                .find(|c| c.author_id() == Some(key))
+                .unwrap();
             let attrs = NodeWrapper(&node).attributes();
-            assert_eq!(attrs.get("current").map(String::as_str), expected, "current attribute mismatch for {key}");
+            assert_eq!(
+                attrs.get("current").map(String::as_str),
+                expected,
+                "current attribute mismatch for {key}"
+            );
         }
     }
 
@@ -2787,17 +2848,24 @@ mod tests {
         row.set_author_id("row");
         row.add_action(Action::CustomAction);
         row.set_custom_actions(vec![
-            accesskit::CustomAction { id: 10, description: "Open".into() },
-            accesskit::CustomAction { id: 20, description: "More".into() },
+            accesskit::CustomAction {
+                id: 10,
+                description: "Open".into(),
+            },
+            accesskit::CustomAction {
+                id: 20,
+                description: "More".into(),
+            },
         ]);
 
         let mut btn = Node::new(Role::Button);
         btn.set_author_id("btn");
         btn.add_action(Action::Click);
         btn.add_action(Action::CustomAction);
-        btn.set_custom_actions(vec![
-            accesskit::CustomAction { id: 30, description: "Pin".into() },
-        ]);
+        btn.set_custom_actions(vec![accesskit::CustomAction {
+            id: 30,
+            description: "Pin".into(),
+        }]);
 
         let update = TreeUpdate {
             nodes: vec![(NodeId(0), root), (NodeId(1), row), (NodeId(2), btn)],
@@ -2930,23 +2998,61 @@ mod tests {
             (NodeId(2), r0),
             (NodeId(3), r1),
             (NodeId(4), r2),
-            (NodeId(10), make_cell(Role::ColumnHeader, "h_item", Some(0), Some(0), None, None)),
-            (NodeId(11), make_cell(Role::ColumnHeader, "h_price", Some(0), Some(1), None, None)),
-            (NodeId(12), make_cell(Role::ColumnHeader, "h_qty", Some(0), Some(2), None, None)),
-            (NodeId(20), make_cell(Role::RowHeader, "r_apples", Some(1), Some(0), None, None)),
-            (NodeId(21), make_cell(Role::Cell, "c_apple_price", Some(1), Some(1), None, None)),
-            (NodeId(22), make_cell(Role::Cell, "c_apple_qty", Some(1), Some(2), None, None)),
-            (NodeId(30), make_cell(Role::RowHeader, "r_pears", Some(2), Some(0), None, None)),
-            (NodeId(31), make_cell(Role::GridCell, "c_pear_price", Some(2), Some(1), None, None)),
-            (NodeId(32), make_cell(Role::GridCell, "c_pear_qty", Some(2), Some(2), None, None)),
+            (
+                NodeId(10),
+                make_cell(Role::ColumnHeader, "h_item", Some(0), Some(0), None, None),
+            ),
+            (
+                NodeId(11),
+                make_cell(Role::ColumnHeader, "h_price", Some(0), Some(1), None, None),
+            ),
+            (
+                NodeId(12),
+                make_cell(Role::ColumnHeader, "h_qty", Some(0), Some(2), None, None),
+            ),
+            (
+                NodeId(20),
+                make_cell(Role::RowHeader, "r_apples", Some(1), Some(0), None, None),
+            ),
+            (
+                NodeId(21),
+                make_cell(Role::Cell, "c_apple_price", Some(1), Some(1), None, None),
+            ),
+            (
+                NodeId(22),
+                make_cell(Role::Cell, "c_apple_qty", Some(1), Some(2), None, None),
+            ),
+            (
+                NodeId(30),
+                make_cell(Role::RowHeader, "r_pears", Some(2), Some(0), None, None),
+            ),
+            (
+                NodeId(31),
+                make_cell(Role::GridCell, "c_pear_price", Some(2), Some(1), None, None),
+            ),
+            (
+                NodeId(32),
+                make_cell(Role::GridCell, "c_pear_qty", Some(2), Some(2), None, None),
+            ),
         ]);
 
         let table_node = node_by_key(&adapter, "table");
         let apple_price = node_by_key(&adapter, "c_apple_price");
-        assert!(apple_price.interfaces().unwrap().contains(Interface::TableCell));
-        assert_eq!(apple_price.table_cell_table().unwrap(), Some(table_node.id()));
+        assert!(
+            apple_price
+                .interfaces()
+                .unwrap()
+                .contains(Interface::TableCell)
+        );
         assert_eq!(
-            header_keys(&adapter, apple_price.table_cell_column_header_cells().unwrap()),
+            apple_price.table_cell_table().unwrap(),
+            Some(table_node.id())
+        );
+        assert_eq!(
+            header_keys(
+                &adapter,
+                apple_price.table_cell_column_header_cells().unwrap()
+            ),
             vec!["h_price"]
         );
         assert_eq!(
@@ -3021,17 +3127,64 @@ mod tests {
             (NodeId(5), r3),
             (NodeId(6), r4),
             (NodeId(7), r5),
-            (NodeId(10), make_cell(Role::ColumnHeader, "corner", Some(0), Some(0), Some(2), None)),
-            (NodeId(11), make_cell(Role::ColumnHeader, "sales", Some(0), Some(1), None, Some(2))),
-            (NodeId(12), make_cell(Role::ColumnHeader, "q1", Some(1), Some(1), None, None)),
-            (NodeId(13), make_cell(Role::ColumnHeader, "q2", Some(1), Some(2), None, None)),
-            (NodeId(20), make_cell(Role::RowHeader, "region_east", Some(2), Some(0), Some(2), None)),
-            (NodeId(21), make_cell(Role::Cell, "east_q1", Some(2), Some(1), None, None)),
-            (NodeId(22), make_cell(Role::Cell, "east_q2", Some(2), Some(2), None, None)),
-            (NodeId(23), make_cell(Role::Cell, "east_total", Some(3), Some(1), None, Some(2))),
-            (NodeId(30), make_cell(Role::RowHeader, "west_a", Some(4), Some(0), None, None)),
-            (NodeId(31), make_cell(Role::Cell, "west_merged", Some(4), Some(1), Some(2), None)),
-            (NodeId(32), make_cell(Role::RowHeader, "west_b", Some(5), Some(0), None, None)),
+            (
+                NodeId(10),
+                make_cell(
+                    Role::ColumnHeader,
+                    "corner",
+                    Some(0),
+                    Some(0),
+                    Some(2),
+                    None,
+                ),
+            ),
+            (
+                NodeId(11),
+                make_cell(Role::ColumnHeader, "sales", Some(0), Some(1), None, Some(2)),
+            ),
+            (
+                NodeId(12),
+                make_cell(Role::ColumnHeader, "q1", Some(1), Some(1), None, None),
+            ),
+            (
+                NodeId(13),
+                make_cell(Role::ColumnHeader, "q2", Some(1), Some(2), None, None),
+            ),
+            (
+                NodeId(20),
+                make_cell(
+                    Role::RowHeader,
+                    "region_east",
+                    Some(2),
+                    Some(0),
+                    Some(2),
+                    None,
+                ),
+            ),
+            (
+                NodeId(21),
+                make_cell(Role::Cell, "east_q1", Some(2), Some(1), None, None),
+            ),
+            (
+                NodeId(22),
+                make_cell(Role::Cell, "east_q2", Some(2), Some(2), None, None),
+            ),
+            (
+                NodeId(23),
+                make_cell(Role::Cell, "east_total", Some(3), Some(1), None, Some(2)),
+            ),
+            (
+                NodeId(30),
+                make_cell(Role::RowHeader, "west_a", Some(4), Some(0), None, None),
+            ),
+            (
+                NodeId(31),
+                make_cell(Role::Cell, "west_merged", Some(4), Some(1), Some(2), None),
+            ),
+            (
+                NodeId(32),
+                make_cell(Role::RowHeader, "west_b", Some(5), Some(0), None, None),
+            ),
         ]);
 
         let east_q1 = node_by_key(&adapter, "east_q1");
@@ -3046,7 +3199,10 @@ mod tests {
 
         let east_total = node_by_key(&adapter, "east_total");
         assert_eq!(
-            header_keys(&adapter, east_total.table_cell_column_header_cells().unwrap()),
+            header_keys(
+                &adapter,
+                east_total.table_cell_column_header_cells().unwrap()
+            ),
             vec!["sales", "q1", "q2"]
         );
         assert_eq!(
@@ -3056,7 +3212,10 @@ mod tests {
 
         let west_merged = node_by_key(&adapter, "west_merged");
         assert_eq!(
-            header_keys(&adapter, west_merged.table_cell_column_header_cells().unwrap()),
+            header_keys(
+                &adapter,
+                west_merged.table_cell_column_header_cells().unwrap()
+            ),
             vec!["sales", "q1"]
         );
         assert_eq!(
@@ -3074,10 +3233,18 @@ mod tests {
         );
         let region_east = node_by_key(&adapter, "region_east");
         assert_eq!(
-            header_keys(&adapter, region_east.table_cell_column_header_cells().unwrap()),
+            header_keys(
+                &adapter,
+                region_east.table_cell_column_header_cells().unwrap()
+            ),
             vec!["corner"]
         );
-        assert!(region_east.table_cell_row_header_cells().unwrap().is_empty());
+        assert!(
+            region_east
+                .table_cell_row_header_cells()
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -3111,22 +3278,46 @@ mod tests {
             (NodeId(1), outer),
             (NodeId(2), or0),
             (NodeId(3), or1),
-            (NodeId(10), make_cell(Role::ColumnHeader, "outer_c0", Some(0), Some(0), None, None)),
-            (NodeId(11), make_cell(Role::ColumnHeader, "outer_c1", Some(0), Some(1), None, None)),
-            (NodeId(12), make_cell(Role::RowHeader, "outer_r1", Some(1), Some(0), None, None)),
+            (
+                NodeId(10),
+                make_cell(Role::ColumnHeader, "outer_c0", Some(0), Some(0), None, None),
+            ),
+            (
+                NodeId(11),
+                make_cell(Role::ColumnHeader, "outer_c1", Some(0), Some(1), None, None),
+            ),
+            (
+                NodeId(12),
+                make_cell(Role::RowHeader, "outer_r1", Some(1), Some(0), None, None),
+            ),
             (NodeId(13), outer_host),
             (NodeId(100), inner),
             (NodeId(101), ir0),
             (NodeId(102), ir1),
-            (NodeId(110), make_cell(Role::ColumnHeader, "inner_c0", Some(0), Some(0), None, None)),
-            (NodeId(111), make_cell(Role::ColumnHeader, "inner_c1", Some(0), Some(1), None, None)),
-            (NodeId(112), make_cell(Role::RowHeader, "inner_r1", Some(1), Some(0), None, None)),
-            (NodeId(113), make_cell(Role::GridCell, "inner_val", Some(1), Some(1), None, None)),
+            (
+                NodeId(110),
+                make_cell(Role::ColumnHeader, "inner_c0", Some(0), Some(0), None, None),
+            ),
+            (
+                NodeId(111),
+                make_cell(Role::ColumnHeader, "inner_c1", Some(0), Some(1), None, None),
+            ),
+            (
+                NodeId(112),
+                make_cell(Role::RowHeader, "inner_r1", Some(1), Some(0), None, None),
+            ),
+            (
+                NodeId(113),
+                make_cell(Role::GridCell, "inner_val", Some(1), Some(1), None, None),
+            ),
         ]);
 
         let outer_cell = node_by_key(&adapter, "outer_host");
         assert_eq!(
-            header_keys(&adapter, outer_cell.table_cell_column_header_cells().unwrap()),
+            header_keys(
+                &adapter,
+                outer_cell.table_cell_column_header_cells().unwrap()
+            ),
             vec!["outer_c1"]
         );
         assert_eq!(
@@ -3136,7 +3327,10 @@ mod tests {
 
         let inner_cell = node_by_key(&adapter, "inner_val");
         assert_eq!(
-            header_keys(&adapter, inner_cell.table_cell_column_header_cells().unwrap()),
+            header_keys(
+                &adapter,
+                inner_cell.table_cell_column_header_cells().unwrap()
+            ),
             vec!["inner_c1"]
         );
         assert_eq!(
@@ -3179,13 +3373,31 @@ mod tests {
             (NodeId(2), r0),
             (NodeId(3), r1),
             (NodeId(4), r2),
-            (NodeId(10), make_cell(Role::ColumnHeader, "h_cat", None, None, None, None)),
-            (NodeId(11), make_cell(Role::ColumnHeader, "h_vals", None, None, None, Some(2))),
-            (NodeId(20), make_cell(Role::RowHeader, "r_group", None, None, Some(2), None)),
-            (NodeId(21), make_cell(Role::Cell, "v1", None, None, None, None)),
-            (NodeId(22), make_cell(Role::Cell, "v2", None, None, None, None)),
+            (
+                NodeId(10),
+                make_cell(Role::ColumnHeader, "h_cat", None, None, None, None),
+            ),
+            (
+                NodeId(11),
+                make_cell(Role::ColumnHeader, "h_vals", None, None, None, Some(2)),
+            ),
+            (
+                NodeId(20),
+                make_cell(Role::RowHeader, "r_group", None, None, Some(2), None),
+            ),
+            (
+                NodeId(21),
+                make_cell(Role::Cell, "v1", None, None, None, None),
+            ),
+            (
+                NodeId(22),
+                make_cell(Role::Cell, "v2", None, None, None, None),
+            ),
             (NodeId(30), v3),
-            (NodeId(31), make_cell(Role::Cell, "v4", None, None, None, None)),
+            (
+                NodeId(31),
+                make_cell(Role::Cell, "v4", None, None, None, None),
+            ),
             (NodeId(32), inner_btn),
             (NodeId(50), outside_btn),
             (NodeId(51), orphan_cell),
@@ -3215,10 +3427,18 @@ mod tests {
         // Non-table cells and cells outside any table return empty lists.
         for key in ["inner_btn", "outside_btn", "orphan_cell"] {
             let n = node_by_key(&adapter, key);
-            assert!(n.table_cell_column_header_cells().unwrap().is_empty(), "{key}");
+            assert!(
+                n.table_cell_column_header_cells().unwrap().is_empty(),
+                "{key}"
+            );
             assert!(n.table_cell_row_header_cells().unwrap().is_empty(), "{key}");
         }
-        assert_eq!(node_by_key(&adapter, "orphan_cell").table_cell_table().unwrap(), None);
+        assert_eq!(
+            node_by_key(&adapter, "orphan_cell")
+                .table_cell_table()
+                .unwrap(),
+            None
+        );
     }
 
     #[test]
@@ -3242,28 +3462,29 @@ mod tests {
             },
         });
 
-        let make_run = |text: &str, x0: f64, is_err: bool, prev: Option<NodeId>, next: Option<NodeId>| {
-            let mut run = Node::new(Role::TextRun);
-            run.set_value(text);
-            let lengths: Vec<u8> = text.chars().map(|c| c.len_utf8() as u8).collect();
-            let positions: Vec<f32> = (0..lengths.len()).map(|k| k as f32 * 8.0).collect();
-            let widths: Vec<f32> = vec![8.0; lengths.len()];
-            run.set_bounds(Rect::new(x0, 0.0, x0 + lengths.len() as f64 * 8.0, 16.0));
-            run.set_character_lengths(lengths);
-            run.set_character_positions(positions);
-            run.set_character_widths(widths);
-            run.set_word_starts(vec![0]);
-            if is_err {
-                run.set_is_spelling_error();
-            }
-            if let Some(p) = prev {
-                run.set_previous_on_line(p);
-            }
-            if let Some(n) = next {
-                run.set_next_on_line(n);
-            }
-            run
-        };
+        let make_run =
+            |text: &str, x0: f64, is_err: bool, prev: Option<NodeId>, next: Option<NodeId>| {
+                let mut run = Node::new(Role::TextRun);
+                run.set_value(text);
+                let lengths: Vec<u8> = text.chars().map(|c| c.len_utf8() as u8).collect();
+                let positions: Vec<f32> = (0..lengths.len()).map(|k| k as f32 * 8.0).collect();
+                let widths: Vec<f32> = vec![8.0; lengths.len()];
+                run.set_bounds(Rect::new(x0, 0.0, x0 + lengths.len() as f64 * 8.0, 16.0));
+                run.set_character_lengths(lengths);
+                run.set_character_positions(positions);
+                run.set_character_widths(widths);
+                run.set_word_starts(vec![0]);
+                if is_err {
+                    run.set_is_spelling_error();
+                }
+                if let Some(p) = prev {
+                    run.set_previous_on_line(p);
+                }
+                if let Some(n) = next {
+                    run.set_next_on_line(n);
+                }
+                run
+            };
 
         // 2. Long/windowed field with `\x1frune-lines` segments: clean, misspelled, clean.
         let mut long_field = Node::new(Role::MultilineTextInput);
@@ -3285,7 +3506,12 @@ mod tests {
         lbox.set_author_id("1234:0");
         lbox.set_children(vec![NodeId(21), NodeId(22), NodeId(23)]);
 
-        let make_long_seg = |start: usize, end: usize, x0: f64, is_err: bool, prev: Option<NodeId>, next: Option<NodeId>| {
+        let make_long_seg = |start: usize,
+                             end: usize,
+                             x0: f64,
+                             is_err: bool,
+                             prev: Option<NodeId>,
+                             next: Option<NodeId>| {
             let mut ln = Node::new(Role::GenericContainer);
             ln.set_class_name("\x1frune-line");
             ln.set_author_id(format!("{start}:{end}"));
@@ -3309,20 +3535,46 @@ mod tests {
         let adapter = build_table_adapter(vec![
             (NodeId(0), root),
             (NodeId(1), short_field),
-            (NodeId(10), make_run("Hello ", 0.0, false, None, Some(NodeId(11)))),
-            (NodeId(11), make_run("wrnog", 48.0, true, Some(NodeId(10)), Some(NodeId(12)))),
-            (NodeId(12), make_run(" world", 88.0, false, Some(NodeId(11)), None)),
+            (
+                NodeId(10),
+                make_run("Hello ", 0.0, false, None, Some(NodeId(11))),
+            ),
+            (
+                NodeId(11),
+                make_run("wrnog", 48.0, true, Some(NodeId(10)), Some(NodeId(12))),
+            ),
+            (
+                NodeId(12),
+                make_run(" world", 88.0, false, Some(NodeId(11)), None),
+            ),
             (NodeId(2), long_field),
             (NodeId(20), lbox),
-            (NodeId(21), make_long_seg(0, 6, 0.0, false, None, Some(NodeId(22)))),
-            (NodeId(22), make_long_seg(6, 11, 48.0, true, Some(NodeId(21)), Some(NodeId(23)))),
-            (NodeId(23), make_long_seg(11, 17, 88.0, false, Some(NodeId(22)), None)),
+            (
+                NodeId(21),
+                make_long_seg(0, 6, 0.0, false, None, Some(NodeId(22))),
+            ),
+            (
+                NodeId(22),
+                make_long_seg(6, 11, 48.0, true, Some(NodeId(21)), Some(NodeId(23))),
+            ),
+            (
+                NodeId(23),
+                make_long_seg(11, 17, 88.0, false, Some(NodeId(22)), None),
+            ),
         ]);
 
         for key in ["short_field", "long_field"] {
             let field = node_by_key(&adapter, key);
-            assert_eq!(field.text_attribute_value(0, "invalid").unwrap(), "", "{key} clean start");
-            assert_eq!(field.text_attribute_value(5, "invalid").unwrap(), "", "{key} clean end");
+            assert_eq!(
+                field.text_attribute_value(0, "invalid").unwrap(),
+                "",
+                "{key} clean start"
+            );
+            assert_eq!(
+                field.text_attribute_value(5, "invalid").unwrap(),
+                "",
+                "{key} clean end"
+            );
             assert_eq!(
                 field.text_attribute_value(6, "invalid").unwrap(),
                 "spelling",
@@ -3333,10 +3585,21 @@ mod tests {
                 "spelling",
                 "{key} misspelled end"
             );
-            assert_eq!(field.text_attribute_value(11, "invalid").unwrap(), "", "{key} trailing clean");
-            assert_eq!(field.text_attribute_value(17, "invalid").unwrap(), "", "{key} doc end");
+            assert_eq!(
+                field.text_attribute_value(11, "invalid").unwrap(),
+                "",
+                "{key} trailing clean"
+            );
+            assert_eq!(
+                field.text_attribute_value(17, "invalid").unwrap(),
+                "",
+                "{key} doc end"
+            );
             assert!(
-                matches!(field.text_attribute_value(99, "invalid"), Err(Error::IndexOutOfRange)),
+                matches!(
+                    field.text_attribute_value(99, "invalid"),
+                    Err(Error::IndexOutOfRange)
+                ),
                 "{key} out of range"
             );
         }

@@ -91,24 +91,39 @@ fn edge_sample(s: &str) -> [u8; 32] {
 
 fn with_checkpoints<R>(s: &str, content_key: u64, f: impl FnOnce(&[Mark]) -> R) -> R {
     if s.len() <= CHECKPOINT_STRIDE {
-        return f(&[Mark { byte: 0, utf16: 0, newlines: 0 }]);
+        return f(&[Mark {
+            byte: 0,
+            utf16: 0,
+            newlines: 0,
+        }]);
     }
     let edge = edge_sample(s);
     CHECKPOINTS.with(|cell| {
         let mut ring = cell.borrow_mut();
-        if let Some(hit) = ring.slots.iter().flatten().find(|c| {
-            c.content_key == content_key && c.len == s.len() && c.edge == edge
-        }) {
+        if let Some(hit) = ring
+            .slots
+            .iter()
+            .flatten()
+            .find(|c| c.content_key == content_key && c.len == s.len() && c.edge == edge)
+        {
             return f(hit.marks.as_slice());
         }
         let mut marks = Vec::with_capacity(s.len() / CHECKPOINT_STRIDE + 2);
-        marks.push(Mark { byte: 0, utf16: 0, newlines: 0 });
+        marks.push(Mark {
+            byte: 0,
+            utf16: 0,
+            newlines: 0,
+        });
         let mut utf16 = 0usize;
         let mut newlines = 0usize;
         let mut next_at = CHECKPOINT_STRIDE;
         for (k, ch) in s.char_indices() {
             if k >= next_at {
-                marks.push(Mark { byte: k, utf16, newlines });
+                marks.push(Mark {
+                    byte: k,
+                    utf16,
+                    newlines,
+                });
                 next_at = k + CHECKPOINT_STRIDE;
             }
             utf16 += ch.len_utf16();
@@ -118,8 +133,15 @@ fn with_checkpoints<R>(s: &str, content_key: u64, f: impl FnOnce(&[Mark]) -> R) 
         }
         let idx = ring.next % CHECKPOINT_SLOTS;
         ring.next = ring.next.wrapping_add(1);
-        ring.slots[idx] = Some(Checkpoints { content_key, len: s.len(), edge, marks });
-        let marks = ring.slots[idx].as_ref().map_or(&[][..], |c| c.marks.as_slice());
+        ring.slots[idx] = Some(Checkpoints {
+            content_key,
+            len: s.len(),
+            edge,
+            marks,
+        });
+        let marks = ring.slots[idx]
+            .as_ref()
+            .map_or(&[][..], |c| c.marks.as_slice());
         f(marks)
     })
 }
@@ -145,10 +167,9 @@ pub(crate) fn drawn_state<'a>(node: &NodeRef<'a>, text: Text<'a>) -> DrawnState<
         .data()
         .text_selection()
         .map_or(0, |s| text.clamp(s.focus.character_index));
-    let Some(box_node) = node
-        .children()
-        .find(|c| c.role() == Role::GenericContainer && c.data().class_name() == Some(LINES_BOX_CLASS))
-    else {
+    let Some(box_node) = node.children().find(|c| {
+        c.role() == Role::GenericContainer && c.data().class_name() == Some(LINES_BOX_CLASS)
+    }) else {
         return DrawnState {
             lines: Vec::new(),
             content_key: 0,
@@ -159,7 +180,9 @@ pub(crate) fn drawn_state<'a>(node: &NodeRef<'a>, text: Text<'a>) -> DrawnState<
     let (content_key, upstream_caret) = box_node
         .author_id()
         .and_then(|s| s.split_once(':'))
-        .map_or((0, false), |(k, u)| (u64::from_str_radix(k, 16).unwrap_or(0), u == "1"));
+        .map_or((0, false), |(k, u)| {
+            (u64::from_str_radix(k, 16).unwrap_or(0), u == "1")
+        });
 
     let mut raw = Vec::new();
     for child in box_node.children() {
@@ -174,7 +197,11 @@ pub(crate) fn drawn_state<'a>(node: &NodeRef<'a>, text: Text<'a>) -> DrawnState<
         };
         let start = text.clamp(a);
         let end = text.clamp(b).max(start);
-        raw.push(DrawnLine { start, end, node: child });
+        raw.push(DrawnLine {
+            start,
+            end,
+            node: child,
+        });
     }
     raw.sort_by_key(|d| (d.start, d.end));
     let mut lines: Vec<DrawnLine<'a>> = Vec::new();
@@ -186,7 +213,12 @@ pub(crate) fn drawn_state<'a>(node: &NodeRef<'a>, text: Text<'a>) -> DrawnState<
         }
         lines.push(d);
     }
-    DrawnState { lines, content_key, upstream_caret, caret_byte }
+    DrawnState {
+        lines,
+        content_key,
+        upstream_caret,
+        caret_byte,
+    }
 }
 
 pub(crate) fn drawn_lines<'a>(node: &NodeRef<'a>, text: Text<'a>) -> Vec<DrawnLine<'a>> {
@@ -194,9 +226,7 @@ pub(crate) fn drawn_lines<'a>(node: &NodeRef<'a>, text: Text<'a>) -> Vec<DrawnLi
 }
 
 fn continues_prev(drawn: &[DrawnLine], k: usize) -> bool {
-    k > 0
-        && drawn[k].node.data().previous_on_line().is_some()
-        && drawn[k - 1].end == drawn[k].start
+    k > 0 && drawn[k].node.data().previous_on_line().is_some() && drawn[k - 1].end == drawn[k].start
 }
 
 fn continues_next(drawn: &[DrawnLine], k: usize) -> bool {
@@ -329,7 +359,12 @@ fn bands(vlines: &[(usize, usize)]) -> Vec<Band> {
             last.count += 1;
             continue;
         }
-        out.push(Band { start, end, first: idx, count: 1 });
+        out.push(Band {
+            start,
+            end,
+            first: idx,
+            count: 1,
+        });
     }
     out
 }
@@ -416,16 +451,12 @@ pub(crate) fn bounding_boxes(node: &NodeRef, text: Text, a: usize, b: usize) -> 
     }
     if a == b {
         if state.upstream_caret && a == state.caret_byte {
-            if let Some((_, d)) = drawn
-                .iter()
-                .enumerate()
-                .find(|&(k, d)| {
-                    a == d.end
-                        && d.start < d.end
-                        && !continues_next(drawn, k)
-                        && !line_is_hard_end(text, d.end)
-                })
-                && let Some(mut rect) = d.node.data().bounds()
+            if let Some((_, d)) = drawn.iter().enumerate().find(|&(k, d)| {
+                a == d.end
+                    && d.start < d.end
+                    && !continues_next(drawn, k)
+                    && !line_is_hard_end(text, d.end)
+            }) && let Some(mut rect) = d.node.data().bounds()
             {
                 let x = caret_x_in_line(&d.node, a - d.start, true);
                 let left = rect.x0 + x;
@@ -477,7 +508,12 @@ pub(crate) fn bounding_boxes(node: &NodeRef, text: Text, a: usize, b: usize) -> 
 /// Byte offset in `text` at `point` (in `node`'s local coordinate space), using containment inside
 /// the nearest drawn visual line. When `for_char` is true (macOS `accessibilityRangeForPosition:`),
 /// a point past the trailing edge of a soft-wrapped line clamps to that line's last character.
-pub(crate) fn byte_at_point(node: &NodeRef, text: Text, point: Point, for_char: bool) -> Option<usize> {
+pub(crate) fn byte_at_point(
+    node: &NodeRef,
+    text: Text,
+    point: Point,
+    for_char: bool,
+) -> Option<usize> {
     let drawn = drawn_lines(node, text);
     let d = drawn.iter().min_by(|a, b| {
         let dist = |ln: &DrawnLine| match ln.node.data().bounds() {
@@ -549,7 +585,11 @@ pub(crate) fn byte_at_point(node: &NodeRef, text: Text, point: Point, for_char: 
 }
 
 fn utf16_len(s: &str) -> usize {
-    if s.is_ascii() { s.len() } else { s.chars().map(char::len_utf16).sum() }
+    if s.is_ascii() {
+        s.len()
+    } else {
+        s.chars().map(char::len_utf16).sum()
+    }
 }
 
 fn count_newlines_slice(s: &str) -> usize {
@@ -573,15 +613,25 @@ fn count_newlines_between(s: &str, a: usize, b: usize, marks: &[Mark]) -> usize 
     (marks[mb].newlines + tail_add).saturating_sub(marks[ma].newlines + head_sub)
 }
 
-fn nth_newline_after(s: &str, from: usize, limit: usize, nth: usize, marks: &[Mark]) -> Option<usize> {
+fn nth_newline_after(
+    s: &str,
+    from: usize,
+    limit: usize,
+    nth: usize,
+    marks: &[Mark],
+) -> Option<usize> {
     let sub = s.get(from..limit)?;
     if limit - from <= CHECKPOINT_STRIDE || marks.len() <= 1 {
         return sub.match_indices('\n').nth(nth).map(|(p, _)| from + p);
     }
     let m_from = marks.partition_point(|m| m.byte <= from).saturating_sub(1);
-    let base_nl = marks[m_from].newlines + s.get(marks[m_from].byte..from).map_or(0, count_newlines_slice);
+    let base_nl = marks[m_from].newlines
+        + s.get(marks[m_from].byte..from)
+            .map_or(0, count_newlines_slice);
     let target_nl = base_nl + nth + 1;
-    let m_hit = marks.partition_point(|m| m.newlines < target_nl).saturating_sub(1);
+    let m_hit = marks
+        .partition_point(|m| m.newlines < target_nl)
+        .saturating_sub(1);
     let scan_start = marks[m_hit].byte.max(from);
     if scan_start >= limit {
         return None;
@@ -619,7 +669,10 @@ impl<'a> Text<'a> {
 
     fn line_start(self, i: usize) -> usize {
         let i = self.clamp(i);
-        self.0.get(..i).and_then(|s| s.rfind('\n')).map_or(0, |p| p + 1)
+        self.0
+            .get(..i)
+            .and_then(|s| s.rfind('\n'))
+            .map_or(0, |p| p + 1)
     }
 
     pub(crate) fn is_start(self, i: usize, unit: Unit) -> bool {
@@ -629,8 +682,13 @@ impl<'a> Text<'a> {
             Unit::Character => true,
             Unit::Word => {
                 i == 0
-                    || (s.get(i..).and_then(|r| r.chars().next()).is_some_and(|c| !c.is_whitespace())
-                        && s.get(..i).and_then(|l| l.chars().next_back()).is_some_and(char::is_whitespace))
+                    || (s
+                        .get(i..)
+                        .and_then(|r| r.chars().next())
+                        .is_some_and(|c| !c.is_whitespace())
+                        && s.get(..i)
+                            .and_then(|l| l.chars().next_back())
+                            .is_some_and(char::is_whitespace))
             }
             Unit::Line | Unit::Paragraph => i == 0 || s.as_bytes().get(i - 1) == Some(&b'\n'),
             Unit::Document => i == 0,
@@ -662,7 +720,11 @@ impl<'a> Text<'a> {
     /// The start of the unit holding `i`.
     pub(crate) fn start_of(self, i: usize, unit: Unit) -> usize {
         let i = self.clamp(i);
-        if self.is_start(i, unit) { i } else { self.prev(i, unit) }
+        if self.is_start(i, unit) {
+            i
+        } else {
+            self.prev(i, unit)
+        }
     }
 
     pub(crate) fn start_of_in(self, i: usize, unit: Unit, state: &DrawnState) -> usize {
@@ -769,7 +831,13 @@ impl<'a> Text<'a> {
     }
 
     /// Moves `i` by `count` unit starts, stopping at either end of the text.
-    pub(crate) fn step_in(self, i: usize, unit: Unit, count: i32, drawn: &[DrawnLine]) -> (usize, i32) {
+    pub(crate) fn step_in(
+        self,
+        i: usize,
+        unit: Unit,
+        count: i32,
+        drawn: &[DrawnLine],
+    ) -> (usize, i32) {
         let mut i = self.clamp(i);
         if count == 0 {
             return (i, 0);
@@ -812,8 +880,9 @@ impl<'a> Text<'a> {
                 }
                 lines += count_newlines_between(s, cursor, b.start, marks);
                 let band_slice = &vlines[b.first..b.first + b.count];
-                let has_trailing_empty =
-                    band_slice.last().is_some_and(|&(vs, ve)| vs == b.end && ve == b.end);
+                let has_trailing_empty = band_slice
+                    .last()
+                    .is_some_and(|&(vs, ve)| vs == b.end && ve == b.end);
                 let in_band_at_end = i == b.end
                     && b.end == s.len()
                     && (has_trailing_empty || !line_is_hard_end(self, b.end));
@@ -876,8 +945,9 @@ impl<'a> Text<'a> {
                 rem -= b.count;
                 cursor = b.end;
             }
-            let drawn_has_end_empty =
-                vlines.last().is_some_and(|&(vs, ve)| vs == s.len() && ve == s.len());
+            let drawn_has_end_empty = vlines
+                .last()
+                .is_some_and(|&(vs, ve)| vs == s.len() && ve == s.len());
             if cursor >= s.len() {
                 if !drawn_has_end_empty && line_is_hard_end(self, s.len()) && rem == 0 {
                     return Some((s.len(), s.len()));
@@ -897,7 +967,11 @@ impl<'a> Text<'a> {
         let i = self.clamp(i);
         with_checkpoints(self.0, key, |marks| {
             let idx = marks.partition_point(|m| m.byte <= i).saturating_sub(1);
-            let m = marks.get(idx).copied().unwrap_or(Mark { byte: 0, utf16: 0, newlines: 0 });
+            let m = marks.get(idx).copied().unwrap_or(Mark {
+                byte: 0,
+                utf16: 0,
+                newlines: 0,
+            });
             m.utf16 + self.0.get(m.byte..i).map_or(0, utf16_len)
         })
     }
@@ -924,8 +998,14 @@ impl<'a> Text<'a> {
 
     pub(crate) fn from_utf16_with(self, units: usize, key: u64) -> usize {
         with_checkpoints(self.0, key, |marks| {
-            let idx = marks.partition_point(|m| m.utf16 <= units).saturating_sub(1);
-            let m = marks.get(idx).copied().unwrap_or(Mark { byte: 0, utf16: 0, newlines: 0 });
+            let idx = marks
+                .partition_point(|m| m.utf16 <= units)
+                .saturating_sub(1);
+            let m = marks.get(idx).copied().unwrap_or(Mark {
+                byte: 0,
+                utf16: 0,
+                newlines: 0,
+            });
             let mut seen = m.utf16;
             let tail = self.0.get(m.byte..).unwrap_or("");
             for (k, c) in tail.char_indices() {

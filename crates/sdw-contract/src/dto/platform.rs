@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use sdw_domain::ids::AssetId;
+use sdw_domain::ids::{AssetId, ProjectId};
 use sdw_domain::platform::{
     AccountStatus, LoginStatus, PlatformWork, PublishRecord, PublishStatus, WorkMetrics,
 };
@@ -42,6 +42,13 @@ pub struct PlatformsResponse {
     /// 整个平台目录是否对真实账号验收过（当前为 false）。
     pub verified: bool,
     pub config_source: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct PlatformLoginRequest {
+    /// 登录脚本写入这个工程的 Agent 工作区；旧客户端省略时仍按平台 profile 登录。
+    #[serde(default)]
+    pub project_id: Option<ProjectId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]

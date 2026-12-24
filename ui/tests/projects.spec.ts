@@ -4,6 +4,7 @@ import {
 	addAssetToTimeline,
 	createProject,
 	expandAgentProcess,
+	initializeProjectStorage,
 	openProjectWorkflow,
 } from "./helpers";
 
@@ -63,6 +64,28 @@ test("cancel a queued job and filter the task list", async ({ page }) => {
 	await expect(page.getByText("没有该状态的作业")).toBeVisible();
 });
 
+test("job deletion requires a second confirmation", async ({ page }) => {
+	await page.goto("/ui/");
+	const name = `DELETE-JOB-${Date.now()}`;
+	await createProject(page, name);
+
+	await page.getByTestId("tab-jobs").click();
+	await page.getByPlaceholder("提示词 / 说明").fill("等待删除的作业");
+	await page.getByRole("button", { name: "创建作业" }).click();
+	await expect(page.locator(".jobs-desk .desk-head .state")).toHaveText(
+		"queued",
+	);
+
+	await page.getByRole("button", { name: "删除…" }).click();
+	await expect(page.getByRole("button", { name: "确认删除" })).toBeVisible();
+	await expect(page.locator(".jobs-desk .desk-head .state")).toHaveText(
+		"queued",
+	);
+	await page.getByRole("button", { name: "确认删除" }).click();
+	await expect(page.getByText("作业已删除")).toBeVisible();
+	await expect(page.locator(".jobs-desk")).toContainText("没有选中的任务");
+});
+
 test("global task queue groups by project and batch cancels", async ({
 	page,
 }) => {
@@ -101,6 +124,240 @@ test("global task queue groups by project and batch cancels", async ({
 	await expect(page.getByText(/已取消 2 · 失败 0/)).toBeVisible();
 	await expect(groupA.getByText(/排队 0 · 运行 0/)).toBeVisible();
 	await expect(groupB.getByText(/排队 0 · 运行 0/)).toBeVisible();
+});
+
+test("mobile job selection shows actionable batch controls above the list", async ({
+	page,
+}) => {
+	await page.setViewportSize({ width: 390, height: 844 });
+	const projectResponse = await page.request.post("/api/v1/projects", {
+		data: { name: `MOBILE-JOBS-${Date.now()}` },
+	});
+	const projectId = (await projectResponse.json()).data.id as string;
+	const jobResponse = await page.request.post("/api/v1/jobs", {
+		data: {
+			project_id: projectId,
+			kind: "text",
+			input: { prompt: "移动端多选作业" },
+		},
+	});
+	expect(jobResponse.ok()).toBeTruthy();
+	await initializeProjectStorage(page, projectId, { collapseAgent: true });
+	await page.goto("/ui/");
+	await page.getByTestId("tab-jobs").click();
+	await page.getByRole("button", { name: "切换左栏" }).click();
+	await page.getByRole("checkbox", { name: /选择作业/ }).first().check();
+	const bar = page.getByTestId("jobs-batch-bar-sidebar");
+	await expect(bar).toBeVisible();
+	await expect(bar).toContainText("已选 1 项");
+	const bounds = await bar.boundingBox();
+	expect(bounds).not.toBeNull();
+	expect(bounds!.y).toBeGreaterThanOrEqual(0);
+	expect(bounds!.y + bounds!.height).toBeLessThanOrEqual(844);
+	await bar.getByRole("button", { name: "取消选中（1）" }).click();
+	await expect(page.getByText(/已取消 1 · 失败 0/)).toBeVisible();
+});
+
+test("desktop update settings only expose the desktop target", async ({
+	page,
+}) => {
+	let submittedTarget = "";
+	await page.route("**/api/v1/update/status", (route) =>
+		route.fulfill({
+			contentType: "application/json",
+			body: JSON.stringify({
+				data: {
+					current_version: "2.0.0-alpha.1+local",
+					configured: true,
+					available: true,
+					latest_version: "2.0.0-alpha.1+desktop",
+					mobile: {
+						version: "2.0.0-alpha.1",
+						url: "https://updates.example/SDWorkflow-mobile.apk",
+						sha256: "a".repeat(64),
+						size: 1024,
+					},
+					notes: "桌面端更新",
+					checked_at_ms: Date.now(),
+					error: null,
+					error_code: null,
+				},
+				meta: {},
+			}),
+		}),
+	);
+	await page.route("**/api/v1/update/apply**", async (route) => {
+		submittedTarget = new URL(route.request().url()).searchParams.get("target") ?? "";
+		await route.fulfill({
+			contentType: "application/json",
+			body: JSON.stringify({
+				data: {
+					started: false,
+					dry_run: false,
+					version: "2.0.0-alpha.1+desktop",
+					signature: "valid",
+				},
+				meta: {},
+			}),
+		});
+	});
+
+	await page.goto("/ui/");
+	await page.getByTestId("tab-config").click();
+	await page.getByTestId("config-cat-update").click();
+	await expect(
+		page.getByRole("button", { name: /更新桌面端 v2\.0\.0-alpha\.1\+desktop/ }),
+	).toBeVisible();
+	await expect(
+		page.getByRole("button", { name: /更新移动端/ }),
+	).toHaveCount(0);
+	await page
+		.getByRole("button", { name: /更新桌面端 v2\.0\.0-alpha\.1\+desktop/ })
+		.click();
+	await expect.poll(() => submittedTarget).toBe("desktop");
+});
+
+test("mobile update settings can update desktop and itself", async ({
+	page,
+}) => {
+	await page.addInitScript(() => {
+		const host = window as unknown as {
+			__mobileUpdates?: string[];
+			SDWorkflowAndroid?: { downloadMobileUpdate: (url: string) => void };
+		};
+		host.__mobileUpdates = [];
+		host.SDWorkflowAndroid = {
+			downloadMobileUpdate: (url) => host.__mobileUpdates!.push(url),
+		};
+	});
+	const submittedTargets: string[] = [];
+	await page.route("**/api/v1/update/status", (route) =>
+		route.fulfill({
+			contentType: "application/json",
+			body: JSON.stringify({
+				data: {
+					current_version: "2.0.0-alpha.1+local",
+					configured: true,
+					available: true,
+					latest_version: "2.0.0-alpha.1+desktop",
+					mobile: {
+						version: "2.0.0-alpha.1",
+						url: "https://updates.example/SDWorkflow-mobile.apk",
+						sha256: "a".repeat(64),
+						size: 1024,
+					},
+					notes: "桌面端与移动端更新",
+					checked_at_ms: Date.now(),
+					error: null,
+					error_code: null,
+				},
+				meta: {},
+			}),
+		}),
+	);
+	await page.route("**/api/v1/update/apply**", async (route) => {
+		submittedTargets.push(
+			new URL(route.request().url()).searchParams.get("target") ?? "",
+		);
+		await route.fulfill({
+			contentType: "application/json",
+			body: JSON.stringify({
+				data: {
+					started: false,
+					dry_run: false,
+					version: "2.0.0-alpha.1",
+					signature: "mobile_apk",
+				},
+				meta: {},
+			}),
+		});
+	});
+
+	const projectResponse = await page.request.post("/api/v1/projects", {
+		data: { name: `UPDATE-UI-${Date.now()}` },
+	});
+	expect(projectResponse.ok()).toBeTruthy();
+	const projectId = (await projectResponse.json()).data.id as string;
+	await initializeProjectStorage(page, projectId, { collapseAgent: true });
+	await page.goto("/ui/");
+	await page.getByTestId("tab-config").click();
+	await page.getByTestId("config-cat-update").click();
+	await expect(
+		page.getByRole("button", { name: /更新桌面端 v2\.0\.0-alpha\.1\+desktop/ }),
+	).toBeVisible();
+	await expect(
+		page.getByRole("button", { name: /更新移动端 v2\.0\.0-alpha\.1/ }),
+	).toBeVisible();
+	await page
+		.getByRole("button", { name: /更新桌面端 v2\.0\.0-alpha\.1\+desktop/ })
+		.click();
+	await expect.poll(() => submittedTargets).toEqual(["desktop"]);
+	await page.getByRole("button", { name: /更新移动端 v2\.0\.0-alpha\.1/ }).click();
+	await expect.poll(() => submittedTargets).toEqual(["desktop", "mobile"]);
+	await expect
+		.poll(() =>
+			page.evaluate(
+				() =>
+					(
+						window as unknown as {
+							__mobileUpdates?: string[];
+						}
+					).__mobileUpdates ?? [],
+			),
+		)
+		.toEqual(["https://updates.example/SDWorkflow-mobile.apk"]);
+});
+
+test("update status errors are visible and can be retried", async ({ page }) => {
+	let requests = 0;
+	await page.route("**/api/v1/update/status", (route) => {
+		requests += 1;
+		if (requests === 1) {
+			return route.fulfill({
+				status: 403,
+				contentType: "application/json",
+				body: JSON.stringify({
+					error: {
+						code: "relay_forbidden",
+						message: "该接口只在桌面本机可用",
+					},
+				}),
+			});
+		}
+		return route.fulfill({
+			contentType: "application/json",
+			body: JSON.stringify({
+				data: {
+					current_version: "2.0.0-alpha.1+local",
+					configured: true,
+					available: false,
+					latest_version: null,
+					mobile: {
+						version: "2.0.0-alpha.1",
+						url: "https://updates.example/SDWorkflow-mobile.apk",
+						sha256: "a".repeat(64),
+						size: 1024,
+					},
+					notes: null,
+					checked_at_ms: Date.now(),
+					error: null,
+					error_code: null,
+				},
+				meta: {},
+			}),
+		});
+	});
+
+	await page.goto("/ui/");
+	await page.getByTestId("tab-config").click();
+	await page.getByTestId("config-cat-update").click();
+	await expect(page.getByText("该接口只在桌面本机可用")).toBeVisible();
+	await expect(page.getByText("加载更新状态…")).toHaveCount(0);
+	await page.getByRole("button", { name: "重试加载" }).click();
+	await expect(page.getByText("桌面端已经是最新版本")).toBeVisible();
+	await expect(
+		page.getByRole("button", { name: /更新移动端/ }),
+	).toHaveCount(0);
 });
 
 test("upload the same asset twice keeps one row", async ({ page }) => {
@@ -236,7 +493,7 @@ test("search and filter assets by name, kind and review state", async ({
 }) => {
 	await page.goto("/ui/");
 	const name = `SEARCH-${Date.now()}`;
-	await createProject(page, name);
+	await createProject(page, name, { manualImportAutoApprove: false });
 
 	const png = Buffer.from(
 		"iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAFElEQVR4nGP8z8Dwn4GBgYGJAQoAHxcCAk+Uzr4AAAAASUVORK5CYII=",
@@ -250,6 +507,7 @@ test("search and filter assets by name, kind and review state", async ({
 			buffer: Buffer.from("两行字幕"),
 		},
 	]);
+	await page.getByTestId("tab-editor").click();
 	await expect(page.locator(".asset-list li")).toHaveCount(2);
 
 	await page.getByLabel("搜索素材").fill("two");
@@ -329,7 +587,7 @@ test("trash, restore and purge assets from the recycle bin", async ({
 test("batch review selected assets and show the summary", async ({ page }) => {
 	await page.goto("/ui/");
 	const name = `BATCH-${Date.now()}`;
-	await createProject(page, name);
+	await createProject(page, name, { manualImportAutoApprove: false });
 
 	const png = Buffer.from(
 		"iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAFElEQVR4nGP8z8Dwn4GBgYGJAQoAHxcCAk+Uzr4AAAAASUVORK5CYII=",
@@ -343,6 +601,7 @@ test("batch review selected assets and show the summary", async ({ page }) => {
 			buffer: Buffer.from("剪贴板字幕"),
 		},
 	]);
+	await page.getByTestId("tab-editor").click();
 	await expect(page.locator(".asset-list li")).toHaveCount(2);
 	await expect(page.locator(".review-summary")).toContainText("待审 2");
 
@@ -356,7 +615,6 @@ test("batch review selected assets and show the summary", async ({ page }) => {
 
 	await selects.nth(0).check();
 	await selects.nth(1).check();
-	page.once("dialog", (dialog) => dialog.accept("手部穿帮"));
 	await page.getByRole("button", { name: "批量打回" }).click();
 	await expect(page.getByText("已更新 2 · 失败 0")).toBeVisible();
 	await expect(page.locator(".review-summary")).toContainText("打回 2");
@@ -393,7 +651,7 @@ test("drag and drop files onto the assets panel", async ({ page }) => {
 	await expect(page.locator(".asset-list li")).toHaveCount(3);
 });
 
-test("add and remove an asset label", async ({ page }) => {
+test("asset labels are system managed and read only", async ({ page }) => {
 	await page.goto("/ui/");
 	const name = `LABEL-${Date.now()}`;
 	await createProject(page, name);
@@ -410,20 +668,19 @@ test("add and remove an asset label", async ({ page }) => {
 	await expect(page.locator(".asset-list li")).toHaveCount(1);
 	await page.locator(".asset-list .asset").first().click();
 
-	await page.getByLabel("标签 value").fill("approved");
-	await page.getByRole("button", { name: "加标签" }).click();
-	await expect(page.getByText("review=approved")).toBeVisible();
-
-	await page.getByLabel("移除标签 review=approved").click();
-	await expect(page.getByText("review=approved")).toHaveCount(0);
-	// 自动体检标签仍在（quality=fail 来自 2x2 测试图）。
+	// 系统自动写入导入参数与体检标签，界面只展示，不提供手工增删。
+	await expect(page.getByText("name=label.png", { exact: false })).toBeVisible();
 	await expect(page.getByText("quality=fail", { exact: false })).toBeVisible();
+	await expect(page.getByLabel("标签 key")).toHaveCount(0);
+	await expect(page.getByLabel("标签 value")).toHaveCount(0);
+	await expect(page.getByRole("button", { name: "加标签" })).toHaveCount(0);
+	await expect(page.locator(".chip-x")).toHaveCount(0);
 });
 
 test("review approve and reject updates state and label", async ({ page }) => {
 	await page.goto("/ui/");
 	const name = `REVIEW-${Date.now()}`;
-	await createProject(page, name);
+	await createProject(page, name, { manualImportAutoApprove: false });
 
 	const png = Buffer.from(
 		"iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAFElEQVR4nGP8z8Dwn4GBgYGJAQoAHxcCAk+Uzr4AAAAASUVORK5CYII=",
@@ -434,6 +691,7 @@ test("review approve and reject updates state and label", async ({ page }) => {
 		mimeType: "image/png",
 		buffer: png,
 	});
+	await page.getByTestId("tab-editor").click();
 	await expect(page.locator(".asset-list li")).toHaveCount(1);
 	await page.locator(".asset-list .asset").first().click();
 
@@ -441,7 +699,6 @@ test("review approve and reject updates state and label", async ({ page }) => {
 	await expect(page.locator(".asset-main").getByText("approved")).toBeVisible();
 	await expect(page.getByText("review=approved")).toBeVisible();
 
-	page.on("dialog", (dialog) => dialog.accept("构图不对"));
 	await page.getByRole("button", { name: "打回", exact: true }).click();
 	await expect(page.locator(".asset-main").getByText("rejected")).toBeVisible();
 	await expect(page.getByText("review=rejected")).toBeVisible();
@@ -739,6 +996,7 @@ test("add an overlay track with transform and persist it", async ({ page }) => {
 
 test("create a character card and compile it into a prompt", async ({
 	page,
+	request,
 }) => {
 	await page.goto("/ui/");
 	const name = `CHAR-${Date.now()}`;
@@ -767,48 +1025,44 @@ test("create a character card and compile it into a prompt", async ({
 		page.locator(".character-list").getByText("林昭", { exact: true }),
 	).toBeVisible();
 
-	await page.getByTestId("tab-config").click();
-	await page.getByTestId("config-cat-prompts").click();
-	await expect(page.getByRole("heading", { name: "提示词编译" })).toBeVisible();
-	await page.getByTestId("open-prompt-editor").click();
-	await page.getByTestId("prompt-pick-characters").click();
-	const characterPicker = page.getByTestId("resource-picker-dialog");
-	await characterPicker
-		.getByRole("button", { name: "林昭", exact: true })
-		.click();
-	await characterPicker.getByTestId("resource-picker-confirm").click();
-	await page.getByLabel("主体").fill("雨夜对峙");
-	await page.getByRole("button", { name: "编译提示词" }).click();
-	const positive = page.locator(".prompt-positive");
-	await expect(positive).toContainText("林昭");
-	await expect(positive).toContainText("黑色风衣");
-	await expect(positive).toContainText("湿发贴脸");
-	await expect(positive).toContainText("左眉有疤");
+	const projects = (
+		await (await request.get("/api/v1/projects?limit=100")).json()
+	).data as Array<{ id: string; name: string }>;
+	const projectId = projects.find((item) => item.name === name)?.id;
+	expect(projectId).toBeTruthy();
+	const characters = (
+		await (
+			await request.get(`/api/v1/projects/${projectId}/characters`)
+		).json()
+	).data as Array<{ id: string; name: string }>;
+	const characterId = characters.find((item) => item.name === "林昭")?.id;
+	expect(characterId).toBeTruthy();
+	const compiled = await request.post("/api/v1/prompts/compile", {
+		data: {
+			provider: "generic",
+			language: "zh",
+			subject: "雨夜对峙",
+			project_id: projectId,
+			character_ids: [characterId],
+		},
+	});
+	expect(compiled.ok()).toBe(true);
+	const positive = (await compiled.json()).data.positive as string;
+	expect(positive).toContain("林昭");
+	expect(positive).toContain("黑色风衣");
+	expect(positive).toContain("湿发贴脸");
+	expect(positive).toContain("左眉有疤");
 });
 
-test("style card applies prompt and negative", async ({ page }) => {
+test("style card applies prompt and negative", async ({ page, request }) => {
 	await page.goto("/ui/");
-	await createProject(page, `STYLE-PROMPT-${Date.now()}`);
+	const name = `STYLE-PROMPT-${Date.now()}`;
+	await createProject(page, name);
 	await page.getByTestId("tab-config").click();
-	await page.getByTestId("config-cat-prompts").click();
-	await expect(page.getByRole("heading", { name: "提示词编译" })).toBeVisible();
-	await page.getByTestId("open-prompt-editor").click();
-
-	await page.getByTestId("prompt-pick-style").click();
-	const stylePicker = page.getByTestId("resource-picker-dialog");
-	await stylePicker
-		.getByRole("button", { name: "国风影视", exact: true })
-		.click();
-	await stylePicker.getByTestId("resource-picker-confirm").click();
-	await expect(
-		page
-			.locator(".prompt-edit-body")
-			.getByText("水墨的色与光", { exact: false })
-			.first(),
-	).toBeVisible();
-	await expect(page.locator(".style-swatch")).toHaveCount(6);
-	// 随包内置真实首帧可用；更大的完整参考包仍按需下载。
-	await expect(page.getByRole("button", { name: /下载参考包/ })).toBeVisible();
+	await page.getByTestId("config-cat-styles").click();
+	await page.getByRole("button", { name: "全局", exact: true }).click();
+	await page.getByRole("button", { name: "全部展开", exact: true }).click();
+	await page.getByRole("button", { name: "国风影视", exact: true }).click();
 	await expect(page.locator(".style-frame")).toBeVisible();
 	await expect
 		.poll(() =>
@@ -817,33 +1071,42 @@ test("style card applies prompt and negative", async ({ page }) => {
 				.evaluate((image: HTMLImageElement) => image.naturalWidth),
 		)
 		.toBeGreaterThan(0);
-
-	await page.getByLabel("主体").fill("雨夜对峙");
-	await page.getByRole("button", { name: "编译提示词" }).click();
-	await expect(page.locator(".prompt-positive")).toContainText(
-		"国风电影感画面",
-	);
-	await expect(page.locator(".prompt-negative")).toContainText("高饱和");
+	const projects = (
+		await (await request.get("/api/v1/projects?limit=100")).json()
+	).data as Array<{ id: string; name: string }>;
+	const projectId = projects.find((item) => item.name === name)?.id;
+	expect(projectId).toBeTruthy();
+	const compiled = await request.post("/api/v1/prompts/compile", {
+		data: {
+			provider: "generic",
+			language: "zh",
+			subject: "雨夜对峙",
+			project_id: projectId,
+			style_id: "ink-cinema",
+		},
+	});
+	expect(compiled.ok()).toBe(true);
+	const data = (await compiled.json()).data;
+	expect(data.positive).toContain("国风电影感画面");
+	expect(data.negative).toContain("高饱和");
 });
 
-test("compile prompt preview", async ({ page }) => {
+test("compile prompt preview", async ({ page, request }) => {
 	await page.goto("/ui/");
 	await createProject(page, `PROMPT-PREVIEW-${Date.now()}`);
-	await page.getByTestId("tab-config").click();
-	await page.getByTestId("config-cat-prompts").click();
-	await page.getByTestId("open-prompt-editor").click();
-
-	await page.getByLabel("主体").fill("雨夜女剑客");
-	await page.getByLabel("动作").fill("拔剑转身");
-	await page.getByRole("button", { name: "编译提示词" }).click();
-
-	await expect(page.locator(".prompt-positive")).toContainText(
-		"主体：雨夜女剑客",
-	);
-	await expect(page.locator(".prompt-positive")).toContainText(
-		"动作：拔剑转身",
-	);
-	await expect(page.locator(".prompt-negative")).toContainText("负面");
+	const compiled = await request.post("/api/v1/prompts/compile", {
+		data: {
+			provider: "generic",
+			language: "zh",
+			subject: "雨夜女剑客",
+			action: "拔剑转身",
+		},
+	});
+	expect(compiled.ok()).toBe(true);
+	const data = (await compiled.json()).data;
+	expect(data.positive).toContain("主体：雨夜女剑客");
+	expect(data.positive).toContain("动作：拔剑转身");
+	expect(data.negative).toContain("负面");
 });
 
 test("create, save and run a workflow", async ({ page }) => {

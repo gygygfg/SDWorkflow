@@ -3,6 +3,7 @@
 #
 #   scripts/update/publish.sh dist/installers/SDWorkflow-2.0.0-alpha.1+...-setup.exe
 #   scripts/update/publish.sh setup.exe --notes "修复……"
+#   scripts/update/publish.sh setup.exe --mobile-apk dist/android/SDWorkflow-release.apk
 #
 # 站点目录：SDW_UPDATE_SITE（默认 /srv/sdw-update）
 # 签名私钥：SDW_UPDATE_SIGNING_KEY（默认 /etc/sdw-update/update-key.pem）
@@ -11,6 +12,7 @@
 # 产物：
 #   <site>/manifest.json + manifest.json.sig      客户端内置入口
 #   <site>/SDWorkflow-<base>-<hash>-setup.exe
+#   <site>/SDWorkflow-<base>-<hash>.apk                 （传 --mobile-apk 时）
 #   <site>/releases/<version>/...                 历史版本
 #   <site>/index.html                             给人看的版本列表
 #
@@ -32,6 +34,7 @@ URL_BASE="${SDW_UPDATE_URL_BASE:-}"
 NOTES=""
 VERSION=""
 PKG=""
+MOBILE_APK=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -44,6 +47,9 @@ while [ $# -gt 0 ]; do
     --url-base)
       [ $# -ge 2 ] || { echo "--url-base 缺少内容" >&2; exit 2; }
       URL_BASE="$2"; shift 2 ;;
+    --mobile-apk)
+      [ $# -ge 2 ] || { echo "--mobile-apk 缺少文件" >&2; exit 2; }
+      MOBILE_APK="$2"; shift 2 ;;
     -h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     -*) echo "未知参数: $1" >&2; exit 2 ;;
     *) PKG="$1"; shift ;;
@@ -57,6 +63,64 @@ done
 command -v openssl >/dev/null || { echo "缺少 openssl" >&2; exit 1; }
 command -v sha256sum >/dev/null || { echo "缺少 sha256sum" >&2; exit 1; }
 command -v osslsigncode >/dev/null || { echo "缺少 osslsigncode：发布前必须校验安装包 Authenticode" >&2; exit 2; }
+VERIFY_REMOTE="${SDW_UPDATE_VERIFY_REMOTE:-1}"
+if [ "$VERIFY_REMOTE" = 1 ]; then
+  command -v curl >/dev/null || { echo "缺少 curl：发布后需要校验公网下载链接" >&2; exit 1; }
+fi
+
+verify_public_url() {
+  local url="$1"
+  local label="$2"
+  [ "$VERIFY_REMOTE" = 1 ] || return 0
+  if ! curl -fsSI --max-time 20 "$url" >/dev/null; then
+    echo "发布后自检失败：$label 未对外放行（HTTP 404/不可达）：$url" >&2
+    echo "请先部署 scripts/update/deploy/nginx-sdworkflow.conf 并重载跳板机 nginx。" >&2
+    exit 1
+  fi
+}
+
+verify_mobile_apk_version() {
+  local apk="$1"
+  local expected="$2"
+  local sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+  local aapt=""
+  local badging=""
+  local actual=""
+  if [ -z "$sdk" ]; then
+    for candidate in /opt/android-sdk "$HOME/Android/Sdk" "$HOME/Library/Android/sdk"; do
+      if [ -d "$candidate" ]; then
+        sdk="$candidate"
+        break
+      fi
+    done
+  fi
+  if [ -n "$sdk" ] && [ -d "$sdk/build-tools" ]; then
+    local latest_tools
+    latest_tools="$(ls -1d "$sdk"/build-tools/* 2>/dev/null | sort -V | tail -1 || true)"
+    [ -n "$latest_tools" ] && [ -x "$latest_tools/aapt" ] && aapt="$latest_tools/aapt"
+  fi
+  if [ -z "$aapt" ] && command -v aapt >/dev/null 2>&1; then
+    aapt="$(command -v aapt)"
+  fi
+  [ -n "$aapt" ] || {
+    echo "拒绝发布：缺少 aapt，无法校验移动端 APK 版本是否与桌面端一致" >&2
+    exit 2
+  }
+  if ! badging="$("$aapt" dump badging "$apk" 2>/dev/null)"; then
+    echo "拒绝发布：aapt 无法读取移动端 APK 版本" >&2
+    exit 2
+  fi
+  actual="$(
+    printf '%s\n' "$badging" \
+      | sed -n "s/^package:.* versionName='\([^']*\)'.*/\1/p" \
+      | head -1
+  )"
+  if [ "$actual" != "$expected" ]; then
+    echo "拒绝发布：移动端 APK 版本 $actual 与桌面端版本 $expected 不一致" >&2
+    exit 1
+  fi
+  echo "APK 版本校验通过：$actual"
+}
 
 if [ -z "$VERSION" ]; then
   BUILD_FILE="$(dirname "$PKG")/BUILD.txt"
@@ -96,6 +160,18 @@ SHA256="$(sha256sum "$PKG" | cut -d' ' -f1)"
 SIZE="$(stat -c%s "$PKG")"
 PUBLISHED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 RELEASE_DIR="$SITE/releases/$VERSION"
+MOBILE_SITE_NAME=""
+MOBILE_URL=""
+MOBILE_SHA256=""
+MOBILE_SIZE=""
+if [ -n "$MOBILE_APK" ]; then
+  [ -f "$MOBILE_APK" ] || { echo "找不到移动端 APK: $MOBILE_APK" >&2; exit 2; }
+  verify_mobile_apk_version "$MOBILE_APK" "$VERSION"
+  MOBILE_SITE_NAME="SDWorkflow-${BASE}-${HASH}.apk"
+  MOBILE_URL="${URL_BASE%/}/${MOBILE_SITE_NAME}"
+  MOBILE_SHA256="$(sha256sum "$MOBILE_APK" | cut -d' ' -f1)"
+  MOBILE_SIZE="$(stat -c%s "$MOBILE_APK")"
+fi
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
@@ -177,7 +253,9 @@ fi
 echo "Authenticode 校验通过：leaf sha256=$LEAF_SHA256"
 
 NOTES="$NOTES" VERSION="$VERSION" URL="$URL" SHA256="$SHA256" SIZE="$SIZE" \
-PUBLISHED_AT="$PUBLISHED_AT" SIGNER_SHA256="$LEAF_SHA256" python3 - "$TMP/manifest.json" <<'PY'
+PUBLISHED_AT="$PUBLISHED_AT" SIGNER_SHA256="$LEAF_SHA256" \
+MOBILE_URL="$MOBILE_URL" MOBILE_SHA256="$MOBILE_SHA256" MOBILE_SIZE="$MOBILE_SIZE" \
+MOBILE_VERSION="$VERSION" python3 - "$TMP/manifest.json" <<'PY'
 import json, os, sys
 keys = ("VERSION", "URL", "SHA256", "SIZE", "PUBLISHED_AT", "NOTES", "SIGNER_SHA256")
 env = {k: os.environ[k] for k in keys}
@@ -190,6 +268,13 @@ manifest = {
     "published_at": env["PUBLISHED_AT"],
     "signer_sha256": env["SIGNER_SHA256"],
 }
+if os.environ.get("MOBILE_URL"):
+    manifest["mobile"] = {
+        "version": os.environ["MOBILE_VERSION"],
+        "url": os.environ["MOBILE_URL"],
+        "sha256": os.environ["MOBILE_SHA256"],
+        "size": int(os.environ["MOBILE_SIZE"]),
+    }
 with open(sys.argv[1], "w", encoding="utf-8") as f:
     json.dump(manifest, f, ensure_ascii=False, indent=2)
     f.write("\n")
@@ -204,6 +289,19 @@ openssl pkeyutl -verify -rawin -pubin -inkey "$PUBKEY" \
 mkdir -p "$RELEASE_DIR"
 install -m 0644 "$PKG" "$RELEASE_DIR/$SITE_NAME"
 install -m 0644 "$PKG" "$SITE/$SITE_NAME"
+if [ -n "$MOBILE_APK" ]; then
+  install -m 0644 "$MOBILE_APK" "$RELEASE_DIR/$MOBILE_SITE_NAME"
+  install -m 0644 "$MOBILE_APK" "$SITE/$MOBILE_SITE_NAME"
+fi
+# 先确认新安装包路径已经对外可达，再替换稳定清单，避免把客户端指向 404。
+verify_public_url "$URL" "桌面端安装包"
+if [ -n "$MOBILE_URL" ]; then
+  verify_public_url "$MOBILE_URL" "移动端安装包"
+fi
+if [ -f "$SITE/manifest.json" ]; then
+  verify_public_url "${URL_BASE%/}/manifest.json" "更新清单入口"
+fi
+
 install -m 0644 "$TMP/manifest.json.sig" "$RELEASE_DIR/manifest.json.sig"
 install -m 0644 "$TMP/manifest.json" "$RELEASE_DIR/manifest.json"
 # 稳定入口：先换签名再换清单，最多几毫秒窗口。
@@ -251,8 +349,14 @@ echo "  版本      $VERSION"
 echo "  清单      $SITE/manifest.json"
 echo "  签名      $SITE/manifest.json.sig"
 echo "  安装包    $SITE/$SITE_NAME"
+if [ -n "$MOBILE_APK" ]; then
+  echo "  移动端    $SITE/$MOBILE_SITE_NAME"
+fi
 echo "  对外地址  $URL"
 echo "  SHA-256   $SHA256"
 echo "  大小      $SIZE"
+if [ "$VERIFY_REMOTE" = 1 ]; then
+  echo "  自检      公网清单、桌面端安装包与移动端安装包均可下载"
+fi
 echo
 echo "自检：curl -fsS ${URL_BASE%/}/manifest.json"

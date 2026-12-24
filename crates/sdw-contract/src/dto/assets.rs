@@ -5,26 +5,15 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct UploadAssetQuery {
     pub filename: String,
+    /// 手动导入默认 true；应用内另存生成物可显式传 false，避免套用导入审阅策略。
+    #[serde(default)]
+    pub manual: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct ThumbQuery {
     #[serde(default)]
     pub w: Option<u32>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct AddAssetLabelRequest {
-    pub key: String,
-    pub value: String,
-    #[serde(default)]
-    pub source: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct RemoveAssetLabelRequest {
-    pub key: String,
-    pub value: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -73,6 +62,8 @@ pub struct AssetResponse {
     pub media_state: MediaState,
     pub review_state: ReviewState,
     pub quality: Quality,
+    /// 系统自动检查状态：`checking` / `passed` / `needs_attention` / `failed` / `cancelled`。
+    pub ai_review: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -90,6 +81,7 @@ impl From<&Asset> for AssetResponse {
             media_state: a.media_state,
             review_state: a.review_state,
             quality: a.quality,
+            ai_review: None,
             created_at: a.created_at,
             updated_at: a.updated_at,
         }

@@ -161,7 +161,7 @@ fi
 ANDROID_APK=""
 if [ "$DO_ANDROID" = 1 ]; then
   echo
-  echo "== 2/2 Android APK（$BASE_VERSION） =="
+  echo "== 2/2 Android APK（$VERSION） =="
   ARGS=()
   if [ "$ANDROID_DEBUG" = 1 ]; then
     ARGS+=(--debug)
@@ -171,9 +171,9 @@ if [ "$DO_ANDROID" = 1 ]; then
   [ "$INSTALL" = 1 ] && ARGS+=(--install)
   scripts/android/build-apk.sh "${ARGS[@]}"
   if [ "$ANDROID_DEBUG" = 1 ]; then
-    BUILT_APK="$ROOT/dist/android/SDWorkflow-${BASE_VERSION}-debug.apk"
+    BUILT_APK="$ROOT/dist/android/SDWorkflow-${VERSION}-debug.apk"
   else
-    BUILT_APK="$ROOT/dist/android/SDWorkflow-${BASE_VERSION}-release.apk"
+    BUILT_APK="$ROOT/dist/android/SDWorkflow-${VERSION}-release.apk"
   fi
   [ -n "$BUILT_APK" ] && [ -f "$BUILT_APK" ] || { echo "没找到 Android APK" >&2; exit 1; }
   # 交付产物固定文件名，debug/release 由 BUILD.txt 的 android_mode 区分。
@@ -210,10 +210,15 @@ if [ "$DO_WINDOWS" = 1 ]; then
     echo
     echo "== 自动发布更新 =="
     [ -n "$NOTES" ] || NOTES="自动构建发布 ${VERSION}"
-    scripts/update/publish.sh "$WINDOWS_SETUP" \
-      --version "$VERSION" \
-      --url-base "$PUBLISH_URL_BASE" \
+    PUBLISH_ARGS=(
+      --version "$VERSION"
+      --url-base "$PUBLISH_URL_BASE"
       --notes "$NOTES"
+    )
+    if [ -n "$ANDROID_APK" ] && [ -f "$ANDROID_APK" ]; then
+      PUBLISH_ARGS+=(--mobile-apk "$ANDROID_APK")
+    fi
+    scripts/update/publish.sh "$WINDOWS_SETUP" "${PUBLISH_ARGS[@]}"
     echo "published: true" >> "$OUT_STAGE/BUILD.txt"
   elif [ "$AUTO_PUBLISH" = 1 ]; then
     echo

@@ -202,7 +202,9 @@ fn is_bounds_or_transform_only_update(old_node: &NodeRef, new_node: &NodeRef) ->
         }
     }
     if old_node.label_comes_from_value() != new_node.label_comes_from_value()
-        || (!new_text_ranges && new_node.label_comes_from_value() && !new_data.children().is_empty())
+        || (!new_text_ranges
+            && new_node.label_comes_from_value()
+            && !new_data.children().is_empty())
     {
         return false;
     }
@@ -1365,7 +1367,9 @@ mod notification_tests {
         handler.queue
     }
 
-    fn notifications_in(events: &[QueuedEvent]) -> Vec<(NotificationKind, NotificationProcessing, String, String)> {
+    fn notifications_in(
+        events: &[QueuedEvent],
+    ) -> Vec<(NotificationKind, NotificationProcessing, String, String)> {
         events
             .iter()
             .filter_map(|event| match event {
@@ -1417,7 +1421,10 @@ mod notification_tests {
         assert_eq!(notification_display_string(&[]), None);
         assert_eq!(notification_display_string(&wide("   \t\r\n ")), None);
         assert_eq!(notification_display_string(&wide("\u{200B}")), None);
-        assert_eq!(notification_display_string(&wide(" \u{200B}\u{200B} ")), None);
+        assert_eq!(
+            notification_display_string(&wide(" \u{200B}\u{200B} ")),
+            None
+        );
 
         let saved = notification_display_string(&wide("Save failed\u{200B}")).unwrap();
         assert_eq!(String::try_from(&saved).unwrap(), "Save failed");
@@ -1425,7 +1432,9 @@ mod notification_tests {
         // SAFETY: `saved` is a valid non-empty BSTR allocated by `BSTR::from_wide`.
         assert_eq!(unsafe { SysStringLen(&saved) } as usize, saved.len());
 
-        let padded = notification_display_string(&wide("\u{00A0}  Synced 3 notes \u{200B}\u{3000}")).unwrap();
+        let padded =
+            notification_display_string(&wide("\u{00A0}  Synced 3 notes \u{200B}\u{3000}"))
+                .unwrap();
         assert_eq!(String::try_from(&padded).unwrap(), "Synced 3 notes");
 
         let emoji = notification_display_string(&wide("😀 Done\u{200B}")).unwrap();
@@ -1561,7 +1570,13 @@ mod notification_tests {
 
         // 5. Newly inserted Alert live node, blank live node, and Live::Off node.
         let mut root_updated = Node::new(Role::Window);
-        root_updated.set_children(vec![NodeId(3), NodeId(4), NodeId(10), NodeId(11), NodeId(12)]);
+        root_updated.set_children(vec![
+            NodeId(3),
+            NodeId(4),
+            NodeId(10),
+            NodeId(11),
+            NodeId(12),
+        ]);
         let mut alert = Node::new(Role::Alert);
         alert.set_live(Live::Assertive);
         alert.set_label("Connection lost");
@@ -1633,7 +1648,8 @@ mod notification_tests {
         ) -> HRESULT {
             // SAFETY: caller owns both non-null BSTR handles for the duration of the call;
             // `ManuallyDrop` borrows them without invoking `SysFreeString`.
-            let display = ManuallyDrop::new(unsafe { BSTR::from_raw(display_string as *const u16) });
+            let display =
+                ManuallyDrop::new(unsafe { BSTR::from_raw(display_string as *const u16) });
             let activity = ManuallyDrop::new(unsafe { BSTR::from_raw(activity_id as *const u16) });
             *CAPTURED.lock().unwrap() = Some(Captured {
                 provider: provider as usize,
@@ -1667,8 +1683,9 @@ mod notification_tests {
 
         let context = make_context(vec![(NodeId(0), Node::new(Role::Window))]);
         let root_id = context.read_tree().state().root_id();
-        let element: IRawElementProviderSimple =
-            context.get_or_create_platform_node(root_id).into_interface();
+        let element: IRawElementProviderSimple = context
+            .get_or_create_platform_node(root_id)
+            .into_interface();
         let display = BSTR::from("Saved");
         let activity = notification_activity_id(root_id);
 
@@ -1692,7 +1709,10 @@ mod notification_tests {
         let captured = CAPTURED.lock().unwrap().take().expect("mock_ok called");
         assert_eq!(captured.provider, element.as_raw() as usize);
         assert_eq!(captured.kind, NotificationKind_Other);
-        assert_eq!(captured.processing, NotificationProcessing_ImportantMostRecent);
+        assert_eq!(
+            captured.processing,
+            NotificationProcessing_ImportantMostRecent
+        );
         assert_eq!(captured.display, "Saved");
         assert_eq!(captured.activity, String::try_from(&activity).unwrap());
 
@@ -1775,7 +1795,10 @@ mod notification_tests {
             let _ = context.get_or_create_platform_node(id);
         }
         let peak_cap = context.platform_nodes_capacity();
-        assert!(peak_cap >= 256, "expected peak capacity >= 256, got {peak_cap}");
+        assert!(
+            peak_cap >= 256,
+            "expected peak capacity >= 256, got {peak_cap}"
+        );
 
         // Removing 250 of 256 entries drops len to 6, triggering 2x hysteresis shrink toward floor 64.
         for &id in &full_ids[..250] {
@@ -1805,7 +1828,11 @@ mod notification_tests {
         let grace = Duration::from_secs(10);
         let now = Instant::now();
         assert!(!adapter.is_active());
-        assert!(adapter.try_deactivate_idle_at(now + grace, grace, false).is_none());
+        assert!(
+            adapter
+                .try_deactivate_idle_at(now + grace, grace, false)
+                .is_none()
+        );
 
         // 1. WM_GETOBJECT transitions Inactive -> Placeholder; drop WmGetObjectResult so no
         //    external COM ref remains on placeholder_root. Mark tree traversed to exercise the
@@ -1821,12 +1848,20 @@ mod notification_tests {
 
         // 2. Before grace period: must refuse deactivation even when no UIA clients listen.
         let before_grace = Instant::now() + Duration::from_secs(5);
-        assert!(adapter.try_deactivate_idle_at(before_grace, grace, false).is_none());
+        assert!(
+            adapter
+                .try_deactivate_idle_at(before_grace, grace, false)
+                .is_none()
+        );
         assert!(adapter.is_active());
 
         // 3. After grace period while a UIA client listens: must refuse deactivation.
         let after_grace = Instant::now() + Duration::from_secs(15);
-        assert!(adapter.try_deactivate_idle_at(after_grace, grace, true).is_none());
+        assert!(
+            adapter
+                .try_deactivate_idle_at(after_grace, grace, true)
+                .is_none()
+        );
         assert!(adapter.is_active());
 
         // 4. Transition Placeholder -> Active and hold an external COM ref to root via WM_GETOBJECT.
@@ -1836,11 +1871,14 @@ mod notification_tests {
             tree_id: TreeId::ROOT,
             focus: NodeId(0),
         }));
-        let held = adapter.handle_wm_getobject(WPARAM(0), LPARAM(OBJID_CLIENT.0 as isize), &mut act);
+        let held =
+            adapter.handle_wm_getobject(WPARAM(0), LPARAM(OBJID_CLIENT.0 as isize), &mut act);
         assert!(held.is_some());
         let after_held = Instant::now() + Duration::from_secs(20);
         assert!(
-            adapter.try_deactivate_idle_at(after_held, grace, false).is_none(),
+            adapter
+                .try_deactivate_idle_at(after_held, grace, false)
+                .is_none(),
             "held external COM ref must block idle deactivation",
         );
         assert!(adapter.is_active());
@@ -1855,12 +1893,16 @@ mod notification_tests {
         disconnect();
 
         // 6. Subsequent WM_GETOBJECT cleanly re-activates Inactive -> Placeholder -> Active.
-        let res2 = adapter.handle_wm_getobject(WPARAM(0), LPARAM(OBJID_CLIENT.0 as isize), &mut act);
+        let res2 =
+            adapter.handle_wm_getobject(WPARAM(0), LPARAM(OBJID_CLIENT.0 as isize), &mut act);
         assert!(res2.is_some());
         drop(res2);
         assert!(adapter.is_active());
         let dbg = format!("{adapter:?}");
-        assert!(dbg.contains("is_host_focused: true"), "focus preserved across reactivation: {dbg}");
+        assert!(
+            dbg.contains("is_host_focused: true"),
+            "focus preserved across reactivation: {dbg}"
+        );
     }
 
     #[test]
@@ -1882,8 +1924,9 @@ mod notification_tests {
         btn.set_bounds(accesskit::Rect::new(0.0, 0.0, 80.0, 24.0));
         let context = make_context(vec![(NodeId(0), root.clone()), (NodeId(1), btn.clone())]);
         let root_id = context.read_tree().state().root_id();
-        let root_simple: IRawElementProviderSimple =
-            context.get_or_create_platform_node(root_id).into_interface();
+        let root_simple: IRawElementProviderSimple = context
+            .get_or_create_platform_node(root_id)
+            .into_interface();
         let root_frag: IRawElementProviderFragment = root_simple.cast().unwrap();
         let root_froot: IRawElementProviderFragmentRoot = root_simple.cast().unwrap();
         // SAFETY: calling our in-process COM provider methods directly in a unit test.
@@ -1920,7 +1963,14 @@ mod notification_tests {
 
         // Non-root BoundingRectangle and GetPropertyValue mark tree_traversed == true.
         let ctx_bounds = make_context(vec![(NodeId(0), root.clone()), (NodeId(1), btn.clone())]);
-        let child_id = ctx_bounds.read_tree().state().root().children().next().unwrap().id();
+        let child_id = ctx_bounds
+            .read_tree()
+            .state()
+            .root()
+            .children()
+            .next()
+            .unwrap()
+            .id();
         let child_frag: IRawElementProviderFragment = ctx_bounds
             .get_or_create_platform_node(child_id)
             .into_interface::<IRawElementProviderSimple>()
@@ -1953,9 +2003,17 @@ mod notification_tests {
 
         // Non-root GetPropertyValue on a fresh context also marks tree_traversed == true.
         let ctx_prop = make_context(vec![(NodeId(0), root), (NodeId(1), btn)]);
-        let prop_child_id = ctx_prop.read_tree().state().root().children().next().unwrap().id();
-        let child_simple: IRawElementProviderSimple =
-            ctx_prop.get_or_create_platform_node(prop_child_id).into_interface();
+        let prop_child_id = ctx_prop
+            .read_tree()
+            .state()
+            .root()
+            .children()
+            .next()
+            .unwrap()
+            .id();
+        let child_simple: IRawElementProviderSimple = ctx_prop
+            .get_or_create_platform_node(prop_child_id)
+            .into_interface();
         // SAFETY: calling our in-process COM provider method directly in a unit test.
         let _ = unsafe { child_simple.GetPropertyValue(UIA_NamePropertyId) }.unwrap();
         assert!(ctx_prop.has_tree_traversed());
@@ -1988,7 +2046,8 @@ mod notification_tests {
         disconnect();
 
         // 3. Traversed client: stays active across +15 s when clients_listening == true.
-        let res2 = adapter.handle_wm_getobject(WPARAM(0), LPARAM(OBJID_CLIENT.0 as isize), &mut act);
+        let res2 =
+            adapter.handle_wm_getobject(WPARAM(0), LPARAM(OBJID_CLIENT.0 as isize), &mut act);
         assert!(res2.is_some());
         drop(res2);
         adapter.mark_tree_traversed_for_test();

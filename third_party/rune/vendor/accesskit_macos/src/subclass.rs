@@ -323,7 +323,8 @@ unsafe extern "C" fn hit_test(this: &NSView, _cmd: Sel, point: NSPoint) -> *mut 
     // than falling into AccessKit's tree beneath it.
     let native_hit: *mut NSObject =
         unsafe { msg_send![super(this, prev), accessibilityHitTest: point] };
-    if !native_hit.is_null() && !unsafe { is_self_or_ancestor(this, native_hit.cast::<AnyObject>()) }
+    if !native_hit.is_null()
+        && !unsafe { is_self_or_ancestor(this, native_hit.cast::<AnyObject>()) }
     {
         return native_hit;
     }
@@ -349,9 +350,11 @@ fn subclass_of(prev_class: &'static AnyClass) -> &'static AnyClass {
     {
         Some(entry) => entry.1,
         None => {
-            let name =
-                CString::new(format!("AccessKitSubclassOf{}", prev_class.name().to_string_lossy()))
-                    .unwrap();
+            let name = CString::new(format!(
+                "AccessKitSubclassOf{}",
+                prev_class.name().to_string_lossy()
+            ))
+            .unwrap();
             let mut builder = ClassBuilder::new(&name, prev_class).unwrap();
             unsafe {
                 builder.add_method(

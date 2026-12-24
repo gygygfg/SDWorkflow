@@ -862,7 +862,10 @@ fn write_zip_file(
     bytes: &[u8],
     options: zip::write::SimpleFileOptions,
 ) -> Result<(), AppError> {
-    if !path.split('/').all(|part| part == "" || is_safe_part(part)) {
+    if !path
+        .split('/')
+        .all(|part| part.is_empty() || is_safe_part(part))
+    {
         return Err(AppError::internal(format!("剪映包路径不安全: {path}")));
     }
     zip.start_file(path, options)

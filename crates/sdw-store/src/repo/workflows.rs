@@ -109,7 +109,7 @@ fn workflow_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Workflow> {
     })?;
     let project_id = row
         .get::<_, Option<String>>(2)?
-        .map(|raw| parse_id::<ProjectId>(raw))
+        .map(parse_id::<ProjectId>)
         .transpose()?;
     let doc_raw: String = row.get(4)?;
     let doc: WorkflowDoc = serde_json::from_str(&doc_raw).map_err(|e| {

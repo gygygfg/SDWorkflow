@@ -28,7 +28,7 @@ pub fn router(state: Arc<AppState>) -> Router {
 ///
 /// 来源一定是 127.0.0.1（frpc 喂进来），所以**不能**按来源 IP 当成桌面本机：
 /// - 不发桌面 token 的 Cookie（否则公网访问 `/ui/` 就等于拿到管理 token）；
-/// - 设备管理/配对码生成/花费确认/更新/诊断一律 403。
+/// - 设备管理/配对码生成/花费确认/诊断一律 403；更新入口只接受已认证设备。
 pub fn public_router(state: Arc<AppState>) -> Router {
     build_router(state, true)
 }

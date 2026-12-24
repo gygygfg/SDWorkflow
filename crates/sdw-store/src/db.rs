@@ -4,7 +4,7 @@ use std::sync::Mutex;
 use rusqlite::Connection;
 use thiserror::Error;
 
-pub const SCHEMA_VERSION: i64 = 26;
+pub const SCHEMA_VERSION: i64 = 27;
 
 const MIGRATIONS: &[(&str, &str)] = &[
     ("0001_core", include_str!("../migrations/0001_core.sql")),
@@ -86,6 +86,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0026_episodes_character_media",
         include_str!("../migrations/0026_episodes_character_media.sql"),
+    ),
+    (
+        "0027_review_rework_parameters",
+        include_str!("../migrations/0027_review_rework_parameters.sql"),
     ),
 ];
 

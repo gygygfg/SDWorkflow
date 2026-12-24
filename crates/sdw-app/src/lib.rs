@@ -31,6 +31,7 @@ pub mod ports;
 pub mod project;
 pub mod prompt;
 pub mod review;
+pub mod review_check;
 pub mod source_import;
 pub mod source_search;
 pub mod sources;
@@ -39,6 +40,7 @@ pub mod styles;
 pub mod timeline;
 pub mod worker;
 pub mod workflow;
+pub mod workspace;
 
 pub use error::AppError;
 pub use page::Page;

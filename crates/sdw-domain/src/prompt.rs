@@ -530,7 +530,7 @@ fn render_dialogue(dialogue: &[PromptDialogue], zh: bool) -> String {
             if zh { "：" } else { ": " }
         ));
     }
-    out.join(if zh { "\n" } else { "\n" })
+    out.join("\n")
 }
 
 fn render_positive(provider: PromptProvider, zh: bool, sections: &[PromptSection]) -> String {

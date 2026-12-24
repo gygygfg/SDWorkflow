@@ -14,7 +14,8 @@
 //! 规矩：
 //! - 公网监听**只绑回环**（默认 `127.0.0.1:18466`），只有 frpc 能喂进来；
 //!   打到它上面的请求一律按公网处理，**不看来源 IP**（frpc 从 127.0.0.1 进来）；
-//! - 设备管理、配对码生成、花费确认、更新、诊断、中转状态在公网入口一律 403；
+//! - 设备管理、配对码生成、花费确认、诊断、中转状态在公网入口一律 403；
+//! - 已配对手机可读取并触发更新（明确选择更新桌面端或移动端），仍然要求设备 token；
 //! - 已安装的 exe 自动向跳板机申请链路（`.env` 的 `SDW_RELAY_ENROLL_*`），
 //!   同一台机器重复申请是幂等的；
 //! - 自检真的走一遍 `https://<链路域名>/api/v1/relay/echo`，证明
@@ -46,6 +47,7 @@ const DEFAULT_LISTEN: &str = "127.0.0.1:18466";
 const DEFAULT_FRP_PORT: u16 = 443;
 const PROBE_INTERVAL: Duration = Duration::from_secs(60);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(12);
+const ECHO_PROOF_HEADER: &str = "x-sdw-relay-proof";
 const PAIR_WINDOW: Duration = Duration::from_secs(60);
 const PAIR_MAX: usize = 20;
 const MISSING_FRPC_NOTE: &str =
@@ -59,7 +61,7 @@ pub fn is_relay(req: &Request) -> bool {
     req.extensions().get::<RelayEdge>().is_some()
 }
 
-/// 公网入口永远不可用的接口：设备管理、配对码生成、花费确认、更新、诊断。
+/// 公网入口永远不可用的接口：设备管理、配对码生成、花费确认、诊断。
 fn denied_on_edge(path: &str) -> bool {
     matches!(
         path,
@@ -68,9 +70,6 @@ fn denied_on_edge(path: &str) -> bool {
             | "/api/v1/relay/status"
             | "/api/v1/logs/upload"
             | "/api/v1/cost/pending"
-            | "/api/v1/update/check"
-            | "/api/v1/update/apply"
-            | "/api/v1/update/status"
     ) || path == "/api/v1/diagnostics"
         || path.starts_with("/api/v1/diagnostics/")
         || (path.starts_with("/api/v1/devices/") && path.ends_with("/revoke"))
@@ -83,6 +82,15 @@ pub async fn edge(State(state): State<Arc<AppState>>, mut req: Request, next: Ne
     let path = req.uri().path().to_string();
     if denied_on_edge(&path) {
         return forbidden("该接口只在桌面本机可用");
+    }
+    if path == "/api/v1/relay/echo" && !verify_echo_request(&state, &req) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "error": { "code": "unauthorized", "message": "缺少或无效的中转自检凭据" }
+            })),
+        )
+            .into_response();
     }
     if path == "/api/v1/devices/pair" && !state.relay.allow_pair() {
         return (
@@ -1017,6 +1025,69 @@ fn probe_proof(secret: &str, nonce: &str) -> String {
         .collect()
 }
 
+fn probe_request_proof(secret: &str, nonce: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(secret.as_bytes());
+    hasher.update(b":request:");
+    hasher.update(nonce.as_bytes());
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn query_value<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+    query.split('&').find_map(|part| {
+        let (name, value) = part.split_once('=').unwrap_or((part, ""));
+        (name == key).then_some(value)
+    })
+}
+
+fn sanitize_nonce(raw: &str) -> String {
+    raw.chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .take(64)
+        .collect()
+}
+
+fn verify_echo_request(state: &AppState, req: &Request) -> bool {
+    let nonce = sanitize_nonce(query_value(req.uri().query().unwrap_or(""), "nonce").unwrap_or(""));
+    if nonce.is_empty() {
+        return false;
+    }
+    let secret = state
+        .relay
+        .cfg
+        .read()
+        .map(|value| value.probe_secret.clone())
+        .unwrap_or_default();
+    if secret.trim().is_empty() {
+        return false;
+    }
+    let Some(provided) = req
+        .headers()
+        .get(ECHO_PROOF_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+    else {
+        return false;
+    };
+    let expected = probe_request_proof(&secret, &nonce);
+    constant_time_eq(provided.as_bytes(), expected.as_bytes())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 pub fn echo_proof(state: &AppState, nonce: &str) -> String {
     let secret = state
         .relay
@@ -1042,13 +1113,19 @@ async fn run_public_probe(state: &AppState) -> Result<u64, String> {
         .build()
         .map_err(|e| format!("创建自检客户端失败：{e}"))?;
     let nonce = uuid::Uuid::new_v4().simple().to_string();
+    let request_proof = probe_request_proof(&cfg.probe_secret, &nonce);
     let url = format!(
         "https://{}/api/v1/relay/echo?nonce={}",
         cfg.host.trim(),
         nonce
     );
     let started = Instant::now();
-    let resp = http.get(&url).send().await.map_err(|e| short_err(&e))?;
+    let resp = http
+        .get(&url)
+        .header(ECHO_PROOF_HEADER, request_proof)
+        .send()
+        .await
+        .map_err(|e| short_err(&e))?;
     let status = resp.status();
     let body = resp.text().await.unwrap_or_default();
     if !status.is_success() {
@@ -1231,8 +1308,6 @@ mod tests {
             "/api/v1/diagnostics",
             "/api/v1/diagnostics/log-upload",
             "/api/v1/logs/upload",
-            "/api/v1/update/apply",
-            "/api/v1/update/check",
             "/api/v1/platforms/x/login",
             "/api/v1/platforms/x/login/abc",
         ] {
@@ -1245,6 +1320,10 @@ mod tests {
             "/api/v1/projects",
             "/api/v1/jobs",
             "/api/v1/lan/info",
+            "/api/v1/update/status",
+            "/api/v1/update/check",
+            "/api/v1/update/apply",
+            "/api/v1/update/mobile.apk",
             "/ui/",
         ] {
             assert!(!denied_on_edge(path), "{path} 不该被拒");
@@ -1297,6 +1376,11 @@ mod tests {
         assert_eq!(a, b);
         assert_ne!(a, c);
         assert_eq!(a.len(), 64);
+        assert_ne!(
+            probe_request_proof("secret-a", "nonce-1"),
+            a,
+            "入站自检凭据不能从公开响应 proof 推导"
+        );
     }
 
     #[test]

@@ -29,7 +29,10 @@ impl<H: 'static + ActionHandler + Send> ActionHandlerWrapper<H> {
 
 impl<H: ActionHandler + Send> ActionHandlerNoMut for ActionHandlerWrapper<H> {
     fn do_action(&self, request: ActionRequest) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).do_action(request)
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .do_action(request)
     }
 }
 
@@ -228,7 +231,10 @@ impl Context {
         self: &Arc<Self>,
         id: FullNodeId,
     ) -> ComObject<PlatformNode> {
-        let mut platform_nodes = self.platform_nodes.lock().unwrap_or_else(|e| e.into_inner());
+        let mut platform_nodes = self
+            .platform_nodes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(result) = platform_nodes.get(&id) {
             return result.clone();
         }
@@ -255,7 +261,10 @@ impl Context {
     pub(crate) fn remove_platform_node(&self, id: FullNodeId) {
         const SHRINK_MIN_CAP: usize = 64;
         {
-            let mut platform_nodes = self.platform_nodes.lock().unwrap_or_else(|e| e.into_inner());
+            let mut platform_nodes = self
+                .platform_nodes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if platform_nodes.remove(&id).is_some() {
                 let cap = platform_nodes.capacity();
                 let target = platform_nodes.len().saturating_mul(2).max(SHRINK_MIN_CAP);
@@ -286,7 +295,10 @@ impl Context {
     }
 
     pub(crate) fn take_platform_nodes(&self) -> Vec<ComObject<PlatformNode>> {
-        let mut platform_nodes = self.platform_nodes.lock().unwrap_or_else(|e| e.into_inner());
+        let mut platform_nodes = self
+            .platform_nodes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if platform_nodes.is_empty() {
             return Vec::new();
         }
@@ -316,7 +328,10 @@ impl Context {
             .placeholder_root
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let mut platform_nodes = self.platform_nodes.lock().unwrap_or_else(|e| e.into_inner());
+        let mut platform_nodes = self
+            .platform_nodes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if Arc::strong_count(self) != 1 {
             return None;
         }

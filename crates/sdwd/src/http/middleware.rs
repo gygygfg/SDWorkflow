@@ -71,12 +71,16 @@ pub async fn log_requests(req: Request, next: Next) -> Response {
 /// - 未配置 `SDW_TOKEN` 时，回环本机直接放行；自签 HTTPS 暴露到局域网后，
 ///   非回环请求必须携带已配对设备 token，避免为了手机配对而裸奔整个 API。
 pub async fn auth(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
-    if is_public(req.uri().path()) {
+    let relay = crate::relay::is_relay(&req);
+    let path = req.uri().path();
+    if is_public(path) && (!relay || is_relay_bootstrap(path)) {
         return next.run(req).await;
     }
 
     let Some(expected) = state.token.as_deref() else {
-        if !state.require_device_auth_remote || !is_remote_request(&req) {
+        // 公网中转入口永远不能退化成无鉴权；即使进程没配全局 SDW_TOKEN，
+        // 也必须携带已配对设备 token。配对/探针自检由各自的凭据校验。
+        if !relay && (!state.require_device_auth_remote || !is_remote_request(&req)) {
             return next.run(req).await;
         }
         let provided = bearer(req.headers()).or_else(|| cookie(req.headers(), "sdw_token"));
@@ -158,6 +162,14 @@ fn is_public(path: &str) -> bool {
             | "/"
             | "/ui"
     ) || path.starts_with("/ui/")
+}
+
+/// 公网入口也允许在持有 token 之前访问的两类引导接口：
+///
+/// - 配对兑换由一次性配对码校验；
+/// - 中转自检由 `relay::edge` 校验请求 proof，且响应不含本机信息。
+fn is_relay_bootstrap(path: &str) -> bool {
+    matches!(path, "/api/v1/devices/pair" | "/api/v1/relay/echo")
 }
 
 /// 回环连接打开 UI 文档时，自动下发设备 token 的 Cookie。

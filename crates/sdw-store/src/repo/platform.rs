@@ -1,7 +1,7 @@
 //! 平台账号 / 发布记录 / 作品快照仓储。
 
 use rusqlite::{params, OptionalExtension};
-use sdw_app::ports::{PlatformRepo, RepoError, RepoResult};
+use sdw_app::ports::{PlatformRepo, PlatformSyncFinish, RepoError, RepoResult};
 use sdw_domain::ids::{
     AssetId, PlatformAccountId, PlatformSyncRunId, PlatformWorkId, PublishRecordId,
 };
@@ -269,13 +269,16 @@ impl PlatformRepo for Db {
     fn finish_sync_run(
         &self,
         id: &PlatformSyncRunId,
-        status: &str,
-        source: &str,
-        items: i64,
-        note: &str,
-        error: Option<&str>,
-        finished_at: i64,
+        finish: PlatformSyncFinish<'_>,
     ) -> RepoResult<()> {
+        let PlatformSyncFinish {
+            status,
+            source,
+            items,
+            note,
+            error,
+            finished_at,
+        } = finish;
         self.with_conn(|conn| {
             let changed = conn.execute(
                 "UPDATE platform_sync_run SET status = ?2, source = ?3, items = ?4, note = ?5, error = ?6, finished_at = ?7 WHERE id = ?1",
@@ -409,11 +412,31 @@ mod tests {
             finished_at: None,
         };
         db.insert_sync_run(&run).unwrap();
-        db.finish_sync_run(&run.id, "failed", "", 0, "", Some("boom"), 2)
-            .unwrap();
+        db.finish_sync_run(
+            &run.id,
+            PlatformSyncFinish {
+                status: "failed",
+                source: "",
+                items: 0,
+                note: "",
+                error: Some("boom"),
+                finished_at: 2,
+            },
+        )
+        .unwrap();
         assert_eq!(db.last_synced_at("douyin").unwrap(), None);
-        db.finish_sync_run(&run.id, "ok", "api", 3, "", None, 5)
-            .unwrap();
+        db.finish_sync_run(
+            &run.id,
+            PlatformSyncFinish {
+                status: "ok",
+                source: "api",
+                items: 3,
+                note: "",
+                error: None,
+                finished_at: 5,
+            },
+        )
+        .unwrap();
         assert_eq!(db.last_synced_at("douyin").unwrap(), Some(5));
     }
 }

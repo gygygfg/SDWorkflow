@@ -24,7 +24,7 @@ v1 参考清单在 `docs/v2/inventory/`（330 条路由、45 个 Agent 工具）
 | 素材列表/详情/原始文件/缩略图 | ✓ | ✓ | 缩略图 JPEG 缓存、只缩不放；搜索/筛选（名称/类型/审阅/体检/缺失） |
 | 素材回收站/彻底删除 | ✓ | ✓ | 标签回收站 + 用户二次确认彻底删除；Agent 无入口 |
 | 素材标签（追加/移除） | ✓ | ✓ | 只增不改，移除写 `removed_at` |
-| 审阅（通过/打回/返工 + 备注） | ✓ | ✓ | `review_note` + 前端操作 + 批量审阅/汇总 |
+| 审阅（通过/打回/修改 + 可选备注） | ✓ | ✓ | `review_note` + 前端操作 + 批量审阅/汇总 |
 | 时间轴读写 + 乐观并发 | ✓ | ✓ | EDL + 转场/音频/字幕轨道；支持淡入淡出/叠化 |
 | 工程分支 + 分支时间轴 | ✓ | ✓ | 每工程默认 `main`；新建/复制/切换；时间轴 revision 按分支独立；素材仍是工程级 |
 | 素材落位/当前版本/重画 | ✓ | ✓ | 重新生成是新增版本 + `superseded` |
@@ -43,7 +43,7 @@ v1 参考清单在 `docs/v2/inventory/`（330 条路由、45 个 Agent 工具）
 | 工程打包 `.sdwpack` | ✓ | ✓ | manifest + 素材 + 下载 + 导入（新工程/素材重建/时间轴重映射）+ 逐项校验 |
 | 导出 MP4 | ✓ | ✓ | ffmpeg；图片/视频 clip + 转场 xfade + 音频混音 + 字幕烧录 |
 | 一键导出剪映草稿 | — | ✓ | 时间轴 → 剪映草稿包 ZIP（`draft_content.json` / `draft_meta_info.json` / `media/*`），不依赖 ffmpeg；桌面端自动装入剪映草稿库、重写媒体路径并拉起剪映；返回映射 `warnings` |
-| Agent 会话/消息/工具循环 | ✓ | ✓ | 固定通用助手身份；7 个注册工具（`job_create` / `prompt_compile` / `config_resolve` / `model_config_set` / `db_query` / `python_run` / `ui_guide`）+ 服务端注入 `agent_subtask`；工具轮数不限；会话按工程隔离；SSE 运行进度与界面引导高亮；可配置工具审批；超预算摘要压缩 |
+| Agent 会话/消息/工具循环 | ✓ | ✓ | 固定通用助手身份；注册工具收敛为 `workspace` / `job` / `python_run` / `ui_guide`，服务端另注入 `agent_subtask` 与 `ask_user`；数据库改动先写当前作用域副本再由系统校验合并；Python/Shell 可管理工作区脚本；工具轮数不限；会话按工程隔离；SSE 运行进度与界面引导高亮；可配置工具审批；超预算摘要压缩 |
 | 组件自定义与布局 | — | ✓ | 每个主要组件可自定义标题/密度/折叠/强调色并直达对应配置；全局布局可调密度、分栏宽度、组件显隐与组内拖拽排序；分栏拖动按窗口动态计算边界 |
 | 统一配置（全局/工程、revision、历史） | ✓ | ✓ | 配置页 + YAML 默认值 |
 | 3D 白模（场景 JSON + 预览 + 出图） | ✓ | 部分 | 校验/并发/AI 生成（DeepSeek 实测）+ RGB/深度/法线出图 + 运镜关键帧/序列导出 + 序列合成视频入库 |
@@ -53,9 +53,9 @@ v1 参考清单在 `docs/v2/inventory/`（330 条路由、45 个 Agent 工具）
 | 公网中转（nginx 终止 TLS + frp） | ✓ | ✓ | `<id>.sdw` → 跳板机 nginx 按 Host 转发到 frp 端口；自动申请/守护随包 frpc（构建时 Authenticode 签名）；端到端自检 `/relay/status?probe=1`；P2P 失败自动回退 |
 | 素材源评分/申请引导 | ✓ | 部分 | 目录 + 搜索 + 下载入库（SSRF/大小/类型校验）+ bench |
 | 平台登录/发布/作品指标 | ✓ | 已实现，未对真实账号验收 | 有头浏览器人工登录 + 本机 profile 复用 + 发布作业 + 作品/指标同步；真实扫码、发布、指标必须用用户账号复核 |
-| 手机配对 / P2P | ✓ | ✓ | 设备表/一次性配对码/二维码/token 哈希/撤销 + iroh P2P + 公网中转回退（随包签名 frpc）；手机 WebView 走 P2P 时 `http://127.0.0.1`，不需要装本地 CA |
+| 手机配对 / P2P | ✓ | ✓ | 设备表/一次性配对码/二维码/token 哈希/撤销 + iroh P2P + 公网中转回退（随包签名 frpc）；Android Rune 客户端走 P2P 时使用 `http://127.0.0.1` 隧道，不需要装本地 CA |
 | Windows 桌面端 / NSIS / 托盘 / 单实例 | ✓ | ✓ | Rune 原生 `SDWorkflow.exe`，先渲染启动骨架再后台连接/拉起 `sdwd --service`；无 WebView/wry/tao；UIA 真机验收 |
-| Android WebView 客户端 | ✓ | ✓ | release 自签 APK + 16 KB 页对齐 + 模拟器验收 |
+| Android Rune 客户端 | ✓ | ✓ | 保留扫码/配对/P2P 连接页，连接后进入共享 Rune 原生界面；MediaCodec 视频预览；release 自签 APK + 16 KB 页对齐 + 模拟器验收 |
 | 自动更新 | ✓ | ✓ | 清单签名 + SHA-256 + Authenticode |
 | 日志/诊断 | ✓ | ✓ | JSONL 轮转、诊断 API/页面；日志上传设置（完整 env/安装包只读、半配置回退可编辑、`SDW_HOME` 可编辑、Token 打码）、打包自动注入 `.env` 配置并跳过半配置 |
 
@@ -91,16 +91,24 @@ v1 参考清单在 `docs/v2/inventory/`（330 条路由、45 个 Agent 工具）
 
 ## Agent 工具对照
 
-v2 当前注册 7 个：`job_create`、`prompt_compile`、`config_resolve`、`model_config_set`、
-`db_query`、`python_run`、`ui_guide`；服务端另注入 `agent_subtask` 子任务工具。
+v2 当前注册 4 个：`workspace`、`job`、`python_run`、`ui_guide`；服务端另注入
+`agent_subtask` 子任务工具与 `ask_user` 选项工具。
 
-- `db_query`：单条只读 SQLite `SELECT`/`WITH`，最多返回 500 行；禁止写入、DDL、PRAGMA、
-  多语句、危险函数，以及设备/配置原文/密钥类表列。普通数据读取统一走它。
-- `python_run`：临时目录执行 Python 3，不继承应用密钥环境变量；默认 8 秒、最大 15 秒，
-  stdout/stderr 各 32KB 上限；是受控执行，不是完整 OS 沙箱。
+- `workspace`：统一承接 `list/read/write/shell/query/config_resolve/model_config_set`。
+  `query` 只接受白名单表、列和结构化过滤条件，不接受 SQL 文本；文件工具限制在当前
+  工作区相对路径内。Shell 与 Python 在各自独立工作区运行，会拿到 `SDW_DATABASE`
+  指向的当前作用域数据库副本；命令成功后系统逐表校验并原子合并，DDL、只读表修改和
+  非法引用会让整批改动回滚并返回原因。
+- `job`：统一承接 `compile/create/update`。`update` 合并原输入、取消运行中的旧执行并
+  新建 queued 作业，旧 worker 的结果不会覆盖新版本。
+- `python_run`：在工作区执行 Python 3，脚本和产物留在 `scripts/`、`outputs/`；
+  可通过 `SDW_DATABASE` 操作本次副本，不继承应用密钥环境变量；默认 8 秒、最大 15 秒，
+  stdout/stderr 各 32KB 上限。数据库副本剥离 `project_id`、`scope` 等作用域字段，
+  不包含其他作用域的数据。
 - `agent_subtask`：把独立子任务交给新子会话执行；子会话共用工程/工具/模型/花费网关，
   最多嵌套 2 层，子层不再获得该工具。
-- 旧的 `project_list`、`asset_list`、`job_list`、`timeline_get` 已收敛，读取改由 `db_query` 完成。
+- `db_query`、`config_resolve`、`model_config_set`、`workspace_list/read/write`、
+  `job_create`、`prompt_compile` 等旧工具名均已收敛，不再注册；历史会话消息仍可显示。
 
 v1 的 45 个工具（`docs/v2/inventory/old-tools.txt`）里，下面这些**故意不暴露给 Agent**：
 

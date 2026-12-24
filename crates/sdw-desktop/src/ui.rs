@@ -4,8 +4,8 @@
 //! 布局复用 V1 的外壳：顶栏（品牌/工程/工作台）→ 左栏 + 主区 + 右侧 Agent → 状态栏。
 
 use rune::{
-    Color, Cursor, Cx, DragPayload, El, LineCap, Phase, ScrollSpec, Shape, SurfaceFit, TextEdit,
-    TextStyle, Tx, auto_grow, canvas_with, col, el, row, text as rune_text, text_input,
+    Align, Color, Cursor, Cx, DragPayload, El, LineCap, Phase, ScrollSpec, Shape, SurfaceFit,
+    TextEdit, TextStyle, Tx, auto_grow, canvas_with, col, el, row, text as rune_text, text_input,
 };
 use rune_kit_core::{ScrollBar, ScrollBarStyle};
 use serde_json::Value;
@@ -14,10 +14,10 @@ use crate::api::Action;
 use crate::app::{
     AGENT_INPUT_MAX_CHARS, ASSET_KINDS, AgentRunTrace, AssetDragPayload, CREATIVE_FIELDS,
     ConfigCat, EPISODE_STATUSES, EditorView, JOB_FILTERS, JOB_KINDS, PHOTO_BRUSHES, PHOTO_COLORS,
-    PHOTO_TEXT_SIZES, PHOTO_TOOLS, PROMPT_LANGUAGES, PROMPT_PROVIDERS, PhotoTool, QUALITY_FILTERS,
-    REVIEW_FILTERS, ResourcePickerTarget, SOURCE_KINDS, STYLE_FAMILIES, State, Tab, TimelineDrag,
-    TimelineDragMode, TimelineTool, default_style_image_models, default_style_video_models,
-    style_family_label,
+    PHOTO_TEXT_SIZES, PHOTO_TOOLS, PhotoTool, QUALITY_FILTERS, REVIEW_FILTERS,
+    ResourcePickerTarget, SOURCE_KINDS, STYLE_FAMILIES, State, Tab, TimelineDrag, TimelineDragMode,
+    TimelineTool, ToastTone, canonical_style_family, creative_field_presets,
+    default_style_image_models, default_style_video_models, style_family_label,
 };
 use crate::model::*;
 use crate::photo::Adjust;
@@ -26,6 +26,67 @@ use crate::video_preview::{VideoPreview, VideoPreviewState};
 use crate::{job_fields, scene3d, timeline, workflow};
 
 const SESSION_DRAWER_WIDTH: f32 = 248.0;
+const RESOURCE_CARD_MIN_WIDTH: f32 = 350.0;
+const RESOURCE_CARD_GAP: f32 = 8.0;
+const MOBILE_BREAKPOINT: f32 = 760.0;
+const COMPACT_TOPBAR_HEIGHT: f32 = 122.0;
+const COMPACT_PREVIEW_HEIGHT: f32 = 220.0;
+const COMPACT_TIMELINE_CHROME: f32 = 134.0;
+
+fn content_width(window_width: f32, safe_left: f32, safe_right: f32) -> f32 {
+    (window_width - safe_left - safe_right).max(1.0)
+}
+
+fn compact_sidebar_width(available_width: f32) -> f32 {
+    (available_width * 0.86)
+        .clamp(260.0, 360.0)
+        .min(available_width.max(1.0))
+}
+
+fn compact_sidebar_summary(s: &State) -> String {
+    match s.tab {
+        Tab::Files => format!("工程 · {}", s.projects.len()),
+        Tab::Editor => format!("素材库 · {}/{}", s.filtered_assets().len(), s.assets.len()),
+        Tab::Review => format!("审阅 · {}", s.review_assets().len()),
+        Tab::Jobs => format!("任务 · {}", s.filtered_jobs().len()),
+        Tab::Blockout => format!(
+            "白模 · {} 个对象",
+            s.blockout_scene
+                .as_ref()
+                .and_then(|scene| scene.get("objects"))
+                .and_then(Value::as_array)
+                .map(Vec::len)
+                .unwrap_or(0)
+        ),
+        Tab::Sources => format!("素材源 · {}", s.filtered_sources().len()),
+        Tab::Platforms => format!(
+            "平台 · 已连接 {}/{}",
+            s.platforms
+                .iter()
+                .filter(|platform| platform.connected)
+                .count(),
+            s.platforms.len()
+        ),
+        Tab::Exports => format!("导出 · 已选 {}", s.export_picked.len()),
+        Tab::Config => format!("配置 · {}", s.config_cat.label()),
+    }
+}
+
+fn compact_timeline_panel_width(available_width: f32, main_padding: f32) -> f32 {
+    (available_width - main_padding * 2.0 - 20.0).max(280.0)
+}
+
+fn compact_timeline_pps(available_width: f32, main_padding: f32, duration_ms: i64) -> f32 {
+    let seconds = (duration_ms.max(1000) as f32 / 1000.0).max(1.0);
+    ((compact_timeline_panel_width(available_width, main_padding) - COMPACT_TIMELINE_CHROME)
+        / seconds)
+        .clamp(16.0, 56.0)
+}
+
+fn compact_timeline_width(pps: f32, duration_ms: i64) -> f32 {
+    let seconds = duration_ms.max(6000) as f32 / 1000.0;
+    (seconds * pps + COMPACT_TIMELINE_CHROME).max(280.0)
+}
 
 fn c(r: u8, g: u8, b: u8) -> Color {
     Color::srgb_u8(r, g, b)
@@ -39,6 +100,49 @@ fn scroll_col() -> El {
     col().scroll(ScrollSpec {
         stick_bottom: false,
     })
+}
+
+#[cfg(target_os = "android")]
+fn with_android_video_warmup(root: El) -> El {
+    use rune::native_surface::{ByteFrame, ColorInfo, Format};
+    use std::sync::OnceLock;
+
+    static WARMUP_SURFACE: OnceLock<rune::NativeSurface> = OnceLock::new();
+    let surface = WARMUP_SURFACE.get_or_init(|| {
+        let surface = rune::NativeSurface::new();
+        let _ = surface.push_bytes(
+            ByteFrame::new(
+                1,
+                1,
+                Format::Bgra,
+                ColorInfo::default(),
+                [vec![0, 0, 0, 0], Vec::new()],
+            ),
+            0,
+        );
+        surface
+    });
+
+    // SwiftShader compiles and links the native video pipeline on first use. Keep a transparent
+    // one-pixel surface outside the cached page so that cost happens during startup, not on the
+    // first timeline drag into a video clip.
+    col()
+        .key("android-video-warmup-host")
+        .w_full()
+        .h_full()
+        .child(root)
+        .child(
+            el().key("android-video-warmup")
+                .absolute(0.0, 0.0)
+                .w(1.0)
+                .h(1.0)
+                .native_surface(surface, SurfaceFit::Fit),
+        )
+}
+
+#[cfg(not(target_os = "android"))]
+fn with_android_video_warmup(root: El) -> El {
+    root
 }
 
 /// 原生滚动条：始终显示（内容溢出时），右侧预留独立槽位，不压在卡片文字上。
@@ -76,12 +180,33 @@ fn copy_muted(text_value: impl Into<String>, p: &Palette) -> El {
         .color(p.muted)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MarkdownAlign {
+    Left,
+    Center,
+    Right,
+}
+
 enum MarkdownBlock {
     Paragraph(String),
-    Heading { level: usize, text: String },
+    Heading {
+        level: usize,
+        text: String,
+    },
     Quote(String),
-    Code(String),
-    List { ordered: bool, items: Vec<String> },
+    Code {
+        language: String,
+        text: String,
+    },
+    List {
+        ordered: bool,
+        items: Vec<String>,
+    },
+    Table {
+        headers: Vec<String>,
+        alignments: Vec<MarkdownAlign>,
+        rows: Vec<Vec<String>>,
+    },
     Divider,
 }
 
@@ -134,6 +259,150 @@ fn markdown_divider(line: &str) -> bool {
     count >= 3
 }
 
+fn markdown_split_table_row(line: &str) -> Option<Vec<String>> {
+    let trimmed = line.trim();
+    if !trimmed.contains('|') {
+        return None;
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    let start = usize::from(chars.first() == Some(&'|'));
+    let mut end = chars.len();
+    if end > start && chars[end - 1] == '|' {
+        let mut backslashes = 0usize;
+        let mut probe = end - 1;
+        while probe > start && chars[probe - 1] == '\\' {
+            backslashes += 1;
+            probe -= 1;
+        }
+        if backslashes.is_multiple_of(2) {
+            end -= 1;
+        }
+    }
+
+    let mut cells = vec![String::new()];
+    let mut in_code = false;
+    let mut escaped = false;
+    for &ch in &chars[start..end] {
+        if escaped {
+            let cell = cells.last_mut().expect("table always has a cell");
+            if ch == '|' {
+                cell.push('|');
+            } else {
+                cell.push('\\');
+                cell.push(ch);
+            }
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '`' {
+            in_code = !in_code;
+        }
+        if ch == '|' && !in_code {
+            cells.push(String::new());
+        } else {
+            cells.last_mut().expect("table always has a cell").push(ch);
+        }
+    }
+    if escaped {
+        cells
+            .last_mut()
+            .expect("table always has a cell")
+            .push('\\');
+    }
+    Some(
+        cells
+            .into_iter()
+            .map(|cell| cell.trim().to_string())
+            .collect(),
+    )
+}
+
+fn markdown_table_alignments(line: &str) -> Option<Vec<MarkdownAlign>> {
+    let cells = markdown_split_table_row(line)?;
+    let mut alignments = Vec::with_capacity(cells.len());
+    for cell in cells {
+        let mut core = cell.trim();
+        let left = core.starts_with(':');
+        if left {
+            core = &core[1..];
+        }
+        let right = core.ends_with(':');
+        if right {
+            core = &core[..core.len() - 1];
+        }
+        if core.is_empty() || !core.bytes().all(|byte| byte == b'-') {
+            return None;
+        }
+        alignments.push(if left && right {
+            MarkdownAlign::Center
+        } else if right {
+            MarkdownAlign::Right
+        } else {
+            MarkdownAlign::Left
+        });
+    }
+    (!alignments.is_empty()).then_some(alignments)
+}
+
+fn markdown_table_start(lines: &[&str], index: usize) -> bool {
+    let Some(header_line) = lines.get(index) else {
+        return false;
+    };
+    if !header_line.contains('|') {
+        return false;
+    }
+    let Some(headers) = markdown_split_table_row(header_line) else {
+        return false;
+    };
+    let Some(alignments) = lines
+        .get(index + 1)
+        .and_then(|line| markdown_table_alignments(line))
+    else {
+        return false;
+    };
+    !headers.is_empty() && headers.len() == alignments.len()
+}
+
+fn parse_markdown_table(lines: &[&str], start: usize) -> Option<(MarkdownBlock, usize)> {
+    if !markdown_table_start(lines, start) {
+        return None;
+    }
+    let headers = markdown_split_table_row(lines[start])?;
+    let alignments = markdown_table_alignments(lines[start + 1])?;
+    let mut rows = Vec::new();
+    let mut index = start + 2;
+    while index < lines.len() {
+        let line = lines[index];
+        if line.trim().is_empty()
+            || markdown_starts_block(line)
+            || markdown_table_start(lines, index)
+        {
+            break;
+        }
+        let Some(cells) = markdown_split_table_row(line) else {
+            break;
+        };
+        rows.push(
+            (0..headers.len())
+                .map(|column| cells.get(column).cloned().unwrap_or_default())
+                .collect(),
+        );
+        index += 1;
+    }
+    Some((
+        MarkdownBlock::Table {
+            headers,
+            alignments,
+            rows,
+        },
+        index,
+    ))
+}
+
 fn markdown_starts_block(line: &str) -> bool {
     let trimmed = line.trim_start();
     markdown_heading(line).is_some()
@@ -154,9 +423,20 @@ fn parse_markdown(source: &str) -> Vec<MarkdownBlock> {
             index += 1;
             continue;
         }
+        if let Some((table, next)) = parse_markdown_table(&lines, index) {
+            blocks.push(table);
+            index = next;
+            continue;
+        }
         let trimmed = line.trim_start();
         if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
             let marker = trimmed.chars().next().unwrap_or('`');
+            let language = trimmed
+                .trim_start_matches(marker)
+                .split_whitespace()
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
             let mut body = Vec::new();
             index += 1;
             while index < lines.len() {
@@ -168,7 +448,10 @@ fn parse_markdown(source: &str) -> Vec<MarkdownBlock> {
                 body.push(lines[index]);
                 index += 1;
             }
-            blocks.push(MarkdownBlock::Code(body.join("\n")));
+            blocks.push(MarkdownBlock::Code {
+                language,
+                text: body.join("\n"),
+            });
             continue;
         }
         if let Some((level, text)) = markdown_heading(line) {
@@ -215,6 +498,7 @@ fn parse_markdown(source: &str) -> Vec<MarkdownBlock> {
         while index < lines.len()
             && !lines[index].trim().is_empty()
             && !markdown_starts_block(lines[index])
+            && !markdown_table_start(&lines, index)
         {
             paragraph.push(lines[index]);
             index += 1;
@@ -225,6 +509,14 @@ fn parse_markdown(source: &str) -> Vec<MarkdownBlock> {
 }
 
 fn markdown_inline(source: &str, p: &Palette) -> El {
+    markdown_inline_aligned(source, p, Align::Start)
+}
+
+fn markdown_wrap_text(el: El) -> El {
+    el.shrink().min_w(0.0).wrap_anywhere()
+}
+
+fn markdown_inline_aligned(source: &str, p: &Palette, align: Align) -> El {
     let has_markup = source.contains("**")
         || source.contains("__")
         || source.contains("~~")
@@ -233,14 +525,24 @@ fn markdown_inline(source: &str, p: &Palette) -> El {
         || source.contains('_')
         || source.contains('[');
     if !has_markup {
-        return copy_text(source.to_string())
-            .w_full()
-            .font(theme::BODY)
-            .color(p.text)
-            .wrap();
+        return markdown_wrap_text(
+            copy_text(source.to_string())
+                .w_full()
+                .font(theme::BODY)
+                .color(p.text),
+        )
+        .align(align);
     }
 
-    let mut line = row().w_full().gap(0.0).flex_wrap();
+    let mut line = match align {
+        Align::Center => row().justify_center(),
+        Align::End => row().justify_end(),
+        Align::Start => row().justify_start(),
+    }
+    .w_full()
+    .min_w(0.0)
+    .gap(0.0)
+    .flex_wrap();
     let mut plain = String::new();
     let mut index = 0usize;
     let mut segment = 0usize;
@@ -249,47 +551,58 @@ fn markdown_inline(source: &str, p: &Palette) -> El {
             return line;
         }
         let value = std::mem::take(plain);
-        let child = copy_text(value)
-            .key(format!("md-inline-{segment}"))
-            .font(theme::BODY)
-            .color(p.text)
-            .wrap();
+        let child = markdown_wrap_text(
+            copy_text(value)
+                .key(format!("md-inline-text-{segment}"))
+                .font(theme::BODY)
+                .color(p.text),
+        )
+        .align(align);
         *segment += 1;
         line.child(child)
     };
     while index < source.len() {
         let rest = &source[index..];
-        let styled: Option<(usize, El)> = if rest.starts_with("**") {
-            rest[2..].find("**").map(|end| {
-                let text = rest[2..2 + end].to_string();
+        let styled: Option<(usize, El)> = if let Some(inner) = rest.strip_prefix("**") {
+            inner.find("**").map(|end| {
+                let text = inner[..end].to_string();
                 (
                     end + 4,
-                    copy_text(text)
-                        .key(format!("md-inline-{segment}"))
-                        .font(theme::LABEL)
-                        .color(p.text),
+                    markdown_wrap_text(
+                        copy_text(text)
+                            .key(format!("md-inline-bold-{segment}"))
+                            .font(theme::LABEL)
+                            .color(p.text),
+                    )
+                    .align(align),
                 )
             })
-        } else if rest.starts_with("__") {
-            rest[2..].find("__").map(|end| {
-                let text = rest[2..2 + end].to_string();
+        } else if let Some(inner) = rest.strip_prefix("__") {
+            inner.find("__").map(|end| {
+                let text = inner[..end].to_string();
                 (
                     end + 4,
-                    copy_text(text)
-                        .key(format!("md-inline-{segment}"))
-                        .font(theme::LABEL)
-                        .color(p.text),
+                    markdown_wrap_text(
+                        copy_text(text)
+                            .key(format!("md-inline-strong-{segment}"))
+                            .font(theme::LABEL)
+                            .color(p.text),
+                    )
+                    .align(align),
                 )
             })
-        } else if rest.starts_with("~~") {
-            rest[2..].find("~~").map(|end| {
-                let text = rest[2..2 + end].to_string();
+        } else if let Some(inner) = rest.strip_prefix("~~") {
+            inner.find("~~").map(|end| {
+                let text = inner[..end].to_string();
                 (
                     end + 4,
-                    copy_text(text)
-                        .key(format!("md-inline-{segment}"))
-                        .font(theme::BODY)
-                        .color(p.muted),
+                    markdown_wrap_text(
+                        copy_text(text)
+                            .key(format!("md-inline-del-{segment}"))
+                            .font(theme::BODY)
+                            .color(p.muted),
+                    )
+                    .align(align),
                 )
             })
         } else if let Some(after) = rest.strip_prefix('`') {
@@ -297,32 +610,41 @@ fn markdown_inline(source: &str, p: &Palette) -> El {
                 let text = after[..end].to_string();
                 (
                     end + 2,
-                    copy_text(text)
-                        .key(format!("md-inline-{segment}"))
-                        .font(theme::MONO)
-                        .color(p.accent),
+                    markdown_wrap_text(
+                        copy_text(text)
+                            .key(format!("md-inline-code-{segment}"))
+                            .font(theme::MONO)
+                            .color(p.accent),
+                    )
+                    .align(align),
                 )
             })
-        } else if rest.starts_with('*') {
-            rest[1..].find('*').map(|end| {
-                let text = rest[1..1 + end].to_string();
+        } else if let Some(inner) = rest.strip_prefix('*') {
+            inner.find('*').map(|end| {
+                let text = inner[..end].to_string();
                 (
                     end + 2,
-                    copy_text(text)
-                        .key(format!("md-inline-{segment}"))
-                        .font(theme::BODY)
-                        .color(p.text),
+                    markdown_wrap_text(
+                        copy_text(text)
+                            .key(format!("md-inline-em-{segment}"))
+                            .font(theme::BODY)
+                            .color(p.text),
+                    )
+                    .align(align),
                 )
             })
-        } else if rest.starts_with('_') {
-            rest[1..].find('_').map(|end| {
-                let text = rest[1..1 + end].to_string();
+        } else if let Some(inner) = rest.strip_prefix('_') {
+            inner.find('_').map(|end| {
+                let text = inner[..end].to_string();
                 (
                     end + 2,
-                    copy_text(text)
-                        .key(format!("md-inline-{segment}"))
-                        .font(theme::BODY)
-                        .color(p.text),
+                    markdown_wrap_text(
+                        copy_text(text)
+                            .key(format!("md-inline-underline-{segment}"))
+                            .font(theme::BODY)
+                            .color(p.text),
+                    )
+                    .align(align),
                 )
             })
         } else if let Some(after_open) = rest.strip_prefix('[') {
@@ -333,11 +655,13 @@ fn markdown_inline(source: &str, p: &Palette) -> El {
                 let url = &url_part[..url_end];
                 Some((
                     label_end + url_end + 4,
-                    copy_text(format!("{label} ({url})"))
-                        .key(format!("md-inline-{segment}"))
-                        .font(theme::BODY)
-                        .color(p.accent)
-                        .wrap(),
+                    markdown_wrap_text(
+                        copy_text(format!("{label} ({url})"))
+                            .key(format!("md-inline-link-{segment}"))
+                            .font(theme::BODY)
+                            .color(p.accent),
+                    )
+                    .align(align),
                 ))
             })
         } else {
@@ -357,36 +681,225 @@ fn markdown_inline(source: &str, p: &Palette) -> El {
     flush_plain(line, &mut plain, &mut segment)
 }
 
-fn agent_markdown_card(source: &str, p: &Palette) -> El {
-    let mut card = col().w_full().gap(5.0);
+fn markdown_code_text(text_value: String, p: &Palette) -> El {
+    copy_text(text_value)
+        .w_full()
+        .min_w(0.0)
+        .font(theme::MONO)
+        .color(p.text)
+        .wrap_anywhere()
+        .padding(6.0)
+        .radius(5.0)
+        .fill(p.input)
+}
+
+fn markdown_text_units(text: &str) -> usize {
+    text.chars()
+        .map(|ch| if ch.is_ascii() { 1 } else { 2 })
+        .sum()
+}
+
+fn markdown_rune_align(align: MarkdownAlign) -> Align {
+    match align {
+        MarkdownAlign::Left => Align::Start,
+        MarkdownAlign::Center => Align::Center,
+        MarkdownAlign::Right => Align::End,
+    }
+}
+
+fn markdown_table(
+    key: &str,
+    headers: &[String],
+    alignments: &[MarkdownAlign],
+    rows: &[Vec<String>],
+    p: &Palette,
+) -> El {
+    let widths: Vec<f32> = (0..headers.len())
+        .map(|column| {
+            let header_units = markdown_text_units(headers.get(column).map_or("", String::as_str));
+            let row_units = rows
+                .iter()
+                .filter_map(|row| row.get(column))
+                .map(|cell| markdown_text_units(cell))
+                .max()
+                .unwrap_or(0);
+            (((header_units.max(row_units).min(32)) as f32 * 6.5) + 18.0).clamp(88.0, 260.0)
+        })
+        .collect();
+    let table_width: f32 = widths.iter().sum();
+    let mut table = col()
+        .key(key.to_string())
+        .w(table_width)
+        .min_w(table_width)
+        .radius(6.0)
+        .border(1.0, p.border)
+        .fill(p.input);
+
+    let mut header_row = row()
+        .w(table_width)
+        .min_w(table_width)
+        .items_start()
+        .fill(p.panel2);
+    for (column, width) in widths.iter().copied().enumerate() {
+        let align = alignments
+            .get(column)
+            .copied()
+            .unwrap_or(MarkdownAlign::Left);
+        let right = if column + 1 < widths.len() { 1.0 } else { 0.0 };
+        header_row = header_row.child(
+            col()
+                .key(format!("{key}-head-{column}"))
+                .w(width)
+                .min_w(width)
+                .padding(6.0)
+                .border_sides([0.0, right, 1.0, 0.0], p.border)
+                .child(markdown_inline_aligned(
+                    headers.get(column).map_or("", String::as_str),
+                    p,
+                    markdown_rune_align(align),
+                )),
+        );
+    }
+    table = table.child(header_row);
+
+    for (row_index, row_cells) in rows.iter().enumerate() {
+        let mut body_row =
+            row()
+                .w(table_width)
+                .min_w(table_width)
+                .items_start()
+                .fill(if row_index % 2 == 1 {
+                    p.panel2.alpha(0.32)
+                } else {
+                    p.input
+                });
+        for (column, width) in widths.iter().copied().enumerate() {
+            let align = alignments
+                .get(column)
+                .copied()
+                .unwrap_or(MarkdownAlign::Left);
+            let top = if row_index > 0 { 1.0 } else { 0.0 };
+            let right = if column + 1 < widths.len() { 1.0 } else { 0.0 };
+            body_row = body_row.child(
+                col()
+                    .key(format!("{key}-r{row_index}-c{column}"))
+                    .w(width)
+                    .min_w(width)
+                    .padding(6.0)
+                    .border_sides([top, right, 0.0, 0.0], p.border)
+                    .child(markdown_inline_aligned(
+                        row_cells.get(column).map_or("", String::as_str),
+                        p,
+                        markdown_rune_align(align),
+                    )),
+            );
+        }
+        table = table.child(body_row);
+    }
+
+    col().w_full().min_w(0.0).scroll_x().child(table)
+}
+
+fn agent_markdown_card(
+    s: &State,
+    source: &str,
+    p: &Palette,
+    session_id: Option<&str>,
+    message_id: &str,
+    allow_execute: bool,
+) -> El {
+    let mut card = col().w_full().min_w(0.0).gap(5.0);
     for (index, block) in parse_markdown(source).into_iter().enumerate() {
         let child = match block {
             MarkdownBlock::Paragraph(text) => markdown_inline(&text, p),
             MarkdownBlock::Heading { level, text } => copy_text(text)
                 .w_full()
+                .min_w(0.0)
                 .font(if level <= 2 {
                     theme::heading()
                 } else {
                     theme::TITLE
                 })
                 .color(p.text)
-                .wrap(),
+                .wrap_anywhere(),
             MarkdownBlock::Quote(text) => col()
                 .w_full()
+                .min_w(0.0)
                 .padding(6.0)
                 .border_sides([0.0, 0.0, 0.0, 3.0], p.accent)
                 .fill(p.accent.alpha(0.06))
                 .child(markdown_inline(&text, p)),
-            MarkdownBlock::Code(text) => copy_text(text)
-                .w_full()
-                .font(theme::MONO)
-                .color(p.text)
-                .wrap()
-                .padding(6.0)
-                .radius(5.0)
-                .fill(p.input),
+            MarkdownBlock::Code { language, text } => {
+                let executable = match language.as_str() {
+                    "sql" | "sqlite" => Some("sql"),
+                    "python" | "py" | "python3" => Some("python"),
+                    "shell" | "sh" | "bash" | "powershell" | "ps1" => Some("shell"),
+                    _ => None,
+                };
+                let key = format!("{message_id}:{index}");
+                let runnable = allow_execute && executable.is_some() && session_id.is_some();
+                let mut code = col().w_full().min_w(0.0).gap(4.0);
+                if let (Some(language_name), Some(session_id)) = (executable, session_id)
+                    && runnable
+                {
+                    let pending = s.agent_code_pending.as_deref() == Some(key.as_str());
+                    let action_key = key.clone();
+                    let code_text = text.clone();
+                    let language_key = language_name.to_string();
+                    let session_key = session_id.to_string();
+                    code = code.child(
+                        row()
+                            .w_full()
+                            .min_w(0.0)
+                            .justify_between()
+                            .center_y()
+                            .gap(8.0)
+                            .child(muted(
+                                match language_name {
+                                    "sql" => "SQL · 数据库副本",
+                                    "python" => "Python · 工作区",
+                                    _ => "Shell · 工作区",
+                                },
+                                p,
+                            ))
+                            .child(
+                                button(
+                                    format!("agent-code-run-{key}"),
+                                    if pending { "执行中…" } else { "执行" },
+                                    p,
+                                    true,
+                                )
+                                .disabled(s.action_pending)
+                                .on_press(move |s: &mut State| {
+                                    s.request_action(Action::ExecuteAgentCode {
+                                        session_id: session_key.clone(),
+                                        language: language_key.clone(),
+                                        code: code_text.clone(),
+                                        key: action_key.clone(),
+                                    });
+                                }),
+                            ),
+                    );
+                }
+                code = code.child(markdown_code_text(text, p));
+                if let Some(result) = s.agent_code_results.get(&key) {
+                    code = code.child(
+                        copy_text(result.output.clone())
+                            .key(format!("agent-code-result-{key}"))
+                            .w_full()
+                            .min_w(0.0)
+                            .font(theme::MONO)
+                            .color(if result.is_error { p.danger } else { p.ok })
+                            .wrap_anywhere()
+                            .padding(6.0)
+                            .radius(5.0)
+                            .fill(p.input),
+                    );
+                }
+                code
+            }
             MarkdownBlock::List { ordered, items } => {
-                let mut list = col().w_full().gap(3.0);
+                let mut list = col().w_full().min_w(0.0).gap(3.0);
                 for (item_index, item) in items.into_iter().enumerate() {
                     let marker = if ordered {
                         format!("{}.", item_index + 1)
@@ -396,12 +909,21 @@ fn agent_markdown_card(source: &str, p: &Palette) -> El {
                     list = list.child(
                         row()
                             .w_full()
+                            .min_w(0.0)
                             .gap(5.0)
                             .child(text(marker).font(theme::BODY).color(p.muted))
                             .child(el().grow(1.0).min_w(0.0).child(markdown_inline(&item, p))),
                     );
                 }
                 list
+            }
+            MarkdownBlock::Table {
+                headers,
+                alignments,
+                rows,
+            } => {
+                let key = format!("agent-markdown-table-{message_id}-{index}");
+                markdown_table(&key, &headers, &alignments, &rows, p)
             }
             MarkdownBlock::Divider => el().w_full().h(1.0).fill(p.border),
         };
@@ -429,78 +951,156 @@ fn mono(text_value: impl Into<String>, p: &Palette) -> El {
 fn button(key: impl Into<String>, label: impl Into<String>, p: &Palette, primary: bool) -> El {
     let key = key.into();
     let label = label.into();
-    let fill = if primary {
-        p.accent.alpha(0.18)
+    let (fill, hover, border, hover_border, ink, font, shadow) = if primary {
+        (
+            p.button_primary,
+            p.button_primary_hover,
+            p.button_primary_border,
+            p.accent,
+            p.button_primary_text,
+            TextStyle::new(12.0, 600.0),
+            p.accent_alt.alpha(0.28),
+        )
     } else {
-        p.panel2
+        (
+            p.button_ghost,
+            p.button_hover,
+            p.border,
+            c(0x3b, 0x48, 0x70),
+            p.muted,
+            theme::LABEL,
+            p.button_shadow,
+        )
     };
-    let border = if primary { p.accent } else { p.border };
-    let ink = if primary { p.text } else { p.text };
-    el().key(key)
-        .role("button")
-        .label(label.clone())
-        .help(label.clone())
-        .focusable(true)
-        .press_on_return()
-        .cursor(Cursor::Pointer)
-        .h(29.0)
-        .px(10.0)
-        .center()
-        .radius(7.0)
-        .fill(fill)
-        .border(1.0, border)
-        .hover_fill(if primary {
-            p.accent.alpha(0.28)
+    button_shadow(
+        el().key(key)
+            .role("button")
+            .label(label.clone())
+            .help(label.clone())
+            .focusable(true)
+            .press_on_return()
+            .cursor(Cursor::Pointer)
+            .h(29.0)
+            .px(10.0)
+            .center()
+            .radius(8.0)
+            .fill(fill)
+            .border(1.0, border)
+            .hover_fill(hover)
+            .hover_border(hover_border)
+            .press_fill(p.press)
+            .child(rune_text(label).font(font).color(ink)),
+        shadow,
+    )
+}
+
+fn button_shadow(el: El, color: Color) -> El {
+    el.shadow(1.0, 2.0, Color::BLACK.alpha(0.38))
+        .shadow(3.0, 10.0, color)
+}
+
+#[derive(Clone, Copy)]
+enum VersionPickerTarget {
+    Detail,
+    Rework,
+}
+
+fn version_picker(
+    prefix: &str,
+    versions: &[(String, bool)],
+    p: &Palette,
+    target: VersionPickerTarget,
+) -> El {
+    let mut picker = row()
+        .w_full()
+        .gap(4.0)
+        .flex_wrap()
+        .center_y()
+        .child(label("版本", p));
+    for (index, (asset_id, selected)) in versions.iter().enumerate() {
+        let button_id = asset_id.clone();
+        let selected = *selected;
+        let fill = if selected { p.button_primary } else { p.button };
+        let border = if selected {
+            p.button_primary_border
         } else {
-            p.hover
-        })
-        .press_fill(p.press)
-        .child(rune_text(label).font(theme::LABEL).color(ink))
+            p.border
+        };
+        let ink = if selected {
+            c(0xcf, 0xd9, 0xf2)
+        } else {
+            p.text
+        };
+        picker = picker.child(button_shadow(
+            el().key(format!("{prefix}-version-{}", index + 1))
+                .role("button")
+                .label(format!("V{}", index + 1))
+                .help(format!("切换到素材版本 V{}", index + 1))
+                .focusable(true)
+                .press_on_return()
+                .cursor(Cursor::Pointer)
+                .h(22.0)
+                .px(7.0)
+                .center()
+                .radius(8.0)
+                .fill(fill)
+                .border(1.0, border)
+                .hover_fill(if selected {
+                    p.button_primary_hover
+                } else {
+                    p.button_hover
+                })
+                .press_fill(p.press)
+                .child(
+                    text(format!("V{}", index + 1))
+                        .font(TextStyle::new(10.0, 500.0))
+                        .color(ink),
+                )
+                .on_press(move |s: &mut State| match target {
+                    VersionPickerTarget::Detail => {
+                        s.review_detail_id = Some(button_id.clone());
+                    }
+                    VersionPickerTarget::Rework => {
+                        s.select_review_rework_version(button_id.clone());
+                    }
+                }),
+            if selected {
+                p.accent_alt.alpha(0.28)
+            } else {
+                p.button_shadow
+            },
+        ));
+    }
+    picker
 }
 
 fn purple_button(key: impl Into<String>, label: impl Into<String>, p: &Palette) -> El {
-    let key = key.into();
-    let label = label.into();
-    el().key(key)
-        .role("button")
-        .label(label.clone())
-        .help(label.clone())
-        .focusable(true)
-        .press_on_return()
-        .cursor(Cursor::Pointer)
-        .h(29.0)
-        .px(11.0)
-        .center()
-        .radius(7.0)
-        .fill(c(0x3d, 0x33, 0x68))
-        .border(1.0, p.accent_alt)
-        .hover_fill(c(0x4d, 0x41, 0x7f))
-        .press_fill(c(0x32, 0x2a, 0x56))
-        .child(
-            rune_text(label)
-                .font(theme::LABEL)
-                .color(c(0xf2, 0xed, 0xff)),
-        )
+    button(key, label, p, true)
 }
 
 fn danger_button(key: impl Into<String>, label: impl Into<String>, p: &Palette) -> El {
     let key = key.into();
     let label = label.into();
-    el().key(key)
-        .role("button")
-        .label(label.clone())
-        .focusable(true)
-        .press_on_return()
-        .cursor(Cursor::Pointer)
-        .h(29.0)
-        .px(10.0)
-        .center()
-        .radius(7.0)
-        .fill(p.danger.alpha(0.12))
-        .border(1.0, p.danger.alpha(0.55))
-        .hover_fill(p.danger.alpha(0.22))
-        .press_fill(p.press)
-        .child(rune_text(label).font(theme::LABEL).color(p.danger))
+    button_shadow(
+        el().key(key)
+            .role("button")
+            .label(label.clone())
+            .help(label.clone())
+            .focusable(true)
+            .press_on_return()
+            .cursor(Cursor::Pointer)
+            .h(29.0)
+            .px(10.0)
+            .center()
+            .radius(8.0)
+            .fill(p.button_danger)
+            .border(1.0, p.button_danger_border)
+            .hover_fill(p.button_danger_hover)
+            .hover_border(c(0x8a, 0x46, 0x55))
+            .press_fill(p.press)
+            .child(rune_text(label).font(theme::LABEL).color(p.danger)),
+        p.danger.alpha(0.12),
+    )
 }
 
 fn badge(label: impl Into<String>, color: Color, _p: &Palette) -> El {
@@ -529,7 +1129,7 @@ fn label(text_value: &str, p: &Palette) -> El {
     text(text_value).font(theme::SECTION).color(p.muted)
 }
 
-fn text_field<'a>(
+fn text_field(
     edit: &rune::TextEdit,
     key: impl Into<String> + rune::IntoMemoKey,
     placeholder: &'static str,
@@ -541,14 +1141,14 @@ fn text_field<'a>(
         .single_line()
         .h(31.0)
         .px(8.0)
-        .radius(7.0)
+        .radius(8.0)
         .fill(p.input)
         .border(1.0, p.border)
         .color(p.text)
         .placeholder(placeholder, p.muted)
 }
 
-fn area_field<'a>(
+fn area_field(
     edit: &rune::TextEdit,
     key: impl Into<String> + rune::IntoMemoKey,
     placeholder: &'static str,
@@ -561,7 +1161,7 @@ fn area_field<'a>(
         .min_h(h)
         .px(8.0)
         .py(7.0)
-        .radius(7.0)
+        .radius(8.0)
         .fill(p.input)
         .border(1.0, p.border)
         .color(p.text)
@@ -582,7 +1182,7 @@ fn readonly_field(
         .min_h(31.0)
         .px(8.0)
         .py(6.0)
-        .radius(7.0)
+        .radius(8.0)
         .fill(p.input)
         .border(1.0, p.border)
         .child(
@@ -646,6 +1246,18 @@ fn preview_thumb(
     height: f32,
     p: &Palette,
 ) -> El {
+    preview_thumb_with_clip(pixels, key, empty, width, height, p, true)
+}
+
+fn preview_thumb_with_clip(
+    pixels: Option<&rune::Pixels>,
+    key: impl Into<String> + rune::IntoMemoKey,
+    empty: &str,
+    width: f32,
+    height: f32,
+    p: &Palette,
+    clip_corners: bool,
+) -> El {
     let mut frame = el()
         .key(key)
         .w(width)
@@ -653,10 +1265,14 @@ fn preview_thumb(
         .radius(8.0)
         .fill(c(0x0b, 0x0e, 0x12))
         .border(1.0, p.border)
-        .clip_rounded(8.0)
         .center();
     if let Some(pixels) = pixels {
-        frame = frame.child(el().w_full().h_full().pixels_fit(pixels, SurfaceFit::Fit));
+        let image = el()
+            .w_full()
+            .h_full()
+            .radius(if clip_corners { 8.0 } else { 0.0 })
+            .pixels_fit(pixels, SurfaceFit::Fit);
+        frame = frame.child(image);
     } else {
         frame = frame.child(
             muted(empty.to_string(), p)
@@ -683,6 +1299,68 @@ fn asset_thumbnail(
         "加载中…"
     };
     preview_thumb(s.thumbnail(&asset.id), key, empty, width, height, p).shrink()
+}
+
+fn asset_drag_preview(s: &State, asset: &Asset, p: &Palette) -> El {
+    let content = if matches!(asset.kind.as_str(), "image" | "video") {
+        let empty = if s.thumb_failed.contains(&asset.id) {
+            "无缩略图"
+        } else {
+            "加载中…"
+        };
+        preview_thumb(
+            s.thumbnail(&asset.id),
+            format!("asset-drag-thumb-{}", asset.id),
+            empty,
+            76.0,
+            58.0,
+            p,
+        )
+    } else {
+        el().w(76.0)
+            .h(58.0)
+            .center()
+            .radius(6.0)
+            .fill(p.input)
+            .border(1.0, p.border)
+            .child(
+                text(match asset.kind.as_str() {
+                    "audio" => "音频",
+                    "text" => "文本",
+                    _ => "素材",
+                })
+                .font(theme::small())
+                .color(p.muted),
+            )
+    };
+    el().key(format!("asset-drag-preview-{}", asset.id))
+        .padding(4.0)
+        .radius(10.0)
+        .fill(p.panel2)
+        .border(1.0, p.accent_alt.alpha(0.8))
+        .shadow(8.0, 22.0, p.shadow)
+        .child(content)
+}
+
+fn asset_drag_preview_builder(asset: Asset, palette: Palette) -> impl Fn(&State) -> El + 'static {
+    move |state| asset_drag_preview(state, &asset, &palette)
+}
+
+fn timeline_thumbnail(
+    s: &State,
+    asset: &Asset,
+    prefix: &str,
+    width: f32,
+    height: f32,
+    p: &Palette,
+) -> El {
+    let key = format!("{prefix}-{}", asset.id);
+    let empty = if s.thumb_failed.contains(&asset.id) {
+        "无缩略图"
+    } else {
+        "加载中…"
+    };
+    preview_thumb_with_clip(s.thumbnail(&asset.id), key, empty, width, height, p, false).shrink()
 }
 
 fn review_thumbnail_button(
@@ -805,11 +1483,6 @@ fn fmt_bytes(bytes: u64) -> String {
     }
 }
 
-fn fmt_clock(ms: i64) -> String {
-    let seconds = ms.max(0) / 1000;
-    format!("{:02}:{:02}", seconds / 60, seconds % 60)
-}
-
 fn fmt_time(ms: i64) -> String {
     if ms <= 0 {
         return "—".into();
@@ -834,11 +1507,7 @@ fn fmt_time(ms: i64) -> String {
 }
 
 fn short_id(id: &str) -> String {
-    if id.len() > 8 {
-        id[..8].to_string()
-    } else {
-        id.to_string()
-    }
+    id.chars().take(8).collect()
 }
 
 fn project_name<'a>(s: &'a State, project_id: &'a str) -> &'a str {
@@ -860,7 +1529,10 @@ fn skeleton_bar(p: &Palette, width: f32, height: f32) -> El {
         .fill(p.panel2)
 }
 
-fn boot_skeleton(s: &State, p: &Palette) -> El {
+fn boot_skeleton(s: &State, p: &Palette, compact: bool) -> El {
+    if compact {
+        return compact_boot_skeleton(s, p);
+    }
     let mut top = row()
         .key("boot-topbar")
         .w_full()
@@ -1123,77 +1795,316 @@ fn boot_skeleton(s: &State, p: &Palette) -> El {
         .child(body)
         .child(statusbar)
         .child(scrim)
-        .clip_rounded(0.0)
 }
 
-pub fn view(s: &State, _cx: &mut Cx<State>) -> El {
+fn compact_boot_skeleton(s: &State, p: &Palette) -> El {
+    let top = col()
+        .key("boot-topbar")
+        .w_full()
+        .h(COMPACT_TOPBAR_HEIGHT)
+        .px(8.0)
+        .py(8.0)
+        .gap(8.0)
+        .fill(p.panel)
+        .border(1.0, p.border)
+        .child(
+            row()
+                .w_full()
+                .h(30.0)
+                .gap(7.0)
+                .center_y()
+                .child(skeleton_bar(p, 88.0, 18.0))
+                .child(skeleton_bar(p, 126.0, 28.0).grow(1.0).min_w(0.0))
+                .child(skeleton_bar(p, 58.0, 28.0))
+                .child(skeleton_bar(p, 58.0, 28.0)),
+        )
+        .child(
+            row()
+                .w_full()
+                .h(30.0)
+                .gap(4.0)
+                .scroll_x()
+                .children((0..7).map(|_| skeleton_bar(p, 48.0, 26.0))),
+        )
+        .child(
+            row()
+                .w_full()
+                .h(30.0)
+                .px(8.0)
+                .gap(7.0)
+                .center_y()
+                .radius(7.0)
+                .fill(p.button_ghost)
+                .border(1.0, p.border)
+                .child(skeleton_bar(p, 76.0, 10.0))
+                .child(skeleton_bar(p, 168.0, 10.0).grow(1.0).min_w(0.0))
+                .child(skeleton_bar(p, 34.0, 10.0)),
+        );
+    let sidebar = col()
+        .key("boot-sidebar")
+        .w_full()
+        .h(180.0)
+        .padding(10.0)
+        .gap(7.0)
+        .fill(p.panel)
+        .border(1.0, p.border)
+        .child(skeleton_bar(p, 54.0, 12.0))
+        .child(skeleton_bar(p, 280.0, 28.0))
+        .child(skeleton_bar(p, 250.0, 28.0))
+        .child(skeleton_bar(p, 292.0, 28.0))
+        .child(skeleton_bar(p, 220.0, 28.0));
+    let mut main = col()
+        .key("boot-main")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .padding(10.0)
+        .gap(8.0)
+        .fill(p.bg);
+    for _ in 0..5 {
+        main = main.child(
+            col()
+                .w_full()
+                .h(62.0)
+                .padding(10.0)
+                .gap(7.0)
+                .radius(8.0)
+                .fill(p.card)
+                .border(1.0, p.border)
+                .child(skeleton_bar(p, 92.0, 10.0))
+                .child(skeleton_bar(p, 260.0, 12.0)),
+        );
+    }
+    let (title, detail, tone) = if let Some(error) = &s.service_error {
+        ("无法连接电脑", error.as_str(), p.danger)
+    } else if s.service_booting {
+        ("正在连接电脑", "正在通过 P2P 或局域网读取工程。", p.accent)
+    } else {
+        (
+            "正在加载工作台",
+            "后台服务已就绪，正在读取数据。",
+            p.accent_alt,
+        )
+    };
+    let mut notice = col()
+        .key("boot-notice")
+        .w(320.0)
+        .max_w_frac(0.9)
+        .padding(18.0)
+        .gap(9.0)
+        .radius(10.0)
+        .fill(p.panel)
+        .border(1.0, tone.alpha(0.65))
+        .shadow(0.8, 18.0, p.shadow)
+        .child(text(title).font(theme::heading()).color(p.text))
+        .child(
+            copy_text(detail.to_string())
+                .key("boot-detail")
+                .font(theme::BODY)
+                .color(if s.service_error.is_some() {
+                    p.danger
+                } else {
+                    p.muted
+                })
+                .wrap(),
+        );
+    if s.service_error.is_some() {
+        notice = notice.child(
+            row().w_full().justify_end().child(
+                button("boot-retry", "重试连接", p, false)
+                    .on_press(|s: &mut State| s.retry_service_boot()),
+            ),
+        );
+    }
+    let scrim = el()
+        .key("boot-scrim")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .center()
+        .fill(Color::BLACK.alpha(0.46))
+        .child(notice);
+    col()
+        .key("boot-skeleton")
+        .w_full()
+        .h_full()
+        .fill(p.bg)
+        .child(top)
+        .child(sidebar)
+        .child(main)
+        .child(scrim)
+}
+
+fn compact_sidebar_overlay(s: &State, p: &Palette, sidebar: El, available_width: f32) -> El {
+    let width = compact_sidebar_width(available_width);
+    let scrim = el()
+        .key("mobile-sidebar-scrim")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .fill(Color::BLACK.alpha(0.52))
+        .on_press(|s: &mut State| {
+            s.mobile_sidebar_open = false;
+        });
+    let drawer = col()
+        .key("mobile-sidebar-drawer")
+        .absolute(0.0, 0.0)
+        .w(width)
+        .h_full()
+        .gap(0.0)
+        .fill(p.bg)
+        .border(1.0, p.border)
+        .shadow(10.0, 28.0, p.shadow)
+        .on_press(|_: &mut State| {})
+        .child(
+            row()
+                .key("mobile-sidebar-header")
+                .w_full()
+                .h(44.0)
+                .px(10.0)
+                .gap(8.0)
+                .center_y()
+                .fill(p.panel)
+                .border(1.0, p.border)
+                .child(
+                    text(compact_sidebar_summary(s))
+                        .font(theme::SECTION)
+                        .color(p.text)
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(
+                    button("mobile-sidebar-close", "×", p, false)
+                        .label("关闭二级菜单")
+                        .on_press(|s: &mut State| s.mobile_sidebar_open = false),
+                ),
+        )
+        .child(sidebar.w_full().max_w_full().grow(1.0).h(0.0).min_h(0.0));
+    el().key("mobile-sidebar-overlay")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .child(scrim)
+        .child(drawer)
+}
+
+pub fn view(s: &State, cx: &mut Cx<State>) -> El {
+    let (window_width, _) = cx.window_size();
+    let [safe_top, safe_right, safe_bottom, safe_left] = cx.safe_area();
+    let safe_bottom = safe_bottom.max(cx.keyboard_inset());
+    let available_width = content_width(window_width, safe_left, safe_right);
+    let compact = available_width < MOBILE_BREAKPOINT;
     let p = palette();
     if s.waiting_for_first_snapshot() {
-        return boot_skeleton(s, &p);
+        return with_android_video_warmup(
+            col()
+                .key("boot-viewport")
+                .w_full()
+                .h_full()
+                .pt(safe_top)
+                .pr(safe_right)
+                .pb(safe_bottom)
+                .pl(safe_left)
+                .fill(p.bg)
+                .child(boot_skeleton(s, &p, compact)),
+        );
     }
-    let top = topbar(s, &p);
+    let top = topbar(s, &p, compact);
     let project_bar = if s.project_menu_open {
         Some(project_menu(s, &p))
     } else {
         None
     };
-    let parts = desk(s, &p);
-    let sidebar = parts.sidebar.key(format!("desk-sidebar-{}", s.tab.id()));
-    let fraction = (s.layout.main_width_pct as f32 / 100.0).clamp(0.6, 1.0);
-    let main = if fraction < 0.9995 {
-        parts.main.max_w_frac(fraction)
+    let parts = desk(s, &p, compact, available_width);
+    let body = if compact {
+        if s.mobile_agent_open {
+            agent_dock(s, &p)
+                .key("root-body")
+                .w_full()
+                .max_w_full()
+                .h_full()
+                .min_h(0.0)
+        } else {
+            let DeskParts { sidebar, main } = parts;
+            let main = main.w_full().grow(1.0).h(0.0).min_h(0.0);
+            let mut root_body = col()
+                .key("root-body")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .fill(p.bg)
+                .child(main);
+            if s.mobile_sidebar_open {
+                let sidebar = sidebar.key(format!("desk-sidebar-{}", s.tab.id()));
+                root_body =
+                    root_body.child(compact_sidebar_overlay(s, &p, sidebar, available_width));
+            }
+            root_body
+        }
     } else {
-        parts.main
-    };
-    let main_row = match s.layout.main_align.as_str() {
-        "center" => row().justify_center(),
-        "end" => row().justify_end(),
-        _ => row().justify_start(),
-    }
-    .key("desk-main-host")
-    .grow(1.0)
-    .min_w(0.0)
-    .h_full()
-    .min_h(0.0)
-    .child(main);
-    let agent = agent_dock(s, &p);
-    let session_drawer =
-        (s.agent_sessions_open && !s.agent_collapsed).then(|| agent_session_drawer(s, &p));
-    let mut body = row()
-        .key("root-body")
-        .w_full()
+        let sidebar = parts.sidebar.key(format!("desk-sidebar-{}", s.tab.id()));
+        let fraction = (s.layout.main_width_pct as f32 / 100.0).clamp(0.6, 1.0);
+        let main = if fraction < 0.9995 {
+            parts.main.max_w_frac(fraction)
+        } else {
+            parts.main
+        };
+        let main_row = match s.layout.main_align.as_str() {
+            "center" => row().justify_center(),
+            "end" => row().justify_end(),
+            _ => row().justify_start(),
+        }
+        .key("desk-main-host")
         .grow(1.0)
+        .min_w(0.0)
+        .h_full()
         .min_h(0.0)
-        .fill(p.bg);
-    if s.layout.agent_position == "left" {
-        body = body.child(agent);
-        if let Some(drawer) = session_drawer {
-            body = body.child(drawer);
+        .child(main);
+        let agent = agent_dock(s, &p);
+        let session_drawer =
+            (s.agent_sessions_open && !s.agent_collapsed).then(|| agent_session_drawer(s, &p));
+        let mut body = row()
+            .key("root-body")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .fill(p.bg);
+        if s.layout.agent_position == "left" {
+            body = body.child(agent);
+            if let Some(drawer) = session_drawer {
+                body = body.child(drawer);
+            }
+            body = body.child(sidebar).child(main_row);
+        } else {
+            body = body.child(sidebar).child(main_row);
+            if let Some(drawer) = session_drawer {
+                body = body.child(drawer);
+            }
+            body = body.child(agent);
         }
-        body = body.child(sidebar).child(main_row);
-    } else {
-        body = body.child(sidebar).child(main_row);
-        if let Some(drawer) = session_drawer {
-            body = body.child(drawer);
-        }
-        body = body.child(agent);
-    }
+        body
+    };
     let mut root = col()
+        // Avoid opacity-offscreen layers for state-driven swaps; SwiftShader pays seconds for each new target.
+        .instant_changes()
+        .instant_entrances()
         .selection_group(true)
         .freeze_while_selected(true)
         .w_full()
         .h_full()
+        .pt(safe_top)
+        .pr(safe_right)
+        .pb(safe_bottom)
+        .pl(safe_left)
         .fill(p.bg)
         .child(top);
     if let Some(bar) = project_bar {
         root = root.child(bar);
     }
-    let mut root = root.child(body).child(statusbar(s, &p)).clip_rounded(0.0);
+    let mut root = root.child(body).child(statusbar(s, &p, compact));
     if s.adobe_dialog_open {
         root = root.child(adobe_dialog(s, &p).key("adobe-dialog"));
-    }
-    if s.prompt_editor_open {
-        root = root.child(prompt_dialog(s, &p).key("prompt-dialog"));
     }
     if s.workflow_editor_open {
         root = root.child(workflow_dialog(s, &p).key("workflow-dialog"));
@@ -1208,7 +2119,7 @@ pub fn view(s: &State, _cx: &mut Cx<State>) -> El {
         root = root.child(effect_dialog(s, &p).key("effect-dialog"));
     }
     if s.creative_editor_open {
-        root = root.child(creative_dialog(s, &p).key("creative-dialog"));
+        root = root.child(creative_dialog(s, &p, compact).key("creative-dialog"));
     }
     if s.episode_editor_open {
         root = root.child(episode_dialog(s, &p).key("episode-dialog"));
@@ -1231,22 +2142,30 @@ pub fn view(s: &State, _cx: &mut Cx<State>) -> El {
     if !s.review_rework_ids.is_empty() {
         root = root.child(review_rework_dialog(s, &p).key("review-rework-dialog"));
     }
+    if !s.global_toasts.is_empty() {
+        root = root.child(global_toast_stack(
+            s,
+            &p,
+            window_width,
+            safe_top,
+            safe_right,
+            safe_left,
+        ));
+    }
     let live_visual = s.blockout_playing
         || s.timeline_drag.is_some()
         || s.layout_drag_base.is_some()
         || s.photo_shape_start.is_some()
-        || s.editor_video
-            .as_ref()
-            .is_some_and(VideoPreview::is_playing)
-        || s.review_video
-            .as_ref()
-            .is_some_and(VideoPreview::is_playing);
-    if live_visual {
+        || s.editor_video.is_some()
+        || s.review_video.is_some()
+        || !s.global_toasts.is_empty();
+    let root = if live_visual {
         root
     } else {
         // 静态画面复用整页图层，避免录屏或软件 GPU 每帧重绘整棵控件树。
         root.cache()
-    }
+    };
+    with_android_video_warmup(root)
 }
 
 pub struct DeskParts {
@@ -1299,7 +2218,235 @@ fn brand(p: &Palette) -> El {
         .child(word)
 }
 
-fn topbar(s: &State, p: &Palette) -> El {
+fn compact_topbar(s: &State, p: &Palette) -> El {
+    let project = s
+        .project()
+        .map(|project| project.name.clone())
+        .unwrap_or_else(|| "未打开工程".into());
+    let project_btn = el()
+        .key("project-select")
+        .role("button")
+        .label(format!("切换工程：{project}"))
+        .focusable(true)
+        .press_on_return()
+        .cursor(Cursor::Pointer)
+        .grow(1.0)
+        .min_w(0.0)
+        .h(30.0)
+        .px(8.0)
+        .center_y()
+        .radius(8.0)
+        .fill(p.bg)
+        .border(
+            1.0,
+            if s.project_menu_open {
+                p.accent
+            } else {
+                p.border
+            },
+        )
+        .hover_fill(p.button)
+        .hover_border(p.accent)
+        .on_press(|s: &mut State| {
+            s.project_menu_open = !s.project_menu_open;
+            if s.project_menu_open {
+                s.mobile_sidebar_open = false;
+                s.mobile_agent_open = false;
+            }
+        })
+        .child(
+            text(format!("{project} ▾"))
+                .font(theme::LABEL)
+                .color(p.text)
+                .truncate(),
+        );
+    let agent_label = if s.mobile_agent_open {
+        "返回"
+    } else {
+        "Agent"
+    };
+    let agent_toggle = el()
+        .key("agent-toggle")
+        .role("button")
+        .label("切换 Agent")
+        .focusable(true)
+        .press_on_return()
+        .cursor(Cursor::Pointer)
+        .h(30.0)
+        .px(8.0)
+        .center()
+        .radius(8.0)
+        .fill(p.button_ghost)
+        .border(1.0, p.border)
+        .hover_fill(p.button_hover)
+        .press_fill(p.press)
+        .on_press(|s: &mut State| {
+            s.mobile_agent_open = !s.mobile_agent_open;
+            if s.mobile_agent_open {
+                s.mobile_sidebar_open = false;
+                s.project_menu_open = false;
+            }
+            if !s.mobile_agent_open {
+                s.agent_sessions_open = false;
+            }
+        })
+        .child(
+            text(agent_label)
+                .font(TextStyle::new(12.0, 500.0))
+                .color(p.muted),
+        );
+    let queue_btn = el()
+        .key("queue-badge")
+        .role("button")
+        .label("打开任务队列")
+        .focusable(true)
+        .press_on_return()
+        .cursor(Cursor::Pointer)
+        .h(30.0)
+        .px(8.0)
+        .center()
+        .radius(8.0)
+        .fill(p.button_ghost)
+        .border(1.0, p.border)
+        .hover_fill(p.button_hover)
+        .press_fill(p.press)
+        .on_press(|s: &mut State| {
+            s.mobile_agent_open = false;
+            s.set_tab(Tab::Jobs);
+        })
+        .child(
+            text(format!("{}/{}", s.queued_jobs(), s.running_jobs()))
+                .font(TextStyle::new(12.0, 600.0))
+                .color(p.text),
+        );
+    let mut nav = row()
+        .key("mobile-nav")
+        .w_full()
+        .h(34.0)
+        .gap(3.0)
+        .scroll_x()
+        .child(el().w(2.0));
+    for tab in Tab::ALL {
+        let active = s.tab == tab;
+        nav = nav.child(
+            el().key(format!("tab-{}", tab.id()))
+                .role("tab")
+                .label(tab.label())
+                .help(tab.title())
+                .focusable(true)
+                .press_on_return()
+                .cursor(Cursor::Pointer)
+                .h(30.0)
+                .px(9.0)
+                .center()
+                .radius(6.0)
+                .fill(if active {
+                    c(0x23, 0x2a, 0x38)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover_fill(p.hover)
+                .press_fill(p.press)
+                .on_press(move |s: &mut State| {
+                    s.mobile_agent_open = false;
+                    s.mobile_sidebar_open = false;
+                    s.set_tab(tab);
+                })
+                .child(
+                    text(tab.label())
+                        .font(TextStyle::new(12.0, 500.0))
+                        .color(if active { p.text } else { p.muted }),
+                ),
+        );
+    }
+    let sidebar_open = s.mobile_sidebar_open;
+    let sidebar_summary = compact_sidebar_summary(s);
+    let secondary_menu = el()
+        .key("mobile-sidebar-toggle")
+        .role("button")
+        .label(format!("二级菜单：{sidebar_summary}"))
+        .focusable(true)
+        .press_on_return()
+        .cursor(Cursor::Pointer)
+        .w_full()
+        .h(34.0)
+        .px(8.0)
+        .gap(7.0)
+        .center_y()
+        .fill(if sidebar_open {
+            c(0x1c, 0x24, 0x33)
+        } else {
+            p.button_ghost
+        })
+        .border(
+            1.0,
+            if sidebar_open {
+                p.accent_alt.alpha(0.7)
+            } else {
+                p.border
+            },
+        )
+        .hover_fill(p.button_hover)
+        .press_fill(p.press)
+        .on_press(|s: &mut State| {
+            s.mobile_sidebar_open = !s.mobile_sidebar_open;
+            s.mobile_agent_open = false;
+            s.project_menu_open = false;
+        })
+        .child(
+            text("≡")
+                .font(TextStyle::new(17.0, 500.0))
+                .color(if sidebar_open { p.accent } else { p.muted }),
+        )
+        .child(
+            text(sidebar_summary)
+                .font(theme::LABEL)
+                .color(p.text)
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .child(
+            text(if sidebar_open {
+                "收起 ▴"
+            } else {
+                "菜单 ▾"
+            })
+            .font(theme::small())
+            .color(if sidebar_open {
+                p.accent_alt_strong
+            } else {
+                p.muted
+            }),
+        );
+    col()
+        .key("topbar")
+        .w_full()
+        .h(COMPACT_TOPBAR_HEIGHT)
+        .fill(p.panel)
+        .border(1.0, p.border)
+        .child(
+            row()
+                .w_full()
+                .h(46.0)
+                .px(8.0)
+                .gap(6.0)
+                .center_y()
+                .child(brand(p))
+                .child(project_btn)
+                .child(agent_toggle)
+                .child(queue_btn),
+        )
+        .child(row().w_full().h(1.0).fill(p.border))
+        .child(nav)
+        .child(row().w_full().h(1.0).fill(p.border))
+        .child(row().w_full().px(8.0).child(secondary_menu))
+}
+
+fn topbar(s: &State, p: &Palette, compact: bool) -> El {
+    if compact {
+        return compact_topbar(s, p);
+    }
     let healthy = s.health_ok();
     let project = s
         .project()
@@ -1316,8 +2463,8 @@ fn topbar(s: &State, p: &Palette) -> El {
         .h(30.0)
         .px(9.0)
         .center()
-        .radius(7.0)
-        .fill(p.panel2)
+        .radius(8.0)
+        .fill(p.bg)
         .border(
             1.0,
             if s.project_menu_open {
@@ -1326,7 +2473,8 @@ fn topbar(s: &State, p: &Palette) -> El {
                 p.border
             },
         )
-        .hover_fill(p.hover)
+        .hover_fill(p.button)
+        .hover_border(p.accent)
         .on_press(|s: &mut State| s.project_menu_open = !s.project_menu_open)
         .child(
             row().center_y().gap(5.0).child(muted("工程", p)).child(
@@ -1353,17 +2501,19 @@ fn topbar(s: &State, p: &Palette) -> El {
     let health_badge =
         badge(health_text, if healthy { p.ok } else { p.danger }, p).key("stage-badge");
 
-    let mut nav = row().gap(3.0).center_y();
+    let mut nav = row()
+        .gap(2.0)
+        .center_y()
+        .px(2.0)
+        .py(2.0)
+        .radius(8.0)
+        .fill(p.button_ghost)
+        .border(1.0, p.border);
     for tab in Tab::ALL {
         let active = s.tab == tab;
         let color = if active { p.text } else { p.muted };
         let fill = if active {
-            p.accent.alpha(0.16)
-        } else {
-            Color::TRANSPARENT
-        };
-        let border = if active {
-            p.accent.alpha(0.7)
+            c(0x23, 0x2a, 0x38)
         } else {
             Color::TRANSPARENT
         };
@@ -1378,13 +2528,17 @@ fn topbar(s: &State, p: &Palette) -> El {
             .h(30.0)
             .px(9.0)
             .center()
-            .radius(7.0)
+            .radius(6.0)
             .fill(fill)
-            .border(1.0, border)
+            .border(1.0, Color::TRANSPARENT)
             .hover_fill(p.hover)
             .press_fill(p.press)
             .on_press(move |s: &mut State| s.set_tab(tab))
-            .child(text(tab.label()).font(theme::LABEL).color(color));
+            .child(
+                text(tab.label())
+                    .font(TextStyle::new(12.0, 500.0))
+                    .color(color),
+            );
         nav = nav.child(btn);
     }
 
@@ -1393,51 +2547,75 @@ fn topbar(s: &State, p: &Palette) -> El {
     } else {
         "Agent ‹"
     };
-    let agent_toggle = el()
-        .key("agent-toggle")
-        .role("button")
-        .label("切换 Agent 栏")
-        .focusable(true)
-        .press_on_return()
-        .cursor(Cursor::Pointer)
-        .h(30.0)
-        .px(9.0)
-        .center()
-        .radius(7.0)
-        .fill(p.panel2)
-        .border(1.0, p.accent_alt.alpha(0.55))
-        .hover_fill(c(0x2b, 0x25, 0x48))
-        .on_press(|s: &mut State| {
-            s.agent_collapsed = !s.agent_collapsed;
-            if s.agent_collapsed {
-                s.agent_sessions_open = false;
-            }
-        })
-        .child(
-            text(agent_label)
-                .font(theme::LABEL)
-                .color(p.accent_alt_strong),
-        );
-    let queue_btn = el()
-        .key("queue-badge")
-        .role("button")
-        .label("打开任务队列")
-        .focusable(true)
-        .press_on_return()
-        .cursor(Cursor::Pointer)
-        .h(30.0)
-        .px(9.0)
-        .center()
-        .radius(7.0)
-        .fill(p.panel2)
-        .border(1.0, p.border)
-        .hover_fill(p.hover)
-        .on_press(|s: &mut State| s.set_tab(Tab::Jobs))
-        .child(
-            text(format!("队列 {} / {}", s.queued_jobs(), s.running_jobs()))
-                .font(theme::LABEL)
-                .color(p.text),
-        );
+    let agent_toggle = button_shadow(
+        el().key("agent-toggle")
+            .role("button")
+            .label("切换 Agent 栏")
+            .focusable(true)
+            .press_on_return()
+            .cursor(Cursor::Pointer)
+            .h(30.0)
+            .px(9.0)
+            .center()
+            .radius(8.0)
+            .fill(p.button_ghost)
+            .border(1.0, p.border)
+            .hover_fill(p.button_hover)
+            .hover_border(c(0x3b, 0x48, 0x70))
+            .press_fill(p.press)
+            .on_press(|s: &mut State| {
+                s.agent_collapsed = !s.agent_collapsed;
+                if s.agent_collapsed {
+                    s.agent_sessions_open = false;
+                }
+            })
+            .child(
+                text(agent_label)
+                    .font(TextStyle::new(12.0, 500.0))
+                    .color(p.muted),
+            ),
+        p.button_shadow,
+    );
+    let queue_btn = button_shadow(
+        el().key("queue-badge")
+            .role("button")
+            .label("打开任务队列")
+            .focusable(true)
+            .press_on_return()
+            .cursor(Cursor::Pointer)
+            .h(30.0)
+            .px(9.0)
+            .center()
+            .radius(8.0)
+            .fill(p.button_ghost)
+            .border(1.0, p.border)
+            .hover_fill(p.button_hover)
+            .hover_border(c(0x3b, 0x48, 0x70))
+            .press_fill(p.press)
+            .on_press(|s: &mut State| s.set_tab(Tab::Jobs))
+            .child(
+                row()
+                    .gap(3.0)
+                    .center_y()
+                    .child(
+                        text("队列")
+                            .font(TextStyle::new(12.0, 500.0))
+                            .color(p.muted),
+                    )
+                    .child(
+                        text(s.queued_jobs().to_string())
+                            .font(TextStyle::new(12.0, 600.0))
+                            .color(p.text),
+                    )
+                    .child(text("/").font(TextStyle::new(12.0, 500.0)).color(p.muted))
+                    .child(
+                        text(s.running_jobs().to_string())
+                            .font(TextStyle::new(12.0, 600.0))
+                            .color(p.text),
+                    ),
+            ),
+        p.button_shadow,
+    );
 
     row()
         .key("topbar")
@@ -1476,13 +2654,20 @@ fn project_menu(s: &State, p: &Palette) -> El {
             .h(28.0)
             .px(9.0)
             .center()
-            .radius(7.0)
+            .radius(6.0)
             .fill(if active {
-                p.accent.alpha(0.18)
+                c(0x1c, 0x24, 0x33)
             } else {
                 p.panel2
             })
-            .border(1.0, if active { p.accent } else { p.border })
+            .border(
+                1.0,
+                if active {
+                    c(0x33, 0x40, 0x5e)
+                } else {
+                    p.border
+                },
+            )
             .hover_fill(p.hover)
             .on_press(move |s: &mut State| {
                 s.select_project(id.clone());
@@ -1513,7 +2698,7 @@ fn project_menu(s: &State, p: &Palette) -> El {
 // ================================================================
 // 状态栏
 // ================================================================
-fn statusbar(s: &State, p: &Palette) -> El {
+fn statusbar(s: &State, p: &Palette, compact: bool) -> El {
     let healthy = s.health_ok();
     let version = s
         .health
@@ -1542,6 +2727,41 @@ fn statusbar(s: &State, p: &Palette) -> El {
     } else {
         el()
     };
+    if compact {
+        return row()
+            .key("statusbar")
+            .w_full()
+            .h(28.0)
+            .px(8.0)
+            .gap(7.0)
+            .center_y()
+            .fill(p.panel)
+            .border(1.0, p.border)
+            .child(dot)
+            .child(
+                text(project)
+                    .font(theme::small())
+                    .color(p.text)
+                    .truncate()
+                    .max_w(110.0)
+                    .min_w(0.0),
+            )
+            .child(
+                row()
+                    .key("status-message")
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .h(18.0)
+                    .center_y()
+                    .instant_changes()
+                    .child(message),
+            )
+            .child(
+                text(format!("{}·{}", s.queued_jobs(), s.running_jobs()))
+                    .font(theme::small())
+                    .color(p.muted),
+            );
+    }
     row()
         .key("statusbar")
         .w_full()
@@ -1635,21 +2855,84 @@ fn statusbar(s: &State, p: &Palette) -> El {
         )
 }
 
+fn global_toast_stack(
+    s: &State,
+    p: &Palette,
+    window_width: f32,
+    safe_top: f32,
+    safe_right: f32,
+    safe_left: f32,
+) -> El {
+    let usable_width = content_width(window_width, safe_left, safe_right);
+    let width = 360.0_f32.min((usable_width - 24.0).max(180.0));
+    let left = (window_width - safe_right - width - 14.0).max(safe_left + 10.0);
+    let topbar_height = if content_width(window_width, safe_left, safe_right) < MOBILE_BREAKPOINT {
+        COMPACT_TOPBAR_HEIGHT
+    } else {
+        s.layout.topbar_height
+    };
+    let top = safe_top + topbar_height + 10.0;
+    let mut stack = col().key("global-toast-stack").w(width).gap(8.0);
+    for toast in &s.global_toasts {
+        let (tone_color, tone_label) = match toast.tone {
+            ToastTone::Info => (p.accent_alt, "任务"),
+            ToastTone::Success => (p.ok, "完成"),
+            ToastTone::Danger => (p.danger, "失败"),
+        };
+        let mut card = inset_card(p)
+            .key(format!("global-toast-{}", toast.id))
+            .w_full()
+            .padding(10.0)
+            .gap(5.0)
+            .border(1.0, tone_color.alpha(0.72))
+            .shadow(8.0, 22.0, p.shadow)
+            .child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .center_y()
+                    .gap(8.0)
+                    .child(text(toast.title.clone()).font(theme::TITLE).color(p.text))
+                    .child(badge(tone_label, tone_color, p)),
+            )
+            .child(
+                copy_text(toast.body.clone())
+                    .font(theme::LABEL)
+                    .color(p.muted)
+                    .wrap(),
+            );
+        if let Some(target) = toast.target.clone() {
+            card = card
+                .role("button")
+                .label(format!("查看{}：{}", toast.title, toast.body))
+                .focusable(true)
+                .press_on_return()
+                .cursor(Cursor::Pointer)
+                .hover_fill(p.hover)
+                .on_press(move |s: &mut State| s.open_notification_target(target.clone()));
+        }
+        stack = stack.child(card);
+    }
+    el().key("global-toast-overlay")
+        .absolute(left, top)
+        .w(width)
+        .child(stack)
+}
+
 // ================================================================
 // 右侧 Agent 栏
 // ================================================================
-const AGENT_TOOL_LABELS: [(&str, &str); 11] = [
-    ("project_list", "读取工程"),
-    ("project_create", "创建工程"),
-    ("asset_list", "读取素材"),
-    ("job_list", "读取作业"),
-    ("job_create", "创建作业"),
-    ("prompt_compile", "编译提示词"),
-    ("timeline_get", "读取时间轴"),
-    ("config_resolve", "读取配置"),
-    ("model_config_set", "修改模型配置"),
-    ("db_query", "查询数据库"),
+const AGENT_TOOL_LABELS: [(&str, &str); 10] = [
+    ("workspace", "工作空间"),
+    ("job", "作业"),
     ("python_run", "运行 Python"),
+    ("ui_guide", "界面引导"),
+    ("ask_user", "询问选择"),
+    ("agent_subtask", "子任务"),
+    ("job_create", "创建作业（历史）"),
+    ("prompt_compile", "编译提示词（历史）"),
+    ("db_query", "查询数据库（历史）"),
+    ("model_config_set", "修改模型配置（历史）"),
 ];
 
 fn agent_tool_label(name: Option<&str>) -> String {
@@ -2350,7 +3633,7 @@ fn agent_process_group_card(
 
 fn agent_message_row(s: &State, p: &Palette, message: &AgentMessage) -> El {
     let card = agent_message_card(s, p, message);
-    let wrapper = row().w_full().items_start().child(card);
+    let wrapper = row().w_full().min_w(0.0).items_start().child(card);
     if message.role == "user" {
         wrapper.justify_end()
     } else {
@@ -2395,7 +3678,7 @@ fn agent_message_card(s: &State, p: &Palette, message: &AgentMessage) -> El {
                 tx.copy(raw_message.clone());
             },
         )
-        .max_w(if is_user { 248.0 } else { 282.0 })
+        .min_w(0.0)
         .padding(9.0)
         .gap(4.0)
         .radius(8.0)
@@ -2404,6 +3687,7 @@ fn agent_message_card(s: &State, p: &Palette, message: &AgentMessage) -> El {
         .child(
             row()
                 .w_full()
+                .min_w(0.0)
                 .justify_between()
                 .center_y()
                 .child(text(role_label).font(theme::small()).color(role_color))
@@ -2413,6 +3697,11 @@ fn agent_message_card(s: &State, p: &Palette, message: &AgentMessage) -> El {
                         .color(p.muted),
                 ),
         );
+    card = if is_user {
+        card.shrink().max_w(248.0)
+    } else {
+        card.w_full().max_w_full()
+    };
 
     if !message.content.is_empty() {
         if message.role == "tool" {
@@ -2486,7 +3775,17 @@ fn agent_message_card(s: &State, p: &Palette, message: &AgentMessage) -> El {
                 }
             }
         } else {
-            card = card.child(agent_markdown_card(&message.content, p));
+            card = card.child(
+                agent_markdown_card(
+                    s,
+                    &message.content,
+                    p,
+                    s.agent_session_id.as_deref(),
+                    &message.id,
+                    message.role == "assistant",
+                )
+                .key(format!("agent-markdown-{}", message.id)),
+            );
         }
     }
 
@@ -2528,11 +3827,7 @@ fn agent_session_drawer(s: &State, p: &Palette) -> El {
             .px(8.0)
             .center_y()
             .radius(6.0)
-            .fill(if active {
-                p.accent_alt.alpha(0.20)
-            } else {
-                p.card2
-            })
+            .fill(if active { c(0x19, 0x18, 0x28) } else { p.card2 })
             .border(1.0, if active { p.accent_alt } else { p.border })
             .hover_fill(p.hover)
             .on_press(move |s: &mut State| s.select_agent_session(select_id.clone()))
@@ -2619,7 +3914,7 @@ fn agent_dock(s: &State, p: &Palette) -> El {
                     .grow(1.0)
                     .min_h(0.0)
                     .center()
-                    .radius(7.0)
+                    .radius(8.0)
                     .fill(p.panel2)
                     .border(1.0, p.accent_alt.alpha(0.45))
                     .hover_fill(c(0x2b, 0x25, 0x48))
@@ -2683,6 +3978,7 @@ fn agent_dock(s: &State, p: &Palette) -> El {
         });
     let header = row()
         .w_full()
+        .min_w(0.0)
         .px(10.0)
         .py(8.0)
         .gap(6.0)
@@ -2707,6 +4003,7 @@ fn agent_dock(s: &State, p: &Palette) -> El {
         .freeze_while_selected(true)
         .w_full()
         .grow(1.0)
+        .min_w(0.0)
         .min_h(0.0)
         .padding(10.0)
         .gap(8.0);
@@ -2732,7 +4029,7 @@ fn agent_dock(s: &State, p: &Palette) -> El {
         if detail.messages.is_empty() && pending_visible.is_none() && s.agent_run.is_none() {
             let mut card = inset_card(p);
             card = card.child(label(
-                "我是当前工程的助手，可以整理素材、创建作业或检查时间轴。",
+                "我是当前工作空间的助手，可以整理素材、创建作业或检查时间轴。",
                 p,
             ));
             card = card.child(label("可以直接说：", p));
@@ -2826,6 +4123,7 @@ fn agent_dock(s: &State, p: &Palette) -> El {
     } else {
         "发送"
     };
+    let enter_sends = s.agent_enter_sends();
     let mut composer = col()
         .key("agent-composer")
         .w_full()
@@ -2858,7 +4156,11 @@ fn agent_dock(s: &State, p: &Palette) -> El {
                         area_field(
                             &s.agent_input,
                             "agent-input",
-                            "输入消息，Ctrl+Space 发送，Enter 换行；拖入素材可引用",
+                            if enter_sends {
+                                "输入消息，Enter 发送，Shift+Enter 换行；拖入素材可引用"
+                            } else {
+                                "输入消息，Ctrl+Enter 发送，Enter 换行；拖入素材可引用"
+                            },
                             0.0,
                             p,
                         )
@@ -2870,7 +4172,7 @@ fn agent_dock(s: &State, p: &Palette) -> El {
                         .return_inserts_newline(true)
                         .on_edit(|s: &mut State| &mut s.agent_input)
                         .on_input_key(|s: &mut State, event, _| {
-                            if is_ctrl_space(event) {
+                            if is_agent_send_shortcut(event, s.agent_enter_sends()) {
                                 if !s.agent_sending
                                     && s.agent_user_ask.is_none()
                                     && !s.agent_run.as_ref().is_some_and(|run| run.active)
@@ -2892,7 +4194,7 @@ fn agent_dock(s: &State, p: &Palette) -> El {
                     .max_h(200.0),
                 )
                 .child(
-                    purple_button("agent-send", send_label, p)
+                    button("agent-send", send_label, p, false)
                         .pin(None, None, Some(6.0), Some(6.0))
                         .disabled(send_disabled)
                         .on_press(|s: &mut State| {
@@ -2945,15 +4247,30 @@ fn send_agent_message(s: &mut State) {
         s.toast = Some(format!("Agent 输入最多 {AGENT_INPUT_MAX_CHARS} 个字符"));
         return;
     }
-    s.agent_input.replace_text("");
+    if !s.live {
+        s.agent_input.replace_text("");
+        if let Some(session_id) = s.agent_session_id.clone() {
+            s.queue_agent_user_message(session_id.clone(), content.clone());
+            s.request_action(Action::SendAgentMessage {
+                session_id,
+                content,
+            });
+        } else {
+            s.queue_agent_user_message(String::new(), content);
+            s.agent_auto_send = true;
+            s.request_action(Action::CreateAgentSession {
+                project_id: Some(project_id),
+            });
+        }
+        return;
+    }
     if let Some(session_id) = s.agent_session_id.clone() {
-        s.queue_agent_user_message(session_id.clone(), content.clone());
         s.request_action(Action::SendAgentMessage {
             session_id,
             content,
         });
     } else {
-        s.queue_agent_user_message(String::new(), content);
+        s.agent_pending_content = Some(content);
         s.agent_auto_send = true;
         s.request_action(Action::CreateAgentSession {
             project_id: Some(project_id),
@@ -2961,11 +4278,14 @@ fn send_agent_message(s: &mut State) {
     }
 }
 
-fn is_ctrl_space(event: &rune::KeyEvent) -> bool {
-    event.mods.ctrl
-        && !event.mods.alt
-        && !event.mods.shift
-        && !event.mods.logo
+fn is_agent_send_shortcut(event: &rune::KeyEvent, enter_sends: bool) -> bool {
+    if event.mods.alt || event.mods.shift {
+        return false;
+    }
+    if event.key == rune::Key::Enter {
+        return enter_sends || event.mods.ctrl || event.mods.cmd;
+    }
+    (event.mods.ctrl || event.mods.cmd)
         && (matches!(&event.key, rune::Key::Text(text) if text == " ")
             || event.key == rune::Key::Command(' '))
 }
@@ -2973,17 +4293,17 @@ fn is_ctrl_space(event: &rune::KeyEvent) -> bool {
 // ================================================================
 // 工作台分发
 // ================================================================
-fn desk(s: &State, p: &Palette) -> DeskParts {
+fn desk(s: &State, p: &Palette, compact: bool, available_width: f32) -> DeskParts {
     match s.tab {
         Tab::Files => files_desk(s, p),
-        Tab::Editor => editor_desk(s, p),
+        Tab::Editor => editor_desk(s, p, compact, available_width),
         Tab::Review => review_desk(s, p),
         Tab::Jobs => jobs_desk(s, p),
         Tab::Blockout => blockout_desk(s, p),
         Tab::Sources => sources_desk(s, p),
         Tab::Platforms => platforms_desk(s, p),
         Tab::Exports => exports_desk(s, p),
-        Tab::Config => config_desk(s, p),
+        Tab::Config => config_desk(s, p, compact),
     }
 }
 
@@ -3065,19 +4385,19 @@ fn files_desk(s: &State, p: &Palette) -> DeskParts {
             .gap(6.0)
             .radius(6.0)
             .fill(if active {
-                p.accent.alpha(0.16)
+                c(0x1c, 0x24, 0x33)
             } else {
                 Color::TRANSPARENT
             })
             .border(
                 1.0,
                 if active {
-                    p.accent.alpha(0.65)
+                    c(0x33, 0x40, 0x5e)
                 } else {
                     Color::TRANSPARENT
                 },
             )
-            .hover_fill(p.hover)
+            .hover_fill(p.panel2)
             .on_press(move |s: &mut State| s.select_project(id.clone()))
             .child(
                 text(project.name.clone())
@@ -3219,7 +4539,7 @@ fn files_desk(s: &State, p: &Palette) -> DeskParts {
         (format!("{}", s.assets.len()), "最近素材"),
         (format!("{}", s.review_summary.pending), "待审"),
         (format!("{}", s.review_summary.approved), "通过"),
-        (format!("{}", s.review_summary.rework), "返工"),
+        (format!("{}", s.review_summary.rework), "修改"),
         (format!("{}", s.review_summary.rejected), "打回"),
     ] {
         stats_row = stats_row.child(
@@ -3515,6 +4835,92 @@ fn episode_dialog(s: &State, p: &Palette) -> El {
     dialog_shell(box_col)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phone_viewport_uses_compact_editor_with_fitted_timeline() {
+        let width = content_width(390.0, 0.0, 0.0);
+        assert!(width < MOBILE_BREAKPOINT);
+        assert!((compact_sidebar_width(width) - 335.4).abs() < 0.01);
+        assert_eq!(COMPACT_PREVIEW_HEIGHT, 220.0);
+        let pps = compact_timeline_pps(width, 12.0, 10_000);
+        assert!((16.0..=56.0).contains(&pps));
+        assert!(
+            compact_timeline_width(pps, 10_000) <= compact_timeline_panel_width(width, 12.0) + 0.01
+        );
+    }
+
+    #[test]
+    fn safe_area_reduces_available_mobile_width() {
+        assert_eq!(content_width(390.0, 12.0, 12.0), 366.0);
+        assert!(content_width(780.0, 24.0, 24.0) < MOBILE_BREAKPOINT);
+    }
+
+    #[test]
+    fn markdown_parses_tables_after_paragraphs_and_unescapes_pipes() {
+        let blocks = parse_markdown(
+            "我能做的事：\n工具 | 用途\n:--- | ---:\n`db_query` | 只读\\|安全\n\n后续说明",
+        );
+        assert_eq!(blocks.len(), 3);
+        assert!(matches!(&blocks[0], MarkdownBlock::Paragraph(text) if text == "我能做的事："));
+        let MarkdownBlock::Table {
+            headers,
+            alignments,
+            rows,
+        } = &blocks[1]
+        else {
+            panic!("expected markdown table");
+        };
+        assert_eq!(headers, &["工具".to_string(), "用途".to_string()]);
+        assert_eq!(alignments, &[MarkdownAlign::Left, MarkdownAlign::Right]);
+        assert_eq!(
+            rows,
+            &[vec!["`db_query`".to_string(), "只读|安全".to_string()]]
+        );
+        assert!(matches!(&blocks[2], MarkdownBlock::Paragraph(text) if text == "后续说明"));
+    }
+
+    #[test]
+    fn short_id_never_slices_through_a_unicode_character() {
+        assert_eq!(short_id("0123456789"), "01234567");
+        assert_eq!(short_id("素材编号甲乙丙丁戊己庚辛"), "素材编号甲乙丙丁");
+        assert_eq!(short_id("短"), "短");
+    }
+
+    #[test]
+    fn agent_send_shortcut_accepts_ctrl_enter_and_keeps_plain_enter_for_newline() {
+        let ctrl_enter = rune::KeyEvent {
+            key: rune::Key::Enter,
+            mods: rune::Mods::CTRL,
+        };
+        assert!(is_agent_send_shortcut(&ctrl_enter, false));
+        assert!(!is_agent_send_shortcut(
+            &rune::KeyEvent::from(rune::Key::Enter),
+            false
+        ));
+        assert!(is_agent_send_shortcut(
+            &rune::KeyEvent::from(rune::Key::Enter),
+            true
+        ));
+        assert!(!is_agent_send_shortcut(
+            &rune::KeyEvent {
+                key: rune::Key::Enter,
+                mods: rune::Mods::SHIFT,
+            },
+            true
+        ));
+        assert!(!is_agent_send_shortcut(
+            &rune::KeyEvent {
+                key: rune::Key::Enter,
+                mods: rune::Mods::union(rune::Mods::CTRL, rune::Mods::SHIFT),
+            },
+            false
+        ));
+    }
+}
+
 fn adobe_panel(s: &State, p: &Palette) -> El {
     let project_id = s.project_id.clone();
     let branch_id = s.current_branch().map(|b| b.id.clone());
@@ -3715,16 +5121,16 @@ fn adobe_dialog(s: &State, p: &Palette) -> El {
                 .unwrap_or_else(|| "选择序列".into());
             box_col = box_col.child(button("adobe-cycle-sequence", label, p, false).on_press(
                 |s: &mut State| {
-                    if let Some(doc) = &s.adobe_document {
-                        if !doc.sequences.is_empty() {
-                            let pos = doc
-                                .sequences
-                                .iter()
-                                .position(|x| x.index == s.adobe_sequence)
-                                .map(|i| (i + 1) % doc.sequences.len())
-                                .unwrap_or(0);
-                            s.adobe_sequence = doc.sequences[pos].index;
-                        }
+                    if let Some(doc) = &s.adobe_document
+                        && !doc.sequences.is_empty()
+                    {
+                        let pos = doc
+                            .sequences
+                            .iter()
+                            .position(|x| x.index == s.adobe_sequence)
+                            .map(|i| (i + 1) % doc.sequences.len())
+                            .unwrap_or(0);
+                        s.adobe_sequence = doc.sequences[pos].index;
                     }
                 },
             ));
@@ -4207,7 +5613,7 @@ fn export_panel(s: &State, p: &Palette) -> El {
 // ================================================================
 // 剪辑
 // ================================================================
-fn editor_desk(s: &State, p: &Palette) -> DeskParts {
+fn editor_desk(s: &State, p: &Palette, compact: bool, available_width: f32) -> DeskParts {
     let mut side = sidebar_box(s, p);
     let Some(project_id) = s.project_id.clone() else {
         side = side.child(section_title("素材库", Some("0".into()), p));
@@ -4289,6 +5695,7 @@ fn editor_desk(s: &State, p: &Palette) -> DeskParts {
         let active = s.selected_asset_id.as_deref() == Some(asset.id.as_str());
         let drag_id = id.clone();
         let drag_name = fname.clone();
+        let drag_asset = (*asset).clone();
         let select_id = id.clone();
         let select_fname = fname.clone();
         let btn = el()
@@ -4307,7 +5714,7 @@ fn editor_desk(s: &State, p: &Palette) -> DeskParts {
                     .with_tag("text/asset-id"),
                 )
             })
-            .drag_preview_label(format!("素材：{}", asset.file_name()))
+            .drag_preview(asset_drag_preview_builder(drag_asset, *p))
             .w_full()
             .padding(7.0)
             .gap(5.0)
@@ -4411,31 +5818,120 @@ fn editor_desk(s: &State, p: &Palette) -> DeskParts {
                 s.open_photo_asset(asset.id, title, is_psd);
             }
         });
-    main = main.child(
-        row()
-            .key("editor-head")
-            .w_full()
-            .center_y()
-            .gap(8.0)
-            .child(text(project_name).font(theme::TITLE).color(p.text))
-            .child(badge(format!("分支 {branch_name}"), p.accent_alt, p))
-            .child(muted(format!("revision {revision}"), p))
-            .child(muted(format!("{clip_count} 个片段"), p))
-            .child(el().grow(1.0))
-            .child(mode_timeline)
-            .child(mode_photo)
-            .child(muted(format!("工程 {project_id}"), p).truncate()),
-    );
+    if compact {
+        main = main.child(
+            col()
+                .key("editor-head")
+                .w_full()
+                .gap(5.0)
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(6.0)
+                        .child(
+                            text(project_name)
+                                .font(theme::heading())
+                                .color(p.text)
+                                .truncate()
+                                .grow(1.0)
+                                .min_w(0.0),
+                        )
+                        .child(mode_timeline)
+                        .child(mode_photo),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(6.0)
+                        .child(badge(format!("分支 {branch_name}"), p.accent_alt, p))
+                        .child(muted(format!("rev {revision}"), p))
+                        .child(muted(format!("{clip_count} 段"), p))
+                        .child(el().grow(1.0))
+                        .child(muted(format!("工程 {}", short_id(&project_id)), p).truncate()),
+                ),
+        );
+    } else {
+        main = main.child(
+            row()
+                .key("editor-head")
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(text(project_name).font(theme::TITLE).color(p.text))
+                .child(badge(format!("分支 {branch_name}"), p.accent_alt, p))
+                .child(muted(format!("revision {revision}"), p))
+                .child(muted(format!("{clip_count} 个片段"), p))
+                .child(el().grow(1.0))
+                .child(mode_timeline)
+                .child(mode_photo)
+                .child(muted(format!("工程 {project_id}"), p).truncate()),
+        );
+    }
 
     if photo_mode {
         main = main.child(photo_view(s, p));
         return desk_parts(s, p, side, main, false);
     }
 
-    let selected = s.selected_asset();
-    let mut preview = panel(p).key("editor-preview").grow(1.0).min_h(150.0);
-    let photo_ready =
-        selected.is_some_and(|a| s.photo_doc.as_ref().is_some_and(|d| d.asset_id == a.id));
+    let selected = s.selected_asset().cloned();
+    let mut preview = if compact {
+        panel(p)
+            .key("editor-preview")
+            .h(COMPACT_PREVIEW_HEIGHT)
+            .min_h(COMPACT_PREVIEW_HEIGHT)
+            .shrink()
+    } else {
+        panel(p).key("editor-preview").grow(1.0).min_h(150.0)
+    };
+    if let Some(asset) = selected.as_ref() {
+        let review_id = asset.id.clone();
+        let is_photo = asset.kind == "image" || asset.rel_path.to_lowercase().ends_with(".psd");
+        let is_media = matches!(asset.kind.as_str(), "image" | "video" | "audio");
+        let mut actions = row()
+            .key("editor-preview-actions")
+            .w_full()
+            .center_y()
+            .gap(6.0)
+            .flex_wrap()
+            .child(
+                text(format!("当前素材：{}", asset.file_name()))
+                    .font(theme::LABEL)
+                    .color(p.muted)
+                    .truncate(),
+            )
+            .child(el().grow(1.0))
+            .child(button("editor-to-review", "去审阅", p, false).on_press(
+                move |s: &mut State| {
+                    s.review_detail_id = Some(review_id.clone());
+                    s.set_tab(Tab::Review);
+                },
+            ));
+        if is_photo {
+            let photo_id = asset.id.clone();
+            let photo_title = asset.file_name().to_string();
+            let is_psd = asset.rel_path.to_lowercase().ends_with(".psd");
+            actions = actions.child(
+                button("preview-open-photo", "在 P 图中编辑", p, true).on_press(
+                    move |s: &mut State| {
+                        s.editor_view = EditorView::Photo;
+                        s.open_photo_asset(photo_id.clone(), photo_title.clone(), is_psd);
+                    },
+                ),
+            );
+        }
+        if is_media {
+            actions = actions.child(
+                button("preview-add-timeline", "＋ 加入时间轴", p, false)
+                    .on_press(|s: &mut State| s.add_selected_asset_to_timeline()),
+            );
+        }
+        preview = preview.child(actions);
+    }
+    let photo_ready = selected
+        .as_ref()
+        .is_some_and(|a| s.photo_doc.as_ref().is_some_and(|d| d.asset_id == a.id));
     let mut screen = col()
         .grow(1.0)
         .min_w(0.0)
@@ -4461,18 +5957,18 @@ fn editor_desk(s: &State, p: &Palette) -> DeskParts {
                     .w_full()
                     .grow(1.0)
                     .min_h(0.0)
-                    .clip_rounded(6.0)
+                    .radius(6.0)
                     .pixels_fit(doc.pixels(), SurfaceFit::Fit),
             );
         }
-    } else if let Some(asset) = selected {
+    } else if let Some(asset) = selected.as_ref() {
         if asset.kind == "image" {
             if let Some(pixels) = s.thumbnail(&asset.id) {
                 screen = screen.padding(6.0).child(
                     el().key("editor-image-preview")
                         .w_full()
                         .h_full()
-                        .clip_rounded(6.0)
+                        .radius(6.0)
                         .pixels_fit(pixels, SurfaceFit::Fit),
                 );
             } else {
@@ -4488,13 +5984,15 @@ fn editor_desk(s: &State, p: &Palette) -> DeskParts {
             if video_ready {
                 if let Some(video) = s.editor_video.as_ref() {
                     screen = screen.padding(6.0).child(
-                        el().key("editor-video-player")
-                            .w_full()
-                            .grow(1.0)
-                            .min_h(0.0)
-                            .clip_rounded(6.0)
-                            .pixels_fit(video.pixels(), SurfaceFit::Fit)
-                            .on_press(|s: &mut State| s.toggle_timeline_playback()),
+                        video_surface(
+                            el().key("editor-video-player")
+                                .w_full()
+                                .grow(1.0)
+                                .min_h(0.0)
+                                .radius(6.0),
+                            video,
+                        )
+                        .on_press(|s: &mut State| s.toggle_timeline_playback()),
                     );
                     screen = screen.child(video_controls("editor", video, p));
                 }
@@ -4512,7 +6010,7 @@ fn editor_desk(s: &State, p: &Palette) -> DeskParts {
                             .w_full()
                             .grow(1.0)
                             .min_h(0.0)
-                            .clip_rounded(6.0)
+                            .radius(6.0)
                             .pixels_fit(pixels, SurfaceFit::Fit)
                             .on_press(move |s: &mut State| s.open_editor_video(play_id.clone())),
                     );
@@ -4597,78 +6095,24 @@ fn editor_desk(s: &State, p: &Palette) -> DeskParts {
             p,
         ));
     }
-    let mut rail = col()
-        .key("editor-asset-rail")
-        .w(176.0)
-        .max_w_frac(0.32)
-        .shrink()
-        .min_h(0.0)
-        .gap(6.0)
-        .child(label("素材操作", p))
-        .child(
-            copy_text(
-                selected
-                    .map(|asset| asset.file_name().to_string())
-                    .unwrap_or_else(|| "未选择素材".into()),
-            )
-            .font(theme::LABEL)
-            .color(p.text)
-            .wrap(),
-        )
-        .child(
-            muted(
-                selected
-                    .map(|asset| format!("{} · 素材模式", asset.kind))
-                    .unwrap_or_else(|| "从左侧素材库选择".into()),
-                p,
-            )
-            .wrap(),
-        );
-    if let Some(asset) = selected {
-        let id = asset.id.clone();
-        rail = rail.child(
-            button("editor-to-review", "去审阅", p, false)
-                .w_full()
-                .on_press(move |s: &mut State| {
-                    s.review_detail_id = Some(id.clone());
-                    s.set_tab(Tab::Review);
-                }),
-        );
-        if asset.kind == "image" || asset.rel_path.to_lowercase().ends_with(".psd") {
-            rail = rail.child(
-                button("preview-open-photo", "在 P 图中编辑", p, true)
-                    .w_full()
-                    .on_press(|s: &mut State| {
-                        s.editor_view = EditorView::Photo;
-                        if let Some(asset) = s.selected_asset().cloned() {
-                            let is_psd = asset.rel_path.to_lowercase().ends_with(".psd");
-                            let title = asset.file_name().to_string();
-                            s.open_photo_asset(asset.id, title, is_psd);
-                        }
-                    }),
-            );
-        }
-        if matches!(asset.kind.as_str(), "image" | "video" | "audio") {
-            rail = rail.child(
-                button("preview-add-timeline", "＋ 加入时间轴", p, false)
-                    .w_full()
-                    .on_press(|s: &mut State| s.add_selected_asset_to_timeline()),
-            );
-        }
-    }
-    let mut preview_body = row()
+    let preview_body = row()
         .key("editor-preview-body")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .gap(8.0)
         .child(screen);
-    if selected.is_some() {
-        preview_body = preview_body.child(rail);
-    }
     preview = preview.child(preview_body);
     main = main.child(preview);
-    main = main.child(timeline_panel(s, p));
+    main = main.child(timeline_panel(s, p, compact, available_width));
+    if compact {
+        main = with_scroll_bar(
+            main.scroll(ScrollSpec {
+                stick_bottom: false,
+            }),
+            p,
+        );
+    }
 
     desk_parts(s, p, side, main, false)
 }
@@ -5053,12 +6497,12 @@ fn photo_canvas_drag(s: &mut State, d: &mut rune::Drag) {
                 s.photo_shape_start = Some([px, py]);
             }
             Phase::Up => {
-                if let Some(start) = s.photo_shape_start.take() {
-                    if let Some(doc) = &mut s.photo_doc {
-                        doc.draw_line(start, [px, py], radius, color);
-                        s.photo_message = Some("已绘制直线".into());
-                        s.photo_error = None;
-                    }
+                if let Some(start) = s.photo_shape_start.take()
+                    && let Some(doc) = &mut s.photo_doc
+                {
+                    doc.draw_line(start, [px, py], radius, color);
+                    s.photo_message = Some("已绘制直线".into());
+                    s.photo_error = None;
                 }
             }
             Phase::Move => {}
@@ -5068,12 +6512,12 @@ fn photo_canvas_drag(s: &mut State, d: &mut rune::Drag) {
                 s.photo_shape_start = Some([px, py]);
             }
             Phase::Up => {
-                if let Some(start) = s.photo_shape_start.take() {
-                    if let Some(doc) = &mut s.photo_doc {
-                        doc.fill_rect(start, [px, py], color);
-                        s.photo_message = Some("已绘制矩形".into());
-                        s.photo_error = None;
-                    }
+                if let Some(start) = s.photo_shape_start.take()
+                    && let Some(doc) = &mut s.photo_doc
+                {
+                    doc.fill_rect(start, [px, py], color);
+                    s.photo_message = Some("已绘制矩形".into());
+                    s.photo_error = None;
                 }
             }
             Phase::Move => {}
@@ -5083,12 +6527,12 @@ fn photo_canvas_drag(s: &mut State, d: &mut rune::Drag) {
                 s.photo_shape_start = Some([px, py]);
             }
             Phase::Up => {
-                if let Some(start) = s.photo_shape_start.take() {
-                    if let Some(doc) = &mut s.photo_doc {
-                        doc.draw_ellipse(start, [px, py], color);
-                        s.photo_message = Some("已绘制椭圆".into());
-                        s.photo_error = None;
-                    }
+                if let Some(start) = s.photo_shape_start.take()
+                    && let Some(doc) = &mut s.photo_doc
+                {
+                    doc.draw_ellipse(start, [px, py], color);
+                    s.photo_message = Some("已绘制椭圆".into());
+                    s.photo_error = None;
                 }
             }
             Phase::Move => {}
@@ -5118,28 +6562,27 @@ fn photo_canvas_drag(s: &mut State, d: &mut rune::Drag) {
             }
         },
         PhotoTool::Fill => {
-            if d.phase == Phase::Down {
-                if let Some(doc) = &mut s.photo_doc {
-                    doc.bucket_fill([px, py], color, 40);
-                    s.photo_message = Some("已填充".into());
-                    s.photo_error = None;
-                }
+            if d.phase == Phase::Down
+                && let Some(doc) = &mut s.photo_doc
+            {
+                doc.bucket_fill([px, py], color, 40);
+                s.photo_message = Some("已填充".into());
+                s.photo_error = None;
             }
         }
         PhotoTool::Eyedropper => {
-            if d.phase == Phase::Down {
-                if let Some(rgba) = s
+            if d.phase == Phase::Down
+                && let Some(rgba) = s
                     .photo_doc
                     .as_ref()
                     .and_then(|doc| doc.pixel_at(px as u32, py as u32))
-                {
-                    s.photo_picked_color = Some(rgba);
-                    s.photo_message = Some(format!(
-                        "已取色 #{:02x}{:02x}{:02x}",
-                        rgba[0], rgba[1], rgba[2]
-                    ));
-                    s.photo_error = None;
-                }
+            {
+                s.photo_picked_color = Some(rgba);
+                s.photo_message = Some(format!(
+                    "已取色 #{:02x}{:02x}{:02x}",
+                    rgba[0], rgba[1], rgba[2]
+                ));
+                s.photo_error = None;
             }
         }
         PhotoTool::Crop => match d.phase {
@@ -5217,6 +6660,10 @@ fn track_toggle(
         .on_press(move |s: &mut State| s.timeline_toggle_track_flag(&tid, flag))
 }
 
+const TIMELINE_LANE_HEIGHT: f32 = 60.0;
+const TIMELINE_ROW_GAP: f32 = 5.0;
+const TIMELINE_TRACK_DROP_SLOP: f32 = 12.0;
+
 fn clip_drag_begin(s: &mut State, clip_id: String, mode: TimelineDragMode) {
     s.select_clip(Some(clip_id.clone()));
     let info = s.timeline_doc.as_ref().and_then(|doc| {
@@ -5245,14 +6692,31 @@ fn clip_drag_begin(s: &mut State, clip_id: String, mode: TimelineDragMode) {
     });
 }
 
+fn timeline_playhead_ms_from_x(x: f32, pps: f32) -> i64 {
+    (((x - 8.0).max(0.0) / pps) * 1000.0).round() as i64
+}
+
 fn timeline_playhead_from_x(s: &mut State, x: f32, pps: f32) {
-    let ms = (((x - 8.0).max(0.0) / pps) * 1000.0).round() as i64;
+    let ms = timeline_playhead_ms_from_x(x, pps);
     s.set_timeline_playhead(ms);
 }
 
-fn timeline_seek_drag(s: &mut State, d: &rune::Drag, origin_x: f32, pps: f32) {
-    if matches!(d.phase, Phase::Down | Phase::Move) {
-        timeline_playhead_from_x(s, origin_x + d.x, pps);
+fn timeline_seek_drag(s: &mut State, d: &rune::Drag, tx: &mut Tx, origin_x: f32, pps: f32) {
+    let ms = timeline_playhead_ms_from_x(origin_x + d.x, pps);
+    match d.phase {
+        Phase::Down => {
+            s.preview_timeline_press(ms);
+            tx.live_only();
+        }
+        Phase::Move => {
+            if s.preview_timeline_drag(ms) {
+                s.set_timeline_playhead(ms);
+            } else {
+                s.wake_timeline_scrub(tx);
+                tx.live_only();
+            }
+        }
+        Phase::Up => s.set_timeline_playhead(ms),
     }
 }
 
@@ -5262,33 +6726,8 @@ fn clip_drag_move(
     mode: TimelineDragMode,
     clip_id: String,
     pps: f32,
+    row_pitch: f32,
 ) {
-    if s.timeline_tool == TimelineTool::Razor && mode == TimelineDragMode::Move {
-        if d.phase == Phase::Down {
-            let at = s
-                .timeline_doc
-                .as_ref()
-                .and_then(|doc| timeline::clip_value(doc, &clip_id))
-                .map(|clip| timeline::clip_start(&clip) + ((d.x / pps) * 1000.0).round() as i64);
-            let Some(at) = at else {
-                return;
-            };
-            s.push_timeline_undo();
-            let right = s
-                .timeline_doc
-                .as_mut()
-                .and_then(|doc| timeline::split_clip(doc, &clip_id, at));
-            if let Some(right_id) = right {
-                s.timeline_dirty = true;
-                s.timeline_message = Some("剃刀已切开片段（未保存）".into());
-                s.select_clip(Some(right_id));
-            } else {
-                s.timeline_undo.pop();
-                s.timeline_message = Some("点击位置离片段两端太近，无法切开".into());
-            }
-        }
-        return;
-    }
     match d.phase {
         Phase::Down => clip_drag_begin(s, clip_id, mode),
         Phase::Move => {
@@ -5307,28 +6746,35 @@ fn clip_drag_move(
             }
             let delta = ((d.dx / pps) * 1000.0).round() as i64;
             let round100 = |ms: i64| ((ms as f64 / 100.0).round() as i64) * 100;
+            let target_track = if mode == TimelineDragMode::Move {
+                s.timeline_doc.as_ref().and_then(|doc| {
+                    timeline::nearest_track_for_vertical_delta(
+                        doc,
+                        drag.track,
+                        d.dy,
+                        row_pitch,
+                        TIMELINE_LANE_HEIGHT / 2.0 + TIMELINE_TRACK_DROP_SLOP,
+                    )
+                })
+            } else {
+                None
+            };
             let changed = if let Some(doc) = &mut s.timeline_doc {
                 let candidates = timeline::snap_candidates(doc, Some(&clip_id), &[s.playhead_ms]);
                 match mode {
-                    TimelineDragMode::Move => {
+                    TimelineDragMode::Move if target_track.is_some() => {
                         let target =
                             timeline::snap_time(round100(drag.start_ms + delta), &candidates, 120);
-                        let track_delta = (d.dy / 60.0).round() as i32;
-                        if track_delta != 0 {
-                            let target_track = drag.track as i32 + track_delta;
-                            if target_track >= 0 {
-                                timeline::move_clip_to_track(
-                                    doc,
-                                    &clip_id,
-                                    target_track as usize,
-                                    target,
-                                )
-                            } else {
-                                timeline::move_clip(doc, &clip_id, target)
-                            }
-                        } else {
-                            timeline::move_clip(doc, &clip_id, target)
-                        }
+                        timeline::move_clip_to_track(
+                            doc,
+                            &clip_id,
+                            target_track.expect("checked above"),
+                            target,
+                        )
+                    }
+                    TimelineDragMode::Move => {
+                        s.timeline_message = Some("超出视频轨道范围，松开将移除片段".into());
+                        false
                     }
                     TimelineDragMode::TrimLeft => {
                         let target =
@@ -5347,21 +6793,67 @@ fn clip_drag_move(
             if changed {
                 s.timeline_dirty = true;
                 s.timeline_message = Some("未保存".into());
+            } else if mode == TimelineDragMode::Move && target_track.is_some() {
+                s.timeline_message = Some("未保存".into());
             }
         }
         Phase::Up => {
-            if s.timeline_drag
-                .as_ref()
-                .is_some_and(|d| d.clip_id == clip_id)
-            {
-                s.timeline_drag = None;
+            let Some(drag) = s
+                .timeline_drag
+                .take()
+                .filter(|drag| drag.clip_id == clip_id)
+            else {
+                return;
+            };
+            if drag.mode != TimelineDragMode::Move {
+                return;
+            }
+            let target_track = s.timeline_doc.as_ref().and_then(|doc| {
+                timeline::nearest_track_for_vertical_delta(
+                    doc,
+                    drag.track,
+                    d.dy,
+                    row_pitch,
+                    TIMELINE_LANE_HEIGHT / 2.0 + TIMELINE_TRACK_DROP_SLOP,
+                )
+            });
+            match target_track {
+                Some(target_track) if drag.recorded => {
+                    let delta = ((d.dx / pps) * 1000.0).round() as i64;
+                    let target = ((drag.start_ms + delta) as f64 / 100.0).round() as i64 * 100;
+                    let moved = s.timeline_doc.as_mut().is_some_and(|doc| {
+                        let target = timeline::snap_time(
+                            target,
+                            &timeline::snap_candidates(doc, Some(&clip_id), &[s.playhead_ms]),
+                            120,
+                        );
+                        timeline::move_clip_to_track(doc, &clip_id, target_track, target)
+                    });
+                    if moved {
+                        s.timeline_dirty = true;
+                        s.timeline_message = Some("未保存".into());
+                    }
+                }
+                None if drag.recorded => {
+                    let removed = s
+                        .timeline_doc
+                        .as_mut()
+                        .is_some_and(|doc| timeline::remove_clip(doc, &clip_id));
+                    if removed {
+                        s.timeline_dirty = true;
+                        s.timeline_message = Some("片段已移出轨道并移除（未保存）".into());
+                        if s.selected_clip_id.as_deref() == Some(clip_id.as_str()) {
+                            s.selected_clip_id = None;
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
 }
 
-fn timeline_panel(s: &State, p: &Palette) -> El {
-    let pps = 56.0 * s.timeline_zoom.clamp(0.5, 3.0);
+fn timeline_panel(s: &State, p: &Palette, compact: bool, available_width: f32) -> El {
     let mut panel_box = panel(p)
         .key("timeline-panel")
         .padding(10.0)
@@ -5399,6 +6891,11 @@ fn timeline_panel(s: &State, p: &Palette) -> El {
         .as_ref()
         .map(timeline::duration_ms)
         .unwrap_or(0);
+    let pps = if compact {
+        compact_timeline_pps(available_width, s.layout.main_padding, timeline_duration)
+    } else {
+        56.0 * s.timeline_zoom.clamp(0.5, 3.0)
+    };
     let timeline_at_end = s.playhead_ms >= timeline_duration;
     let timeline_play_label = if s.timeline_playing {
         "暂停"
@@ -5409,7 +6906,7 @@ fn timeline_panel(s: &State, p: &Palette) -> El {
         if s.timeline_drag_over {
             "松开即可加入时间轴；空时间轴会自动创建，已有片段会自动合并".into()
         } else {
-            "把图片/视频拖到这里自动加入 · 双击或长按片段选中 · 单击空白轨道或拖动未选中片段移动播放头 · 拖动已选中片段或两端修剪 · 剃刀切开 · M/L/H"
+            "把图片/视频拖到这里自动加入 · 双击或长按片段选中 · 单击空白轨道或拖动未选中片段移动播放头 · 拖动已选中片段或两端修剪 · 剃刀在播放头一次切开 · M/L/H"
                 .into()
         }
     });
@@ -5433,14 +6930,11 @@ fn timeline_panel(s: &State, p: &Palette) -> El {
                 .disabled(timeline_duration <= 0 || (!s.timeline_playing && timeline_at_end))
                 .on_press(|s: &mut State| s.toggle_timeline_playback()),
         )
-        .child(muted(
-            format!(
-                "{} / {}",
-                fmt_clock(s.playhead_ms),
-                fmt_clock(timeline_duration)
-            ),
-            p,
-        ))
+        .child(
+            muted("00:00 / 00:00", p)
+                .w(112.0)
+                .live_text(&s.timeline_clock_text),
+        )
         .child(el().w(1.0).h(20.0).radius(1.0).fill(p.border))
         .child(
             button("timeline-undo", "撤销", p, false)
@@ -5463,13 +6957,8 @@ fn timeline_panel(s: &State, p: &Palette) -> El {
             .on_press(|s: &mut State| s.timeline_toggle_tool(TimelineTool::Select)),
         )
         .child(
-            button(
-                "timeline-tool-razor",
-                "剃刀 C",
-                p,
-                s.timeline_tool == TimelineTool::Razor,
-            )
-            .on_press(|s: &mut State| s.timeline_toggle_tool(TimelineTool::Razor)),
+            button("timeline-tool-razor", "播放头切开 C", p, false)
+                .on_press(|s: &mut State| s.timeline_toggle_tool(TimelineTool::Razor)),
         )
         .child(el().w(1.0).h(20.0).radius(1.0).fill(p.border))
         .child(
@@ -5499,16 +6988,6 @@ fn timeline_panel(s: &State, p: &Palette) -> El {
                 .on_press(|s: &mut State| s.timeline_paste_clip()),
         )
         .child(
-            button("timeline-zoom-out", "缩小", p, false)
-                .on_press(|s: &mut State| s.timeline_zoom = (s.timeline_zoom - 0.25).max(0.5)),
-        )
-        .child(muted(format!("{:.0}%", s.timeline_zoom * 100.0), p))
-        .child(
-            button("timeline-zoom-in", "放大", p, false)
-                .on_press(|s: &mut State| s.timeline_zoom = (s.timeline_zoom + 0.25).min(3.0)),
-        )
-        .child(el().w(1.0).h(20.0).radius(1.0).fill(p.border))
-        .child(
             text_field(
                 &s.subtitle_input,
                 "subtitle-input",
@@ -5517,15 +6996,33 @@ fn timeline_panel(s: &State, p: &Palette) -> El {
             )
             .on_edit(|s: &mut State| &mut s.subtitle_input)
             .on_submit(|s: &mut State, _| s.add_subtitle())
-            .w(220.0),
+            .w(if compact { 180.0 } else { 220.0 }),
         )
         .child(
             button("timeline-add-subtitle", "+ 字幕", p, true)
                 .disabled(s.timeline_doc.is_none())
                 .on_press(|s: &mut State| s.add_subtitle()),
-        )
-        .child(el().grow(1.0))
-        .child(muted(timeline_status, p).max_w(320.0).truncate());
+        );
+    if !compact {
+        tools = tools
+            .child(el().w(1.0).h(20.0).radius(1.0).fill(p.border))
+            .child(
+                button("timeline-zoom-out", "缩小", p, false)
+                    .on_press(|s: &mut State| s.timeline_zoom = (s.timeline_zoom - 0.25).max(0.5)),
+            )
+            .child(muted(format!("{:.0}%", s.timeline_zoom * 100.0), p))
+            .child(
+                button("timeline-zoom-in", "放大", p, false)
+                    .on_press(|s: &mut State| s.timeline_zoom = (s.timeline_zoom + 0.25).min(3.0)),
+            );
+    }
+    if !compact {
+        tools = tools
+            .child(el().grow(1.0))
+            .child(muted(timeline_status, p).max_w(320.0).truncate());
+    } else {
+        tools = tools.child(el().w(4.0));
+    }
     panel_box = panel_box.child(tools.key("timeline-tools"));
 
     let Some(doc) = &s.timeline_doc else {
@@ -5539,15 +7036,18 @@ fn timeline_panel(s: &State, p: &Palette) -> El {
     };
     let track_count = timeline::tracks(doc).len();
     let duration = timeline::duration_ms(doc).max(6000);
-    let width = ((duration as f32 / 1000.0) * pps + 240.0).max(780.0);
+    let width = if compact {
+        compact_timeline_width(pps, duration)
+    } else {
+        ((duration as f32 / 1000.0) * pps + 240.0).max(780.0)
+    };
     let header_w = 116.0;
-    let row_gap = 5.0;
-    let lane_h = 60.0;
+    let row_gap = TIMELINE_ROW_GAP;
+    let lane_h = TIMELINE_LANE_HEIGHT;
+    let row_pitch = row_gap + lane_h;
     let clip_h = 46.0;
-    let playhead_ms = s.playhead_ms;
     let timeline_w = (width - header_w - 6.0).max(1.0);
-    let playhead_rel =
-        (8.0 + (playhead_ms.max(0) as f32 / 1000.0) * pps).clamp(0.0, timeline_w - 2.0);
+    s.remember_timeline_playhead_layout(pps, timeline_w, lane_h);
 
     let mut rows = col().w(width).gap(row_gap);
     for (track_index, track) in timeline::tracks(doc).iter().enumerate() {
@@ -5587,13 +7087,14 @@ fn timeline_panel(s: &State, p: &Palette) -> El {
             .border(1.0, if locked { p.warn.alpha(0.55) } else { p.border })
             .cursor(Cursor::Pointer)
             .on_drag(
-                move |s: &mut State, d: &mut rune::Drag, _tx: &mut rune::Tx| {
+                move |s: &mut State, d: &mut rune::Drag, tx: &mut rune::Tx| {
                     if d.phase == Phase::Down {
                         s.select_clip(None);
                     }
-                    timeline_seek_drag(s, d, 0.0, pps);
+                    timeline_seek_drag(s, d, tx, 0.0, pps);
                 },
             )
+            .touch_drag_axis(true)
             .accepts_payload(|s: &State, payload| {
                 payload
                     .downcast_ref::<AssetDragPayload>()
@@ -5701,28 +7202,36 @@ fn timeline_panel(s: &State, p: &Palette) -> El {
                 } else {
                     Cursor::Pointer
                 })
-                .clip_rounded(7.0)
                 .on_drag(
-                    move |s: &mut State, d: &mut rune::Drag, _tx: &mut rune::Tx| {
-                        if s.timeline_tool == TimelineTool::Razor {
-                            clip_drag_move(s, d, TimelineDragMode::Move, clip_id_move.clone(), pps);
-                        } else if selected {
+                    move |s: &mut State, d: &mut rune::Drag, tx: &mut rune::Tx| {
+                        if selected {
                             if d.phase == Phase::Down {
                                 timeline_playhead_from_x(s, left + d.x, pps);
                             }
-                            clip_drag_move(s, d, TimelineDragMode::Move, clip_id_move.clone(), pps);
+                            clip_drag_move(
+                                s,
+                                d,
+                                TimelineDragMode::Move,
+                                clip_id_move.clone(),
+                                pps,
+                                row_pitch,
+                            );
                         } else {
-                            timeline_seek_drag(s, d, left, pps);
+                            timeline_seek_drag(s, d, tx, left, pps);
                         }
                     },
                 )
+                .touch_drag_axis(true)
                 .on_double_press(move |s: &mut State| {
                     if s.timeline_tool == TimelineTool::Select {
                         s.select_clip(Some(clip_id_select.clone()));
                     }
                 })
                 .on_long_press(move |s: &mut State, _, _| {
-                    if s.timeline_tool == TimelineTool::Select {
+                    // Software-rendered mobile devices can lag past the hold timeout while a
+                    // scrub frame is being drawn; once movement starts, selection must not
+                    // steal the active playhead gesture.
+                    if s.timeline_tool == TimelineTool::Select && !s.timeline_is_scrubbing() {
                         s.select_clip(Some(clip_id_long.clone()));
                     }
                 });
@@ -5734,7 +7243,7 @@ fn timeline_panel(s: &State, p: &Palette) -> El {
                 .px(6.0)
                 .child(el().absolute(0.0, 0.0).w(3.0).h(clip_h).fill(kind_color));
             if show_thumb && let Some(asset) = clip_asset {
-                clip_body = clip_body.child(asset_thumbnail(
+                clip_body = clip_body.child(timeline_thumbnail(
                     s,
                     asset,
                     &format!("timeline-clip-{cid}"),
@@ -5777,9 +7286,11 @@ fn timeline_panel(s: &State, p: &Palette) -> El {
                                     TimelineDragMode::TrimLeft,
                                     clip_id_l.clone(),
                                     pps,
+                                    row_pitch,
                                 );
                             },
-                        ),
+                        )
+                        .touch_drag_axis(true),
                 );
                 clip_el = clip_el.child(
                     el().key(format!("clip-right-{clip_id}"))
@@ -5800,18 +7311,22 @@ fn timeline_panel(s: &State, p: &Palette) -> El {
                                     TimelineDragMode::TrimRight,
                                     clip_id_r.clone(),
                                     pps,
+                                    row_pitch,
                                 );
                             },
-                        ),
+                        )
+                        .touch_drag_axis(true),
                 );
             }
             lane = lane.child(clip_el);
         }
         lane = lane.child(
-            el().absolute(playhead_rel, 0.0)
+            el().key(format!("timeline-playhead-{track_id}"))
+                .absolute(0.0, 0.0)
                 .w(1.5)
                 .h(lane_h)
-                .fill(p.danger),
+                .fill(p.danger)
+                .live_rect(&s.timeline_playhead_rect),
         );
         let header = row()
             .w(header_w)
@@ -5867,34 +7382,39 @@ fn timeline_panel(s: &State, p: &Palette) -> El {
         rows = rows.child(row);
     }
 
-    let scroll_height = (track_count as f32 * (lane_h + row_gap)).clamp(93.0, 330.0);
-    let scroll = row()
-        .key("timeline-scroll")
-        .w_full()
-        .h(scroll_height)
-        .shrink()
-        .scroll_xy()
-        .child(rows);
-    panel_box = panel_box.child(scroll);
+    let timeline_body = if compact {
+        col().key("timeline-scroll").w_full().shrink().child(rows)
+    } else {
+        let scroll_height = (track_count as f32 * (lane_h + row_gap)).clamp(93.0, 330.0);
+        row()
+            .key("timeline-scroll")
+            .w_full()
+            .h(scroll_height)
+            .shrink()
+            .scroll_xy()
+            .child(rows)
+    };
+    panel_box = panel_box.child(timeline_body);
 
-    if let Some(sel_id) = &s.selected_clip_id {
-        if let Some(clip) = timeline::clip_value(doc, sel_id) {
-            let track_kind = timeline::track_kind_of_clip(doc, sel_id).unwrap_or_default();
-            let start = timeline::clip_start(&clip);
-            let dur = timeline::clip_duration(&clip);
-            let transition = clip
-                .get("transition")
-                .and_then(|t| t.get("kind"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("cut")
-                .to_string();
-            let enabled = timeline::clip_enabled(&clip);
-            let speed = timeline::clip_number(&clip, "speed", 1.0);
-            let volume = timeline::clip_number(&clip, "volume", 1.0);
-            let fade_in = clip.get("fade_in_ms").and_then(Value::as_i64).unwrap_or(0);
-            let fade_out = clip.get("fade_out_ms").and_then(Value::as_i64).unwrap_or(0);
-            let locked = timeline::clip_locked(doc, sel_id);
-            let mut inspector = row()
+    if let Some(sel_id) = &s.selected_clip_id
+        && let Some(clip) = timeline::clip_value(doc, sel_id)
+    {
+        let track_kind = timeline::track_kind_of_clip(doc, sel_id).unwrap_or_default();
+        let start = timeline::clip_start(&clip);
+        let dur = timeline::clip_duration(&clip);
+        let transition = clip
+            .get("transition")
+            .and_then(|t| t.get("kind"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("cut")
+            .to_string();
+        let enabled = timeline::clip_enabled(&clip);
+        let speed = timeline::clip_number(&clip, "speed", 1.0);
+        let volume = timeline::clip_number(&clip, "volume", 1.0);
+        let fade_in = clip.get("fade_in_ms").and_then(Value::as_i64).unwrap_or(0);
+        let fade_out = clip.get("fade_out_ms").and_then(Value::as_i64).unwrap_or(0);
+        let locked = timeline::clip_locked(doc, sel_id);
+        let mut inspector = row()
                 .key("timeline-inspector")
                 .w_full()
                 .h(34.0)
@@ -6006,21 +7526,20 @@ fn timeline_panel(s: &State, p: &Palette) -> El {
                     danger_button("clip-delete", "删除片段", p)
                         .on_press(|s: &mut State| s.timeline_delete_selected()),
                 );
-            if track_kind == "text" {
-                inspector = inspector
-                    .child(
-                        text_field(&s.clip_text_edit, "clip-text", "字幕文本", p)
-                            .on_edit(|s: &mut State| &mut s.clip_text_edit)
-                            .on_submit(|s: &mut State, _| s.apply_clip_text())
-                            .w(190.0),
-                    )
-                    .child(
-                        button("clip-text-apply", "应用字幕", p, true)
-                            .on_press(|s: &mut State| s.apply_clip_text()),
-                    );
-            }
-            panel_box = panel_box.child(inspector);
+        if track_kind == "text" {
+            inspector = inspector
+                .child(
+                    text_field(&s.clip_text_edit, "clip-text", "字幕文本", p)
+                        .on_edit(|s: &mut State| &mut s.clip_text_edit)
+                        .on_submit(|s: &mut State, _| s.apply_clip_text())
+                        .w(190.0),
+                )
+                .child(
+                    button("clip-text-apply", "应用字幕", p, true)
+                        .on_press(|s: &mut State| s.apply_clip_text()),
+                );
         }
+        panel_box = panel_box.child(inspector);
     }
     panel_box
 }
@@ -6058,22 +7577,23 @@ fn review_desk(s: &State, p: &Palette) -> DeskParts {
             .justify_between()
             .radius(6.0)
             .fill(if active {
-                p.accent.alpha(0.16)
+                c(0x1c, 0x24, 0x33)
             } else {
                 Color::TRANSPARENT
             })
             .border(
                 1.0,
                 if active {
-                    p.accent.alpha(0.65)
+                    c(0x33, 0x40, 0x5e)
                 } else {
                     Color::TRANSPARENT
                 },
             )
-            .hover_fill(p.hover)
+            .hover_fill(p.panel2)
             .on_press(move |s: &mut State| {
                 s.review_filter = idx;
                 s.review_picked.clear();
+                s.mobile_sidebar_open = false;
             })
             .child(
                 text(*name)
@@ -6090,7 +7610,7 @@ fn review_desk(s: &State, p: &Palette) -> DeskParts {
     side = side.child(filters);
     side = side.child(
         muted(
-            "通过 = 可进剪辑；返工弹窗填写修改要求；打回需填写原因，素材文件不会删除。",
+            "通过 = 可进剪辑；修改可填写要求和详细参数；打回会直接生效，素材文件不会删除。",
             p,
         )
         .wrap(),
@@ -6138,19 +7658,11 @@ fn review_desk(s: &State, p: &Palette) -> DeskParts {
                         )),
                 )
                 .child(
-                    row()
-                        .gap(6.0)
-                        .center_y()
-                        .child(
-                            text_field(&s.review_query, "review-search", "搜索文件名", p)
-                                .w(170.0)
-                                .on_edit(|s: &mut State| &mut s.review_query),
-                        )
-                        .child(
-                            text_field(&s.review_note, "review-note", "打回原因", p)
-                                .w(190.0)
-                                .on_edit(|s: &mut State| &mut s.review_note),
-                        ),
+                    row().gap(6.0).center_y().child(
+                        text_field(&s.review_query, "review-search", "搜索文件名", p)
+                            .w(170.0)
+                            .on_edit(|s: &mut State| &mut s.review_query),
+                    ),
                 ),
         )
         .child(
@@ -6178,7 +7690,7 @@ fn review_desk(s: &State, p: &Palette) -> DeskParts {
                         .on_press(|s: &mut State| submit_batch_review(s, "approve")),
                 )
                 .child(
-                    button("review-batch-rework", "批量返工", p, false)
+                    button("review-batch-rework", "批量修改", p, false)
                         .disabled(s.review_picked.is_empty() || s.action_pending)
                         .on_press(|s: &mut State| s.open_review_batch_rework()),
                 )
@@ -6223,11 +7735,77 @@ fn review_desk(s: &State, p: &Palette) -> DeskParts {
         let picked = s.review_picked.contains(&asset.id);
         let detail_on = s.review_detail_id.as_deref() == Some(asset.id.as_str());
         let asset_id = asset.id.clone();
+        if asset.ai_review.as_deref() == Some("checking") {
+            let checking_thumb = if matches!(asset.kind.as_str(), "image" | "video") {
+                review_thumbnail_button(s, asset, "review-auto-check-thumb", 92.0, 64.0, p)
+            } else {
+                el()
+            };
+            grid = grid.child(
+                col()
+                    .key(format!("review-card-{}", asset.id))
+                    .w_full()
+                    .padding(10.0)
+                    .gap(8.0)
+                    .radius(10.0)
+                    .fill(p.card2)
+                    .border(1.0, p.accent_alt)
+                    .shadow(2.0, 8.0, p.shadow_alt)
+                    .child(
+                        row()
+                            .w_full()
+                            .center_y()
+                            .gap(8.0)
+                            .child(el().w(18.0).h(18.0).radius(9.0).fill(p.accent_alt))
+                            .child(checking_thumb)
+                            .child(
+                                col()
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .gap(2.0)
+                                    .child(
+                                        text(asset.file_name().to_string())
+                                            .font(theme::TITLE)
+                                            .color(p.text)
+                                            .truncate(),
+                                    )
+                                    .child(
+                                        muted(
+                                            if asset.kind == "video" {
+                                                "视频按 0.2 秒间隔逐帧检查"
+                                            } else {
+                                                "图片已交给视觉模型"
+                                            },
+                                            p,
+                                        )
+                                        .truncate(),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        el().w_full()
+                            .padding(9.0)
+                            .center()
+                            .radius(7.0)
+                            .fill(p.input)
+                            .border(1.0, p.accent_alt)
+                            .child(text("正在自动检查…").font(theme::TITLE).color(p.accent_alt)),
+                    ),
+            );
+            continue;
+        }
         let pick_id = asset.id.clone();
         let detail_id = asset.id.clone();
         let approve_id = asset.id.clone();
         let rework_id = asset.id.clone();
         let reject_id = asset.id.clone();
+        let ai_badge = match asset.ai_review.as_deref() {
+            Some("passed") => ("AI 通过", p.ok),
+            Some("needs_attention") => ("AI 需关注", p.danger),
+            Some("failed") => ("AI 检查失败", p.danger),
+            Some("cancelled") => ("AI 已取消", p.muted),
+            _ => ("", p.muted),
+        };
         let thumb = if matches!(asset.kind.as_str(), "image" | "video") {
             review_thumbnail_button(s, asset, "review-thumb", 92.0, 64.0, p)
         } else {
@@ -6318,10 +7896,11 @@ fn review_desk(s: &State, p: &Palette) -> DeskParts {
                         state_color(&asset.review_state, p),
                         p,
                     ))
+                    .child(badge(ai_badge.0, ai_badge.1, p).hidden(ai_badge.0.is_empty()))
                     .child(
                         button(format!("review-detail-{}", asset.id), "详情", p, false).on_press(
                             move |s: &mut State| {
-                                s.review_detail_id = Some(detail_id.clone());
+                                s.open_review_detail(detail_id.clone());
                             },
                         ),
                     ),
@@ -6339,11 +7918,12 @@ fn review_desk(s: &State, p: &Palette) -> DeskParts {
                                     asset_id: approve_id.clone(),
                                     action: "approve".into(),
                                     note: String::new(),
+                                    parameters: None,
                                 });
                             }),
                     )
                     .child(
-                        button(format!("review-rework-{}", asset.id), "返工", p, false)
+                        button(format!("review-rework-{}", asset.id), "修改", p, false)
                             .disabled(s.action_pending)
                             .on_press(move |s: &mut State| {
                                 s.open_review_rework(rework_id.clone());
@@ -6353,15 +7933,11 @@ fn review_desk(s: &State, p: &Palette) -> DeskParts {
                         danger_button(format!("review-reject-{}", asset.id), "打回", p)
                             .disabled(s.action_pending)
                             .on_press(move |s: &mut State| {
-                                let note = s.review_note.text.trim().to_owned();
-                                if note.is_empty() {
-                                    s.toast = Some("打回请先填写原因".into());
-                                    return;
-                                }
                                 s.request_action(Action::ReviewAsset {
                                     asset_id: reject_id.clone(),
                                     action: "reject".into(),
-                                    note,
+                                    note: String::new(),
+                                    parameters: None,
                                 });
                             }),
                     )
@@ -6373,6 +7949,13 @@ fn review_desk(s: &State, p: &Palette) -> DeskParts {
     body = body.child(with_scroll_bar(grid, p));
 
     if let Some(detail) = s.review_detail() {
+        let detail_ai_badge = match detail.ai_review.as_deref() {
+            Some("passed") => ("AI 通过", p.ok),
+            Some("needs_attention") => ("AI 需关注", p.danger),
+            Some("failed") => ("AI 检查失败", p.danger),
+            Some("cancelled") => ("AI 已取消", p.muted),
+            _ => ("", p.muted),
+        };
         let mut pane = scroll_col()
             .key("review-detail-pane")
             .w(276.0)
@@ -6395,6 +7978,19 @@ fn review_desk(s: &State, p: &Palette) -> DeskParts {
                         .on_press(|s: &mut State| s.review_detail_id = None),
                 ),
         );
+        let detail_versions: Vec<(String, bool)> = s
+            .asset_versions(&detail.id)
+            .into_iter()
+            .map(|asset| (asset.id.clone(), asset.id == detail.id))
+            .collect();
+        if detail_versions.len() > 1 {
+            pane = pane.child(version_picker(
+                "review-detail",
+                &detail_versions,
+                p,
+                VersionPickerTarget::Detail,
+            ));
+        }
         if matches!(detail.kind.as_str(), "image" | "video") {
             pane = pane.child(review_thumbnail_button(
                 s,
@@ -6424,6 +8020,10 @@ fn review_desk(s: &State, p: &Palette) -> DeskParts {
                         state_color(&detail.review_state, p),
                         p,
                     ))
+                    .child(
+                        badge(detail_ai_badge.0, detail_ai_badge.1, p)
+                            .hidden(detail_ai_badge.0.is_empty()),
+                    )
                     .child(badge(
                         detail.quality.clone(),
                         state_color(&detail.quality, p),
@@ -6454,12 +8054,13 @@ fn review_desk(s: &State, p: &Palette) -> DeskParts {
                                     asset_id: id.clone(),
                                     action: "approve".into(),
                                     note: String::new(),
+                                    parameters: None,
                                 });
                             })
                     })
                     .child({
                         let id = detail.id.clone();
-                        button("detail-rework", "返工", p, false)
+                        button("detail-rework", "修改", p, false)
                             .disabled(s.action_pending)
                             .on_press(move |s: &mut State| {
                                 s.open_review_rework(id.clone());
@@ -6470,24 +8071,28 @@ fn review_desk(s: &State, p: &Palette) -> DeskParts {
                         danger_button("detail-reject", "打回", p)
                             .disabled(s.action_pending)
                             .on_press(move |s: &mut State| {
-                                let note = s.review_note.text.trim().to_owned();
-                                if note.is_empty() {
-                                    s.toast = Some("打回请先填写原因".into());
-                                    return;
-                                }
                                 s.request_action(Action::ReviewAsset {
                                     asset_id: id.clone(),
                                     action: "reject".into(),
-                                    note,
+                                    note: String::new(),
+                                    parameters: None,
                                 });
                             })
                     }),
             )
-            .child(muted("点击返工会弹出修改窗口；顶部原因栏用于打回说明。", p).wrap());
+            .child(muted("点击修改可设置准确参数；打回无需填写原因。", p).wrap());
         body = body.child(with_scroll_bar(pane, p));
     }
     main = main.child(body);
     desk_parts(s, p, side, main, false)
+}
+
+fn video_surface(el: El, video: &VideoPreview) -> El {
+    #[cfg(target_os = "android")]
+    if let Some(player) = video.player() {
+        return el.video(player, SurfaceFit::Fit);
+    }
+    el.pixels_fit(video.pixels(), SurfaceFit::Fit)
 }
 
 fn video_controls(prefix: &str, video: &VideoPreview, p: &Palette) -> El {
@@ -6597,13 +8202,15 @@ fn review_preview_dialog(s: &State, p: &Palette) -> El {
     if is_video {
         if let Some(video) = review_video {
             viewer = viewer.child(
-                el().key("review-video-player")
-                    .w_full()
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .clip_rounded(6.0)
-                    .pixels_fit(video.pixels(), SurfaceFit::Fit)
-                    .on_press(|s: &mut State| s.toggle_review_video()),
+                video_surface(
+                    el().key("review-video-player")
+                        .w_full()
+                        .grow(1.0)
+                        .min_h(0.0)
+                        .clip_rounded(6.0),
+                    video,
+                )
+                .on_press(|s: &mut State| s.toggle_review_video()),
             );
             viewer = viewer.child(video_controls("review", video, p));
         } else {
@@ -6720,14 +8327,117 @@ fn review_rework_dialog(s: &State, p: &Palette) -> El {
         selection.push_str(&format!(" 等 {} 个素材", count));
     }
     let heading = if count > 1 {
-        format!("批量返工 · {count} 个素材")
+        format!("批量修改 · {count} 个素材")
     } else {
-        "修改并返工".into()
+        "修改素材".into()
     };
-    let box_col = col()
+    let kinds: std::collections::HashSet<&str> = s
+        .review_rework_ids
+        .iter()
+        .filter_map(|id| {
+            s.assets
+                .iter()
+                .find(|asset| asset.id == *id)
+                .map(|asset| asset.kind.as_str())
+        })
+        .collect();
+    let kind = if kinds.contains("video") {
+        "video"
+    } else if kinds.contains("image") {
+        "image"
+    } else if kinds.contains("audio") {
+        "audio"
+    } else if kinds.contains("text") {
+        "text"
+    } else {
+        "other"
+    };
+    let fields = job_fields::rework_fields(kind);
+    let rework_versions: Vec<(String, bool)> = if count == 1 {
+        let selected_id = &s.review_rework_ids[0];
+        s.asset_versions(selected_id)
+            .into_iter()
+            .map(|asset| (asset.id.clone(), asset.id == *selected_id))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let empty_field = TextEdit::default();
+    let mut parameter_grid = row().w_full().gap(7.0).items_start().flex_wrap();
+    for field in &fields {
+        let edit = s
+            .review_rework_fields
+            .get(&field.path)
+            .unwrap_or(&empty_field);
+        let placeholder = retry_field_placeholder(&field.path);
+        let input = if field.multiline {
+            area_field(
+                edit,
+                format!("review-rework-param-{}", field.path),
+                placeholder,
+                72.0,
+                p,
+            )
+        } else {
+            text_field(
+                edit,
+                format!("review-rework-param-{}", field.path),
+                placeholder,
+                p,
+            )
+        };
+        let field_path = field.path.clone();
+        let input = input.on_edit(move |s: &mut State| {
+            s.review_rework_fields
+                .entry(field_path.clone())
+                .or_default()
+        });
+        parameter_grid = parameter_grid.child(
+            col()
+                .w(if field.multiline { 704.0 } else { 340.0 })
+                .gap(2.0)
+                .child(label(&field.label, p))
+                .child(input),
+        );
+    }
+    let body = scroll_col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(8.0)
+        .child(label("修改要求", p))
+        .child(
+            area_field(
+                &s.review_rework_note,
+                "review-rework-note",
+                "可选：说明需要修改的画面、节奏、风格或具体问题",
+                88.0,
+                p,
+            )
+            .w_full()
+            .on_edit(|s: &mut State| &mut s.review_rework_note),
+        )
+        .child(label("详细生成参数（留空沿用原参数）", p))
+        .child(parameter_grid)
+        .child(label("扩展参数（JSON 对象）", p))
+        .child(
+            area_field(
+                &s.review_rework_extra,
+                "review-rework-extra",
+                "例如 {\"denoise\": 0.55, \"lora_strength\": 0.8}",
+                68.0,
+                p,
+            )
+            .w_full()
+            .on_edit(|s: &mut State| &mut s.review_rework_extra),
+        )
+        .child(muted("已填写的准确参数会随修改记录保存，原素材不会被覆盖。", p).wrap());
+    let mut box_col = col()
         .key("review-rework-box")
-        .w(560.0)
+        .w(760.0)
+        .h(680.0)
         .max_w_frac(0.90)
+        .max_h_frac(0.90)
         .padding(16.0)
         .gap(10.0)
         .radius(12.0)
@@ -6750,68 +8460,31 @@ fn review_rework_dialog(s: &State, p: &Palette) -> El {
                 .font(theme::LABEL)
                 .color(p.muted)
                 .wrap(),
-        )
-        .child(label("修改要求", p))
-        .child(
-            area_field(
-                &s.review_rework_note,
-                "review-rework-note",
-                "说明需要修改的画面、节奏、风格或具体问题",
-                104.0,
-                p,
-            )
-            .w_full()
-            .on_edit(|s: &mut State| &mut s.review_rework_note),
-        )
-        .child(
-            muted(
-                "提交后会把素材标记为返工并记录修改要求；原素材不会被删除。",
-                p,
-            )
-            .wrap(),
-        )
-        .child(
-            row()
-                .w_full()
-                .justify_end()
-                .gap(8.0)
-                .child(
-                    button("review-rework-cancel", "取消", p, false)
-                        .on_press(|s: &mut State| s.close_review_rework()),
-                )
-                .child(
-                    purple_button("review-rework-submit", "提交返工", p)
-                        .disabled(s.action_pending)
-                        .on_press(submit_review_rework),
-                ),
         );
+    if rework_versions.len() > 1 {
+        box_col = box_col.child(version_picker(
+            "review-rework",
+            &rework_versions,
+            p,
+            VersionPickerTarget::Rework,
+        ));
+    }
+    let box_col = box_col.child(body).child(
+        row()
+            .w_full()
+            .justify_end()
+            .gap(8.0)
+            .child(
+                button("review-rework-cancel", "取消", p, false)
+                    .on_press(|s: &mut State| s.close_review_rework()),
+            )
+            .child(
+                purple_button("review-rework-submit", "提交修改", p)
+                    .disabled(s.action_pending)
+                    .on_press(|s: &mut State| s.submit_review_rework()),
+            ),
+    );
     dialog_shell(box_col)
-}
-
-fn submit_review_rework(s: &mut State) {
-    let note = s.review_rework_note.text.trim().to_owned();
-    if note.is_empty() {
-        s.toast = Some("请填写返工修改要求".into());
-        return;
-    }
-    let ids = std::mem::take(&mut s.review_rework_ids);
-    s.review_rework_note = TextEdit::default();
-    if ids.len() == 1 {
-        s.request_action(Action::ReviewAsset {
-            asset_id: ids[0].clone(),
-            action: "rework".into(),
-            note,
-        });
-        return;
-    }
-    let project_id = s.project_id.clone();
-    s.review_picked.clear();
-    s.request_action(Action::BatchReview {
-        asset_ids: ids,
-        action: "rework".into(),
-        note,
-        project_id,
-    });
 }
 
 fn toggle_review_pick(s: &mut State, id: &str) {
@@ -6826,22 +8499,16 @@ fn submit_batch_review(s: &mut State, action: &str) {
     if s.review_picked.is_empty() {
         return;
     }
-    let note = s.review_note.text.trim().to_owned();
-    if action != "approve" && note.is_empty() {
-        s.toast = Some(if action == "reject" {
-            "批量打回请先填写原因".into()
-        } else {
-            "批量返工请先填写原因".into()
-        });
-        return;
-    }
     let ids = s.review_picked.clone();
     let project_id = s.project_id.clone();
-    s.review_picked.clear();
+    if !s.live {
+        s.review_picked.clear();
+    }
     s.request_action(Action::BatchReview {
         asset_ids: ids,
         action: action.into(),
-        note,
+        note: String::new(),
+        parameters: None,
         project_id,
     });
 }
@@ -6888,7 +8555,10 @@ fn jobs_desk(s: &State, p: &Palette) -> DeskParts {
                 },
             )
             .hover_fill(p.hover)
-            .on_press(move |s: &mut State| s.job_filter = idx)
+            .on_press(move |s: &mut State| {
+                s.job_filter = idx;
+                s.mobile_sidebar_open = false;
+            })
             .child(
                 text(*name)
                     .font(theme::LABEL)
@@ -7138,7 +8808,7 @@ fn jobs_desk(s: &State, p: &Palette) -> DeskParts {
                 .gap(8.0)
                 .center_y()
                 .radius(8.0)
-                .fill(if active { p.card2 } else { p.card2 })
+                .fill(p.card2)
                 .border(1.0, if active { p.accent_alt } else { p.border })
                 .hover_fill(p.hover)
                 .on_press(move |s: &mut State| s.select_job(id.clone()))
@@ -7562,7 +9232,7 @@ fn agent_user_ask_dialog(s: &State, ask: &AgentUserAsk, p: &Palette) -> El {
                     .wrap(),
             );
         }
-        let mut option_row = row().grow(1.0).min_w(0.0).center_y().child(copy);
+        let mut option_row = row().grow(1.0).min_w(0.0).center_y().gap(6.0).child(copy);
         if let Some(group) = option
             .group
             .as_deref()
@@ -7604,6 +9274,8 @@ fn agent_user_ask_dialog(s: &State, ask: &AgentUserAsk, p: &Palette) -> El {
         .key("agent-user-ask-box")
         .w(680.0)
         .h(580.0)
+        .max_w_frac(0.92)
+        .max_h_frac(0.88)
         .padding(16.0)
         .gap(10.0)
         .radius(12.0)
@@ -7730,7 +9402,10 @@ fn blockout_desk(s: &State, p: &Palette) -> DeskParts {
                     .fill(if active { c(0x1b, 0x20, 0x30) } else { p.card2 })
                     .border(1.0, if active { p.accent_alt } else { p.border })
                     .hover_fill(p.hover)
-                    .on_press(move |s: &mut State| s.blockout_selected = Some(click_id.clone()))
+                    .on_press(move |s: &mut State| {
+                        s.blockout_selected = Some(click_id.clone());
+                        s.mobile_sidebar_open = false;
+                    })
                     .child(badge(shape, p.accent, p))
                     .child(
                         text(name)
@@ -8392,20 +10067,23 @@ fn sources_desk(s: &State, p: &Palette) -> DeskParts {
             .justify_between()
             .radius(6.0)
             .fill(if all_active {
-                p.accent.alpha(0.16)
+                c(0x1c, 0x24, 0x33)
             } else {
                 Color::TRANSPARENT
             })
             .border(
                 1.0,
                 if all_active {
-                    p.accent.alpha(0.65)
+                    c(0x33, 0x40, 0x5e)
                 } else {
                     Color::TRANSPARENT
                 },
             )
-            .hover_fill(p.hover)
-            .on_press(|s: &mut State| s.source_site = None)
+            .hover_fill(p.panel2)
+            .on_press(|s: &mut State| {
+                s.source_site = None;
+                s.mobile_sidebar_open = false;
+            })
             .child(text("全部站点").font(theme::LABEL).color(if all_active {
                 p.text
             } else {
@@ -8453,20 +10131,23 @@ fn sources_desk(s: &State, p: &Palette) -> DeskParts {
             .gap(6.0)
             .radius(6.0)
             .fill(if active {
-                p.accent.alpha(0.16)
+                c(0x1c, 0x24, 0x33)
             } else {
                 Color::TRANSPARENT
             })
             .border(
                 1.0,
                 if active {
-                    p.accent.alpha(0.65)
+                    c(0x33, 0x40, 0x5e)
                 } else {
                     Color::TRANSPARENT
                 },
             )
-            .hover_fill(p.hover)
-            .on_press(move |s: &mut State| s.source_site = Some(id.clone()))
+            .hover_fill(p.panel2)
+            .on_press(move |s: &mut State| {
+                s.source_site = Some(id.clone());
+                s.mobile_sidebar_open = false;
+            })
             .child(
                 text(site.name.clone())
                     .font(theme::LABEL)
@@ -8857,21 +10538,22 @@ fn platforms_desk(s: &State, p: &Palette) -> DeskParts {
             .gap(6.0)
             .radius(6.0)
             .fill(if active {
-                p.accent.alpha(0.16)
+                c(0x1c, 0x24, 0x33)
             } else {
                 Color::TRANSPARENT
             })
             .border(
                 1.0,
                 if active {
-                    p.accent.alpha(0.65)
+                    c(0x33, 0x40, 0x5e)
                 } else {
                     Color::TRANSPARENT
                 },
             )
-            .hover_fill(p.hover)
+            .hover_fill(p.panel2)
             .on_press(move |s: &mut State| {
                 s.platform_id = Some(id.clone());
+                s.mobile_sidebar_open = false;
                 s.start_refresh();
             })
             .child(el().size(7.0, 7.0).radius(3.5).fill(if platform.connected {
@@ -9052,6 +10734,7 @@ fn platforms_desk(s: &State, p: &Palette) -> DeskParts {
                                 .on_press(move |s: &mut State| {
                                     s.request_action(Action::PlatformLogin {
                                         id: login_id.clone(),
+                                        project_id: s.project_id.clone(),
                                     });
                                 }),
                             )
@@ -9122,6 +10805,38 @@ fn platforms_desk(s: &State, p: &Palette) -> DeskParts {
                 format!("登录方式：{}", active.login_methods.join(" / ")),
                 p,
             ));
+        }
+        if s.platform_login_watch
+            .as_ref()
+            .is_some_and(|(platform, _)| platform == &active.id)
+        {
+            detail = detail.child(
+                inset_card(p).key("platform-login-progress").child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .child(badge("等待浏览器登录", p.accent_alt, p))
+                        .child(
+                            copy_muted(
+                                s.platform_login_message
+                                    .clone()
+                                    .unwrap_or_else(|| "请在浏览器中完成扫码或验证码".into()),
+                                p,
+                            )
+                            .grow(1.0)
+                            .wrap(),
+                        ),
+                ),
+            );
+        } else if !active.connected
+            && let Some(message) = &s.platform_login_message
+        {
+            detail = detail.child(
+                inset_card(p)
+                    .key("platform-login-result")
+                    .child(copy_muted(message.clone(), p).wrap()),
+            );
         }
         main = main.child(detail.key("platforms-detail"));
 
@@ -9639,9 +11354,19 @@ fn library_scope_bar(
     bar
 }
 
-fn config_desk(s: &State, p: &Palette) -> DeskParts {
+fn config_desk(s: &State, p: &Palette, compact: bool) -> DeskParts {
     let mut side = sidebar_box(s, p);
     side = side.child(section_title("配置", None, p));
+    let mut groups = if compact {
+        scroll_col()
+            .key("config-category-list")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .gap(8.0)
+    } else {
+        col().key("config-category-list").w_full().gap(8.0)
+    };
     for group in ["制作", "模型", "系统"] {
         let mut group_box = col().w_full().gap(4.0).child(label(group, p));
         for cat in ConfigCat::ALL {
@@ -9663,20 +11388,21 @@ fn config_desk(s: &State, p: &Palette) -> DeskParts {
                 .center_y()
                 .radius(6.0)
                 .fill(if active {
-                    p.accent.alpha(0.16)
+                    c(0x1c, 0x24, 0x33)
                 } else {
                     Color::TRANSPARENT
                 })
                 .border(
                     1.0,
                     if active {
-                        p.accent.alpha(0.65)
+                        c(0x33, 0x40, 0x5e)
                     } else {
                         Color::TRANSPARENT
                     },
                 )
-                .hover_fill(p.hover)
+                .hover_fill(p.panel2)
                 .on_press(move |s: &mut State| {
+                    s.mobile_sidebar_open = false;
                     if s.config_cat != cat {
                         s.config_cat = cat;
                         s.agent_approval_dirty = false;
@@ -9693,8 +11419,13 @@ fn config_desk(s: &State, p: &Palette) -> DeskParts {
                 }));
             group_box = group_box.child(btn);
         }
-        side = side.child(group_box);
+        groups = groups.child(group_box);
     }
+    side = if compact {
+        side.child(with_scroll_bar(groups, p))
+    } else {
+        side.child(groups)
+    };
     side = side.child(
         muted(
             "常用配置按「制作 / 模型 / 系统」分开；原生版不再提供通用 JSON 编辑器。",
@@ -9718,7 +11449,7 @@ fn config_desk(s: &State, p: &Palette) -> DeskParts {
             side,
             main.child(empty_panel(
                 "先选一个工程",
-                "项目设定和提示词编译需要绑定当前工程；工作流、角色卡、风格卡和特效模板可先浏览全局资源。",
+                "项目设定需要绑定当前工程；工作流、角色卡、风格卡和特效模板可先浏览全局资源。",
                 p,
             )),
             true,
@@ -9731,11 +11462,11 @@ fn config_desk(s: &State, p: &Palette) -> DeskParts {
         ConfigCat::Agent => config_agent(s, p),
         ConfigCat::Layout => config_layout(s, p),
         ConfigCat::Desktop => config_desktop(s, p),
+        ConfigCat::Review => config_review(s, p),
         ConfigCat::Cost => config_cost(s, p),
         ConfigCat::Devices => config_devices(s, p),
         ConfigCat::Update => config_update(s, p),
         ConfigCat::Creative => config_creative(s, p),
-        ConfigCat::Prompts => config_prompts(s, p),
         ConfigCat::Workflows => config_workflows(s, p),
         ConfigCat::Characters => config_characters(s, p),
         ConfigCat::Styles => config_styles(s, p),
@@ -10499,6 +12230,60 @@ fn log_upload_source_label(source: &str) -> &'static str {
 
 fn config_agent(s: &State, p: &Palette) -> El {
     let mut out = col().w_full().gap(8.0);
+    let send_mode = s.agent_send_mode();
+    let mut send_panel = panel(p)
+        .child(section_title(
+            "输入框发送方式",
+            Some(if send_mode == "enter" {
+                "Enter 发送".into()
+            } else {
+                "Ctrl+Enter 发送".into()
+            }),
+            p,
+        ))
+        .child(muted(
+            "选择输入框的消息发送快捷键；两种模式下都保留普通换行方式。",
+            p,
+        ));
+    let mut send_cards = row().w_full().gap(8.0).flex_wrap();
+    for (mode, name, desc) in [
+        (
+            "ctrl_enter",
+            "Ctrl+Enter 发送",
+            "Enter 换行，Ctrl+Enter 发送；适合连续输入多行消息。",
+        ),
+        (
+            "enter",
+            "Enter 直接发送",
+            "Enter 直接发送，Shift+Enter 换行；适合快速对话。",
+        ),
+    ] {
+        let active = send_mode == mode;
+        send_cards = send_cards.child(
+            col()
+                .key(format!("agent-send-mode-{mode}"))
+                .role("radio")
+                .label(name)
+                .focusable(true)
+                .press_on_return()
+                .cursor(Cursor::Pointer)
+                .grow(1.0)
+                .min_w(220.0)
+                .padding(10.0)
+                .gap(4.0)
+                .radius(9.0)
+                .fill(if active { c(0x17, 0x16, 0x2a) } else { p.card2 })
+                .border(1.0, if active { p.accent_alt } else { p.border })
+                .shadow(1.0, 6.0, if active { p.shadow_alt } else { p.shadow })
+                .hover_fill(p.hover)
+                .on_press(move |s: &mut State| s.save_agent_send_mode(mode))
+                .child(text(name).font(theme::TITLE).color(p.text))
+                .child(muted(desc, p).wrap()),
+        );
+    }
+    send_panel = send_panel.child(send_cards);
+    out = out.child(send_panel);
+
     let summary = match s.agent_approval_mode.as_str() {
         "all" => "全部工具".to_string(),
         "tools" => format!("{} 个工具", s.agent_approval_picked.len()),
@@ -10692,12 +12477,8 @@ fn resource_picker_dialog(s: &State, p: &Palette) -> El {
         return el();
     };
     let dialog_title = match target {
-        ResourcePickerTarget::CreativeStyle | ResourcePickerTarget::PromptStyle => {
-            "选择风格卡".to_string()
-        }
-        ResourcePickerTarget::CreativeCharacters | ResourcePickerTarget::PromptCharacters => {
-            "选择角色卡".to_string()
-        }
+        ResourcePickerTarget::CreativeStyle => "选择风格卡".to_string(),
+        ResourcePickerTarget::CreativeCharacters => "选择角色卡".to_string(),
         ResourcePickerTarget::CharacterThumbnail => "选择角色缩略图".to_string(),
         ResourcePickerTarget::CharacterTurnaround(slot) => format!(
             "选择{}三视图",
@@ -10710,7 +12491,7 @@ fn resource_picker_dialog(s: &State, p: &Palette) -> El {
     };
     let mut entries = Vec::new();
     match target {
-        ResourcePickerTarget::CreativeStyle | ResourcePickerTarget::PromptStyle => {
+        ResourcePickerTarget::CreativeStyle => {
             for style in &s.styles {
                 let Some(id) = style.get("id").and_then(Value::as_str) else {
                     continue;
@@ -10738,7 +12519,7 @@ fn resource_picker_dialog(s: &State, p: &Palette) -> El {
                 });
             }
         }
-        ResourcePickerTarget::CreativeCharacters | ResourcePickerTarget::PromptCharacters => {
+        ResourcePickerTarget::CreativeCharacters => {
             for card in &s.characters {
                 entries.push(ResourcePickerEntry {
                     id: card.id.clone(),
@@ -11404,6 +13185,170 @@ fn config_desktop(s: &State, p: &Palette) -> El {
     out
 }
 
+fn config_review(s: &State, p: &Palette) -> El {
+    let auto_approve = s.review_auto_approve;
+    let auto_check = s.review_auto_check;
+    let mut out = col().w_full().gap(8.0);
+    let mut header = panel(p)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .child(title("审阅", p))
+                .child(badge(
+                    if auto_approve {
+                        "自动通过"
+                    } else {
+                        "导入后人工审阅"
+                    },
+                    if auto_approve { p.ok } else { p.accent_alt },
+                    p,
+                )),
+        )
+        .child(muted(
+            "控制手动导入素材后的审阅行为；生成结果仍按任务状态进入待审。",
+            p,
+        ));
+    let mut cards = row().w_full().gap(8.0).flex_wrap();
+    for (enabled, name, desc) in [
+        (
+            false,
+            "跳到审阅并选中",
+            "导入完成后自动打开审阅页，切换到待审并选中刚导入的素材。",
+        ),
+        (
+            true,
+            "自动审阅通过",
+            "导入完成后直接写入系统管理的通过标签，不跳转审阅页。",
+        ),
+    ] {
+        let active = auto_approve == enabled;
+        cards = cards.child(
+            col()
+                .key(if enabled {
+                    "review-manual-import-auto-approve"
+                } else {
+                    "review-manual-import-review"
+                })
+                .role("button")
+                .label(name)
+                .focusable(true)
+                .press_on_return()
+                .cursor(Cursor::Pointer)
+                .grow(1.0)
+                .min_w(220.0)
+                .padding(10.0)
+                .gap(4.0)
+                .radius(9.0)
+                .fill(if active { c(0x17, 0x16, 0x2a) } else { p.card2 })
+                .border(1.0, if active { p.accent_alt } else { p.border })
+                .shadow(1.0, 6.0, if active { p.shadow_alt } else { p.shadow })
+                .hover_fill(p.hover)
+                .on_press(move |s: &mut State| {
+                    s.save_review_auto_approve(enabled);
+                })
+                .child(text(name).font(theme::TITLE).color(p.text))
+                .child(muted(desc, p).wrap()),
+        );
+    }
+    header = header.child(cards);
+    out = out.child(header);
+    let auto_check_switch = if auto_check {
+        row().justify_end()
+    } else {
+        row().justify_start()
+    }
+    .w(44.0)
+    .h(24.0)
+    .px(3.0)
+    .center_y()
+    .radius(12.0)
+    .fill(if auto_check { p.accent_alt } else { p.input })
+    .border(1.0, if auto_check { p.accent_alt } else { p.border })
+    .child(
+        el().w(18.0)
+            .h(18.0)
+            .radius(9.0)
+            .fill(if auto_check { p.text } else { p.muted }),
+    );
+    out = out.child(
+        panel(p)
+            .key("review-auto-check-panel")
+            .child(section_title(
+                "使用大模型自动检查",
+                Some(if auto_check {
+                    "已启用 · 消耗 Token".into()
+                } else {
+                    "默认关闭".into()
+                }),
+                p,
+            ))
+            .child(
+                muted(
+                    "启用后，新进入审阅的图片会直接交给视觉模型检查；视频会按 0.2 秒间隔抽帧并逐帧检查。每次检查使用独立的内部会话，期间审阅条目显示加载遮蔽，检查结束后才发送系统通知。该功能会持续消耗模型 Token，并受现有云端预算与花费确认约束。",
+                    p,
+                )
+                .wrap(),
+            )
+            .child(
+                el()
+                    .key("review-auto-check-toggle")
+                    .role("checkbox")
+                    .label("使用大模型自动检查审阅素材")
+                    .help("启用会消耗模型 Token")
+                    .focusable(true)
+                    .press_on_return()
+                    .cursor(Cursor::Pointer)
+                    .disabled(s.action_pending)
+                    .w_full()
+                    .padding(10.0)
+                    .gap(10.0)
+                    .center_y()
+                    .radius(8.0)
+                    .fill(if auto_check {
+                        c(0x17, 0x16, 0x2a)
+                    } else {
+                        p.card2
+                    })
+                    .border(1.0, if auto_check { p.accent_alt } else { p.border })
+                    .hover_fill(p.hover)
+                    .on_press(|s: &mut State| {
+                        s.save_review_auto_check(!s.review_auto_check);
+                    })
+                    .child(auto_check_switch)
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(
+                                text("使用大模型自动检查")
+                                    .font(theme::LABEL)
+                                    .color(p.text),
+                            )
+                            .child(
+                                muted(
+                                    if auto_check {
+                                        "新审阅条目会自动检查，Token 将持续消耗"
+                                    } else {
+                                        "当前仅使用系统标签和人工审阅，不调用视觉模型"
+                                    },
+                                    p,
+                                )
+                                .truncate(),
+                            ),
+                    )
+                    .child(badge(
+                        if auto_check { "已启用" } else { "已关闭" },
+                        if auto_check { p.ok } else { p.muted },
+                        p,
+                    )),
+            ),
+    );
+    out
+}
+
 fn config_cost(s: &State, p: &Palette) -> El {
     let mut out = col().w_full().gap(8.0);
     let confirmation = s.cost_confirmation_enabled;
@@ -11771,6 +13716,7 @@ fn qr_code_el(value: &str, p: &Palette) -> El {
 }
 
 fn config_update(s: &State, p: &Palette) -> El {
+    let mobile_client = s.mobile_client;
     let available = s
         .update
         .as_ref()
@@ -11784,7 +13730,30 @@ fn config_update(s: &State, p: &Palette) -> El {
         .and_then(|value| value.as_str())
         .unwrap_or("—")
         .to_string();
-    let mut actions = row().gap(6.0).center_y().child(
+    let mobile = s
+        .update
+        .as_ref()
+        .and_then(|update| update.get("mobile"))
+        .filter(|value| value.is_object());
+    let mobile_version = mobile
+        .and_then(|value| value.get("version"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let mobile_url = mobile
+        .and_then(|value| value.get("url"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let mobile_update_available = mobile_client
+        && !mobile_version.is_empty()
+        && !mobile_url.is_empty()
+        && s.mobile_update_available(&mobile_version);
+    let mut actions = row().gap(6.0).center_y().flex_wrap();
+    if mobile_client {
+        actions = actions.w_full();
+    }
+    actions = actions.child(
         button(
             "update-check",
             if s.update_checking {
@@ -11805,7 +13774,7 @@ fn config_update(s: &State, p: &Palette) -> El {
                 if s.update_applying {
                     "下载中…".to_string()
                 } else {
-                    format!("下载并安装 v{latest}")
+                    format!("更新桌面端 v{latest}")
                 },
                 p,
             )
@@ -11813,15 +13782,37 @@ fn config_update(s: &State, p: &Palette) -> El {
             .on_press(|s: &mut State| s.request_action(Action::ApplyUpdate)),
         );
     }
-    let mut panel_box = panel(p).child(
+    if mobile_update_available {
+        actions = actions.child(
+            purple_button(
+                "update-mobile",
+                if s.update_applying {
+                    "准备下载…".to_string()
+                } else {
+                    format!("更新移动端 v{mobile_version}")
+                },
+                p,
+            )
+            .disabled(s.action_pending)
+            .on_press(|s: &mut State| s.request_action(Action::ApplyMobileUpdate)),
+        );
+    }
+    let header = if mobile_client {
+        col()
+            .w_full()
+            .gap(8.0)
+            .child(title("自动更新", p))
+            .child(actions)
+    } else {
         row()
             .w_full()
             .justify_between()
             .center_y()
             .gap(8.0)
             .child(title("自动更新", p))
-            .child(actions),
-    );
+            .child(actions)
+    };
+    let mut panel_box = panel(p).child(header);
     if let Some(update) = &s.update {
         let current = update
             .get("current_version")
@@ -11832,6 +13823,31 @@ fn config_update(s: &State, p: &Palette) -> El {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         let error = update.get("error").and_then(|v| v.as_str());
+        let (status_label, status_color) = if available {
+            (
+                if mobile_client {
+                    format!("桌面端有新版本 v{latest}")
+                } else {
+                    format!("有新版本 v{latest}")
+                },
+                p.accent_alt,
+            )
+        } else if mobile_update_available {
+            (format!("移动端有新版本 v{mobile_version}"), p.accent_alt)
+        } else {
+            ("已是最新".into(), p.ok)
+        };
+        let mobile_badge = if !mobile_client || mobile_version.is_empty() {
+            el()
+        } else if mobile_update_available {
+            badge(format!("移动端有新版本 v{mobile_version}"), p.accent_alt, p)
+                .key("update-mobile-badge")
+        } else if !mobile_url.is_empty() {
+            badge(format!("移动端已是最新 v{}", s.mobile_version), p.ok, p)
+                .key("update-mobile-badge")
+        } else {
+            badge(format!("移动端 v{mobile_version}"), p.accent_alt, p).key("update-mobile-badge")
+        };
         panel_box = panel_box
             .child(
                 row()
@@ -11848,15 +13864,8 @@ fn config_update(s: &State, p: &Palette) -> El {
                         if configured { p.ok } else { p.warn },
                         p,
                     ))
-                    .child(badge(
-                        if available {
-                            format!("有新版本 v{latest}")
-                        } else {
-                            "已是最新".into()
-                        },
-                        if available { p.accent_alt } else { p.ok },
-                        p,
-                    )),
+                    .child(badge(status_label, status_color, p))
+                    .child(mobile_badge),
             )
             .child(muted(format!("最新版本 {latest}"), p));
         if let Some(err) = error {
@@ -12006,7 +14015,7 @@ fn config_creative(s: &State, p: &Palette) -> El {
     col().w_full().gap(8.0).child(summary)
 }
 
-fn creative_dialog(s: &State, p: &Palette) -> El {
+fn creative_dialog(s: &State, p: &Palette, compact: bool) -> El {
     let project_name = s
         .project()
         .map(|project| project.name.clone())
@@ -12034,6 +14043,7 @@ fn creative_dialog(s: &State, p: &Palette) -> El {
             p,
         ));
 
+    let field_width = if compact { 320.0 } else { 446.0 };
     let mut fields = row().w_full().gap(6.0).items_start().flex_wrap();
     for &(key, field_label, multiline) in CREATIVE_FIELDS {
         let edit = s.creative_fields.get(key).unwrap_or(&empty_field);
@@ -12046,13 +14056,70 @@ fn creative_dialog(s: &State, p: &Palette) -> El {
         let field_key = key.to_string();
         let field = field
             .on_edit(move |s: &mut State| s.creative_fields.entry(field_key.clone()).or_default());
-        fields = fields.child(
-            col()
-                .w(446.0)
-                .gap(3.0)
-                .child(label(field_label, p))
-                .child(field),
-        );
+        let mut field_col = col()
+            .w(field_width)
+            .max_w_frac(1.0)
+            .gap(3.0)
+            .child(label(field_label, p));
+        let presets = creative_field_presets(key);
+        if !presets.is_empty() {
+            let mut preset_row = row().w_full().gap(4.0).flex_wrap();
+            for (index, preset) in presets.iter().enumerate() {
+                let selected = edit.text.trim() == *preset;
+                let preset_key = (*preset).to_string();
+                let field_key = key.to_string();
+                let fill = if selected { p.button_primary } else { p.button };
+                let border = if selected {
+                    p.button_primary_border
+                } else {
+                    p.border
+                };
+                let ink = if selected {
+                    p.button_primary_text
+                } else {
+                    p.text
+                };
+                preset_row = preset_row.child(button_shadow(
+                    el().key(format!("creative-preset-{key}-{index}"))
+                        .role("button")
+                        .label(format!("{field_label}：{preset}"))
+                        .help(format!("选择预设 {preset}"))
+                        .focusable(true)
+                        .press_on_return()
+                        .cursor(Cursor::Pointer)
+                        .h(22.0)
+                        .px(7.0)
+                        .center()
+                        .radius(7.0)
+                        .fill(fill)
+                        .border(1.0, border)
+                        .hover_fill(if selected {
+                            p.button_primary_hover
+                        } else {
+                            p.button_hover
+                        })
+                        .press_fill(p.press)
+                        .child(
+                            text((*preset).to_string())
+                                .font(TextStyle::new(11.0, if selected { 600.0 } else { 500.0 }))
+                                .color(ink),
+                        )
+                        .on_press(move |s: &mut State| {
+                            s.creative_fields
+                                .entry(field_key.clone())
+                                .or_default()
+                                .replace_text(preset_key.clone());
+                        }),
+                    if selected {
+                        p.accent_alt.alpha(0.28)
+                    } else {
+                        p.button_shadow
+                    },
+                ));
+            }
+            field_col = field_col.child(preset_row);
+        }
+        fields = fields.child(field_col.child(field));
     }
     body = body.child(fields);
 
@@ -12125,7 +14192,8 @@ fn creative_dialog(s: &State, p: &Palette) -> El {
             .flex_wrap()
             .child(
                 col()
-                    .w(446.0)
+                    .w(field_width)
+                    .max_w_frac(1.0)
                     .gap(3.0)
                     .child(label("场景（每行一个）", p))
                     .child(
@@ -12141,7 +14209,8 @@ fn creative_dialog(s: &State, p: &Palette) -> El {
             )
             .child(
                 col()
-                    .w(446.0)
+                    .w(field_width)
+                    .max_w_frac(1.0)
                     .gap(3.0)
                     .child(label("关键词（逗号或换行分隔）", p))
                     .child(
@@ -12173,6 +14242,7 @@ fn creative_dialog(s: &State, p: &Palette) -> El {
             .w_full()
             .gap(6.0)
             .center_y()
+            .flex_wrap()
             .child(
                 purple_button("creative-save", "保存项目设定", p)
                     .disabled(s.action_pending)
@@ -12186,8 +14256,10 @@ fn creative_dialog(s: &State, p: &Palette) -> El {
     );
     let box_col = col()
         .key("creative-dialog-box")
-        .w(980.0)
-        .h(760.0)
+        .w(if compact { 360.0 } else { 980.0 })
+        .max_w_frac(0.96)
+        .h(if compact { 720.0 } else { 760.0 })
+        .max_h_frac(0.92)
         .padding(14.0)
         .gap(9.0)
         .radius(12.0)
@@ -12199,6 +14271,7 @@ fn creative_dialog(s: &State, p: &Palette) -> El {
                 .w_full()
                 .center_y()
                 .gap(8.0)
+                .flex_wrap()
                 .child(title(format!("项目设定 · {project_name}"), p))
                 .child(muted("悬浮编辑", p))
                 .child(el().grow(1.0))
@@ -12208,373 +14281,6 @@ fn creative_dialog(s: &State, p: &Palette) -> El {
                 ),
         )
         .child(body);
-    dialog_shell(box_col)
-}
-
-fn config_prompts(s: &State, p: &Palette) -> El {
-    let provider = PROMPT_PROVIDERS[s.prompt_provider.min(PROMPT_PROVIDERS.len() - 1)];
-    let language = PROMPT_LANGUAGES[s.prompt_language.min(PROMPT_LANGUAGES.len() - 1)];
-    let style_name = s
-        .prompt_style_id
-        .as_deref()
-        .and_then(|id| {
-            s.styles
-                .iter()
-                .find(|style| style.get("id").and_then(Value::as_str) == Some(id))
-                .and_then(|style| style.get("name").and_then(Value::as_str))
-        })
-        .unwrap_or("未选择");
-    let subject = if s.prompt_subject.text.trim().is_empty() {
-        "未填写"
-    } else {
-        s.prompt_subject.text.trim()
-    };
-    let summary = panel(p)
-        .key("prompt-summary")
-        .child(section_title(
-            "提示词编译",
-            Some("POST /api/v1/prompts/compile".into()),
-            p,
-        ))
-        .child(muted(
-            "编译参数统一在悬浮窗中编辑；结果保存在当前工程配置中供后续调用。",
-            p,
-        ))
-        .child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .flex_wrap()
-                .child(badge(format!("Provider：{}", provider.1), p.accent, p))
-                .child(badge(format!("语言：{}", language.1), p.accent_alt, p))
-                .child(badge(
-                    format!("画幅：{}", s.prompt_aspect.text.trim()),
-                    p.warn,
-                    p,
-                ))
-                .child(badge(format!("风格卡：{style_name}"), p.ok, p)),
-        )
-        .child(muted(format!("主体：{subject}"), p).truncate())
-        .child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .center_y()
-                .child(
-                    purple_button("prompt-edit", "编辑提示词编译", p)
-                        .on_press(|s: &mut State| s.prompt_editor_open = true),
-                )
-                .child(muted("点击后在窗口上方弹出编辑窗。", p)),
-        );
-    let mut out = col().w_full().gap(8.0).child(summary);
-    if let Some(plan) = &s.prompt_plan {
-        out = out.child(prompt_result_panel(plan, p));
-    }
-    out
-}
-
-fn prompt_result_panel(plan: &PromptPlan, p: &Palette) -> El {
-    let mut result = panel(p)
-        .key("prompt-result")
-        .child(section_title(
-            "编译结果",
-            Some(format!(
-                "{} · {} 段{}",
-                plan.provider,
-                plan.sections.len(),
-                if plan.truncated { " · 已截断" } else { "" }
-            )),
-            p,
-        ))
-        .child(
-            inset_card(p).child(label("正向提示词", p)).child(
-                copy_text(plan.positive.clone())
-                    .font(theme::BODY)
-                    .color(p.text)
-                    .wrap(),
-            ),
-        )
-        .child(
-            inset_card(p).child(label("负面提示词", p)).child(
-                copy_text(plan.negative.clone())
-                    .font(theme::BODY)
-                    .color(p.muted)
-                    .wrap(),
-            ),
-        );
-    for section in &plan.sections {
-        result = result.child(
-            inset_card(p)
-                .key(format!("prompt-section-{}", section.key))
-                .child(
-                    row()
-                        .w_full()
-                        .center_y()
-                        .gap(6.0)
-                        .child(badge(section.key.clone(), p.accent_alt, p))
-                        .child(
-                            copy_text(section.text.clone())
-                                .font(theme::LABEL)
-                                .color(p.text)
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .wrap(),
-                        ),
-                ),
-        );
-    }
-    result
-}
-
-fn prompt_dialog(s: &State, p: &Palette) -> El {
-    let provider = PROMPT_PROVIDERS[s.prompt_provider.min(PROMPT_PROVIDERS.len() - 1)];
-    let language = PROMPT_LANGUAGES[s.prompt_language.min(PROMPT_LANGUAGES.len() - 1)];
-    let field_box = |label_text: &'static str, field: El| -> El {
-        col()
-            .grow(1.0)
-            .min_w(180.0)
-            .gap(3.0)
-            .child(label(label_text, p))
-            .child(field)
-    };
-    let mut form = scroll_col()
-        .key("prompt-dialog-scroll")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .gap(8.0);
-    form = form.child(
-        row()
-            .w_full()
-            .gap(6.0)
-            .center_y()
-            .flex_wrap()
-            .child(
-                button(
-                    "prompt-provider",
-                    format!("Provider：{}", provider.1),
-                    p,
-                    false,
-                )
-                .on_press(|s: &mut State| {
-                    s.prompt_provider = (s.prompt_provider + 1) % PROMPT_PROVIDERS.len();
-                }),
-            )
-            .child(
-                button("prompt-language", format!("语言：{}", language.1), p, false).on_press(
-                    |s: &mut State| {
-                        s.prompt_language = (s.prompt_language + 1) % PROMPT_LANGUAGES.len();
-                    },
-                ),
-            )
-            .child(
-                col()
-                    .grow(1.0)
-                    .min_w(120.0)
-                    .gap(3.0)
-                    .child(label("画幅比例", p))
-                    .child(
-                        text_field(&s.prompt_aspect, "prompt-aspect", "16:9", p)
-                            .on_edit(|s: &mut State| &mut s.prompt_aspect),
-                    ),
-            ),
-    );
-    form = form.child(
-        row()
-            .w_full()
-            .gap(6.0)
-            .flex_wrap()
-            .child(field_box(
-                "主体 *",
-                text_field(&s.prompt_subject, "prompt-subject", "雨夜里的女剑客", p)
-                    .on_edit(|s: &mut State| &mut s.prompt_subject),
-            ))
-            .child(field_box(
-                "动作",
-                text_field(&s.prompt_action, "prompt-action", "拔剑回身", p)
-                    .on_edit(|s: &mut State| &mut s.prompt_action),
-            )),
-    );
-    form = form.child(
-        row()
-            .w_full()
-            .gap(6.0)
-            .flex_wrap()
-            .child(field_box(
-                "镜头",
-                text_field(&s.prompt_camera, "prompt-camera", "低机位近景", p)
-                    .on_edit(|s: &mut State| &mut s.prompt_camera),
-            ))
-            .child(field_box(
-                "光线",
-                text_field(&s.prompt_lighting, "prompt-lighting", "霓虹侧逆光", p)
-                    .on_edit(|s: &mut State| &mut s.prompt_lighting),
-            ))
-            .child(field_box(
-                "风格",
-                text_field(&s.prompt_style, "prompt-style", "电影感", p)
-                    .on_edit(|s: &mut State| &mut s.prompt_style),
-            )),
-    );
-    form = form.child(
-        row()
-            .w_full()
-            .gap(6.0)
-            .center_y()
-            .child(label("额外负面词（逗号分隔）", p))
-            .child(
-                text_field(&s.prompt_negative, "prompt-negative", "模糊, 变形", p)
-                    .on_edit(|s: &mut State| &mut s.prompt_negative)
-                    .grow(1.0),
-            ),
-    );
-
-    // 角色卡选择
-    let mut character_row = row()
-        .w_full()
-        .gap(6.0)
-        .center_y()
-        .flex_wrap()
-        .child(label("角色卡", p))
-        .child(
-            button(
-                "prompt-characters-select",
-                if s.prompt_character_ids.is_empty() {
-                    "选择角色卡".into()
-                } else {
-                    format!("选择角色卡（已选 {}）", s.prompt_character_ids.len())
-                },
-                p,
-                !s.prompt_character_ids.is_empty(),
-            )
-            .disabled(s.characters.is_empty())
-            .on_press(|s: &mut State| {
-                s.open_resource_picker(ResourcePickerTarget::PromptCharacters);
-            }),
-        );
-    for id in &s.prompt_character_ids {
-        if let Some(card) = s.characters.iter().find(|card| &card.id == id) {
-            character_row = character_row.child(badge(card.name.clone(), p.accent_alt, p));
-        }
-    }
-    if !s.prompt_character_ids.is_empty() {
-        character_row = character_row.child(
-            button("prompt-characters-clear", "清空角色卡", p, false)
-                .on_press(|s: &mut State| s.prompt_character_ids.clear()),
-        );
-    }
-    form = form.child(character_row);
-
-    // 风格卡在独立弹窗中选择；卡片编辑统一放在「配置 → 风格卡」。
-    let style_current = s.prompt_style_id.as_deref().and_then(|id| {
-        s.styles
-            .iter()
-            .find(|value| value.get("id").and_then(Value::as_str) == Some(id))
-            .map(|value| {
-                value
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("风格卡")
-                    .to_string()
-            })
-    });
-    let mut style_row = row()
-        .w_full()
-        .gap(6.0)
-        .center_y()
-        .flex_wrap()
-        .child(label("风格卡", p))
-        .child(
-            button(
-                "prompt-style-select",
-                format!("{}（选择）", style_current.as_deref().unwrap_or("不使用")),
-                p,
-                style_current.is_some(),
-            )
-            .disabled(s.styles.is_empty())
-            .on_press(|s: &mut State| {
-                s.open_resource_picker(ResourcePickerTarget::PromptStyle);
-            }),
-        );
-    if style_current.is_some() {
-        style_row = style_row.child(
-            button("prompt-style-clear", "不使用风格卡", p, false)
-                .on_press(|s: &mut State| s.prompt_style_id = None),
-        );
-    }
-    if let Some(style) = s.prompt_style_id.as_deref().and_then(|id| {
-        s.styles
-            .iter()
-            .find(|value| value.get("id").and_then(Value::as_str) == Some(id))
-    }) {
-        let summary = style.get("summary").and_then(Value::as_str).unwrap_or("");
-        if !summary.is_empty() {
-            style_row = style_row.child(muted(summary.to_string(), p));
-        }
-    }
-    form = form.child(style_row);
-    form = form.child(
-        row()
-            .w_full()
-            .gap(8.0)
-            .center_y()
-            .child(
-                purple_button(
-                    "prompt-compile",
-                    if s.action_pending {
-                        "编译中…"
-                    } else {
-                        "编译提示词"
-                    },
-                    p,
-                )
-                .disabled(s.action_pending || s.prompt_subject.text.trim().is_empty())
-                .on_press(|s: &mut State| s.compile_prompt()),
-            )
-            .child(
-                text(s.prompt_message.clone().unwrap_or_default())
-                    .font(theme::LABEL)
-                    .color(p.text),
-            ),
-    );
-    if let Some(plan) = &s.prompt_plan {
-        form = form.child(prompt_result_panel(plan, p));
-    }
-    form = form.child(
-        row()
-            .w_full()
-            .gap(6.0)
-            .center_y()
-            .child(
-                button("prompt-dialog-cancel", "关闭", p, false)
-                    .on_press(|s: &mut State| s.prompt_editor_open = false),
-            )
-            .child(el().grow(1.0)),
-    );
-    let box_col = col()
-        .key("prompt-dialog-box")
-        .w(860.0)
-        .h(720.0)
-        .padding(14.0)
-        .gap(9.0)
-        .radius(12.0)
-        .fill(p.card)
-        .border(1.0, p.accent.alpha(0.65))
-        .shadow(4.0, 18.0, p.shadow_alt)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(8.0)
-                .child(title("提示词编译", p))
-                .child(muted("悬浮编辑", p))
-                .child(el().grow(1.0))
-                .child(
-                    button("prompt-close", "关闭", p, false)
-                        .on_press(|s: &mut State| s.prompt_editor_open = false),
-                ),
-        )
-        .child(form);
     dialog_shell(box_col)
 }
 
@@ -12821,14 +14527,11 @@ fn workflow_dialog(s: &State, p: &Palette) -> El {
                                 s.workflow_layout.insert(id.clone(), (nx, ny));
                                 if !d.cancelled()
                                     && ((nx - start.0).abs() > 0.5 || (ny - start.1).abs() > 0.5)
+                                    && let Some(doc) = &mut s.workflow_doc
+                                    && workflow::set_position(doc, &id, nx, ny)
                                 {
-                                    if let Some(doc) = &mut s.workflow_doc {
-                                        if workflow::set_position(doc, &id, nx, ny) {
-                                            s.workflow_dirty = true;
-                                            s.workflow_message =
-                                                Some("节点位置已更新（记得保存）".into());
-                                        }
-                                    }
+                                    s.workflow_dirty = true;
+                                    s.workflow_message = Some("节点位置已更新（记得保存）".into());
                                 }
                             }
                             s.workflow_drag = None;
@@ -13419,7 +15122,11 @@ fn config_characters(s: &State, p: &Palette) -> El {
             p,
         ));
     }
-    let mut card_grid = row().w_full().gap(8.0).items_start().flex_wrap();
+    let mut card_grid = row()
+        .w_full()
+        .gap(RESOURCE_CARD_GAP)
+        .items_start()
+        .flex_wrap();
     for character in rows {
         let desc = if character.appearance.trim().is_empty() {
             "—".to_string()
@@ -13447,17 +15154,18 @@ fn config_characters(s: &State, p: &Palette) -> El {
                     if global_card { p.accent_alt } else { p.accent },
                     p,
                 ))
-                .child(
-                    character
-                        .builtin
-                        .then(|| badge("内置", p.ok, p))
-                        .unwrap_or(el()),
-                ),
+                .child(if character.builtin {
+                    badge("内置", p.ok, p)
+                } else {
+                    el()
+                }),
         );
         head_info = head_info.child(muted(desc, p).wrap());
         let mut card = inset_card(p)
             .key(format!("character-card-{}", character.id))
-            .w(350.0)
+            .w(RESOURCE_CARD_MIN_WIDTH)
+            .min_w(RESOURCE_CARD_MIN_WIDTH)
+            .grow(1.0)
             .child(
                 row()
                     .w_full()
@@ -13814,7 +15522,7 @@ fn config_styles(s: &State, p: &Palette) -> El {
         false,
     ));
     styles_panel = styles_panel.child(muted(
-        "风格卡分全局与工程；项目自动继承全局风格。内置项编辑后保存为自定义副本。",
+        "风格卡分全局与工程；项目自动继承全局风格。按视觉家族折叠，★ 为高频爆款，内置项编辑后保存为自定义副本。",
         p,
     ));
     styles_panel = styles_panel.child(
@@ -13837,116 +15545,173 @@ fn config_styles(s: &State, p: &Palette) -> El {
             p,
         ));
     }
-    let mut style_grid = row().w_full().gap(8.0).items_start().flex_wrap();
-    for style in rows {
-        let id = style
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let name = style
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or("风格卡")
-            .to_string();
-        let family = style
-            .get("family")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let summary = style
-            .get("summary")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let builtin = style
-            .get("builtin")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let readonly = style
-            .get("readonly")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let scope = style
-            .get("scope")
-            .and_then(Value::as_str)
-            .unwrap_or(if show_global { "global" } else { "project" });
-        let global_card = builtin || readonly || scope == "global";
-        let preview_key = style_preview_key(style);
-        let pixels = preview_key.as_deref().and_then(|key| s.thumbnail(key));
-        let mut head_info = col().grow(1.0).min_w(0.0).gap(4.0).child(
+    for (family_code, family_label) in STYLE_FAMILIES {
+        let mut family_rows: Vec<&Value> = rows
+            .iter()
+            .filter(|style| {
+                canonical_style_family(
+                    style
+                        .get("family")
+                        .and_then(Value::as_str)
+                        .unwrap_or("graphic"),
+                ) == family_code
+            })
+            .collect();
+        if family_rows.is_empty() {
+            continue;
+        }
+        family_rows
+            .sort_by_key(|style| !style.get("hot").and_then(Value::as_bool).unwrap_or(false));
+        let hot_count = family_rows
+            .iter()
+            .filter(|style| style.get("hot").and_then(Value::as_bool).unwrap_or(false))
+            .count();
+        let open = s.style_family_open.contains(family_code);
+        let toggle_code = family_code.to_string();
+        let mut title = format!(
+            "{} {} · {} 张",
+            if open { "▾" } else { "▸" },
+            family_label,
+            family_rows.len()
+        );
+        if hot_count > 0 {
+            title.push_str(&format!(" · ★ {hot_count} 爆款"));
+        }
+        styles_panel = styles_panel.child(
             row()
+                .key(format!("style-family-{family_code}"))
                 .w_full()
                 .center_y()
-                .gap(6.0)
+                .gap(8.0)
                 .child(
-                    text(name)
-                        .font(theme::TITLE)
-                        .color(p.text)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .truncate(),
-                )
-                .child(builtin.then(|| badge("内置", p.ok, p)).unwrap_or(el())),
+                    button(format!("style-family-toggle-{family_code}"), title, p, open).on_press(
+                        move |s: &mut State| {
+                            if !s.style_family_open.insert(toggle_code.clone()) {
+                                s.style_family_open.remove(&toggle_code);
+                            }
+                        },
+                    ),
+                ),
         );
-        let mut tag_line = row().w_full().gap(4.0).flex_wrap();
-        if !family.is_empty() {
-            tag_line = tag_line.child(badge(style_family_label(&family), p.accent_alt, p));
+        if !open {
+            continue;
         }
-        tag_line = tag_line.child(badge(
-            if global_card { "全局" } else { "工程" },
-            if global_card { p.accent_alt } else { p.accent },
-            p,
-        ));
-        head_info = head_info.child(tag_line);
-        if !summary.is_empty() {
-            head_info = head_info.child(muted(summary, p).wrap());
-        }
-        let mut card = inset_card(p)
-            .key(format!("style-card-{}", id))
-            .w(350.0)
-            .child(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .items_start()
-                    .child(preview_thumb(
-                        pixels,
-                        format!("style-card-thumb-{id}"),
-                        "暂无真实缩略图",
-                        96.0,
-                        120.0,
-                        p,
-                    ))
-                    .child(head_info),
+        let mut style_grid = row()
+            .w_full()
+            .gap(RESOURCE_CARD_GAP)
+            .items_start()
+            .flex_wrap();
+        for style in family_rows {
+            let id = style
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let name = style
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("风格卡")
+                .to_string();
+            let family = style
+                .get("family")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let summary = style
+                .get("summary")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let hot = style.get("hot").and_then(Value::as_bool).unwrap_or(false);
+            let builtin = style
+                .get("builtin")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let readonly = style
+                .get("readonly")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let scope = style
+                .get("scope")
+                .and_then(Value::as_str)
+                .unwrap_or(if show_global { "global" } else { "project" });
+            let global_card = builtin || readonly || scope == "global";
+            let preview_key = style_preview_key(style);
+            let pixels = preview_key.as_deref().and_then(|key| s.thumbnail(key));
+            let mut title_row = row().w_full().center_y().gap(6.0).child(
+                text(if hot { format!("★ {name}") } else { name })
+                    .font(theme::TITLE)
+                    .color(p.text)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
             );
-        let mut actions = row().w_full().gap(5.0).center_y();
-        let edit_id = id.clone();
-        actions = actions.child(
-            button(
-                format!("style-edit-{}", id),
-                "编辑",
+            if hot {
+                title_row = title_row.child(badge("爆款", p.accent, p));
+            }
+            if builtin {
+                title_row = title_row.child(badge("内置", p.ok, p));
+            }
+            let mut head_info = col().grow(1.0).min_w(0.0).gap(4.0).child(title_row);
+            let mut tag_line = row().w_full().gap(4.0).flex_wrap();
+            if !family.is_empty() {
+                tag_line = tag_line.child(badge(style_family_label(&family), p.accent_alt, p));
+            }
+            tag_line = tag_line.child(badge(
+                if global_card { "全局" } else { "工程" },
+                if global_card { p.accent_alt } else { p.accent },
                 p,
-                s.style_selected.as_deref() == Some(id.as_str()),
-            )
-            .on_press(move |s: &mut State| s.edit_style(&edit_id)),
-        );
-        if !builtin && !readonly {
-            let delete_id = id.clone();
+            ));
+            head_info = head_info.child(tag_line);
+            if !summary.is_empty() {
+                head_info = head_info.child(muted(summary, p).wrap());
+            }
+            let mut card = inset_card(p)
+                .key(format!("style-card-{}", id))
+                .w(RESOURCE_CARD_MIN_WIDTH)
+                .min_w(RESOURCE_CARD_MIN_WIDTH)
+                .grow(1.0)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .items_start()
+                        .child(preview_thumb(
+                            pixels,
+                            format!("style-card-thumb-{id}"),
+                            "暂无真实缩略图",
+                            96.0,
+                            120.0,
+                            p,
+                        ))
+                        .child(head_info),
+                );
+            let mut actions = row().w_full().gap(5.0).center_y();
+            let edit_id = id.clone();
             actions = actions.child(
-                danger_button(format!("style-delete-{}", id), "删除", p)
-                    .disabled(s.action_pending)
-                    .on_press(move |s: &mut State| {
-                        s.style_selected = Some(delete_id.clone());
-                        s.delete_style();
-                    }),
+                button(
+                    format!("style-edit-{}", id),
+                    "编辑",
+                    p,
+                    s.style_selected.as_deref() == Some(id.as_str()),
+                )
+                .on_press(move |s: &mut State| s.edit_style(&edit_id)),
             );
+            if !builtin && !readonly {
+                let delete_id = id.clone();
+                actions = actions.child(
+                    danger_button(format!("style-delete-{}", id), "删除", p)
+                        .disabled(s.action_pending)
+                        .on_press(move |s: &mut State| {
+                            s.style_selected = Some(delete_id.clone());
+                            s.delete_style();
+                        }),
+                );
+            }
+            actions = actions.child(el().grow(1.0));
+            card = card.child(actions);
+            style_grid = style_grid.child(card);
         }
-        actions = actions.child(el().grow(1.0));
-        card = card.child(actions);
-        style_grid = style_grid.child(card);
-    }
-    if !rows.is_empty() {
         styles_panel = styles_panel.child(style_grid);
     }
     if let Some(message) = &s.style_message {
@@ -14755,7 +16520,7 @@ fn config_effects(s: &State, p: &Palette) -> El {
             },
         ));
     }
-    return col().w_full().gap(8.0).child(effects_panel);
+    col().w_full().gap(8.0).child(effects_panel)
 }
 
 fn effect_dialog(s: &State, p: &Palette) -> El {

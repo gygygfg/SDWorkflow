@@ -38,6 +38,21 @@ impl FrameExtractor for FfmpegFrameExtractor {
         extension: &str,
         times: &[f64],
     ) -> Result<Vec<AssetBytes>, String> {
+        let mut frames = Vec::with_capacity(times.len());
+        self.extract_many_with(bytes, extension, times, &mut |_, frame| {
+            frames.push(frame);
+            Ok(())
+        })?;
+        Ok(frames)
+    }
+
+    fn extract_many_with(
+        &self,
+        bytes: &[u8],
+        extension: &str,
+        times: &[f64],
+        visit: &mut dyn FnMut(f64, AssetBytes) -> Result<(), String>,
+    ) -> Result<(), String> {
         if bytes.is_empty() {
             return Err("视频文件为空".into());
         }
@@ -51,14 +66,13 @@ impl FrameExtractor for FfmpegFrameExtractor {
         std::fs::write(&input, bytes).map_err(|e| format!("写入临时视频失败: {e}"))?;
 
         let scale = format!("scale='min({MAX_WIDTH},iw)':-2");
-        let mut frames = Vec::with_capacity(times.len());
         for (index, at_s) in times.iter().enumerate() {
             let output = std::env::temp_dir().join(format!("sdw-frame-out-{stamp}-{index}.jpg"));
             let frame = extract_one(&input, &output, &scale, *at_s);
             let _ = std::fs::remove_file(&output);
-            frames.push(frame?);
+            visit(*at_s, frame?)?;
         }
-        Ok(frames)
+        Ok(())
     }
 }
 

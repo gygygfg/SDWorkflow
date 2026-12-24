@@ -1,4 +1,5 @@
-import { Fragment, type ReactNode } from "react";
+import { Fragment, useState, type ReactNode } from "react";
+import { agentApi } from "../../shared/api/agent";
 
 type MarkdownBlock =
 	| { kind: "paragraph"; text: string }
@@ -6,7 +7,13 @@ type MarkdownBlock =
 	| { kind: "quote"; text: string }
 	| { kind: "code"; language: string; text: string }
 	| { kind: "divider" }
-	| { kind: "list"; ordered: boolean; items: string[] };
+	| { kind: "list"; ordered: boolean; items: string[] }
+	| {
+			kind: "table";
+			headers: string[];
+			alignments: Array<"left" | "center" | "right">;
+			rows: string[][];
+	  };
 
 const INLINE_TOKEN =
 	/(`[^`\n]+`|\*\*[^*\n]+\*\*|__[^_\n]+__|~~[^~\n]+~~|\*[^*\n]+\*|_[^_\n]+_|!\[[^\]\n]*\]\([^)\n]+\)|\[[^\]\n]+\]\([^)\n]+\))/g;
@@ -179,6 +186,108 @@ function parseListBlock(
 	return { block: { kind: "list", ordered, items }, next: index };
 }
 
+function splitTableRow(line: string): string[] | null {
+	const trimmed = line.trim();
+	if (!trimmed.includes("|")) return null;
+	const chars = Array.from(trimmed);
+	let start = chars[0] === "|" ? 1 : 0;
+	let end = chars.length;
+	if (end > start && chars[end - 1] === "|") {
+		let backslashes = 0;
+		for (let index = end - 2; index >= start && chars[index] === "\\"; index -= 1) {
+			backslashes += 1;
+		}
+		if (backslashes % 2 === 0) end -= 1;
+	}
+
+	const cells = [""];
+	let inCode = false;
+	let escaped = false;
+	for (let index = start; index < end; index += 1) {
+		const charm = chars[index] ?? "";
+		if (escaped) {
+			if (charm === "|") cells[cells.length - 1] += "|";
+			else cells[cells.length - 1] += `\\${charm}`;
+			escaped = false;
+			continue;
+		}
+		if (charm === "\\") {
+			escaped = true;
+			continue;
+		}
+		if (charm === "`") {
+			inCode = !inCode;
+			cells[cells.length - 1] += charm;
+			continue;
+		}
+		if (charm === "|" && !inCode) {
+			cells.push("");
+		} else {
+			cells[cells.length - 1] += charm;
+		}
+	}
+	if (escaped) cells[cells.length - 1] += "\\";
+	return cells.map((cell) => cell.trim());
+}
+
+function parseTableAlignments(
+	line: string,
+): Array<"left" | "center" | "right"> | null {
+	const cells = splitTableRow(line);
+	if (!cells) return null;
+	const alignments: Array<"left" | "center" | "right"> = [];
+	for (const cell of cells) {
+		const value = cell.trim();
+		if (!/^:?-+:?$/.test(value)) return null;
+		if (value.startsWith(":") && value.endsWith(":")) {
+			alignments.push("center");
+		} else if (value.endsWith(":")) {
+			alignments.push("right");
+		} else {
+			alignments.push("left");
+		}
+	}
+	return alignments.length > 0 ? alignments : null;
+}
+
+function isTableStart(lines: string[], index: number): boolean {
+	const headerLine = lines[index] ?? "";
+	if (!headerLine.includes("|")) return false;
+	const headers = splitTableRow(headerLine);
+	const alignments = parseTableAlignments(lines[index + 1] ?? "");
+	return (
+		headers !== null &&
+		alignments !== null &&
+		headers.length > 0 &&
+		headers.length === alignments.length
+	);
+}
+
+function parseTableBlock(
+	lines: string[],
+	start: number,
+): { block: MarkdownBlock; next: number } | null {
+	if (!isTableStart(lines, start)) return null;
+	const headers = splitTableRow(lines[start] ?? "");
+	const alignments = parseTableAlignments(lines[start + 1] ?? "");
+	if (!headers || !alignments) return null;
+
+	const rows: string[][] = [];
+	let index = start + 2;
+	while (index < lines.length) {
+		const line = lines[index] ?? "";
+		if (!line.trim() || isBlockStart(line) || isTableStart(lines, index)) break;
+		const cells = splitTableRow(line);
+		if (!cells) break;
+		rows.push(headers.map((_, column) => cells[column] ?? ""));
+		index += 1;
+	}
+	return {
+		block: { kind: "table", headers, alignments, rows },
+		next: index,
+	};
+}
+
 function parseParagraphBlock(
 	lines: string[],
 	start: number,
@@ -188,7 +297,8 @@ function parseParagraphBlock(
 	while (
 		index < lines.length &&
 		(lines[index] ?? "").trim() &&
-		!isBlockStart(lines[index] ?? "")
+		!isBlockStart(lines[index] ?? "") &&
+		!isTableStart(lines, index)
 	) {
 		paragraph.push(lines[index] ?? "");
 		index += 1;
@@ -207,6 +317,12 @@ function parseBlocks(source: string): MarkdownBlock[] {
 		const line = lines[index] ?? "";
 		if (!line.trim()) {
 			index += 1;
+			continue;
+		}
+		const table = parseTableBlock(lines, index);
+		if (table) {
+			blocks.push(table.block);
+			index = table.next;
 			continue;
 		}
 		const fence = parseFenceBlock(lines, index);
@@ -246,8 +362,114 @@ function parseBlocks(source: string): MarkdownBlock[] {
 	}
 	return blocks;
 }
+
+function executableLanguage(language: string): "sql" | "python" | "shell" | null {
+	const normalized = language.trim().toLowerCase();
+	if (normalized === "sql" || normalized === "sqlite") return "sql";
+	if (
+		normalized === "shell" ||
+		normalized === "sh" ||
+		normalized === "bash" ||
+		normalized === "powershell" ||
+		normalized === "ps1"
+	) {
+		return "shell";
+	}
+	if (
+		normalized === "python" ||
+		normalized === "py" ||
+		normalized === "python3"
+	) {
+		return "python";
+	}
+	return null;
+}
+
+function CodeBlock({
+	language,
+	text,
+	sessionId,
+	allowExecute,
+}: {
+	language: string;
+	text: string;
+	sessionId?: string;
+	allowExecute: boolean;
+}) {
+	const executable = executableLanguage(language);
+	const [pending, setPending] = useState(false);
+	const [result, setResult] = useState<string | null>(null);
+	const [error, setError] = useState<string | null>(null);
+
+	async function execute() {
+		if (!sessionId || !executable || pending) return;
+		setPending(true);
+		setError(null);
+		setResult(null);
+		try {
+			const response = await agentApi.execute(sessionId, executable, text);
+			setResult(JSON.stringify(response.data.result, null, 2));
+		} catch (caught) {
+			setError(caught instanceof Error ? caught.message : "执行失败");
+		} finally {
+			setPending(false);
+		}
+	}
+
+	if (!allowExecute || !sessionId || !executable) {
+		return (
+			<pre data-language={language || undefined}>
+				<code>{text}</code>
+			</pre>
+		);
+	}
+
+	return (
+		<div className="agent-code-block">
+			<div className="agent-code-head">
+				<span>
+					{executable === "sql"
+						? "SQL · 数据库副本"
+						: executable === "python"
+							? "Python · 工作区"
+							: "Shell · 工作区"}
+				</span>
+				<button
+					type="button"
+					className="agent-code-run"
+					disabled={pending}
+					onClick={() => void execute()}
+				>
+					{pending ? "执行中…" : "执行"}
+				</button>
+			</div>
+			<pre data-language={language}>
+				<code>{text}</code>
+			</pre>
+			{result !== null ? (
+				<pre className="agent-code-result" data-testid="agent-code-result">
+					<code>{result}</code>
+				</pre>
+			) : null}
+			{error ? (
+				<div className="agent-code-error" role="alert">
+					{error}
+				</div>
+			) : null}
+		</div>
+	);
+}
+
 /** 安全 Markdown：只生成 React 元素，不解释原始 HTML。 */
-export function MarkdownContent({ content }: { content: string }) {
+export function MarkdownContent({
+	content,
+	sessionId,
+	allowExecute = false,
+}: {
+	content: string;
+	sessionId?: string;
+	allowExecute?: boolean;
+}) {
 	const blocks = parseBlocks(content);
 	return (
 		<div className="agent-markdown">
@@ -265,9 +487,13 @@ export function MarkdownContent({ content }: { content: string }) {
 						);
 					case "code":
 						return (
-							<pre key={key} data-language={block.language || undefined}>
-								<code>{block.text}</code>
-							</pre>
+							<CodeBlock
+								key={key}
+								language={block.language}
+								text={block.text}
+								sessionId={sessionId}
+								allowExecute={allowExecute}
+							/>
 						);
 					case "divider":
 						return <hr key={key} />;
@@ -283,6 +509,48 @@ export function MarkdownContent({ content }: { content: string }) {
 							</List>
 						);
 					}
+					case "table":
+						return (
+							<div
+								key={key}
+								className="agent-markdown-table-wrap"
+								data-testid="agent-markdown-table"
+							>
+								<table>
+									<thead>
+										<tr>
+											{block.headers.map((header, column) => (
+												<th
+													key={`${key}-head-${column}`}
+													data-align={block.alignments[column]}
+												>
+													{renderInline(header, `${key}-head-${column}`)}
+												</th>
+											))}
+										</tr>
+									</thead>
+									{block.rows.length > 0 ? (
+										<tbody>
+											{block.rows.map((row, rowIndex) => (
+												<tr key={`${key}-row-${rowIndex}`}>
+													{row.map((cell, column) => (
+														<td
+															key={`${key}-row-${rowIndex}-cell-${column}`}
+															data-align={block.alignments[column]}
+														>
+															{renderInline(
+																cell,
+																`${key}-row-${rowIndex}-cell-${column}`,
+															)}
+														</td>
+													))}
+												</tr>
+											))}
+										</tbody>
+									) : null}
+								</table>
+							</div>
+						);
 					default:
 						return <p key={key}>{renderInline(block.text, key)}</p>;
 				}

@@ -3,7 +3,9 @@
 //! 复用 `sdwd --service` 的 rest / SSE 约定，不引入 WebView：
 //! 所有请求在 Rune 的 `Latest` 后台线程池里阻塞执行，完成后由 `poll` 回到 UI 线程。
 
-use std::io::{BufRead, BufReader};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::time::Duration;
 
@@ -13,6 +15,7 @@ use crate::model::*;
 
 /// Agent 一轮对话会在服务端同步等待模型/工具结果，耗时可能远超普通接口的 15 秒。
 const AGENT_CHAT_TIMEOUT: Duration = Duration::from_secs(3600);
+const AGENT_EXECUTE_TIMEOUT: Duration = Duration::from_secs(30);
 /// 平台登录要先启动有头浏览器、等待 CDP 端口并导航登录页，正常也可能超过 15 秒。
 const PLATFORM_LOGIN_TIMEOUT: Duration = Duration::from_secs(90);
 /// 视频导出、剪映草稿打包和工程打包会同步合成大文件，不能套用普通接口的 15 秒超时。
@@ -23,6 +26,12 @@ pub struct Client {
     base: String,
     token: Option<String>,
     http: reqwest::blocking::Client,
+}
+
+#[derive(Debug)]
+enum MobileUpdateDownloadError {
+    Fallback(String),
+    Rejected(String),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -70,6 +79,8 @@ pub struct Snapshot {
     pub agent_tools: Vec<AgentTool>,
     pub agent_approval: Option<serde_json::Value>,
     pub desktop_config: Option<serde_json::Value>,
+    pub review_auto_approve: bool,
+    pub review_auto_check: bool,
     pub usage: Option<UsageSummary>,
     pub budget: Option<serde_json::Value>,
     pub devices: Vec<serde_json::Value>,
@@ -113,15 +124,21 @@ pub struct ActionResult {
     pub timeline_raw_doc: Option<serde_json::Value>,
     pub blockout_scene: Option<serde_json::Value>,
     pub blockout_revision: Option<i64>,
-    pub prompt_plan: Option<PromptPlan>,
     pub pairing_code: Option<PairingCode>,
     pub adobe_document: Option<AdobeDocument>,
     pub adobe_import: Option<AdobeImportResult>,
     pub export_message: Option<String>,
     pub log_upload_settings: Option<LogUploadSettings>,
     pub desktop_config: Option<serde_json::Value>,
+    pub review_auto_approve: Option<bool>,
+    pub review_auto_check: Option<bool>,
     pub cancel_accepted: Option<bool>,
     pub agent_cancelled: bool,
+    pub agent_code_key: Option<String>,
+    pub agent_code_result: Option<AgentExecuteResponse>,
+    pub platform_login_platform: Option<String>,
+    pub platform_login_start: Option<PlatformLoginStart>,
+    pub platform_login_status: Option<PlatformLoginStatus>,
 }
 
 #[derive(Clone, Debug)]
@@ -145,11 +162,13 @@ pub enum Action {
         asset_id: String,
         action: String,
         note: String,
+        parameters: Option<serde_json::Value>,
     },
     BatchReview {
         asset_ids: Vec<String>,
         action: String,
         note: String,
+        parameters: Option<serde_json::Value>,
         project_id: Option<String>,
     },
     CreateJob {
@@ -215,6 +234,12 @@ pub enum Action {
         session_id: String,
         content: String,
     },
+    ExecuteAgentCode {
+        session_id: String,
+        language: String,
+        code: String,
+        key: String,
+    },
     AnswerAgentUserAsk {
         id: String,
         selected: Vec<String>,
@@ -237,6 +262,11 @@ pub enum Action {
     },
     PlatformLogin {
         id: String,
+        project_id: Option<String>,
+    },
+    PlatformLoginStatus {
+        platform: String,
+        session_id: String,
     },
     PlatformLogout {
         id: String,
@@ -244,8 +274,17 @@ pub enum Action {
     PlatformSync {
         id: String,
     },
+    SaveAgentSendMode {
+        mode: String,
+    },
     SaveCloseBehavior {
         tray: bool,
+    },
+    SaveReviewConfig {
+        auto_approve: bool,
+    },
+    SaveReviewAutoCheck {
+        enabled: bool,
     },
     SaveDesktopConfig {
         value: serde_json::Value,
@@ -264,6 +303,7 @@ pub enum Action {
     },
     CheckUpdate,
     ApplyUpdate,
+    ApplyMobileUpdate,
     SaveTimeline {
         project_id: String,
         branch_id: Option<String>,
@@ -344,9 +384,6 @@ pub enum Action {
     DeleteEffect {
         id: String,
     },
-    CompilePrompt {
-        body: serde_json::Value,
-    },
     PlatformPublish {
         platform_id: String,
         asset_id: String,
@@ -418,6 +455,10 @@ fn hint(value: &serde_json::Value) -> Option<String> {
 
 impl Client {
     pub fn from_env() -> Self {
+        #[cfg(target_os = "android")]
+        if let Some((base, token)) = android_runtime_config() {
+            return Self::new(base, token);
+        }
         let addr = std::env::var("SDW_DESKTOP_API")
             .or_else(|_| std::env::var("SDW_ADDR"))
             .unwrap_or_else(|_| "127.0.0.1:18765".into());
@@ -610,6 +651,92 @@ impl Client {
             .map_err(|e| format!("读取资源失败：{e}"))
     }
 
+    fn download_mobile_update(
+        &self,
+        version: &str,
+        expected_sha256: &str,
+        expected_size: u64,
+    ) -> Result<PathBuf, MobileUpdateDownloadError> {
+        crate::system_files::validate_apk_update_metadata(expected_sha256, expected_size)
+            .map_err(MobileUpdateDownloadError::Rejected)?;
+        let url = format!("{}/api/v1/update/mobile.apk", self.base);
+        let mut request = self.http.get(url).timeout(Duration::from_secs(600)).header(
+            reqwest::header::ACCEPT,
+            "application/vnd.android.package-archive",
+        );
+        if let Some(token) = &self.token {
+            request = request.bearer_auth(token);
+        }
+        let mut response = request
+            .send()
+            .map_err(|error| MobileUpdateDownloadError::Fallback(error.to_string()))?;
+        let status = response.status();
+        if !status.is_success() {
+            let text = response.text().unwrap_or_default();
+            let payload: serde_json::Value =
+                serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+            return Err(MobileUpdateDownloadError::Fallback(
+                hint(&payload).unwrap_or_else(|| format!("HTTP {}", status.as_u16())),
+            ));
+        }
+        if response
+            .content_length()
+            .is_some_and(|length| length != expected_size)
+        {
+            return Err(MobileUpdateDownloadError::Rejected(
+                "移动端安装包响应大小与桌面端验签清单不一致".into(),
+            ));
+        }
+
+        let destination =
+            mobile_update_cache_path(version).map_err(MobileUpdateDownloadError::Fallback)?;
+        let directory = destination
+            .parent()
+            .ok_or_else(|| MobileUpdateDownloadError::Fallback("移动端更新目录不存在".into()))?;
+        std::fs::create_dir_all(directory)
+            .map_err(|error| MobileUpdateDownloadError::Fallback(error.to_string()))?;
+        let part = destination.with_extension("apk.part");
+        let _ = std::fs::remove_file(&part);
+        let result = (|| {
+            let mut file = File::create(&part)
+                .map_err(|error| MobileUpdateDownloadError::Fallback(error.to_string()))?;
+            let mut total = 0u64;
+            let mut buffer = [0u8; 64 * 1024];
+            loop {
+                let read = response
+                    .read(&mut buffer)
+                    .map_err(|error| MobileUpdateDownloadError::Fallback(error.to_string()))?;
+                if read == 0 {
+                    break;
+                }
+                total += read as u64;
+                if total > expected_size {
+                    return Err(MobileUpdateDownloadError::Rejected(
+                        "移动端安装包大小超过桌面端验签清单".into(),
+                    ));
+                }
+                file.write_all(&buffer[..read])
+                    .map_err(|error| MobileUpdateDownloadError::Fallback(error.to_string()))?;
+            }
+            file.sync_all()
+                .map_err(|error| MobileUpdateDownloadError::Fallback(error.to_string()))?;
+            drop(file);
+            crate::system_files::verify_apk_update(&part, expected_sha256, expected_size)
+                .map_err(MobileUpdateDownloadError::Rejected)?;
+            if destination.exists() {
+                std::fs::remove_file(&destination)
+                    .map_err(|error| MobileUpdateDownloadError::Fallback(error.to_string()))?;
+            }
+            std::fs::rename(&part, &destination)
+                .map_err(|error| MobileUpdateDownloadError::Fallback(error.to_string()))?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&part);
+        }
+        result.map(|()| destination)
+    }
+
     /// 读取视频源文件供原生预览播放器使用；大文件允许更长的下载时间。
     pub fn fetch_asset_file_bytes(&self, asset_id: &str) -> Result<Vec<u8>, String> {
         self.get_bytes_with_timeout(
@@ -635,6 +762,16 @@ impl Client {
 
     pub fn fetch_style_frame_bytes(&self, style_id: &str) -> Result<Vec<u8>, String> {
         self.get_bytes(&format!("/api/v1/styles/{}/frame", q(style_id)))
+    }
+
+    /// 读取系统生成的素材标签；修改弹窗用这些标签还原实际生成参数。
+    pub fn fetch_asset_labels(&self, asset_id: &str) -> Result<Vec<AssetLabel>, String> {
+        self.get_tab(&format!("/api/v1/assets/{}/labels", q(asset_id)))
+    }
+
+    /// 读取生成该素材的原作业输入，补充 prompt 等未写成标签的参数。
+    pub fn fetch_job(&self, job_id: &str) -> Result<Job, String> {
+        self.get_data(&format!("/api/v1/jobs/{}", q(job_id)))
     }
 
     pub fn fetch_character_thumbnail_bytes(&self, character_id: &str) -> Result<Vec<u8>, String> {
@@ -718,6 +855,22 @@ impl Client {
                 .and_then(|data| data.get("value"))
                 .cloned();
         }
+        snap.review_auto_approve = self
+            .get_value("/api/v1/config/review/manual_import/resolve?scope=global")
+            .ok()
+            .and_then(|payload| {
+                payload
+                    .get("data")?
+                    .get("value")?
+                    .get("auto_approve")?
+                    .as_bool()
+            })
+            .unwrap_or(false);
+        snap.review_auto_check = self
+            .get_value("/api/v1/config/review/auto_check/resolve?scope=global")
+            .ok()
+            .and_then(|payload| payload.get("data")?.get("value")?.get("enabled")?.as_bool())
+            .unwrap_or(false);
         snap.cost_confirmation_enabled = self
             .get_value("/api/v1/config/cost/confirmation/resolve?scope=global")
             .ok()
@@ -785,12 +938,11 @@ impl Client {
                 .unwrap_or_default();
             if let Ok(payload) =
                 self.get_value(&format!("/api/v1/projects/{pid}/timeline{branch_query}"))
+                && let Some(data) = payload.get("data")
             {
-                if let Some(data) = payload.get("data") {
-                    snap.timeline_raw_doc = data.get("doc").cloned();
-                    if let Ok(tl) = serde_json::from_value::<TimelineResponse>(data.clone()) {
-                        snap.timeline = Some(tl);
-                    }
+                snap.timeline_raw_doc = data.get("doc").cloned();
+                if let Ok(tl) = serde_json::from_value::<TimelineResponse>(data.clone()) {
+                    snap.timeline = Some(tl);
                 }
             }
             match self.get_tab::<Export>(&format!("/api/v1/projects/{pid}/exports")) {
@@ -806,17 +958,17 @@ impl Client {
                 Ok(list) => snap.packs = list,
                 Err(e) => note_err(&mut snap, "工程包", e),
             }
-            if let Ok(payload) = self.get_value(&format!("/api/v1/projects/{pid}/blockout")) {
-                if let Some(data) = payload.get("data") {
-                    let raw = data
-                        .get("scene")
-                        .filter(|v| !v.is_null())
-                        .or_else(|| data.get("template"))
-                        .cloned();
-                    snap.blockout_raw_scene = raw;
-                    if let Ok(scene) = serde_json::from_value::<BlockoutResponse>(data.clone()) {
-                        snap.blockout = Some(scene);
-                    }
+            if let Ok(payload) = self.get_value(&format!("/api/v1/projects/{pid}/blockout"))
+                && let Some(data) = payload.get("data")
+            {
+                let raw = data
+                    .get("scene")
+                    .filter(|v| !v.is_null())
+                    .or_else(|| data.get("template"))
+                    .cloned();
+                snap.blockout_raw_scene = raw;
+                if let Ok(scene) = serde_json::from_value::<BlockoutResponse>(data.clone()) {
+                    snap.blockout = Some(scene);
                 }
             }
         }
@@ -1039,24 +1191,24 @@ impl Client {
             _ => {}
         }
 
-        if let Some(pid) = &effective_project {
-            if let Ok(sessions) = self.get_tab::<AgentSession>(&format!(
+        if let Some(pid) = &effective_project
+            && let Ok(sessions) = self.get_tab::<AgentSession>(&format!(
                 "/api/v1/agent/sessions?project_id={}&limit=50",
                 q(pid)
-            )) {
-                snap.agent_session_id = req
-                    .agent_session_id
-                    .as_ref()
-                    .filter(|id| sessions.iter().any(|s| &s.id == *id))
-                    .cloned()
-                    .or_else(|| sessions.first().map(|s| s.id.clone()));
-                snap.agent_sessions = sessions;
-                if let Some(id) = &snap.agent_session_id
-                    && let Ok(detail) =
-                        self.get_data::<AgentSessionDetail>(&format!("/api/v1/agent/sessions/{id}"))
-                {
-                    snap.agent_detail = Some(detail);
-                }
+            ))
+        {
+            snap.agent_session_id = req
+                .agent_session_id
+                .as_ref()
+                .filter(|id| sessions.iter().any(|s| &s.id == *id))
+                .cloned()
+                .or_else(|| sessions.first().map(|s| s.id.clone()));
+            snap.agent_sessions = sessions;
+            if let Some(id) = &snap.agent_session_id
+                && let Ok(detail) =
+                    self.get_data::<AgentSessionDetail>(&format!("/api/v1/agent/sessions/{id}"))
+            {
+                snap.agent_detail = Some(detail);
             }
         }
         if let Ok(asks) = self.get_tab::<AgentUserAsk>("/api/v1/agent/user-asks/pending") {
@@ -1110,11 +1262,16 @@ impl Client {
                 asset_id,
                 action,
                 note,
+                parameters,
             } => {
+                let mut body = serde_json::json!({ "action": action, "note": note });
+                if let Some(parameters) = parameters {
+                    body["parameters"] = parameters.clone();
+                }
                 self.request(
                     reqwest::Method::POST,
                     &format!("/api/v1/assets/{asset_id}/review"),
-                    Some(&serde_json::json!({ "action": action, "note": note })),
+                    Some(&body),
                 )?;
                 out.message = Some(format!("审阅已提交：{action}"));
             }
@@ -1122,6 +1279,7 @@ impl Client {
                 asset_ids,
                 action,
                 note,
+                parameters,
                 project_id,
             } => {
                 let mut body = serde_json::json!({
@@ -1129,6 +1287,9 @@ impl Client {
                     "action": action,
                     "note": note,
                 });
+                if let Some(parameters) = parameters {
+                    body["parameters"] = parameters.clone();
+                }
                 if let Some(pid) = project_id {
                     body["project_id"] = serde_json::Value::String(pid.clone());
                 }
@@ -1385,6 +1546,23 @@ impl Client {
                     "消息已发送".into()
                 });
             }
+            Action::ExecuteAgentCode {
+                session_id,
+                language,
+                code,
+                key,
+            } => {
+                let response: AgentExecuteResponse = self.post_data_with_timeout(
+                    &format!("/api/v1/agent/sessions/{session_id}/execute"),
+                    serde_json::json!({
+                        "language": language,
+                        "code": code,
+                    }),
+                    AGENT_EXECUTE_TIMEOUT,
+                )?;
+                out.agent_code_key = Some(key.clone());
+                out.agent_code_result = Some(response);
+            }
             Action::AnswerAgentUserAsk {
                 id,
                 selected,
@@ -1449,17 +1627,43 @@ impl Client {
                 )?;
                 out.message = Some("素材已导入当前工程".into());
             }
-            Action::PlatformLogin { id } => {
-                let data: serde_json::Value = self.post_data_with_timeout(
+            Action::PlatformLogin { id, project_id } => {
+                let mut body = serde_json::Map::new();
+                if let Some(project_id) = project_id {
+                    body.insert(
+                        "project_id".into(),
+                        serde_json::Value::String(project_id.clone()),
+                    );
+                }
+                let data: PlatformLoginStart = self.post_data_with_timeout(
                     &format!("/api/v1/platforms/{id}/login"),
-                    serde_json::json!({}),
+                    serde_json::Value::Object(body),
                     PLATFORM_LOGIN_TIMEOUT,
                 )?;
-                let link = data
-                    .get("login_url")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("本机浏览器");
+                let link = if data.login_url.is_empty() {
+                    "本机浏览器"
+                } else {
+                    data.login_url.as_str()
+                };
                 out.message = Some(format!("已打开登录：{link}"));
+                out.platform_login_platform = Some(id.clone());
+                out.platform_login_start = Some(data);
+            }
+            Action::PlatformLoginStatus {
+                platform,
+                session_id,
+            } => {
+                let payload = self
+                    .request(
+                        reqwest::Method::GET,
+                        &format!("/api/v1/platforms/{platform}/login/{session_id}"),
+                        None,
+                    )
+                    .map_err(|error| format!("读取平台登录状态失败：{error}"))?;
+                let data = payload.get("data").cloned().unwrap_or_default();
+                let status: PlatformLoginStatus = serde_json::from_value(data)
+                    .map_err(|error| format!("登录状态响应解析失败：{error}"))?;
+                out.platform_login_status = Some(status);
             }
             Action::PlatformLogout { id } => {
                 self.request(
@@ -1475,6 +1679,32 @@ impl Client {
                     serde_json::json!({}),
                 )?;
                 out.message = Some("平台数据已同步".into());
+            }
+            Action::SaveAgentSendMode { mode } => {
+                let mut value = self
+                    .get_value("/api/v1/config/desktop/default/resolve?scope=global")
+                    .ok()
+                    .and_then(|payload| payload.get("data")?.get("value").cloned())
+                    .and_then(|value| value.as_object().cloned())
+                    .unwrap_or_default();
+                value.insert(
+                    "agent_send_mode".into(),
+                    serde_json::Value::String(mode.clone()),
+                );
+                let payload = self.request(
+                    reqwest::Method::PUT,
+                    "/api/v1/config/desktop/default?scope=global",
+                    Some(&serde_json::json!({ "value": value })),
+                )?;
+                out.desktop_config = payload
+                    .get("data")
+                    .and_then(|data| data.get("value"))
+                    .cloned();
+                out.message = Some(if mode == "enter" {
+                    "Agent 输入框改为 Enter 发送".into()
+                } else {
+                    "Agent 输入框改为 Ctrl+Enter 发送".into()
+                });
             }
             Action::SaveCloseBehavior { tray } => {
                 let mut value = self
@@ -1497,6 +1727,36 @@ impl Client {
                     .and_then(|data| data.get("value"))
                     .cloned();
                 out.message = Some("关窗行为已保存".into());
+            }
+            Action::SaveReviewConfig { auto_approve } => {
+                self.request(
+                    reqwest::Method::PUT,
+                    "/api/v1/config/review/manual_import?scope=global",
+                    Some(&serde_json::json!({
+                        "value": { "auto_approve": auto_approve }
+                    })),
+                )?;
+                out.review_auto_approve = Some(*auto_approve);
+                out.message = Some(if *auto_approve {
+                    "手动导入后自动审阅通过".into()
+                } else {
+                    "手动导入后跳到审阅页".into()
+                });
+            }
+            Action::SaveReviewAutoCheck { enabled } => {
+                self.request(
+                    reqwest::Method::PUT,
+                    "/api/v1/config/review/auto_check?scope=global",
+                    Some(&serde_json::json!({
+                        "value": { "enabled": enabled }
+                    })),
+                )?;
+                out.review_auto_check = Some(*enabled);
+                out.message = Some(if *enabled {
+                    "已启用大模型自动检查（会消耗 Token）".into()
+                } else {
+                    "已关闭大模型自动检查".into()
+                });
             }
             Action::SaveDesktopConfig { value } => {
                 let payload = self.request(
@@ -1590,6 +1850,92 @@ impl Client {
                     "更新包已下载并校验".into()
                 });
             }
+            Action::ApplyMobileUpdate => {
+                let payload = self.request(
+                    reqwest::Method::POST,
+                    "/api/v1/update/apply?target=mobile",
+                    Some(&serde_json::json!({})),
+                )?;
+                let data = payload.get("data").cloned().unwrap_or_default();
+                let verified = data.get("signature").and_then(serde_json::Value::as_str)
+                    == Some("manifest_verified");
+                if !verified {
+                    return Err("桌面端尚未确认更新清单签名，已拒绝下载安装".into());
+                }
+                let version = data
+                    .get("version")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let status = self
+                    .request(reqwest::Method::GET, "/api/v1/update/status", None)
+                    .map_err(|error| format!("读取移动端更新地址失败：{error}"))?;
+                let mobile = status
+                    .get("data")
+                    .and_then(|value| value.get("mobile"))
+                    .filter(|value| value.is_object())
+                    .ok_or_else(|| "更新清单里没有移动端安装包".to_string())?;
+                let mobile_version = mobile
+                    .get("version")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let url = mobile
+                    .get("url")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| "更新清单里没有移动端安装包地址".to_string())?;
+                let sha256 = mobile
+                    .get("sha256")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| "更新清单缺少移动端安装包 SHA-256".to_string())?;
+                let size = mobile
+                    .get("size")
+                    .and_then(serde_json::Value::as_u64)
+                    .filter(|value| *value > 0)
+                    .ok_or_else(|| "更新清单缺少移动端安装包大小".to_string())?;
+                if !version.is_empty() && mobile_version != version {
+                    return Err(format!(
+                        "移动端安装包版本变化：{version} → {mobile_version}，请重新检查更新"
+                    ));
+                }
+                let display_version = if version.is_empty() {
+                    mobile_version.clone()
+                } else {
+                    version
+                };
+                match self.download_mobile_update(&mobile_version, sha256, size) {
+                    Ok(path) => {
+                        crate::system_files::verify_apk_update(&path, sha256, size)
+                            .map_err(|error| format!("移动端安装包校验失败：{error}"))?;
+                        match crate::system_files::install_verified_apk(&path) {
+                            Ok(()) => {
+                                out.message = Some(format!(
+                                    "已通过桌面端证书校验，正在安装移动端 v{display_version}"
+                                ));
+                            }
+                            Err(error) => {
+                                out.message = Some(mobile_update_browser_fallback(
+                                    url,
+                                    &error,
+                                    &display_version,
+                                )?);
+                            }
+                        }
+                    }
+                    Err(MobileUpdateDownloadError::Rejected(error)) => {
+                        return Err(format!("移动端安装包校验失败，已拒绝安装：{error}"));
+                    }
+                    Err(MobileUpdateDownloadError::Fallback(error)) => {
+                        out.message = Some(mobile_update_browser_fallback(
+                            url,
+                            &error,
+                            &display_version,
+                        )?);
+                    }
+                }
+            }
             Action::CreatePairingCode => {
                 let code: PairingCode =
                     self.post_data("/api/v1/devices/pairing-codes", serde_json::json!({}))?;
@@ -1607,7 +1953,7 @@ impl Client {
             }
             Action::RevokeDevice { id } => {
                 self.post_data::<serde_json::Value>(
-                    &format!("/api/v1/devices/{}/revoke", q(&id)),
+                    &format!("/api/v1/devices/{}/revoke", q(id)),
                     serde_json::json!({}),
                 )?;
                 out.message = Some("已撤销该设备".into());
@@ -1760,7 +2106,7 @@ impl Client {
                 self.request(
                     reqwest::Method::PUT,
                     &format!("/api/v1/characters/{id}"),
-                    Some(&card),
+                    Some(card),
                 )?;
                 out.created_character_id = Some(id.clone());
                 out.message = Some("角色卡已保存".into());
@@ -1802,8 +2148,8 @@ impl Client {
             Action::UpdateStyle { id, card } => {
                 self.request(
                     reqwest::Method::PUT,
-                    &format!("/api/v1/styles/{}", q(&id)),
-                    Some(&card),
+                    &format!("/api/v1/styles/{}", q(id)),
+                    Some(card),
                 )?;
                 out.created_style_id = Some(id.clone());
                 out.message = Some("风格卡已保存".into());
@@ -1811,7 +2157,7 @@ impl Client {
             Action::DeleteStyle { id } => {
                 self.request(
                     reqwest::Method::DELETE,
-                    &format!("/api/v1/styles/{}", q(&id)),
+                    &format!("/api/v1/styles/{}", q(id)),
                     None,
                 )?;
                 out.message = Some("风格卡已删除".into());
@@ -1845,8 +2191,8 @@ impl Client {
             Action::UpdateEffect { id, card } => {
                 self.request(
                     reqwest::Method::PUT,
-                    &format!("/api/v1/effects/{}", q(&id)),
-                    Some(&card),
+                    &format!("/api/v1/effects/{}", q(id)),
+                    Some(card),
                 )?;
                 out.created_effect_id = Some(id.clone());
                 out.message = Some("特效模板已保存".into());
@@ -1854,15 +2200,10 @@ impl Client {
             Action::DeleteEffect { id } => {
                 self.request(
                     reqwest::Method::DELETE,
-                    &format!("/api/v1/effects/{}", q(&id)),
+                    &format!("/api/v1/effects/{}", q(id)),
                     None,
                 )?;
                 out.message = Some("特效模板已删除".into());
-            }
-            Action::CompilePrompt { body } => {
-                let plan: PromptPlan = self.post_data("/api/v1/prompts/compile", body.clone())?;
-                out.prompt_plan = Some(plan);
-                out.message = Some("提示词已编译".into());
             }
             Action::PlatformPublish {
                 platform_id,
@@ -1997,10 +2338,10 @@ impl Client {
 }
 
 fn download_dir() -> std::path::PathBuf {
-    if let Ok(dir) = std::env::var("SDW_DOWNLOAD_DIR") {
-        if !dir.trim().is_empty() {
-            return std::path::PathBuf::from(dir);
-        }
+    if let Ok(dir) = std::env::var("SDW_DOWNLOAD_DIR")
+        && !dir.trim().is_empty()
+    {
+        return std::path::PathBuf::from(dir);
     }
     #[cfg(windows)]
     if let Ok(profile) = std::env::var("USERPROFILE") {
@@ -2011,6 +2352,35 @@ fn download_dir() -> std::path::PathBuf {
         return std::path::PathBuf::from(home).join("Downloads");
     }
     std::env::temp_dir().join("SDWorkflow-downloads")
+}
+
+fn mobile_update_cache_path(version: &str) -> Result<PathBuf, String> {
+    let safe: String = version
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_'))
+        .collect();
+    let safe = safe.trim_matches('.').trim();
+    let safe = if safe.is_empty() { "latest" } else { safe };
+    #[cfg(target_os = "android")]
+    let root = rune::android::cache_dir()
+        .ok_or_else(|| "Android 缓存目录尚未就绪".to_string())?
+        .join("updates");
+    #[cfg(not(target_os = "android"))]
+    let root = std::env::temp_dir().join("SDWorkflow-mobile-updates");
+    Ok(root.join(format!("SDWorkflow-{safe}.apk")))
+}
+
+fn mobile_update_browser_fallback(
+    url: &str,
+    direct_error: &str,
+    version: &str,
+) -> Result<String, String> {
+    crate::system_files::open_url(url).map_err(|browser_error| {
+        format!("直接下载安装失败（{direct_error}），回退浏览器也失败：{browser_error}")
+    })?;
+    Ok(format!(
+        "直接下载安装失败（{direct_error}），已改用浏览器下载移动端 v{version}"
+    ))
 }
 
 fn safe_download_name(filename: &str, id: &str) -> String {
@@ -2035,9 +2405,47 @@ fn fmt_upload_bytes(bytes: u64) -> String {
     }
 }
 
+#[cfg(target_os = "android")]
+fn android_runtime_config() -> Option<(String, Option<String>)> {
+    let files = rune::android::files_dir()?;
+    let raw = std::fs::read_to_string(files.join("rune-runtime.json")).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let base = value
+        .get("api_base")
+        .and_then(serde_json::Value::as_str)?
+        .trim()
+        .trim_end_matches('/')
+        .to_owned();
+    if !base.starts_with("http://") && !base.starts_with("https://") {
+        return None;
+    }
+    let token = value
+        .get("token")
+        .and_then(serde_json::Value::as_str)
+        .filter(|token| !token.is_empty())
+        .map(str::to_owned);
+    Some((base, token))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mobile_update_cache_path_cannot_escape_updates_directory() {
+        let path = mobile_update_cache_path("../../2.0.0-alpha.1+build").unwrap();
+        assert_eq!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some("SDWorkflow-2.0.0-alpha.1build.apk")
+        );
+        assert_eq!(
+            mobile_update_cache_path("../../")
+                .unwrap()
+                .file_name()
+                .and_then(|name| name.to_str()),
+            Some("SDWorkflow-latest.apk")
+        );
+    }
 
     #[test]
     fn send_agent_message_survives_slow_model_reply() {
@@ -2156,6 +2564,7 @@ mod tests {
         let out = client
             .execute(&Action::PlatformLogin {
                 id: "kuaishou".into(),
+                project_id: None,
             })
             .expect("slow browser startup should not be cut off");
         assert_eq!(
@@ -2434,22 +2843,6 @@ mod tests {
         client
             .execute(&Action::DeleteWorkflow { id: wf_id })
             .expect("delete workflow");
-
-        // 提示词编译
-        let plan = client
-            .execute(&Action::CompilePrompt {
-                body: serde_json::json!({
-                    "provider": "generic",
-                    "language": "zh",
-                    "subject": "雨夜里的女剑客",
-                    "action": "拔剑",
-                    "aspect_ratio": "16:9"
-                }),
-            })
-            .expect("compile prompt")
-            .prompt_plan
-            .expect("plan");
-        assert!(plan.positive.contains("雨夜里的女剑客"));
 
         // P 图导出新素材
         let img = image::RgbaImage::from_pixel(8, 8, image::Rgba([122, 162, 247, 255]));

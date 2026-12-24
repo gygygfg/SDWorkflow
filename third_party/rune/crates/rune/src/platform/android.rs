@@ -96,14 +96,27 @@ pub(crate) mod touch;
 mod touch_tests;
 
 #[cfg(target_os = "android")]
-pub(crate) use bridge::open_url;
-#[cfg(target_os = "android")]
 pub use dirs::{cache_dir, files_dir, set_app_dirs, set_cache_dir, set_files_dir};
 #[cfg(target_os = "android")]
 #[doc(hidden)]
 pub use host::jni_on_load;
 #[cfg(target_os = "android")]
 pub(crate) use host::{notify_opened, run, run_windows};
+
+/// Opens an `http://` or `https://` link in Android's default browser.
+///
+/// Uses the same `Intent.ACTION_VIEW` bridge as `Tx::open_url`, but is also usable from
+/// background API workers where no Rune `Tx` is available.
+#[cfg(target_os = "android")]
+pub fn open_url(url: &str) -> Result<(), String> {
+    bridge::open_url(url)
+}
+
+/// Hands a verified local APK path to the Android host's package installer.
+#[cfg(target_os = "android")]
+pub fn install_package(path: &str) -> Result<(), String> {
+    bridge::install_package(path)
+}
 
 /// `winit`'s Android backend links `android-activity`'s `NativeActivity` glue, whose exported
 /// `ANativeActivity_onCreate` calls `android_main`. Rune hosts Android apps through

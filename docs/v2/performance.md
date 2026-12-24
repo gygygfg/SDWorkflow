@@ -48,7 +48,7 @@ SDW_PERF_SOAK_SECS=0 scripts/perf.sh   # 只跑延迟基准
 
 覆盖的接口：`GET /projects`、`GET /projects/:id/assets`（首页 + 游标）、
 `GET /projects/:id/timeline`、`GET /jobs`、`GET /diagnostics`、
-`GET/POST /assets/:id/labels`、`POST /jobs` / `claim` / `complete`。
+`GET /assets/:id/labels`、系统标签写入（回收站/恢复）、`POST /jobs` / `claim` / `complete`。
 
 ## 已做的稳定性处理
 

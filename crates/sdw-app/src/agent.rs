@@ -49,15 +49,21 @@ const SUMMARY_MIN_CHARS: usize = 500;
 
 const SHARED_RULES: &str = "\
 规则：\n\
-1. 你只处理当前工程内的分支、素材、作业、时间轴、工作流和角色/风格资源；工具会自动绑定当前工程，不要传 project_id，也不要编造 ID 或结果。\n\
-2. 查询数据优先用 db_query 执行只读 SQL；只能访问当前工程资源，不要再查工程表或 sqlite_master。计算、解析 JSON、整理文本用 python_run。\n\
-3. 创建作业用 job_create；job_create 只代表排队，完成情况再用 db_query 查询 job 表。\n\
-4. 工具返回错误时，如实说明并给出下一步建议，不要把失败说成成功。\n\
-5. 工程由用户管理。你不能创建、改名、归档或删除工程，也不能切换或查看其他工程；用户要求管理工程时，调用 ui_guide 引导用户到「管理」或「新工程」入口。\n\
+1. 你只处理当前工作空间内的分支、素材、作业、时间轴、工作流、配置和角色/风格资源；工具会自动绑定当前工作空间，不要索要、猜测或输出内部 ID，也不要编造结果。\n\
+2. 数据读取和配置操作统一用 workspace：action=query 按表名、列和过滤条件读取，action=config_resolve 读取生效配置，action=model_config_set 修改模型路由；不要直接访问主数据库。\n\
+3. workspace action=shell 和 python_run 都会先拿到本次数据库副本，环境变量 SDW_DATABASE 指向该副本。你可以用 SQLite 读取或修改副本；命令成功后系统会检查表、字段和作用域，并原子合并。校验不通过时会返回明确原因并整批回滚。\n\
+4. 作业统一用 job：action=compile 编译提示词，action=create 创建并排队，action=update 修改已有作业并自动重新请求。job 的排队状态不代表已生成完成，可继续查询 job 表确认。\n\
+5. 工具返回错误时，如实说明并给出下一步建议，不要把失败说成成功。\n\
 6. 你不能替用户确认审阅或花费；这些只能由用户在界面操作。\n\
-7. 图片/视频作业会自动引用当前工程设定并做多轮提示词细化。当前工程尚未绑定风格卡且未填写画风时，系统会弹出 ask_user 让用户点选，用户选择后自动继续创建作业。\n\
+7. 图片/视频作业会自动引用当前设定并做多轮提示词细化。尚未绑定风格卡且未填写画风时，系统会弹出 ask_user 让用户点选，用户选择后自动继续创建作业。\n\
 8. 需要手把手引导用户操作界面时调用 ui_guide 编写引导脚本：selector 可直接写 data-guide-id/data-testid 的值或 CSS 选择器，instruction 是高亮旁边的文字，wait_for 可用 click/input/change/dblclick/hover/manual；不会代用户点击，用户可随时退出。\n\
-9. 回答使用中文，简洁、直接，必要时列步骤或表格。";
+9. 鼓励把可复用流程沉淀为 Python 脚本和工具，放到 scripts/、workflows/；工作流就是可重复执行的 Python 脚本，可直接读写 SDW_DATABASE 并管理脚本文件。\n\
+10. 回答使用中文，简洁、直接，必要时列步骤或表格。";
+const WORKSPACE_RULE: &str = "\
+11. 文件和脚本只能放在当前工作空间专属目录：python_run 与 shell 的当前目录都是该目录；\
+    查看/修改文件用 workspace 的 list/read/write action，只传相对路径，禁止绝对路径、.. 和跨目录访问。\
+    shell 只能使用工作区相对路径；不要试图读取或写入工作区外的文件。\
+    平台登录脚本在 platforms/<平台>/login.js，可在确认内容后更新；Cookie 登录态仍需真实浏览器完成。";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NewAgentSession {
@@ -133,8 +139,10 @@ pub struct AgentService {
     style_choices: Option<Arc<dyn StyleChoiceProvider>>,
     runs: Arc<StdMutex<HashMap<AgentSessionId, watch::Sender<bool>>>>,
     events: SharedEventSink,
-    error_logger: Option<Arc<dyn Fn(&str, serde_json::Value) + Send + Sync>>,
+    error_logger: Option<ErrorLogger>,
 }
+
+type ErrorLogger = Arc<dyn Fn(&str, serde_json::Value) + Send + Sync>;
 
 impl AgentService {
     pub fn new(
@@ -257,12 +265,12 @@ impl AgentService {
     pub fn create_session(&self, input: NewAgentSession) -> Result<AgentSession, AppError> {
         let project_id = input.project_id.ok_or_else(|| {
             AppError::Domain(sdw_domain::DomainError::validation(
-                "Agent 会话必须绑定当前工程，请先选择工程",
+                "Agent 会话必须绑定当前工作空间，请先选择",
             ))
         })?;
         self.projects
             .get(&project_id)?
-            .ok_or_else(|| AppError::not_found(format!("工程 {project_id} 不存在")))?;
+            .ok_or_else(|| AppError::not_found(format!("工作空间 {project_id} 不存在")))?;
         let session = AgentSession::new(
             AgentSessionId::new(),
             Some(project_id),
@@ -296,12 +304,12 @@ impl AgentService {
     ) -> Result<Page<AgentSession>, AppError> {
         let project_id = project_id.ok_or_else(|| {
             AppError::Domain(sdw_domain::DomainError::validation(
-                "Agent 会话列表必须指定当前工程",
+                "Agent 会话列表必须指定当前工作空间",
             ))
         })?;
         self.projects
             .get(&project_id)?
-            .ok_or_else(|| AppError::not_found(format!("工程 {project_id} 不存在")))?;
+            .ok_or_else(|| AppError::not_found(format!("工作空间 {project_id} 不存在")))?;
         let limit = clamp_limit(limit);
         let items = self
             .sessions
@@ -378,6 +386,64 @@ impl AgentService {
         tx.send(true).is_ok()
     }
 
+    /// 执行 Agent 输出里的受控代码块：Python 与工作区 Shell。
+    /// SQL 不能直接执行，必须由 Python/Shell 修改项目数据库副本并经系统合并。
+    pub fn execute_code_block(
+        &self,
+        session_id: AgentSessionId,
+        language: &str,
+        code: &str,
+    ) -> Result<serde_json::Value, AppError> {
+        let session = self.get_session(session_id)?;
+        let project_id = session.project_id.ok_or_else(|| {
+            AppError::Domain(sdw_domain::DomainError::validation(
+                "当前 Agent 会话没有绑定工作空间，不能执行代码",
+            ))
+        })?;
+        if code.trim().is_empty() {
+            return Err(AppError::Domain(sdw_domain::DomainError::validation(
+                "代码块内容为空",
+            )));
+        }
+        let language = language.trim().to_ascii_lowercase();
+        let (tool, arguments) = match language.as_str() {
+            "sql" | "sqlite" => (
+                "python_run",
+                json!({
+                    "code": sql_block_python(code),
+                    "timeout_ms": 15000
+                }),
+            ),
+            "shell" | "sh" | "bash" | "powershell" | "ps1" => (
+                "workspace",
+                json!({
+                    "action": "shell",
+                    "command": code,
+                    "timeout_ms": 30000
+                }),
+            ),
+            "python" | "py" | "python3" => (
+                "python_run",
+                json!({
+                    "code": code,
+                    "timeout_ms": 15000
+                }),
+            ),
+            other => {
+                return Err(AppError::Domain(sdw_domain::DomainError::validation(
+                    format!("不支持直接执行 {other} 代码块；仅支持 shell、python 与数据库副本 SQL"),
+                )));
+            }
+        };
+        self.tools
+            .execute(&project_id, tool, &arguments)
+            .map_err(|error| {
+                AppError::Domain(sdw_domain::DomainError::validation(format!(
+                    "代码块执行失败：{error}"
+                )))
+            })
+    }
+
     /// 运行一轮对话：落库用户消息 → 反复调用模型/工具 → 落库最终回答。
     pub async fn chat(
         &self,
@@ -416,7 +482,7 @@ impl AgentService {
             let session = self.get_session(session_id)?;
             if session.project_id.is_none() {
                 return Err(AppError::Domain(sdw_domain::DomainError::validation(
-                    "该会话未绑定工程，请先选择工程并新建会话",
+                    "该会话未绑定工作空间，请先选择并新建会话",
                 )));
             }
             let started = Instant::now();
@@ -520,10 +586,13 @@ impl AgentService {
                 Some(project_id) => self.projects.get(&project_id)?,
                 None => None,
             };
+            let workspace = session
+                .project_id
+                .and_then(|project_id| self.tools.workspace_context(&project_id));
             let mut prompt = Vec::with_capacity(history.len() + 3);
             prompt.push(AgentMessage::system(
                 session_id,
-                system_prompt(project.as_ref()),
+                system_prompt(project.as_ref(), workspace.as_deref()),
             ));
             if let Some(text) = &compacted {
                 prompt.push(AgentMessage::system(
@@ -726,7 +795,13 @@ impl AgentService {
                 .run_ask_user_tool(session, &call.arguments, cancel)
                 .await;
         }
-        if call.name == "job_create" {
+        if call.name == "job"
+            && call
+                .arguments
+                .get("action")
+                .and_then(serde_json::Value::as_str)
+                == Some("create")
+        {
             if let Err(result) = self
                 .ensure_generation_style(session, &call.arguments, cancel)
                 .await
@@ -772,7 +847,7 @@ impl AgentService {
                 return cancelled_tool_result();
             }
             let Some(project_id) = session.project_id else {
-                return json!({ "error": "该会话未绑定工程，无法执行工具" });
+                return json!({ "error": "该会话未绑定工作空间，无法执行工具" });
             };
             self.tools
                 .execute(&project_id, &call.name, &call.arguments)
@@ -840,7 +915,7 @@ impl AgentService {
     }
 
     /// 图片/视频生成前如果工程从未选过画风，系统直接挂起 ask_user，
-    /// 用户点选后写入项目设定，再继续执行原来的 job_create。
+    /// 用户点选后写入当前设定，再继续执行原来的 job create。
     async fn ensure_generation_style(
         &self,
         session: &AgentSession,
@@ -859,14 +934,14 @@ impl AgentService {
             .get(&project_id)
             .map_err(|error| {
                 json!({
-                    "error": format!("读取当前工程失败: {error}"),
-                    "tool": "job_create",
+                    "error": format!("读取当前工作空间失败: {error}"),
+                    "tool": "job",
                 })
             })?
             .ok_or_else(|| {
                 json!({
-                    "error": "当前工程不存在，无法创建生成作业",
-                    "tool": "job_create",
+                    "error": "当前工作空间不存在，无法创建生成作业",
+                    "tool": "job",
                 })
             })?;
         if !project.creative.visual_style_id.trim().is_empty()
@@ -880,14 +955,14 @@ impl AgentService {
         let options = styles.style_options(&project_id).map_err(|error| {
             json!({
                 "error": format!("读取风格卡失败: {error}"),
-                "tool": "job_create",
+                "tool": "job",
                 "requires_style": true,
             })
         })?;
         if options.is_empty() {
             return Err(json!({
-                "error": "当前工程没有可选风格卡，请先在「配置 → 风格卡」创建后再生成",
-                "tool": "job_create",
+                "error": "当前工作空间没有可选风格卡，请先在「配置 → 风格卡」创建后再生成",
+                "tool": "job",
                 "requires_style": true,
             }));
         }
@@ -899,9 +974,8 @@ impl AgentService {
                 project_id: Some(project_id),
                 kind: "visual_style".into(),
                 question: "开始生成前，请选择绘画风格".into(),
-                detail:
-                    "当前工程还没有选择画风。选择后会自动写入项目设定，并继续创建这次生成作业。"
-                        .into(),
+                detail: "当前工作空间还没有选择画风。选择后会自动保存，并继续创建这次生成作业。"
+                    .into(),
                 options: options.clone(),
                 multiple: false,
                 allow_cancel: true,
@@ -919,7 +993,7 @@ impl AgentService {
         else {
             return Err(json!({
                 "error": "用户未选择绘画风格，生成作业未创建",
-                "tool": "job_create",
+                "tool": "job",
                 "cancelled": true,
                 "requires_style": true,
                 "stop": true,
@@ -929,21 +1003,21 @@ impl AgentService {
         if !options.iter().any(|option| option.value == style_id) {
             return Err(json!({
                 "error": format!("所选风格卡不可用: {style_id}"),
-                "tool": "job_create",
+                "tool": "job",
                 "requires_style": true,
             }));
         }
         let exists = styles.style_exists(&style_id).map_err(|error| {
             json!({
                 "error": format!("校验风格卡失败: {error}"),
-                "tool": "job_create",
+                "tool": "job",
                 "requires_style": true,
             })
         })?;
         if !exists {
             return Err(json!({
                 "error": format!("风格卡 {style_id} 已不存在，请重新选择"),
-                "tool": "job_create",
+                "tool": "job",
                 "requires_style": true,
             }));
         }
@@ -953,14 +1027,14 @@ impl AgentService {
             .get(&project_id)
             .map_err(|error| {
                 json!({
-                    "error": format!("读取当前工程失败: {error}"),
-                    "tool": "job_create",
+                    "error": format!("读取当前工作空间失败: {error}"),
+                    "tool": "job",
                 })
             })?
             .ok_or_else(|| {
                 json!({
-                    "error": "当前工程不存在，无法保存绘画风格",
-                    "tool": "job_create",
+                    "error": "当前工作空间不存在，无法保存绘画风格",
+                    "tool": "job",
                 })
             })?;
         let mut creative: ProjectCreative = project.creative.clone();
@@ -968,13 +1042,13 @@ impl AgentService {
         project.update_creative(creative).map_err(|error| {
             json!({
                 "error": format!("保存绘画风格失败: {error}"),
-                "tool": "job_create",
+                "tool": "job",
             })
         })?;
         self.projects.update(&project).map_err(|error| {
             json!({
                 "error": format!("保存绘画风格失败: {error}"),
-                "tool": "job_create",
+                "tool": "job",
             })
         })?;
         self.events
@@ -1140,6 +1214,39 @@ impl AgentService {
             }),
         );
     }
+}
+
+fn sql_block_python(sql: &str) -> String {
+    let literal = serde_json::to_string(sql).unwrap_or_else(|_| "\"\"".to_string());
+    format!(
+        r#"import json, os, sqlite3
+sql = {literal}
+connection = sqlite3.connect(os.environ["SDW_DATABASE"])
+cursor = connection.cursor()
+try:
+    try:
+        cursor.execute(sql)
+        if cursor.description:
+            columns = [item[0] for item in cursor.description]
+            rows = cursor.fetchmany(501)
+            print(json.dumps({{"columns": columns, "rows": rows[:500], "truncated": len(rows) > 500}}, ensure_ascii=False, default=str))
+        else:
+            connection.commit()
+            print(json.dumps({{"changes": connection.total_changes}}, ensure_ascii=False))
+    except sqlite3.ProgrammingError as error:
+        if "one statement at a time" not in str(error):
+            raise
+        cursor.executescript(sql)
+        connection.commit()
+        print(json.dumps({{"changes": connection.total_changes}}, ensure_ascii=False))
+except Exception as error:
+    connection.rollback()
+    print(json.dumps({{"error": str(error)}}, ensure_ascii=False))
+    raise
+finally:
+    connection.close()
+"#
+    )
 }
 
 /// 计算需要丢弃多少条历史：对齐到完整“用户轮次”，保证 assistant.tool_calls
@@ -1340,7 +1447,7 @@ fn ask_user_spec() -> Result<ToolSpec, AppError> {
     ToolSpec::new(
         ASK_USER_TOOL,
         "暂停当前工具流程，向用户展示可点击选项并等待选择。需要用户拍板风格、方案或创作参数时使用；\
-         不要用它询问工程 ID，也不要代替花费确认。",
+         不要用它询问内部 ID，也不要代替花费确认。",
         json!({
             "type": "object",
             "properties": {
@@ -1387,7 +1494,7 @@ fn ask_user_spec() -> Result<ToolSpec, AppError> {
 fn subagent_spec() -> Result<ToolSpec, AppError> {
     ToolSpec::new(
         SUBAGENT_TOOL,
-        "把一个相对独立的子任务交给新的子 Agent 会话执行。子 Agent 共用当前工程和工具；\
+        "把一个相对独立的子任务交给新的子 Agent 会话执行。子 Agent 共用当前工作空间和工具；\
          适合拆分调研/整理/多步生成。不要在子任务里再无限拆分子任务。",
         serde_json::json!({
             "type": "object",
@@ -1464,10 +1571,9 @@ fn env_value(raw: &str) -> String {
 }
 
 fn project_environment_prompt(project: &sdw_domain::project::Project) -> String {
-    let mut out = String::from(
-        "当前项目环境变量（每轮从项目设定实时读取，修改后立即生效；空值表示未设置）：\n",
-    );
-    out.push_str("PROJECT_NAME=");
+    let mut out =
+        String::from("当前工作空间环境变量（每轮实时读取，修改后立即生效；空值表示未设置）：\n");
+    out.push_str("WORKSPACE_NAME=");
     out.push_str(&env_value(&project.name));
     out.push('\n');
     for (key, value) in project.creative.environment_variables() {
@@ -1479,14 +1585,20 @@ fn project_environment_prompt(project: &sdw_domain::project::Project) -> String 
     out
 }
 
-fn system_prompt(project: Option<&sdw_domain::project::Project>) -> String {
+fn system_prompt(
+    project: Option<&sdw_domain::project::Project>,
+    workspace: Option<&str>,
+) -> String {
     let profile = default_agent_identity();
     let environment = project
         .map(project_environment_prompt)
-        .unwrap_or_else(|| "当前项目环境变量：未绑定工程。".to_string());
+        .unwrap_or_else(|| "当前工作空间环境变量：未绑定。".to_string());
+    let workspace = workspace
+        .map(|path| format!("\n当前 Agent 工作空间目录：{path}"))
+        .unwrap_or_else(|| "\n当前会话未绑定工作空间，不能访问工作目录。".to_string());
     format!(
-        "{}\n\n{SHARED_RULES}\n\n{environment}\n工具已自动限定在用户当前打开的工程内；\
-         项目环境变量只代表当前工程，不要索要、猜测或输出工程 ID。",
+        "{}\n\n{SHARED_RULES}\n{WORKSPACE_RULE}\n\n{environment}{workspace}\n工具已自动限定在用户当前打开的工作空间内；\
+         环境变量只代表当前工作空间，不要索要、猜测或输出内部 ID。",
         profile.prompt
     )
 }
@@ -1920,7 +2032,8 @@ mod tests {
             Some(id) => id,
             None => {
                 let project =
-                    Project::new(ProjectId::new(), "当前工程", "/tmp/current-project").unwrap();
+                    Project::new(ProjectId::new(), "演示工作空间", "/tmp/current-workspace")
+                        .unwrap();
                 ProjectRepo::insert(projects.as_ref(), &project).unwrap();
                 project.id
             }
@@ -2006,8 +2119,9 @@ mod tests {
         let seen = f.model.seen.lock().unwrap();
         assert_eq!(seen.len(), 2);
         assert_eq!(seen[0][0].role.as_str(), "system");
-        assert!(seen[0][0].content.contains("当前工程"));
-        assert!(!seen[0][0].content.contains("工程 ID:"));
+        assert!(seen[0][0].content.contains("当前工作空间"));
+        assert!(!seen[0][0].content.contains("当前工程"));
+        assert!(!seen[0][0].content.contains("内部 ID:"));
         assert_eq!(
             f.tools.calls.lock().unwrap()[0],
             ("project_list".into(), json!({"limit": 10}))
@@ -2059,9 +2173,9 @@ mod tests {
         {
             let seen = f.model.seen.lock().unwrap();
             let system = &seen[0][0].content;
-            assert!(system.contains("PROJECT_GENRE=悬疑"));
-            assert!(system.contains("PROJECT_LOGLINE=雨夜里的最后一班地铁"));
-            assert!(system.contains("PROJECT_SCENES=雨夜天台,旧仓库"));
+            assert!(system.contains("WORKSPACE_GENRE=悬疑"));
+            assert!(system.contains("WORKSPACE_LOGLINE=雨夜里的最后一班地铁"));
+            assert!(system.contains("WORKSPACE_SCENES=雨夜天台,旧仓库"));
             assert!(!system.contains("PROJECT_ID="));
         }
 
@@ -2077,11 +2191,11 @@ mod tests {
         f.svc.chat(session, "再用新设定").await.unwrap();
         let seen = f.model.seen.lock().unwrap();
         let system = &seen[1][0].content;
-        assert!(system.contains("PROJECT_GENRE=科幻"));
-        assert!(system.contains("PROJECT_LOGLINE=星港失联"));
-        assert!(system.contains("PROJECT_PREMISE=第一行\\n第二行"));
-        assert!(system.contains("PROJECT_SCENES=星港"));
-        assert!(!system.contains("PROJECT_GENRE=悬疑"));
+        assert!(system.contains("WORKSPACE_GENRE=科幻"));
+        assert!(system.contains("WORKSPACE_LOGLINE=星港失联"));
+        assert!(system.contains("WORKSPACE_PREMISE=第一行\\n第二行"));
+        assert!(system.contains("WORKSPACE_SCENES=星港"));
+        assert!(!system.contains("WORKSPACE_GENRE=悬疑"));
     }
 
     #[tokio::test]
@@ -2707,11 +2821,13 @@ mod tests {
             .id;
         let outcome = f.svc.chat(session, "云端问题").await.unwrap();
         assert_eq!(outcome.messages.last().unwrap().content, "云端完成");
-        let asks = f.gate.asks.lock().unwrap();
-        assert_eq!(asks.len(), 1);
-        assert_eq!(asks[0].estimate.total, 2.0);
-        assert!(asks[0].summary.contains("第 1 轮"));
-        assert!(!asks[0].local_available);
+        {
+            let asks = f.gate.asks.lock().unwrap();
+            assert_eq!(asks.len(), 1);
+            assert_eq!(asks[0].estimate.total, 2.0);
+            assert!(asks[0].summary.contains("第 1 轮"));
+            assert!(!asks[0].local_available);
+        }
 
         let f = fixture_with_cost(
             None,

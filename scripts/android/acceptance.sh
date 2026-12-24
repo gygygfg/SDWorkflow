@@ -1,18 +1,17 @@
 #!/usr/bin/env bash
 # Android 真机/模拟器验收：起本地 sdwd --lan --insecure-lan -> 装 APK -> 带 server_url 启动 ->
-# 等 logcat 里的 ui_ready -> 截图 -> 清理。
+# 等 Rune 原生界面在 logcat 里的 ui_ready -> 截图 -> 清理。
 #
 #   scripts/android/acceptance.sh
 #   scripts/android/acceptance.sh --url http://192.168.1.10:8801      # 真机连电脑
 #   scripts/android/acceptance.sh --no-emulator --serial <serial>     # 用已连接设备
 #   scripts/android/acceptance.sh --apk dist/android/xxx.apk --no-server
 #
-# 依赖：Android SDK（adb + emulator + AVD sdw-test）、本地 ui/dist、bash。
+# 依赖：Android SDK（adb + emulator + AVD sdw-test）、本地 sdwd 构建产物、bash。
 set -euo pipefail
 
 cd "$(dirname "$0")/../.."
 ROOT="$(pwd)"
-VERSION="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2 || echo 2.0.0-alpha.1)"
 
 APK=""
 APK_FROM_ARG=0
@@ -46,6 +45,15 @@ done
 fail() { echo "ANDROID ACCEPTANCE FAIL: $*" >&2; exit 1; }
 step() { echo "[android-acceptance] $*"; }
 
+latest_apk_for_mode() {
+  local mode="$1"
+  if [ -n "${SDW_VERSION:-}" ] && [ -f "$ROOT/dist/android/SDWorkflow-${SDW_VERSION}-${mode}.apk" ]; then
+    printf '%s\n' "$ROOT/dist/android/SDWorkflow-${SDW_VERSION}-${mode}.apk"
+    return 0
+  fi
+  ls -1t "$ROOT/dist/android"/SDWorkflow-*-"${mode}".apk 2>/dev/null | head -1 || true
+}
+
 # ---- SDK / adb ----
 SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
 if [ -z "$SDK" ]; then
@@ -67,8 +75,8 @@ exec > >(tee -a "$LOG") 2>&1
 # ---- APK ----
 if [ -z "$APK" ]; then
   for mode in release debug; do
-    candidate="$ROOT/dist/android/SDWorkflow-${VERSION}-${mode}.apk"
-    if [ -f "$candidate" ]; then
+    candidate="$(latest_apk_for_mode "$mode")"
+    if [ -n "$candidate" ] && [ -f "$candidate" ]; then
       APK="$candidate"
       break
     fi
@@ -99,7 +107,6 @@ trap cleanup EXIT
 server_up() { curl -fsS --max-time 2 "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; }
 
 if [ "$START_SERVER" = 1 ] && ! server_up; then
-  [ -f ui/dist/index.html ] || fail "ui/dist 不存在，先 npm --prefix ui run build"
   BIN="$ROOT/target/release/sdwd"
   if [ ! -x "$BIN" ]; then
     BIN="$ROOT/target/debug/sdwd"
@@ -171,7 +178,7 @@ apk_matches_device() {
   local file="$1"
   local abi
   for abi in $device_abis; do
-    if unzip -Z1 "$file" 2>/dev/null | grep "^lib/$abi/" >/dev/null; then
+    if unzip -Z1 "$file" 2>/dev/null | grep -qx "lib/$abi/libsdw_android.so"; then
       return 0
     fi
   done
@@ -183,8 +190,8 @@ if [ -n "$device_abis" ] && ! apk_matches_device "$APK"; then
   fi
   selected=""
   for mode in release debug; do
-    candidate="$ROOT/dist/android/SDWorkflow-${VERSION}-${mode}.apk"
-    if [ -f "$candidate" ] && apk_matches_device "$candidate"; then
+    candidate="$(latest_apk_for_mode "$mode")"
+    if [ -n "$candidate" ] && [ -f "$candidate" ] && apk_matches_device "$candidate"; then
       selected="$candidate"
       break
     fi
@@ -226,14 +233,14 @@ fi
   fi
 }
 
-# 边界：非法地址必须停在设置页，不能去加载 /ui/。
+# 边界：非法地址必须停在设置页，不能切到 Rune。
 step "边界：非法地址应停在设置页"
 "$ADB" -s "$SERIAL" logcat -c
 "$ADB" -s "$SERIAL" shell am force-stop com.sdworkflow.app
 "$ADB" -s "$SERIAL" shell am start -n com.sdworkflow.app/.MainActivity -e server_url "ftp://bad" >/dev/null 2>&1 || true
 invalid_ok=0
 for _ in $(seq 1 40); do
-  "$ADB" -s "$SERIAL" logcat -d -s SDWorkflow:I >"$ART/logcat-invalid.txt" 2>/dev/null || true
+  "$ADB" -s "$SERIAL" logcat -d -s SDWorkflow:I Rune:I >"$ART/logcat-invalid.txt" 2>/dev/null || true
   if grep -q 'connect_error invalid_url' "$ART/logcat-invalid.txt"; then
     invalid_ok=1
     break
@@ -241,12 +248,12 @@ for _ in $(seq 1 40); do
   sleep 0.5
 done
 [ "$invalid_ok" = 1 ] || fail "非法地址没有拒绝（缺 connect_error invalid_url 日志）"
-if grep -q 'page_loaded' "$ART/logcat-invalid.txt"; then
-  fail "非法地址仍然加载了页面"
+if grep -qE 'rune_ready|ui_ready text=' "$ART/logcat-invalid.txt"; then
+  fail "非法地址仍然切到了 Rune 界面"
 fi
 step "非法地址已拒绝"
 
-step "打开: $URL/ui/"
+step "连接并打开 Rune: $URL"
 
 "$ADB" -s "$SERIAL" logcat -c
 "$ADB" -s "$SERIAL" shell am force-stop com.sdworkflow.app
@@ -257,27 +264,27 @@ step "打开: $URL/ui/"
 LOGDUMP="$ART/logcat.txt"
 ready=0
 for _ in $(seq 1 "$TIMEOUT"); do
-  "$ADB" -s "$SERIAL" logcat -d -s SDWorkflow:I >"$LOGDUMP" 2>/dev/null || true
+  "$ADB" -s "$SERIAL" logcat -d -s SDWorkflow:I Rune:I >"$LOGDUMP" 2>/dev/null || true
   if grep -qE 'ui_ready text=[1-9][0-9]*' "$LOGDUMP"; then
     ready=1
     break
   fi
-  if grep -q 'page_error' "$LOGDUMP"; then
-    grep 'page_error' "$LOGDUMP" | tail -3
-    fail "页面加载失败（page_error）"
+  if grep -qE 'rune_init_failed|p2p_recovery_failed|connect_error' "$LOGDUMP"; then
+    grep -E 'rune_init_failed|p2p_recovery_failed|connect_error' "$LOGDUMP" | tail -3
+    fail "Rune 原生界面启动或连接失败"
   fi
   sleep 1
 done
 if [ "$ready" != 1 ]; then
   tail -20 "$LOGDUMP" || true
-  fail "等不到 ui_ready（$TIMEOUT 秒），WebView 可能没渲染或地址不通"
+  fail "等不到 ui_ready（$TIMEOUT 秒），Rune 原生界面可能没渲染或地址不通"
 fi
-grep -E 'connect |page_loaded|ui_ready' "$LOGDUMP" | tail -5
+grep -E 'connect |rune_ready|ui_ready' "$LOGDUMP" | tail -5
 step "ui_ready"
 
 # ---- 截图 ----
-# 无窗口模拟器偶尔会抓到 WebView 还没合成的一帧（整屏黑），多抓几次取最大的。
-SHOT="$ART/android-webview.png"
+# 无窗口模拟器偶尔会抓到 Rune 还没合成的一帧（整屏黑），多抓几次取最大的。
+SHOT="$ART/android-rune.png"
 size=0
 sleep 2
 for i in 1 2 3 4 5; do

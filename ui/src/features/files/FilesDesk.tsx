@@ -191,7 +191,7 @@ export function FilesDesk({
 								</div>
 								<div>
 									<b>{summary.data?.data.rework ?? "—"}</b>
-									<span>返工</span>
+									<span>修改</span>
 								</div>
 								<div>
 									<b>{summary.data?.data.rejected ?? "—"}</b>

@@ -1,3 +1,4 @@
+import java.io.File
 import java.util.Properties
 
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
@@ -29,6 +30,20 @@ val requestedAbis = envOrDefault("SDW_ANDROID_ABIS")
     .map(String::trim)
     .filter(String::isNotEmpty)
 val debugBuild = findProperty("sdwAndroidDebug")?.toString() == "1"
+val cargoVersionName = rootProject.file("../Cargo.toml")
+    .readLines()
+    .firstOrNull { it.trimStart().startsWith("version") && '=' in it }
+    ?.substringAfter('"')
+    ?.substringBefore('"')
+    ?.takeIf { it.isNotBlank() }
+    ?: "2.0.0-alpha.1"
+val androidVersionName = System.getenv("SDW_VERSION")
+    ?.trim()
+    .orEmpty()
+    .ifBlank { cargoVersionName }
+require(androidVersionName == cargoVersionName || androidVersionName.startsWith("$cargoVersionName+")) {
+    "Android 版本必须复用工作区版本 $cargoVersionName，当前为 $androidVersionName"
+}
 val androidAbis = requestedAbis.ifEmpty {
     // 交付包只带主流 arm64；调试构建保留模拟器与旧机 ABI。
     if (debugBuild) {
@@ -37,19 +52,37 @@ val androidAbis = requestedAbis.ifEmpty {
         listOf("arm64-v8a")
     }
 }
+val configuredNdkPath = listOf(
+    System.getenv("ANDROID_NDK_LATEST_HOME"),
+    System.getenv("ANDROID_NDK_HOME"),
+).firstOrNull { path ->
+    !path.isNullOrBlank() && File(path, "source.properties").isFile
+}
+val configuredNdkVersion = configuredNdkPath
+    ?.let { File(it, "source.properties") }
+    ?.readLines()
+    ?.firstOrNull { line -> line.trim().startsWith("Pkg.Revision") }
+    ?.substringAfter('=')
+    ?.trim()
+    ?.takeIf { version -> version.isNotEmpty() }
 
 android {
     namespace = "com.sdworkflow.app"
     compileSdk = 34
     // zipalign -P 16 从 Build-Tools 35 开始提供；旧工具链无法生成 16 KB 页对齐 APK。
     buildToolsVersion = "35.0.0"
+    if (configuredNdkPath != null && configuredNdkVersion != null) {
+        ndkPath = configuredNdkPath
+        ndkVersion = configuredNdkVersion
+    }
 
     defaultConfig {
         applicationId = "com.sdworkflow.app"
-        minSdk = 24
+        // Rune 的 Android 宿主与 MediaCodec/MediaPlayer 路径以 API 26 为最低版本。
+        minSdk = 26
         targetSdk = 34
         versionCode = 2
-        versionName = "2.0.0-alpha.1"
+        versionName = androidVersionName
         buildConfigField("String", "P2P_COORD", "\"$escapedP2pCoord\"")
         ndk {
             abiFilters += androidAbis
@@ -60,10 +93,23 @@ android {
         buildConfig = true
     }
 
+    sourceSets {
+        getByName("main") {
+            // 直接编译 Rune 官方 RuneView / 输入法 / MediaCodec 宿主，不复制第三方源码。
+            java.srcDir(rootProject.file("../third_party/rune/crates/rune/android/src/main/java"))
+            // libsdw_android.so 由 scripts/android/build-apk.sh 交叉编译到 target/，不进源码树。
+            jniLibs.srcDir(rootProject.file("../target/android/jniLibs"))
+        }
+    }
+
     packaging {
         jniLibs {
-            // 未压缩 .so 才能由 zipalign 按 16 KB 页边界对齐；Android 直接 mmap 加载。
-            useLegacyPackaging = false
+            // APK 内压缩 .so，安装时由系统解压；ELF 段已在 NDK 编译时按 16 KB 对齐。
+            useLegacyPackaging = true
+            // Rune 原生库已在 build-apk.sh 中由 NDK llvm-strip 处理，避免 AGP 二次 strip 告警。
+            keepDebugSymbols += "**/libsdw_android.so"
+            // JNA 已自带精简库，AGP 的符号裁剪会对其产生假告警；仅相差约 13 KB。
+            keepDebugSymbols += "**/libjnidispatch.so"
         }
         resources {
             // computer.iroh 的通用 JAR 同时带桌面宿主库；Android 包只保留 lib/<android-abi>/。
@@ -124,5 +170,7 @@ dependencies {
     // 本地二维码扫描，不依赖 Google Play 服务。
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
     implementation("androidx.activity:activity-ktx:1.9.2")
+    // FileProvider 用于把已校验的缓存 APK 以只读 URI 交给系统安装器。
+    implementation("androidx.core:core-ktx:1.13.1")
     testImplementation("junit:junit:4.13.2")
 }

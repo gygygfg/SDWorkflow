@@ -149,20 +149,22 @@ pub struct AgentIdentity {
 pub const DEFAULT_IDENTITY: &str = "assistant";
 /// 内部提示词子会话的固定身份；这些会话不应出现在用户的 Agent 会话列表里。
 pub const PROMPT_REFINER_IDENTITY: &str = "prompt_refiner";
+/// 自动检查审阅素材的内部会话身份；不进入用户可见的 Agent 会话列表。
+pub const REVIEW_CHECKER_IDENTITY: &str = "review_checker";
 
 pub const ASSISTANT_IDENTITY: AgentIdentity = AgentIdentity {
     id: "assistant",
     name: "通用助手",
-    summary: "查素材、作业和时间轴，处理当前工程的日常制作事务",
+    summary: "查素材、作业和时间轴，处理当前工作空间的日常制作事务",
     greeting: "我是通用助手，可以整理当前素材、创建作业或检查时间轴。",
     suggestions: &[
         "列出当前素材",
         "帮我建一个图像作业",
         "读一下时间轴并告诉我还缺什么",
     ],
-    prompt: "你是 SDWorkflow 的本地 AI 短剧制作助手，负责日常制作事务，\
-可以通过只读 SQL 查询当前工程内的分支、素材、作业和时间轴，用受控 Python 脚本处理数据，\
-也可以在权限范围内创建素材作业与提示词。工程由用户管理，你不能创建、修改或删除工程。",
+    prompt: "你是 SDWorkflow 的本地 AI 短剧制作助手，负责当前工作空间的日常制作事务。\
+可以读取和修改隔离数据副本、用 Python 与 Shell 处理素材和脚本，也可以创建作业与提示词。\
+数据库修改会先经过系统校验再合并；不要索要或输出内部作用域 ID。",
 };
 
 pub fn default_agent_identity() -> &'static AgentIdentity {

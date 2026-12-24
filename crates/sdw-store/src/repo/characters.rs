@@ -17,13 +17,13 @@ fn row_to_card(row: &rusqlite::Row<'_>) -> rusqlite::Result<CharacterCard> {
     })?;
     let project_id = row
         .get::<_, Option<String>>(2)?
-        .map(|raw| parse_id::<ProjectId>(raw))
+        .map(parse_id::<ProjectId>)
         .transpose()?;
     let refs: String = row.get(8)?;
     let turnarounds: String = row.get(9)?;
     let thumbnail = row
         .get::<_, Option<String>>(10)?
-        .map(|raw| parse_id::<AssetId>(raw))
+        .map(parse_id::<AssetId>)
         .transpose()?;
     Ok(CharacterCard {
         id: parse_id::<CharacterId>(row.get(0)?)?,

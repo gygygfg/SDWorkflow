@@ -1,27 +1,30 @@
 //! Agent 工具面：schema + 注册表 + 执行。
 //!
-//! 默认只保留少量受控动作：工程内只读 SQL、Python 脚本、创建作业、编译提示词与
-//! 合并配置。普通数据读取交给 `db_query`，计算和文本处理交给 `python_run`。
+//! 默认只保留少量受控动作：工作区读写/Shell、数据库副本、作业编排与 Python 脚本。
+//! 数据库写入先落在隔离副本，合并前逐表校验并强制绑定当前作用域。
 //! 归档/删除/审阅/花费确认不暴露给 Agent。
 
 mod python;
+mod shell;
 
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
 use thiserror::Error;
 
 use sdw_app::config::ConfigService;
 use sdw_app::job::{JobService, NewJob};
-use sdw_app::ports::{ReadOnlySql, ToolExecutor};
+use sdw_app::ports::{AgentDatabase, ToolExecutor};
 use sdw_app::project::ProjectService;
 use sdw_app::prompt::PromptService;
-use sdw_app::AppError;
+use sdw_app::workspace::ProjectWorkspace;
 use sdw_domain::agent::ToolSpec;
-use sdw_domain::config::ConfigScope;
-use sdw_domain::ids::ProjectId;
+use sdw_domain::ids::{JobId, ProjectId};
 use sdw_domain::job::JobKind;
 use sdw_domain::prompt::PromptRequest;
 
@@ -37,12 +40,75 @@ pub enum ToolError {
     Failed(String),
 }
 
+struct DatabaseCopy {
+    workspace: PathBuf,
+    mirror: PathBuf,
+    baseline: PathBuf,
+}
+
+impl Drop for DatabaseCopy {
+    fn drop(&mut self) {
+        cleanup_sqlite(&self.mirror);
+        cleanup_sqlite(&self.baseline);
+    }
+}
+
 pub struct ToolRegistry {
     projects: Arc<ProjectService>,
     jobs: Arc<JobService>,
     prompts: Arc<PromptService>,
     config: Arc<ConfigService>,
-    sql: Arc<dyn ReadOnlySql>,
+    database: Arc<dyn AgentDatabase>,
+    home: PathBuf,
+}
+
+static DB_OPERATION_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_operation_id() -> String {
+    let seq = DB_OPERATION_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!("{}-{nanos}-{seq}", std::process::id())
+}
+
+fn cleanup_sqlite(path: &Path) {
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let target = if suffix.is_empty() {
+            path.to_path_buf()
+        } else {
+            path.with_file_name(format!(
+                "{}{suffix}",
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("agent.sqlite")
+            ))
+        };
+        let _ = fs::remove_file(target);
+    }
+}
+
+fn parse_filters(value: Option<&Value>) -> Result<BTreeMap<String, Value>, ToolError> {
+    let Some(value) = value else {
+        return Ok(BTreeMap::new());
+    };
+    if value.is_null() {
+        return Ok(BTreeMap::new());
+    }
+    let object = value
+        .as_object()
+        .ok_or_else(|| ToolError::InvalidArgs("filters 必须是 JSON 对象".into()))?;
+    let mut filters = BTreeMap::new();
+    for (column, item) in object {
+        if item.is_array() || item.is_object() {
+            return Err(ToolError::InvalidArgs(format!(
+                "filters.{column} 只支持字符串、数字、布尔值或 null"
+            )));
+        }
+        filters.insert(column.clone(), item.clone());
+    }
+    Ok(filters)
 }
 
 impl ToolRegistry {
@@ -51,14 +117,16 @@ impl ToolRegistry {
         jobs: Arc<JobService>,
         prompts: Arc<PromptService>,
         config: Arc<ConfigService>,
-        sql: Arc<dyn ReadOnlySql>,
+        database: Arc<dyn AgentDatabase>,
+        home: &Path,
     ) -> Self {
         Self {
             projects,
             jobs,
             prompts,
             config,
-            sql,
+            database,
+            home: home.to_path_buf(),
         }
     }
 
@@ -69,87 +137,301 @@ impl ToolRegistry {
         args: &Value,
     ) -> Result<Value, ToolError> {
         match name {
-            "job_create" => {
-                reject_explicit_project_arg(args)?;
-                let kind = required_str(args, "kind")?;
-                let kind =
-                    JobKind::parse(kind).map_err(|e| ToolError::InvalidArgs(e.to_string()))?;
-                let prompt = required_str(args, "prompt")?;
-                let mut input = json!({ "prompt": prompt });
-                if let Some(auto) = args.get("ai_refine").and_then(Value::as_bool) {
-                    input["ai_refine"] = json!(auto);
-                }
-                if let Some(rounds) = args.get("refine_rounds").and_then(Value::as_u64) {
-                    input["ai_refine_rounds"] = json!(rounds.clamp(1, 3));
-                }
-                let job = self
-                    .jobs
-                    .create(NewJob {
-                        project_id: *project_id,
-                        kind,
-                        input,
-                    })
-                    .map_err(failed)?;
-                Ok(json!({ "job": job }))
-            }
-            "prompt_compile" => {
-                reject_explicit_project_arg(args)?;
-                let mut request: PromptRequest = serde_json::from_value(
-                    args.get("request")
-                        .cloned()
-                        .ok_or_else(|| ToolError::InvalidArgs("缺少 request".into()))?,
-                )
-                .map_err(|e| ToolError::InvalidArgs(e.to_string()))?;
-                let project = self.projects.get(*project_id).map_err(failed)?;
-                request.project = Some(project.creative);
-                let plan = self.prompts.compile(&request).map_err(failed)?;
-                Ok(serde_json::to_value(plan).unwrap_or(Value::Null))
-            }
-            "config_resolve" => {
-                reject_explicit_project_arg(args)?;
-                let kind = required_str(args, "kind")?;
-                let name = required_str(args, "name")?;
-                let resolved = self
-                    .config
-                    .resolve(kind, name, Some(*project_id))
-                    .map_err(failed)?;
-                match resolved {
-                    Some(value) => Ok(json!({
-                        "value": value.value,
-                        "sources": value.sources
-                    })),
-                    None => Ok(json!({ "value": null, "sources": [] })),
-                }
-            }
-            "model_config_set" => self.set_model_config(project_id, args),
-            "db_query" => {
-                let sql = required_str(args, "sql")?;
-                let max_rows = max_rows(args)?;
-                let result = self
-                    .sql
-                    .query_for_project(project_id, sql, max_rows)
-                    .map_err(ToolError::Failed)?;
-                Ok(json!({
-                    "columns": result.columns,
-                    "rows": result.rows,
-                    "row_count": result.rows.len(),
-                    "truncated": result.truncated,
-                    "elapsed_ms": result.elapsed_ms
-                }))
-            }
-            "python_run" => {
-                let code = required_str(args, "code")?;
-                let timeout_ms = timeout_ms(args)?;
-                let result = python::run_python(code, Duration::from_millis(timeout_ms))
-                    .map_err(ToolError::Failed)?;
-                serde_json::to_value(result).map_err(|error| ToolError::Failed(error.to_string()))
-            }
+            "workspace" => self.execute_workspace(project_id, args),
+            "job" => self.execute_job(project_id, args),
+            "python_run" => self.run_python(project_id, args),
             "ui_guide" => {
                 let guide = ui_guide_script(args)?;
                 Ok(json!({ "guide": guide }))
             }
             other => Err(ToolError::Unknown(other.to_string())),
         }
+    }
+
+    fn execute_workspace(&self, project_id: &ProjectId, args: &Value) -> Result<Value, ToolError> {
+        reject_explicit_project_arg(args)?;
+        match required_str(args, "action")? {
+            "list" => {
+                let workspace = self.workspace(project_id)?;
+                workspace_list(&workspace, args)
+            }
+            "read" => {
+                let workspace = self.workspace(project_id)?;
+                workspace_read(&workspace, args)
+            }
+            "write" => {
+                let workspace = self.workspace(project_id)?;
+                workspace_write(&workspace, args)
+            }
+            "shell" => self.run_shell(project_id, args),
+            "query" => self.query_database(project_id, args),
+            "config_resolve" => self.resolve_config(project_id, args),
+            "model_config_set" => {
+                let mut cleaned = args
+                    .as_object()
+                    .cloned()
+                    .ok_or_else(|| ToolError::InvalidArgs("参数必须是 JSON 对象".into()))?;
+                cleaned.remove("action");
+                self.set_model_config(project_id, &Value::Object(cleaned))
+            }
+            other => Err(ToolError::InvalidArgs(format!(
+                "workspace action 不支持: {other}；可选 list/read/write/shell/query/config_resolve/model_config_set"
+            ))),
+        }
+    }
+
+    fn execute_job(&self, project_id: &ProjectId, args: &Value) -> Result<Value, ToolError> {
+        reject_explicit_project_arg(args)?;
+        match required_str(args, "action")? {
+            "create" => self.create_job(project_id, args),
+            "compile" => self.compile_prompt(project_id, args),
+            "update" => {
+                let id = required_str(args, "job_id")?
+                    .parse::<JobId>()
+                    .map_err(|error| ToolError::InvalidArgs(format!("job_id 不合法: {error}")))?;
+                let mut patch = args.get("input").cloned().unwrap_or_else(|| json!({}));
+                let object = patch
+                    .as_object_mut()
+                    .ok_or_else(|| ToolError::InvalidArgs("input 必须是 JSON 对象".into()))?;
+                if let Some(prompt) = args
+                    .get("prompt")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|prompt| !prompt.is_empty())
+                {
+                    object.insert("prompt".into(), json!(prompt));
+                }
+                if object.is_empty() {
+                    return Err(ToolError::InvalidArgs(
+                        "更新作业至少需要 input 或 prompt".into(),
+                    ));
+                }
+                let (job, previous) = self.jobs.revise(*project_id, id, patch).map_err(failed)?;
+                Ok(json!({
+                    "job": job,
+                    "revision_of": id,
+                    "previous_state": previous.state,
+                    "queued": true
+                }))
+            }
+            other => Err(ToolError::InvalidArgs(format!(
+                "job action 不支持: {other}；可选 create/compile/update"
+            ))),
+        }
+    }
+
+    fn create_job(&self, project_id: &ProjectId, args: &Value) -> Result<Value, ToolError> {
+        let kind = required_str(args, "kind")?;
+        let kind = JobKind::parse(kind).map_err(|e| ToolError::InvalidArgs(e.to_string()))?;
+        let prompt = required_str(args, "prompt")?;
+        let mut input = json!({ "prompt": prompt });
+        if let Some(auto) = args.get("ai_refine").and_then(Value::as_bool) {
+            input["ai_refine"] = json!(auto);
+        }
+        if let Some(rounds) = args.get("refine_rounds").and_then(Value::as_u64) {
+            input["ai_refine_rounds"] = json!(rounds.clamp(1, 3));
+        }
+        let job = self
+            .jobs
+            .create(NewJob {
+                project_id: *project_id,
+                kind,
+                input,
+            })
+            .map_err(failed)?;
+        Ok(json!({ "job": job }))
+    }
+
+    fn compile_prompt(&self, project_id: &ProjectId, args: &Value) -> Result<Value, ToolError> {
+        let mut request: PromptRequest = serde_json::from_value(
+            args.get("request")
+                .cloned()
+                .ok_or_else(|| ToolError::InvalidArgs("缺少 request".into()))?,
+        )
+        .map_err(|e| ToolError::InvalidArgs(e.to_string()))?;
+        let project = self.projects.get(*project_id).map_err(failed)?;
+        request.project = Some(project.creative);
+        let plan = self.prompts.compile(&request).map_err(failed)?;
+        Ok(serde_json::to_value(plan).unwrap_or(Value::Null))
+    }
+
+    fn resolve_config(&self, project_id: &ProjectId, args: &Value) -> Result<Value, ToolError> {
+        let kind = required_str(args, "kind")?;
+        let name = required_str(args, "name")?;
+        let resolved = self
+            .config
+            .resolve(kind, name, Some(*project_id))
+            .map_err(failed)?;
+        match resolved {
+            Some(value) => Ok(json!({
+                "value": sanitize_agent_model_config(&value.value),
+                "sources": value.sources
+            })),
+            None => Ok(json!({ "value": null, "sources": [] })),
+        }
+    }
+
+    fn query_database(&self, project_id: &ProjectId, args: &Value) -> Result<Value, ToolError> {
+        let table = required_str(args, "table")?;
+        let columns = match args.get("columns") {
+            None | Some(Value::Null) => None,
+            Some(Value::Array(items)) => {
+                let mut columns = Vec::with_capacity(items.len());
+                for item in items {
+                    let Some(column) = item.as_str() else {
+                        return Err(ToolError::InvalidArgs("columns 必须是字符串数组".into()));
+                    };
+                    columns.push(column.to_string());
+                }
+                Some(columns)
+            }
+            _ => {
+                return Err(ToolError::InvalidArgs("columns 必须是字符串数组".into()));
+            }
+        };
+        let filters = parse_filters(args.get("filters"))?;
+        let order_by = args
+            .get("order_by")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let descending = args
+            .get("descending")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let limit = max_rows(args)?;
+        let copy = self.prepare_database_copy(project_id)?;
+        let result = self
+            .database
+            .query_agent_database(
+                &copy.mirror,
+                &sdw_app::ports::AgentDatabaseQuery {
+                    table: table.to_string(),
+                    columns,
+                    filters,
+                    order_by: order_by.map(str::to_string),
+                    descending,
+                    limit,
+                },
+            )
+            .map_err(ToolError::Failed)?;
+        Ok(json!({
+            "columns": result.columns,
+            "rows": result.rows,
+            "row_count": result.rows.len(),
+            "truncated": result.truncated,
+            "elapsed_ms": result.elapsed_ms
+        }))
+    }
+
+    fn run_python(&self, project_id: &ProjectId, args: &Value) -> Result<Value, ToolError> {
+        let code = required_str(args, "code")?;
+        let timeout_ms = timeout_ms(args)?;
+        let copy = self.prepare_database_copy(project_id)?;
+        let database = copy
+            .mirror
+            .to_str()
+            .ok_or_else(|| ToolError::Failed("数据库副本路径不是有效 UTF-8".into()))?
+            .to_string();
+        let result = python::run_python_in_workspace_with_env(
+            code,
+            Duration::from_millis(timeout_ms),
+            &copy.workspace,
+            &[("SDW_DATABASE", database.as_str())],
+        )
+        .map_err(ToolError::Failed)?;
+        self.finish_database_run(project_id, &copy, result.ok, result)
+    }
+
+    fn run_shell(&self, project_id: &ProjectId, args: &Value) -> Result<Value, ToolError> {
+        let command = required_str(args, "command")?;
+        let timeout_ms = shell_timeout_ms(args);
+        let copy = self.prepare_database_copy(project_id)?;
+        let database = copy
+            .mirror
+            .to_str()
+            .ok_or_else(|| ToolError::Failed("数据库副本路径不是有效 UTF-8".into()))?
+            .to_string();
+        let result = shell::run_shell_in_workspace(
+            command,
+            Duration::from_millis(timeout_ms),
+            &copy.workspace,
+            &[("SDW_DATABASE", database.as_str())],
+        )
+        .map_err(ToolError::Failed)?;
+        self.finish_database_run(project_id, &copy, result.ok, result)
+    }
+
+    fn finish_database_run<T: serde::Serialize>(
+        &self,
+        project_id: &ProjectId,
+        copy: &DatabaseCopy,
+        succeeded: bool,
+        result: T,
+    ) -> Result<Value, ToolError> {
+        let mut output =
+            serde_json::to_value(result).map_err(|error| ToolError::Failed(error.to_string()))?;
+        if !succeeded {
+            output["database_merged"] = json!(false);
+            output["database_message"] = json!("命令未成功结束，本次数据库修改未合并");
+            return Ok(output);
+        }
+        let merged = self
+            .database
+            .merge_agent_database(project_id, &copy.mirror, &copy.baseline)
+            .map_err(|error| {
+                ToolError::Failed(format!("数据库修改未通过系统校验，已整批回滚：{error}"))
+            })?;
+        output["database_merged"] = json!(true);
+        output["database_changes"] = json!({
+            "rows": merged.changed_rows,
+            "tables": merged.tables
+        });
+        Ok(output)
+    }
+
+    fn workspace(&self, project_id: &ProjectId) -> Result<ProjectWorkspace, ToolError> {
+        ProjectWorkspace::open(&self.home, project_id).map_err(ToolError::Failed)
+    }
+
+    fn prepare_database_copy(&self, project_id: &ProjectId) -> Result<DatabaseCopy, ToolError> {
+        let workspace = self.workspace(project_id)?;
+        let database_dir = workspace.root().join("database");
+        fs::create_dir_all(&database_dir)
+            .map_err(|error| ToolError::Failed(format!("创建数据库副本目录失败：{error}")))?;
+        let id = next_operation_id();
+        let mirror = database_dir.join(format!("current-{id}.sqlite"));
+        let baseline_dir = self
+            .home
+            .join("state")
+            .join("agent-db-baselines")
+            .join(project_id.as_str());
+        fs::create_dir_all(&baseline_dir)
+            .map_err(|error| ToolError::Failed(format!("创建数据库基线目录失败：{error}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&baseline_dir, fs::Permissions::from_mode(0o700));
+        }
+        let baseline = baseline_dir.join(format!("baseline-{id}.sqlite"));
+        self.database
+            .export_agent_database(project_id, &mirror)
+            .map_err(ToolError::Failed)?;
+        if let Err(error) = fs::copy(&mirror, &baseline) {
+            cleanup_sqlite(&mirror);
+            cleanup_sqlite(&baseline);
+            return Err(ToolError::Failed(format!("保存数据库基线失败：{error}")));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&baseline, fs::Permissions::from_mode(0o600));
+        }
+        Ok(DatabaseCopy {
+            workspace: workspace.root().to_path_buf(),
+            mirror,
+            baseline,
+        })
     }
 
     fn set_model_config(&self, project_id: &ProjectId, args: &Value) -> Result<Value, ToolError> {
@@ -179,7 +461,7 @@ impl ToolRegistry {
         ];
         if object.contains_key("scope") || object.contains_key("project_id") {
             return Err(ToolError::InvalidArgs(
-                "model_config_set 自动作用于当前工程，不要传 scope 或 project_id".into(),
+                "模型配置自动作用于当前工作空间，不要显式传作用域字段".into(),
             ));
         }
         if let Some(unknown) = object
@@ -191,8 +473,7 @@ impl ToolRegistry {
             )));
         }
 
-        let scope = ConfigScope::Project;
-        let project_id = Some(*project_id);
+        let project_id = *project_id;
 
         let mut patch = Map::new();
         for field in [
@@ -239,31 +520,37 @@ impl ToolRegistry {
             ));
         }
 
-        let existing = match self.config.get("models", role, scope, project_id) {
-            Ok(item) => item.value,
-            Err(AppError::NotFound(_)) => Value::Object(Map::new()),
-            Err(error) => return Err(failed(error)),
-        };
-        let mut value = existing.as_object().cloned().ok_or_else(|| {
-            ToolError::Failed(format!("现有 models/{role} 配置不是对象，无法安全修改"))
-        })?;
-        value.extend(patch);
+        let copy = self.prepare_database_copy(&project_id)?;
+        self.database
+            .set_agent_model_config(&copy.mirror, role, &Value::Object(patch))
+            .map_err(ToolError::Failed)?;
+        let merged = self
+            .database
+            .merge_agent_database(&project_id, &copy.mirror, &copy.baseline)
+            .map_err(|error| {
+                ToolError::Failed(format!("模型配置修改未通过系统校验，已整批回滚：{error}"))
+            })?;
         let item = self
             .config
-            .set("models", role, scope, project_id, Value::Object(value))
+            .get(
+                "models",
+                role,
+                sdw_domain::config::ConfigScope::Project,
+                Some(project_id),
+            )
             .map_err(failed)?;
         let visible = sanitize_agent_model_config(&item.value);
-        let row_id = match (scope, project_id) {
-            (ConfigScope::Project, Some(_)) => format!("project:{role}"),
-            _ => format!("{}:{role}", scope.as_str()),
-        };
 
         Ok(json!({
             "role": role,
-            "scope": scope.as_str(),
             "value": visible,
-            "sql_table": "model_config",
-            "sql_row_id": row_id
+            "stored": true,
+            "synced_table": "model_config",
+            "database_merged": true,
+            "database_changes": {
+                "rows": merged.changed_rows,
+                "tables": merged.tables
+            }
         }))
     }
 }
@@ -281,85 +568,103 @@ impl ToolExecutor for ToolRegistry {
     ) -> Result<Value, String> {
         ToolRegistry::execute(self, project_id, name, arguments).map_err(|e| e.to_string())
     }
+
+    fn workspace_context(&self, project_id: &ProjectId) -> Option<String> {
+        self.workspace(project_id)
+            .ok()
+            .map(|workspace| workspace.root().to_string_lossy().into_owned())
+    }
 }
 
 fn static_specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
-            name: "job_create".into(),
-            description: "在当前工程内创建并排队作业（不代表已生成完成）；kind 支持 text/image/video/audio/other。图片/视频作业会自动引用当前工程设定并在执行前做多轮提示词细化（可用 ai_refine/refine_rounds 控制）。不要传 project_id。".into(),
+            name: "workspace".into(),
+            description: "当前工作空间的统一入口。action=query 用 table/columns/filters/order_by 做结构化读取，不接受 SQL；action=read/write/list 读写工作区文件；action=shell 在工作区运行受控 Shell；action=config_resolve 读取生效配置；action=model_config_set 修改模型路由。Shell 和 Python 会拿到一份隔离数据库副本，只有通过系统校验的改动才会合并。作用域由系统自动绑定。".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "kind": { "type": "string", "enum": ["text", "image", "video", "audio", "other"] },
-                    "prompt": { "type": "string" },
-                    "ai_refine": { "type": "boolean", "description": "是否在生成前让文本模型循环细化提示词；默认开启（局部重绘默认关闭）" },
-                    "refine_rounds": { "type": "integer", "minimum": 1, "maximum": 3, "default": 2 }
-                },
-                "required": ["kind", "prompt"],
-                "additionalProperties": false
-            }),
-        },
-        ToolSpec {
-            name: "prompt_compile".into(),
-            description: "编译提示词，返回 positive/negative/sections；自动注入当前工程创作设定、角色与风格信息。不要传 project_id。".into(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "request": { "type": "object" }
-                },
-                "required": ["request"],
-                "additionalProperties": false
-            }),
-        },
-        ToolSpec {
-            name: "config_resolve".into(),
-            description: "读取当前工程合并后的配置（默认→全局→当前工程）。不要传 project_id。".into(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "list",
+                            "read",
+                            "write",
+                            "shell",
+                            "query",
+                            "config_resolve",
+                            "model_config_set"
+                        ]
+                    },
+                    "path": { "type": "string", "description": "list/read/write 使用的工作区相对路径" },
+                    "content": { "type": "string", "description": "write 要写入的 UTF-8 文本" },
+                    "command": { "type": "string", "description": "shell 要执行的命令，只能引用工作区相对路径" },
+                    "timeout_ms": { "type": "integer", "minimum": 1000, "maximum": 30000, "default": 15000 },
+                    "table": {
+                        "type": "string",
+                        "enum": [
+                            "branch",
+                            "asset",
+                            "asset_label",
+                            "job",
+                            "timeline",
+                            "review_note",
+                            "workflow",
+                            "workflow_run",
+                            "character_card",
+                            "blockout_scene",
+                            "cost_usage",
+                            "export",
+                            "pack",
+                            "resource_card",
+                            "model_config",
+                            "config_item",
+                            "episode"
+                        ]
+                    },
+                    "columns": { "type": "array", "items": { "type": "string" } },
+                    "filters": { "type": "object" },
+                    "order_by": { "type": "string" },
+                    "descending": { "type": "boolean", "default": false },
+                    "max_rows": { "type": "integer", "minimum": 1, "maximum": 500, "default": 100 },
                     "kind": { "type": "string" },
-                    "name": { "type": "string" }
-                },
-                "required": ["kind", "name"],
-                "additionalProperties": false
-            }),
-        },
-        ToolSpec {
-            name: "model_config_set".into(),
-            description: "修改当前工程内某个模型角色的路由配置（text/image/video/vision/asr/audio），写入统一配置并同步到只读 SQL 镜像表 model_config。可配置 provider/base_url/model/timeout_secs/enabled/workflow/workflow_ref/call_method；不接受或回显任何 API Key 字段，已有环境变量名会保留。不要传 scope 或 project_id。".into(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
+                    "name": { "type": "string" },
                     "role": { "type": "string", "enum": ["text", "image", "video", "vision", "asr", "audio"] },
                     "provider": { "type": "string" },
                     "base_url": { "type": "string" },
                     "model": { "type": "string" },
                     "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 3600 },
-                    "enabled": { "type": "boolean", "description": "false 禁用，true 启用；未显式配置时自动启用" },
-                    "workflow": { "type": "object", "description": "ComfyUI 工作流 JSON" },
+                    "enabled": { "type": "boolean" },
+                    "workflow": { "type": "object" },
                     "workflow_ref": { "type": "string" },
                     "call_method": { "type": "string" }
                 },
-                "required": ["role"],
+                "required": ["action"],
                 "additionalProperties": false
             }),
         },
         ToolSpec {
-            name: "db_query".into(),
-            description: "执行当前工程范围内的只读 SQLite 查询。可用表：branch、asset、asset_label、job、timeline、review_note、workflow、workflow_run、character_card、resource_card、blockout_scene、model_config、project_export、project_pack、cost_usage、episode。所有表已自动过滤到当前工程并隐藏 project_id；model_config 只含当前工程覆盖项与 key_env 环境变量名，不含密钥明文。只允许单条 SELECT/WITH，禁止写入、DDL、PRAGMA、多语句和危险函数；工程表、全局配置、设备、跨工程数据和 sqlite_master 不可读。".into(),
+            name: "job".into(),
+            description: "作业统一入口。action=compile 编译提示词；action=create 创建并排队作业；action=update 修改指定作业并自动重新排队（运行中的旧执行会被取消，结果不会覆盖新版本）。图片/视频创建前会自动引用当前设定并细化提示词。作用域由系统自动绑定。".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "sql": { "type": "string", "description": "单条只读 SELECT 或 WITH 查询" },
-                    "max_rows": { "type": "integer", "minimum": 1, "maximum": 500, "default": 100 }
+                    "action": { "type": "string", "enum": ["create", "compile", "update"] },
+                    "kind": { "type": "string", "enum": ["text", "image", "video", "audio", "asr", "vision", "other"] },
+                    "prompt": { "type": "string" },
+                    "ai_refine": { "type": "boolean", "description": "是否在生成前让文本模型循环细化提示词；默认开启（局部重绘默认关闭）" },
+                    "refine_rounds": { "type": "integer", "minimum": 1, "maximum": 3, "default": 2 },
+                    "request": { "type": "object", "description": "compile 使用的 PromptRequest" },
+                    "job_id": { "type": "string", "description": "update 要修改的作业 ID" },
+                    "input": { "type": "object", "description": "update 时合并进原作业输入的对象" }
                 },
-                "required": ["sql"]
+                "required": ["action"],
+                "additionalProperties": false
             }),
         },
         ToolSpec {
             name: "python_run".into(),
-            description: "运行一段 Python 3 脚本，用于数据计算、JSON/文本处理和分析。脚本在临时目录执行，不继承应用密钥环境变量，默认 8 秒超时、stdout/stderr 各 32KB 上限。这是受控执行，不是完整 OS 沙箱。".into(),
+            description: "在当前工作区运行 Python 3 脚本。当前目录、HOME、TMP 都在工作区，环境变量 SDW_DATABASE 指向本次数据库副本；脚本可以像普通 SQLite 文件一样读取和修改副本，系统会在脚本成功后校验并合并，不合规会返回原因并整批回滚。脚本留在 scripts/，产物写到 outputs/；不继承应用密钥，默认 8 秒、最长 15 秒。".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -384,7 +689,7 @@ fn static_specs() -> Vec<ToolSpec> {
                         "items": {
                             "type": "object",
                             "properties": {
-                                "selector": { "type": "string", "description": "目标组件：可直接写 data-guide-id/data-testid 的值（如 new-project-name、editor-generate、tab-config），或 CSS 选择器（如 #new-project-name）" },
+                                "selector": { "type": "string", "description": "目标组件：可直接写 data-guide-id/data-testid 的值（如 editor-generate、tab-config），或 CSS 选择器（如 #editor-generate）" },
                                 "instruction": { "type": "string", "description": "高亮旁边显示的操作引导文字" },
                                 "wait_for": { "type": "string", "enum": ["click", "input", "change", "dblclick", "hover", "manual"], "default": "click", "description": "等待用户执行的动作；manual 表示等用户点「下一步」" },
                                 "placement": { "type": "string", "enum": ["auto", "top", "bottom", "left", "right"], "default": "auto" },
@@ -402,6 +707,125 @@ fn static_specs() -> Vec<ToolSpec> {
 
 fn failed(error: impl std::fmt::Display) -> ToolError {
     ToolError::Failed(error.to_string())
+}
+
+const WORKSPACE_TEXT_LIMIT: u64 = 512 * 1024;
+const WORKSPACE_ENTRY_LIMIT: usize = 300;
+
+fn workspace_list(workspace: &ProjectWorkspace, args: &Value) -> Result<Value, ToolError> {
+    let relative = args
+        .get("path")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .replace('\\', "/");
+    let path = workspace
+        .resolve(&relative, false)
+        .map_err(ToolError::InvalidArgs)?;
+    if !path.is_dir() {
+        return Err(ToolError::InvalidArgs(format!(
+            "工作区路径不是目录：{relative}"
+        )));
+    }
+    let mut entries = fs::read_dir(&path)
+        .map_err(|error| ToolError::Failed(format!("读取工作区目录失败：{error}")))?
+        .filter_map(Result::ok)
+        .collect::<Vec<_>>();
+    entries.sort_by_key(|entry| entry.file_name());
+    let truncated = entries.len() > WORKSPACE_ENTRY_LIMIT;
+    entries.truncate(WORKSPACE_ENTRY_LIMIT);
+    let mut items = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let file_type = entry.file_type().map_err(|error| {
+            ToolError::Failed(format!("读取工作区条目类型失败（{name}）：{error}"))
+        })?;
+        let (kind, size) = if file_type.is_dir() {
+            ("dir", None)
+        } else if file_type.is_file() {
+            ("file", entry.metadata().ok().map(|meta| meta.len()))
+        } else if file_type.is_symlink() {
+            ("symlink", None)
+        } else {
+            ("other", None)
+        };
+        items.push(json!({
+            "name": name,
+            "kind": kind,
+            "size": size,
+            "path": if relative.is_empty() {
+                name
+            } else {
+                format!("{relative}/{}", entry.file_name().to_string_lossy())
+            }
+        }));
+    }
+    Ok(json!({
+        "path": relative,
+        "entries": items,
+        "truncated": truncated
+    }))
+}
+
+fn workspace_read(workspace: &ProjectWorkspace, args: &Value) -> Result<Value, ToolError> {
+    let relative = required_str(args, "path")?;
+    let path = workspace
+        .resolve(relative, false)
+        .map_err(ToolError::InvalidArgs)?;
+    let metadata = fs::metadata(&path)
+        .map_err(|error| ToolError::Failed(format!("读取工作区文件信息失败：{error}")))?;
+    if !metadata.is_file() {
+        return Err(ToolError::InvalidArgs(format!(
+            "工作区路径不是文件：{relative}"
+        )));
+    }
+    if metadata.len() > WORKSPACE_TEXT_LIMIT {
+        return Err(ToolError::InvalidArgs(format!(
+            "文件超过 {}KB 上限",
+            WORKSPACE_TEXT_LIMIT / 1024
+        )));
+    }
+    let content = fs::read_to_string(&path)
+        .map_err(|error| ToolError::Failed(format!("文件不是有效 UTF-8 或读取失败：{error}")))?;
+    Ok(json!({
+        "path": relative.replace('\\', "/"),
+        "content": content,
+        "bytes": metadata.len()
+    }))
+}
+
+fn workspace_write(workspace: &ProjectWorkspace, args: &Value) -> Result<Value, ToolError> {
+    let relative = required_str(args, "path")?;
+    let content = args
+        .get("content")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ToolError::InvalidArgs("content 必须是字符串".into()))?;
+    if content.len() as u64 > WORKSPACE_TEXT_LIMIT {
+        return Err(ToolError::InvalidArgs(format!(
+            "写入内容超过 {}KB 上限",
+            WORKSPACE_TEXT_LIMIT / 1024
+        )));
+    }
+    let path = workspace
+        .resolve(relative, true)
+        .map_err(ToolError::InvalidArgs)?;
+    if path.is_dir() {
+        return Err(ToolError::InvalidArgs(format!(
+            "工作区路径是目录，不能写入：{relative}"
+        )));
+    }
+    fs::write(&path, content)
+        .map_err(|error| ToolError::Failed(format!("写入工作区文件失败：{error}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(json!({
+        "path": relative.replace('\\', "/"),
+        "bytes": content.len(),
+        "written": true
+    }))
 }
 
 fn required_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, ToolError> {
@@ -485,10 +909,17 @@ fn timeout_ms(args: &Value) -> Result<u64, ToolError> {
     Ok(value.clamp(1_000, 15_000))
 }
 
+fn shell_timeout_ms(args: &Value) -> u64 {
+    args.get("timeout_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(15_000)
+        .clamp(1_000, 30_000)
+}
+
 fn reject_explicit_project_arg(args: &Value) -> Result<(), ToolError> {
     if args.get("project_id").is_some() {
         return Err(ToolError::InvalidArgs(
-            "工程由用户管理；工具自动作用于当前工程，不要传 project_id".into(),
+            "作用域由系统自动绑定，不要显式传作用域字段".into(),
         ));
     }
     Ok(())
@@ -681,5 +1112,47 @@ mod tests {
         assert_eq!(sanitized["provider"], "ark");
         assert_eq!(sanitized["api_key_env"], "ARK_API_KEY");
         assert!(sanitized.get("api_key").is_none());
+    }
+
+    #[test]
+    fn workspace_tools_keep_projects_isolated_and_login_scripts_editable() {
+        let home =
+            std::env::temp_dir().join(format!("sdw-tools-workspaces-{}", std::process::id()));
+        let first = ProjectWorkspace::open(&home, &ProjectId::new()).unwrap();
+        let second = ProjectWorkspace::open(&home, &ProjectId::new()).unwrap();
+
+        let written = workspace_write(
+            &first,
+            &json!({
+                "path": "platforms/douyin/login.js",
+                "content": "window.__agentUpdated = true;"
+            }),
+        )
+        .unwrap();
+        assert_eq!(written["written"], true);
+        assert_eq!(
+            workspace_read(&first, &json!({"path": "platforms/douyin/login.js"})).unwrap()
+                ["content"],
+            "window.__agentUpdated = true;"
+        );
+        assert!(
+            workspace_read(&second, &json!({"path": "platforms/douyin/login.js"})).is_err(),
+            "另一个工程不能读取当前工程的登录脚本"
+        );
+        assert!(workspace_write(
+            &first,
+            &json!({"path": "../other/leak.txt", "content": "x"})
+        )
+        .is_err());
+        assert!(
+            workspace_write(&first, &json!({"path": "/tmp/leak.txt", "content": "x"})).is_err()
+        );
+        let listed = workspace_list(&first, &json!({})).unwrap();
+        assert!(listed["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["name"] == "platforms"));
+        let _ = std::fs::remove_dir_all(home);
     }
 }

@@ -267,7 +267,14 @@ impl PackService {
         self.projects
             .get(&project_id)?
             .ok_or_else(|| AppError::not_found(format!("工程 {project_id} 不存在")))?;
-        Ok(self.packs.list(&project_id)?)
+        let records = self.packs.list(&project_id)?;
+        let Some(root) = self.writer.root() else {
+            return Ok(records);
+        };
+        Ok(records
+            .into_iter()
+            .filter(|record| root.join(&record.rel_path).is_file())
+            .collect())
     }
 
     pub fn get(&self, id: &str) -> Result<PackRecord, AppError> {
@@ -277,13 +284,17 @@ impl PackService {
     }
 
     pub fn file_path_for(&self, record: &PackRecord) -> Option<String> {
-        self.writer.root().map(|root| {
-            let path = root.join(&record.rel_path);
+        let root = self.writer.root()?;
+        let path = root.join(&record.rel_path);
+        if !path.is_file() {
+            return None;
+        }
+        Some(
             std::path::absolute(&path)
                 .unwrap_or(path)
                 .to_string_lossy()
-                .into_owned()
-        })
+                .into_owned(),
+        )
     }
 
     pub fn file(&self, id: &str) -> Result<PackFile, AppError> {
@@ -392,10 +403,7 @@ impl PackService {
         name: Option<&str>,
         root_path: &str,
     ) -> Result<PackImportOutcome, AppError> {
-        let entries = self
-            .reader
-            .unpack(bytes)
-            .map_err(|error| validation(error))?;
+        let entries = self.reader.unpack(bytes).map_err(validation)?;
         let manifest = parse_manifest(&entries)?;
         if manifest.assets.len() > MAX_IMPORT_ASSETS {
             return Err(validation(format!(
@@ -976,9 +984,14 @@ mod tests {
     struct FakeWriter {
         entries: Mutex<Vec<PackEntry>>,
         bytes: Mutex<Vec<u8>>,
+        root: Option<std::path::PathBuf>,
     }
 
     impl PackWriter for FakeWriter {
+        fn root(&self) -> Option<&std::path::Path> {
+            self.root.as_deref()
+        }
+
         fn write(
             &self,
             _p: &ProjectId,
@@ -1095,10 +1108,14 @@ mod tests {
     }
 
     fn fixture() -> Fixture {
+        fixture_with_writer(FakeWriter::default())
+    }
+
+    fn fixture_with_writer(writer: FakeWriter) -> Fixture {
         let projects = Arc::new(FakeProjects::default());
         let assets = Arc::new(FakeAssets::default());
         let blobs = Arc::new(FakeBlobs::default());
-        let writer = Arc::new(FakeWriter::default());
+        let writer = Arc::new(writer);
         let reader = Arc::new(FakeReader::default());
         let packs = Arc::new(FakePacks::default());
         let timelines = Arc::new(FakeTimelines::default());
@@ -1190,6 +1207,45 @@ mod tests {
         .unwrap();
         AssetRepo::insert(&*f.assets, &asset).unwrap();
         assert!(f.svc.create(project.id).is_err());
+    }
+
+    #[test]
+    fn list_and_path_hide_records_removed_outside_the_app() {
+        let root = std::env::temp_dir().join(format!("sdw-pack-root-{}", ProjectId::new()));
+        let f = fixture_with_writer(FakeWriter {
+            root: Some(root.clone()),
+            ..FakeWriter::default()
+        });
+        let project = Project::new(ProjectId::new(), "p", "/tmp/p").unwrap();
+        ProjectRepo::insert(&*f.projects, &project).unwrap();
+        let asset = Asset::new(
+            AssetId::new(),
+            project.id,
+            None,
+            AssetKind::Image,
+            "h",
+            "a.png",
+            1,
+        )
+        .unwrap();
+        AssetRepo::insert(&*f.assets, &asset).unwrap();
+        f.blobs
+            .files
+            .lock()
+            .unwrap()
+            .insert("a.png".into(), b"png".to_vec());
+
+        let record = f.svc.create(project.id).unwrap();
+        let stored = root.join(&record.rel_path);
+        std::fs::create_dir_all(stored.parent().unwrap()).unwrap();
+        std::fs::write(&stored, b"pack").unwrap();
+        assert_eq!(f.svc.list(project.id).unwrap().len(), 1);
+        assert!(f.svc.file_path_for(&record).is_some());
+
+        std::fs::remove_file(&stored).unwrap();
+        assert!(f.svc.list(project.id).unwrap().is_empty());
+        assert!(f.svc.file_path_for(&record).is_none());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     fn pack_entries(manifest: &serde_json::Value, assets: &[(&str, &[u8])]) -> Vec<PackEntry> {

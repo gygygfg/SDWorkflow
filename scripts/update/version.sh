@@ -11,7 +11,7 @@
 #   SDW_BUILD_STAMP  固定打包时间（UTC YYYYMMDDHHMMSS），用于可复现构建
 #
 # 打包脚本只调用一次，然后把结果导出为 SDW_VERSION，保证 exe 自报版本、
-# 安装包文件名、更新清单三者完全一致。
+# Android versionName、更新清单和移动端清单条目完全一致。
 set -euo pipefail
 
 cd "$(dirname "$0")/../.."

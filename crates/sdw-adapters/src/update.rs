@@ -96,6 +96,17 @@ pub struct UpdateManifest {
     /// 由发布脚本在 Ed25519 签名前写入；客户端只在密码学校验通过后采信。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signer_sha256: Option<String>,
+    /// 同一份签名清单里的 Android 安装包；桌面端与手机端各自选择。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mobile: Option<MobileUpdatePackage>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct MobileUpdatePackage {
+    pub version: String,
+    pub url: String,
+    pub sha256: String,
+    pub size: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -110,6 +121,8 @@ pub struct UpdateInfo {
     pub size: u64,
     #[serde(default)]
     pub signer_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mobile: Option<MobileUpdatePackage>,
     pub checked_at_ms: i64,
 }
 
@@ -143,6 +156,11 @@ impl UpdateClient {
         let (url, key) = Self::settings_from_env();
         let url = url.ok_or(UpdateError::NotConfigured)?;
         Self::new(&url, key.as_deref())
+    }
+
+    /// 当前更新客户端是否会在拉清单时强制校验发布公钥签名。
+    pub fn requires_manifest_signature(&self) -> bool {
+        self.public_key.is_some()
     }
 
     pub fn new(manifest_url: &str, public_key_hex: Option<&str>) -> Result<Self, UpdateError> {
@@ -199,6 +217,7 @@ impl UpdateClient {
             sha256: manifest.sha256,
             size: manifest.size,
             signer_sha256: manifest.signer_sha256,
+            mobile: manifest.mobile,
             checked_at_ms: sdw_domain::time::now_ms(),
         })
     }
@@ -209,21 +228,50 @@ impl UpdateClient {
         info: &UpdateInfo,
         dest_dir: &Path,
     ) -> Result<PathBuf, UpdateError> {
-        let source = parse_source(&info.url, self.allow_http)?;
-        tokio::fs::create_dir_all(dest_dir)
-            .await
-            .map_err(|e| UpdateError::Io(format!("{}: {e}", dest_dir.display())))?;
         let file_name = format!(
             "SDWorkflow-{}-setup.exe",
             sanitize_version(&info.latest_version)
         );
-        let final_path = dest_dir.join(&file_name);
+        self.download_verified(&info.url, &info.sha256, info.size, dest_dir, &file_name)
+            .await
+    }
+
+    /// 下载并校验移动端 APK，返回落盘路径。不会启动 Android 安装器。
+    pub async fn download_mobile(
+        &self,
+        package: &MobileUpdatePackage,
+        dest_dir: &Path,
+    ) -> Result<PathBuf, UpdateError> {
+        let file_name = format!("SDWorkflow-{}.apk", sanitize_version(&package.version));
+        self.download_verified(
+            &package.url,
+            &package.sha256,
+            package.size,
+            dest_dir,
+            &file_name,
+        )
+        .await
+    }
+
+    async fn download_verified(
+        &self,
+        url: &str,
+        expected_sha256: &str,
+        expected_size: u64,
+        dest_dir: &Path,
+        file_name: &str,
+    ) -> Result<PathBuf, UpdateError> {
+        let source = parse_source(url, self.allow_http)?;
+        tokio::fs::create_dir_all(dest_dir)
+            .await
+            .map_err(|e| UpdateError::Io(format!("{}: {e}", dest_dir.display())))?;
+        let final_path = dest_dir.join(file_name);
         let part_path = dest_dir.join(format!("{file_name}.part"));
         let _ = tokio::fs::remove_file(&part_path).await;
 
         let result = match source {
-            Source::Local(path) => self.download_local(&path, &part_path, info.size).await,
-            Source::Http(url) => self.download_http(&url, &part_path, info.size).await,
+            Source::Local(path) => self.download_local(&path, &part_path, expected_size).await,
+            Source::Http(url) => self.download_http(&url, &part_path, expected_size).await,
         };
         if let Err(error) = result {
             let _ = tokio::fs::remove_file(&part_path).await;
@@ -234,15 +282,15 @@ impl UpdateClient {
             .await
             .map_err(|e| UpdateError::Io(e.to_string()))?
             .len();
-        if actual != info.size {
+        if actual != expected_size {
             let _ = tokio::fs::remove_file(&part_path).await;
             return Err(UpdateError::SizeMismatch {
-                expected: info.size,
+                expected: expected_size,
                 actual,
             });
         }
         let digest = hash_file(&part_path).await?;
-        if !digest.eq_ignore_ascii_case(&info.sha256) {
+        if !digest.eq_ignore_ascii_case(expected_sha256) {
             let _ = tokio::fs::remove_file(&part_path).await;
             return Err(UpdateError::HashMismatch);
         }
@@ -294,6 +342,22 @@ impl UpdateClient {
             .flatten();
         // 下载地址在 check 阶段就做协议校验，避免“检查通过、下载才发现”。
         parse_source(&manifest.url, self.allow_http)?;
+        if let Some(mobile) = &manifest.mobile {
+            Version::parse(mobile.version.trim())
+                .map_err(|e| UpdateError::InvalidManifest(format!("mobile.version: {e}")))?;
+            if !is_sha256(&mobile.sha256) {
+                return Err(UpdateError::InvalidManifest(
+                    "mobile.sha256 必须是 64 位十六进制".into(),
+                ));
+            }
+            if mobile.size == 0 || mobile.size > self.max_installer_bytes {
+                return Err(UpdateError::InvalidManifest(format!(
+                    "mobile.size 不合法：{}",
+                    mobile.size
+                )));
+            }
+            parse_source(&mobile.url, self.allow_http)?;
+        }
         Ok(UpdateManifest {
             signer_sha256,
             ..manifest
@@ -697,6 +761,7 @@ mod tests {
                 notes: "test".into(),
                 published_at: "2026-12-07T00:00:00Z".into(),
                 signer_sha256: None,
+                mobile: None,
             }
         }
 
@@ -743,6 +808,102 @@ mod tests {
         let setup = client.download(&info, &dest).await.unwrap();
         assert_eq!(std::fs::read(setup).unwrap(), EXE);
         assert!(!dest.join("SDWorkflow-3.0.0-setup.exe.part").exists());
+    }
+
+    #[tokio::test]
+    async fn mobile_package_roundtrips_and_bad_metadata_is_rejected() {
+        let f = fixture();
+        let apk = b"fake-apk";
+        let apk_path = f.dir.join("SDWorkflow-mobile.apk");
+        std::fs::write(&apk_path, apk).unwrap();
+        let mut manifest = f.manifest("3.0.0", &f.sha(), EXE.len() as u64);
+        manifest.mobile = Some(MobileUpdatePackage {
+            version: "3.0.0".into(),
+            url: apk_path.display().to_string(),
+            sha256: to_hex(&Sha256::digest(apk)),
+            size: apk.len() as u64,
+        });
+        let path = f.write(&manifest, true);
+        let client = UpdateClient::with_options(
+            path.to_str().unwrap(),
+            Some(&f.public_hex),
+            false,
+            DEFAULT_MAX_INSTALLER_BYTES,
+        )
+        .unwrap();
+        let info = client.check("2.0.0-alpha.1").await.unwrap();
+        assert_eq!(info.mobile, manifest.mobile);
+        let dest = f.dir.join("mobile-downloads");
+        let downloaded = client
+            .download_mobile(info.mobile.as_ref().unwrap(), &dest)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(downloaded).unwrap(), apk);
+        assert!(!dest.join("SDWorkflow-3.0.0.apk.part").exists());
+
+        let mut bad = manifest;
+        bad.mobile.as_mut().unwrap().sha256 = "not-a-sha".into();
+        let path = f.write(&bad, true);
+        let client = UpdateClient::with_options(
+            path.to_str().unwrap(),
+            Some(&f.public_hex),
+            false,
+            DEFAULT_MAX_INSTALLER_BYTES,
+        )
+        .unwrap();
+        assert!(matches!(
+            client.check("2.0.0-alpha.1").await.unwrap_err(),
+            UpdateError::InvalidManifest(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn mobile_download_rejects_hash_mismatch() {
+        let f = fixture();
+        let apk = b"fake-apk";
+        let apk_path = f.dir.join("SDWorkflow-mobile.apk");
+        std::fs::write(&apk_path, apk).unwrap();
+        let package = MobileUpdatePackage {
+            version: "3.0.0".into(),
+            url: apk_path.display().to_string(),
+            sha256: "0".repeat(64),
+            size: apk.len() as u64,
+        };
+        let client = UpdateClient::with_options(
+            f.dir.join("manifest.json").to_str().unwrap(),
+            None,
+            false,
+            DEFAULT_MAX_INSTALLER_BYTES,
+        )
+        .unwrap();
+        assert!(matches!(
+            client
+                .download_mobile(&package, &f.dir.join("downloads"))
+                .await,
+            Err(UpdateError::HashMismatch)
+        ));
+    }
+
+    #[test]
+    fn manifest_signature_requirement_matches_public_key_configuration() {
+        let unverified = UpdateClient::with_options(
+            "https://updates.example/manifest.json",
+            None,
+            false,
+            DEFAULT_MAX_INSTALLER_BYTES,
+        )
+        .unwrap();
+        assert!(!unverified.requires_manifest_signature());
+
+        let key = "a".repeat(64);
+        let verified = UpdateClient::with_options(
+            "https://updates.example/manifest.json",
+            Some(&key),
+            false,
+            DEFAULT_MAX_INSTALLER_BYTES,
+        )
+        .unwrap();
+        assert!(verified.requires_manifest_signature());
     }
 
     #[tokio::test]

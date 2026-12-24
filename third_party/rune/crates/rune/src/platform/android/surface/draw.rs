@@ -100,6 +100,11 @@ impl AndroidSurface {
     }
 
     fn acquire(&mut self) -> Acquire<wgpu::SurfaceTexture> {
+        // A slow software Vulkan present can take seconds on first shader JIT. Skip this frame
+        // instead of blocking Choreographer or exhausting the surface retry budget.
+        if self.present_busy() {
+            return Acquire::Missed(Missed::Timeout);
+        }
         self.wait_present();
         if self.gpu.is_lost() {
             return Acquire::Missed(Missed::Unconfigured);
@@ -111,23 +116,37 @@ impl AndroidSurface {
             return Acquire::Missed(Missed::Occluded);
         }
         let gpu = &self.gpu;
+        let nonblocking = self.is_vulkan && AndroidSurface::gpu_is_software(gpu);
         acquire_guarded(
             || gpu.is_lost(),
             true,
-            || match attached.surface.get_current_texture() {
-                wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => {
-                    AcquireOutcome::Ready(f)
+            || {
+                if nonblocking {
+                    AndroidSurface::cap_vulkan_acquire_timeout(
+                        &attached.surface,
+                        Some(Duration::ZERO),
+                    );
                 }
-                wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                    AcquireOutcome::OutdatedOrLost
+                let current = attached.surface.get_current_texture();
+                if nonblocking {
+                    AndroidSurface::cap_vulkan_acquire_timeout(&attached.surface, None);
                 }
-                _ => AcquireOutcome::Other,
+                match current {
+                    wgpu::CurrentSurfaceTexture::Success(f)
+                    | wgpu::CurrentSurfaceTexture::Suboptimal(f) => AcquireOutcome::Ready(f),
+                    wgpu::CurrentSurfaceTexture::Outdated
+                    | wgpu::CurrentSurfaceTexture::Lost => AcquireOutcome::OutdatedOrLost,
+                    _ => AcquireOutcome::Other,
+                }
             },
             || crate::window::configure(&attached.surface, gpu, &attached.config),
         )
     }
 
     fn reblend(&mut self, renderer: &mut Renderer, rt: &mut RuntimeCore) -> bool {
+        if self.present_busy() {
+            return false;
+        }
         self.wait_present();
         let Some(attached) = &mut self.surface else {
             return false;
@@ -293,12 +312,15 @@ impl AndroidSurface {
         encoded: &mut Option<Instant>,
         present_returned: &mut Option<Instant>,
     ) -> (Instant, bool) {
+        // SwiftShader can block vkQueuePresentKHR on its first frame while compiling pipelines.
+        // Offload that frame too, while hardware Vulkan keeps the upstream inline first frame.
+        let offload_allowed = self.surface_presented || AndroidSurface::gpu_is_software(&self.gpu);
         let offload = prepared.capture.is_none()
             && can_offload_surface_present(
                 if self.is_vulkan { wgpu::Backend::Vulkan } else { wgpu::Backend::Noop },
                 renderer.submits_plainly(),
                 self.gpu.is_lost(),
-                self.surface_presented,
+                offload_allowed,
             );
         if offload && self.present.is_none() {
             self.present = crate::frame::present_worker::PresentWorker::spawn();
@@ -573,7 +595,15 @@ impl<S: 'static> FrameHost for PageDraw<'_, S> {
     #[inline]
     fn on_missed(&mut self, missed: Missed, stepped: bool) {
         let t0 = self.t0.unwrap_or_else(crate::time::now);
-        let retry_now = self.surface.surface_health.step(EmbedSurfaceEvent::Missed(missed));
+        let retry_now = if self.surface.present_busy()
+            || self.surface.retry_timeout_without_backoff(missed)
+        {
+            true
+        } else {
+            self.surface
+                .surface_health
+                .step(EmbedSurfaceEvent::Missed(missed))
+        };
         let comp_animating = self.compositor_animating();
         self.summary = if stepped {
             let mut summary = embed_frame::missed_after_step(self.rt.core(), t0, comp_animating, retry_now);

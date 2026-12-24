@@ -234,7 +234,7 @@ fn parse_layers(
                 }
             };
             match *channel_id {
-                -1 | 0 | 1 | 2 => planes.push(Some(pad_channel(decoded, needed))),
+                -1..=2 => planes.push(Some(pad_channel(decoded, needed))),
                 _ => planes.push(None),
             }
         }
@@ -367,16 +367,14 @@ fn parse_extra(extra: &[u8]) -> Result<(String, bool), String> {
                 let byte_len = count.saturating_mul(2).min(inner.remaining());
                 let raw = inner.take(byte_len)?;
                 let mut units = Vec::with_capacity(count);
-                for chunk in raw.chunks_exact(2) {
+                for chunk in raw.as_chunks::<2>().0 {
                     units.push(u16::from_be_bytes([chunk[0], chunk[1]]));
                 }
                 unicode = String::from_utf16_lossy(&units);
             }
-            b"lsct" => {
-                if data.len() >= 4 {
-                    let kind = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
-                    is_group = matches!(kind, 1 | 2);
-                }
+            b"lsct" if data.len() >= 4 => {
+                let kind = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+                is_group = matches!(kind, 1 | 2);
             }
             _ => {}
         }
@@ -608,7 +606,7 @@ pub fn write_psd(doc: &PsdDocument) -> Result<Vec<u8>, String> {
         let mut channels = Vec::with_capacity(4);
         for channel in 0..4usize {
             let mut plane = Vec::with_capacity(layer.width as usize * layer.height as usize);
-            for pixel in layer.rgba.chunks_exact(4) {
+            for pixel in layer.rgba.as_chunks::<4>().0 {
                 plane.push(pixel[channel]);
             }
             let encoded = rle_channel(&plane, layer.width, layer.height);
@@ -713,7 +711,7 @@ pub fn write_psd(doc: &PsdDocument) -> Result<Vec<u8>, String> {
     let rows_bytes = doc.height as usize * 2;
     for channel in 0..4usize {
         let mut plane = Vec::with_capacity(doc.width as usize * doc.height as usize);
-        for pixel in merged.chunks_exact(4) {
+        for pixel in merged.as_chunks::<4>().0 {
             plane.push(pixel[channel]);
         }
         let encoded = rle_channel(&plane, doc.width, doc.height);

@@ -9,7 +9,7 @@ import {
 } from "react";
 import { isAdobeProjectFile } from "../shared/api/adobe";
 import { projectsApi } from "../shared/api/projects";
-import type { Project } from "../shared/api/types";
+import type { Asset, Project } from "../shared/api/types";
 import { filesFromDataTransfer, isExternalFileDrag } from "../shared/dnd";
 import { invalidateProjectAssets } from "../shared/query";
 import {
@@ -226,14 +226,14 @@ export function useSidebarMobileAutoClose(
 			if (!target?.closest(".sidebar")) return;
 			if (
 				target.closest(
-					"input, select, textarea, .assets-panel, .create-project, .job-create, .label-form",
+					"input, select, textarea, .asset-row-actions, .create-project, .job-create",
 				)
 			) {
 				return;
 			}
 			if (
 				target.closest(
-					".project, .nav-button, .review-filter, .config-cat, .source-site, .platform-side, .export-project, .job-row",
+					".project, .asset, .nav-button, .review-filter, .config-cat, .source-site, .platform-side, .export-project, .job-row",
 				)
 			) {
 				setMobileSidebar(false);
@@ -249,20 +249,24 @@ async function uploadMediaFiles(
 	files: File[],
 	queryClient: QueryClient,
 	onError: (message: string) => void,
-) {
+) : Promise<Asset[]> {
+	const imported: Asset[] = [];
 	for (const file of files) {
 		try {
-			await projectsApi.uploadAsset(projectId, file);
+			const result = await projectsApi.uploadAsset(projectId, file);
+			imported.push(result.data);
 		} catch (error) {
 			onError(error instanceof Error ? error.message : "导入素材失败");
 		}
 	}
 	invalidateProjectAssets(queryClient, projectId);
+	return imported;
 }
 
 export function useGlobalFileDrop(
 	selectedId: string | null,
 	onAdobeFiles: (files: File[]) => void,
+	onImported?: (asset: Asset) => void,
 ) {
 	const queryClient = useQueryClient();
 	const [dropping, setDropping] = useState(false);
@@ -294,7 +298,14 @@ export function useGlobalFileDrop(
 				mediaFiles,
 				queryClient,
 				setUploadError,
-			);
+			).then((imported) => {
+				const target =
+					[...imported]
+						.reverse()
+						.find((asset) => asset.review_state !== "approved") ??
+					imported[imported.length - 1];
+				if (target) onImported?.(target);
+			});
 		};
 		window.addEventListener("dragover", onOver, true);
 		window.addEventListener("dragleave", onLeave, true);
@@ -304,7 +315,7 @@ export function useGlobalFileDrop(
 			window.removeEventListener("dragleave", onLeave, true);
 			window.removeEventListener("drop", onDrop, true);
 		};
-	}, [onAdobeFiles, queryClient, selectedId]);
+	}, [onAdobeFiles, onImported, queryClient, selectedId]);
 
 	return { dropping, uploadError };
 }

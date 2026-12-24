@@ -653,7 +653,7 @@ impl ModelService {
         let part_bytes = std::fs::metadata(part_path(&target))
             .map(|meta| meta.len())
             .unwrap_or(0);
-        let verified = installed && verified_cheap(model, &cache, metadata.as_ref());
+        let verified = installed && verified_cheap(model, cache, metadata.as_ref());
         let state = if installed {
             if verified {
                 "verified"

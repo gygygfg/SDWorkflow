@@ -1,20 +1,22 @@
 #!/usr/bin/env python3
 """SDWorkflow 公网 P2P 协调服务（跳板机侧）。
 
-    POST /announce          {"code","ticket","expires_at"}
+    POST /announce          {"code","ticket","expires_at"}  (Bearer enrollment token)
     GET  /lookup?code=...   → {"ticket":...,"expires_at":...}
-    GET  /health
+    GET  /health            (Bearer enrollment token)
 
 设计：
 - 只存 `sha256(code)`，不存配对码明文；ticket 是 iroh EndpointAddr（公钥+地址），
   没有私钥，泄漏也连不进桌面（对方还要过设备 token/配对码）。
 - TTL 由桌面端给（≤ 15 分钟），过期即删。
 - 所有条目放内存：协调服务重启后手机需要重新生成配对码，不会留下陈旧 ticket。
+- 鉴权：announce/health 必须带 enrollment token；lookup 只接受有效配对码。
 - 限流：announce 30 次/分钟/IP，lookup 60 次/分钟/IP（6 位码爆破空间足够小，
   真正的一道闸是配对码 TTL + 桌面侧配对限流）。
 - 由 nginx 反代到 127.0.0.1:8100，公开地址 https://example.com/sdw-coord/。
 """
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -25,6 +27,8 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 LISTEN = os.environ.get("SDW_COORD_LISTEN", "127.0.0.1:8100")
+TOKEN = os.environ.get("SDW_COORD_TOKEN", "").strip()
+TOKEN_FILE = os.environ.get("SDW_COORD_TOKEN_FILE", "/etc/sdw-relay/enroll.token")
 MAX_BODY = 16 * 1024
 MAX_ENTRIES = 200
 DEFAULT_TTL = 600
@@ -36,6 +40,16 @@ RATE = {"announce": 30, "lookup": 60}
 _lock = threading.Lock()
 _entries = {}  # key -> (ticket_json, expires_at)
 _hits = {}  # (ip, kind) -> [timestamps]
+
+
+def read_token():
+    if TOKEN:
+        return TOKEN
+    try:
+        with open(TOKEN_FILE, "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
 
 
 def log(msg, **fields):
@@ -90,11 +104,24 @@ class Handler(BaseHTTPRequestHandler):
     def _ip(self):
         return self.headers.get("x-real-ip") or (self.client_address[0] if self.client_address else "?")
 
+    def _auth(self):
+        want = read_token()
+        if not want:
+            return 503, "not_configured", "协调服务未配置认证 token"
+        got = self.headers.get("authorization", "")
+        if not got.startswith("Bearer ") or not hmac.compare_digest(got[7:].strip(), want):
+            return 401, "unauthorized", "缺少或无效的认证 token"
+        return None
+
     def do_GET(self):
         now = time.time()
         sweep(now)
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path in ("/health", "/healthz"):
+            denied = self._auth()
+            if denied:
+                status, code, message = denied
+                return self._json(status, {"code": code, "message": message})
             with _lock:
                 count = len(_entries)
             return self._json(200, {"ok": True, "entries": count})
@@ -120,6 +147,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(404, {"code": "not_found"})
         now = time.time()
         sweep(now)
+        denied = self._auth()
+        if denied:
+            status, code, message = denied
+            return self._json(status, {"code": code, "message": message})
         if not rate_ok(self._ip(), "announce"):
             return self._json(429, {"code": "rate_limited"})
         try:

@@ -32,15 +32,29 @@ fn assemble(width: u32, height: u32, channels: u16, mode: u16, layer_info: Vec<u
     out
 }
 
-fn record(
-    rect: (i32, i32, i32, i32),
-    channels: &[(i16, u32)],
-    sig: &[u8; 4],
-    blend: &[u8; 4],
+#[derive(Clone, Copy)]
+struct RecordOptions<'a> {
+    sig: &'a [u8; 4],
+    blend: &'a [u8; 4],
     opacity: u8,
     clipping: u8,
     flags: u8,
-    extra: &[u8],
+    extra: &'a [u8],
+}
+
+const DEFAULT_RECORD: RecordOptions<'static> = RecordOptions {
+    sig: b"8BIM",
+    blend: b"norm",
+    opacity: 255,
+    clipping: 0,
+    flags: 0,
+    extra: &[],
+};
+
+fn record(
+    rect: (i32, i32, i32, i32),
+    channels: &[(i16, u32)],
+    options: RecordOptions<'_>,
 ) -> Vec<u8> {
     let mut r = Vec::new();
     for value in [rect.0, rect.1, rect.2, rect.3] {
@@ -51,14 +65,14 @@ fn record(
         r.extend_from_slice(&id.to_be_bytes());
         r.extend_from_slice(&len.to_be_bytes());
     }
-    r.extend_from_slice(sig);
-    r.extend_from_slice(blend);
-    r.push(opacity);
-    r.push(clipping);
-    r.push(flags);
+    r.extend_from_slice(options.sig);
+    r.extend_from_slice(options.blend);
+    r.push(options.opacity);
+    r.push(options.clipping);
+    r.push(options.flags);
     r.push(0);
-    r.extend_from_slice(&(extra.len() as u32).to_be_bytes());
-    r.extend_from_slice(extra);
+    r.extend_from_slice(&(options.extra.len() as u32).to_be_bytes());
+    r.extend_from_slice(options.extra);
     r
 }
 
@@ -98,7 +112,7 @@ fn group_extra() -> Vec<u8> {
 
 fn valid_gray_layer(value: u8) -> Layer {
     // 1x1 灰度图层，channel id=0，raw 压缩，像素值 value。
-    let rec = record((0, 0, 1, 1), &[(0, 3)], b"8BIM", b"norm", 255, 0, 0, &[]);
+    let rec = record((0, 0, 1, 1), &[(0, 3)], DEFAULT_RECORD);
     let mut data = Vec::new();
     data.extend_from_slice(&0u16.to_be_bytes()); // raw
     data.push(value);
@@ -131,7 +145,14 @@ fn rejects_channel_count_over_64_psd_rs_134() {
 
 #[test]
 fn rejects_64bit_and_invalid_blend_signature_psd_rs_144() {
-    let rec_64 = record((0, 0, 1, 1), &[(0, 3)], b"8B64", b"norm", 255, 0, 0, &[]);
+    let rec_64 = record(
+        (0, 0, 1, 1),
+        &[(0, 3)],
+        RecordOptions {
+            sig: b"8B64",
+            ..DEFAULT_RECORD
+        },
+    );
     let bytes = assemble(
         1,
         1,
@@ -145,7 +166,14 @@ fn rejects_64bit_and_invalid_blend_signature_psd_rs_144() {
     let error = read_psd(&bytes).unwrap_err();
     assert!(error.contains("暂不支持 64 位 PSD 图层"), "{error}");
 
-    let rec_bad = record((0, 0, 1, 1), &[(0, 3)], b"8BAD", b"norm", 255, 0, 0, &[]);
+    let rec_bad = record(
+        (0, 0, 1, 1),
+        &[(0, 3)],
+        RecordOptions {
+            sig: b"8BAD",
+            ..DEFAULT_RECORD
+        },
+    );
     let bytes = assemble(
         1,
         1,
@@ -162,7 +190,7 @@ fn rejects_64bit_and_invalid_blend_signature_psd_rs_144() {
 
 #[test]
 fn rejects_zip_compressed_channel_psd_rs_189() {
-    let rec = record((0, 0, 1, 1), &[(0, 2)], b"8BIM", b"norm", 255, 0, 0, &[]);
+    let rec = record((0, 0, 1, 1), &[(0, 2)], DEFAULT_RECORD);
     let data = 2u16.to_be_bytes().to_vec(); // compression = 2 (ZIP)
     let bytes = assemble(1, 1, 3, 3, layer_info(&[Layer { rec, data }]));
     let error = read_psd(&bytes).unwrap_err();
@@ -172,7 +200,7 @@ fn rejects_zip_compressed_channel_psd_rs_189() {
 #[test]
 fn zero_size_layer_is_skipped_with_warning_psd_rs_196() {
     // 零尺寸图层：通道数据走 0 宽高跳过分支，随后进 skipped_empty。
-    let zero_rec = record((0, 0, 0, 0), &[(0, 3)], b"8BIM", b"norm", 255, 0, 0, &[]);
+    let zero_rec = record((0, 0, 0, 0), &[(0, 3)], DEFAULT_RECORD);
     let mut zero_data = Vec::new();
     zero_data.extend_from_slice(&0u16.to_be_bytes()); // compression
     zero_data.push(0); // len=3，压缩字段外再跳过 1 字节
@@ -213,7 +241,7 @@ fn grayscale_layer_decoded_with_alpha_default_psd_rs_267() {
 #[test]
 fn unknown_channel_id_is_ignored_psd_rs_238() {
     // RGB 图层只有 channel id=3（未知通道），red/green/blue 缺失时填 0。
-    let rec = record((0, 0, 1, 1), &[(3, 3)], b"8BIM", b"norm", 255, 0, 0, &[]);
+    let rec = record((0, 0, 1, 1), &[(3, 3)], DEFAULT_RECORD);
     let mut data = Vec::new();
     data.extend_from_slice(&0u16.to_be_bytes());
     data.push(9);
@@ -225,15 +253,14 @@ fn unknown_channel_id_is_ignored_psd_rs_238() {
 
 #[test]
 fn group_layer_is_flattened_with_warning_psd_rs_254() {
+    let group_extra = group_extra();
     let group = record(
         (0, 0, 0, 0),
         &[(0, 3)],
-        b"8BIM",
-        b"norm",
-        255,
-        0,
-        0,
-        &group_extra(),
+        RecordOptions {
+            extra: &group_extra,
+            ..DEFAULT_RECORD
+        },
     );
     let mut group_data = Vec::new();
     group_data.extend_from_slice(&0u16.to_be_bytes());
@@ -263,7 +290,14 @@ fn group_layer_is_flattened_with_warning_psd_rs_254() {
 
 #[test]
 fn clipping_layer_warns_clipped_mask_psd_rs_261() {
-    let clipped_rec = record((0, 0, 1, 1), &[(0, 3)], b"8BIM", b"norm", 255, 1, 0, &[]);
+    let clipped_rec = record(
+        (0, 0, 1, 1),
+        &[(0, 3)],
+        RecordOptions {
+            clipping: 1,
+            ..DEFAULT_RECORD
+        },
+    );
     let mut data = Vec::new();
     data.extend_from_slice(&0u16.to_be_bytes());
     data.push(11);
@@ -294,7 +328,7 @@ fn clipping_layer_warns_clipped_mask_psd_rs_261() {
 #[test]
 fn layer_beyond_canvas_is_cropped_psd_rs_295() {
     // 文档 1x1，图层 2x2：只保留画布内左上角一个像素。
-    let rec = record((0, 0, 2, 2), &[(0, 6)], b"8BIM", b"norm", 255, 0, 0, &[]);
+    let rec = record((0, 0, 2, 2), &[(0, 6)], DEFAULT_RECORD);
     let mut data = Vec::new();
     data.extend_from_slice(&0u16.to_be_bytes());
     data.extend_from_slice(&[1, 2, 3, 4]);
@@ -309,7 +343,7 @@ fn layer_beyond_canvas_is_cropped_psd_rs_295() {
 #[test]
 fn layer_fully_outside_canvas_is_skipped_psd_rs_290() {
     // 文档 1x1，图层 left=5 -> 完全在画布外，进 skipped_empty。
-    let outside_rec = record((0, 5, 1, 6), &[(0, 3)], b"8BIM", b"norm", 255, 0, 0, &[]);
+    let outside_rec = record((0, 5, 1, 6), &[(0, 3)], DEFAULT_RECORD);
     let mut outside_data = Vec::new();
     outside_data.extend_from_slice(&0u16.to_be_bytes());
     outside_data.push(1);

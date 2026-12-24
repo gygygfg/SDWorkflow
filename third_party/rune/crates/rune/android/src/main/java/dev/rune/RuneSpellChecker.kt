@@ -54,6 +54,7 @@ internal class RuneSpellChecker(
         expectedGeneration: Long,
         results: Array<out SentenceSuggestionsInfo>?,
     ) {
+        @Suppress("SENSELESS_COMPARISON")
         val ssi = results?.firstOrNull { it != null }
         val requestId = synchronized(lock) {
             if (closed || expectedGeneration != sessionGeneration) return

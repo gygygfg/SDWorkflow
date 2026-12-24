@@ -54,7 +54,14 @@ impl TableCellInterface {
 
     #[zbus(property)]
     fn table(&self) -> fdo::Result<OwnedObjectAddress> {
-        let table = self.node.table_cell_table().map_err(self.map_error())?.map(|node| ObjectId::Node { adapter: self.node.adapter_id(), node });
+        let table = self
+            .node
+            .table_cell_table()
+            .map_err(self.map_error())?
+            .map(|node| ObjectId::Node {
+                adapter: self.node.adapter_id(),
+                node,
+            });
         Ok(super::optional_object_address(&self.bus_name, table).0)
     }
 

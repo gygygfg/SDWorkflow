@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -16,7 +17,7 @@ use sdw_domain::episode::Episode;
 use sdw_domain::events::EventTopic;
 use sdw_domain::ids::{
     AgentSessionId, AssetId, BranchId, CharacterId, DeviceId, EpisodeId, JobId, PlatformSyncRunId,
-    ProjectId, PublishRecordId, WorkflowId, WorkflowRunId,
+    ProjectId, PublishRecordId, SlotId, WorkflowId, WorkflowRunId,
 };
 use sdw_domain::job::{Job, JobKind};
 use sdw_domain::platform::{PlatformAccount, PlatformSyncRun, PlatformWork, PublishRecord};
@@ -84,6 +85,10 @@ pub trait AssetRepo: Send + Sync {
     }
     fn find_by_hash(&self, project_id: &ProjectId, hash: &str) -> RepoResult<Option<Asset>>;
     fn get(&self, id: &AssetId) -> RepoResult<Option<Asset>>;
+    /// 同一素材槽内的历史版本（按创建顺序）。默认替身没有槽数据时返回空列表。
+    fn list_by_slot(&self, _project_id: &ProjectId, _slot_id: &SlotId) -> RepoResult<Vec<Asset>> {
+        Ok(Vec::new())
+    }
     fn labels(&self, asset_id: &AssetId) -> RepoResult<Vec<AssetLabel>>;
     fn add_label(&self, asset_id: &AssetId, label: &AssetLabel) -> RepoResult<()>;
     fn remove_label(
@@ -144,6 +149,10 @@ pub trait JobRepo: Send + Sync {
 
     /// 原子领取最早入队的作业，并置为 running（attempt+1、started_at）。
     fn claim_next(&self) -> RepoResult<Option<Job>>;
+    /// 删除排队中或终态的作业记录；运行中作业必须由调用方先取消。
+    fn delete(&self, _id: &JobId) -> RepoResult<bool> {
+        Err(RepoError::Other("当前存储不支持删除作业".into()))
+    }
 }
 
 pub trait WorkflowRepo: Send + Sync {
@@ -457,7 +466,7 @@ pub trait EventSink: Send + Sync {
     }
 }
 
-/// 只读 SQL 查询结果。结果只包含列名与 JSON 值，不携带连接或语句句柄。
+/// 结构化数据库查询结果。结果只包含列名与 JSON 值，不携带连接或语句句柄。
 #[derive(Debug, Clone, PartialEq)]
 pub struct SqlQueryResult {
     pub columns: Vec<String>,
@@ -466,15 +475,58 @@ pub struct SqlQueryResult {
     pub elapsed_ms: u64,
 }
 
-/// Agent 只读 SQL 端口。实现方必须强制只读、限制行数与执行时间，并拒绝敏感表/列。
-pub trait ReadOnlySql: Send + Sync {
-    /// 只查询当前工程可见的资源；实现方必须隐藏工程表、全局配置和跨工程数据。
-    fn query_for_project(
+/// Agent 对隔离数据库副本的结构化查询条件。
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentDatabaseQuery {
+    pub table: String,
+    pub columns: Option<Vec<String>>,
+    pub filters: BTreeMap<String, serde_json::Value>,
+    pub order_by: Option<String>,
+    pub descending: bool,
+    pub limit: usize,
+}
+
+/// Agent 数据库副本合并结果。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentDatabaseMerge {
+    pub changed_rows: usize,
+    pub tables: Vec<String>,
+}
+
+/// Agent 的隔离数据库端口。
+///
+/// 实现方负责把当前作用域的数据导出成不含作用域字段的镜像库，并在合并时逐行校验：
+/// 只接受白名单表和字段、只允许修改当前作用域行；任何不合规改动都必须整体拒绝。
+pub trait AgentDatabase: Send + Sync {
+    /// 按当前作用域生成一份 Agent 可修改的镜像库。
+    fn export_agent_database(
         &self,
         project_id: &ProjectId,
-        sql: &str,
-        max_rows: usize,
+        mirror_path: &Path,
+    ) -> Result<(), String>;
+
+    /// 对比镜像与生成时的基线快照，校验后原子合并到主库。
+    fn merge_agent_database(
+        &self,
+        project_id: &ProjectId,
+        mirror_path: &Path,
+        baseline_path: &Path,
+    ) -> Result<AgentDatabaseMerge, String>;
+
+    /// 对镜像执行结构化只读查询；不接受 SQL 文本。
+    fn query_agent_database(
+        &self,
+        mirror_path: &Path,
+        query: &AgentDatabaseQuery,
     ) -> Result<SqlQueryResult, String>;
+
+    /// 在隔离副本中写入一个模型路由覆盖项；尚未落盘，需调用方继续走校验合并。
+    fn set_agent_model_config(
+        &self,
+        mirror_path: &Path,
+        role: &str,
+        patch: &serde_json::Value,
+    ) -> Result<(), String>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -581,6 +633,17 @@ pub trait DeviceEnvironment: Send + Sync {
     fn https_base_url(&self) -> Option<String>;
 }
 
+/// 一次平台同步的完成状态。
+#[derive(Debug, Clone, Copy)]
+pub struct PlatformSyncFinish<'a> {
+    pub status: &'a str,
+    pub source: &'a str,
+    pub items: i64,
+    pub note: &'a str,
+    pub error: Option<&'a str>,
+    pub finished_at: i64,
+}
+
 /// 平台账号 / 发布记录 / 作品快照。
 ///
 /// 作品同步是整批替换：同平台本次没返回的作品视为已删除，避免旧数据一直挂着。
@@ -603,12 +666,7 @@ pub trait PlatformRepo: Send + Sync {
     fn finish_sync_run(
         &self,
         id: &PlatformSyncRunId,
-        status: &str,
-        source: &str,
-        items: i64,
-        note: &str,
-        error: Option<&str>,
-        finished_at: i64,
+        finish: PlatformSyncFinish<'_>,
     ) -> RepoResult<()>;
     /// 最近一次成功同步完成的时间；没同步过就是 None。
     fn last_synced_at(&self, platform: &str) -> RepoResult<Option<i64>>;
@@ -698,6 +756,7 @@ pub trait PlatformBrowser: Send + Sync {
         &self,
         spec: &crate::platform::PlatformSpec,
         profile_dir: &Path,
+        login_script: Option<&Path>,
     ) -> BrowserResult<LoginOpen>;
 
     async fn probe_login(&self, spec: &crate::platform::PlatformSpec) -> BrowserResult<LoginProbe>;
@@ -1202,6 +1261,24 @@ pub trait ShotDetector: Send + Sync {
 pub trait FrameExtractor: Send + Sync {
     fn extract(&self, bytes: &[u8], extension: &str, at_s: f64) -> Result<AssetBytes, String>;
 
+    /// 顺序抽帧并把每一帧立即交给调用方。
+    ///
+    /// 默认实现逐个调用 `extract`；真实 ffmpeg 实现复用一次临时输入文件，
+    /// 并可通过阻塞回调反压长视频检查，避免所有帧同时驻留内存。
+    fn extract_many_with(
+        &self,
+        bytes: &[u8],
+        extension: &str,
+        times: &[f64],
+        visit: &mut dyn FnMut(f64, AssetBytes) -> Result<(), String>,
+    ) -> Result<(), String> {
+        for at_s in times {
+            let frame = self.extract(bytes, extension, *at_s)?;
+            visit(*at_s, frame)?;
+        }
+        Ok(())
+    }
+
     /// 批量抽帧。默认逐个调用 `extract`；实现可以复用同一个临时输入文件。
     fn extract_many(
         &self,
@@ -1209,10 +1286,12 @@ pub trait FrameExtractor: Send + Sync {
         extension: &str,
         times: &[f64],
     ) -> Result<Vec<AssetBytes>, String> {
-        times
-            .iter()
-            .map(|at_s| self.extract(bytes, extension, *at_s))
-            .collect()
+        let mut frames = Vec::with_capacity(times.len());
+        self.extract_many_with(bytes, extension, times, &mut |_, frame| {
+            frames.push(frame);
+            Ok(())
+        })?;
+        Ok(frames)
     }
 }
 
@@ -1235,6 +1314,37 @@ pub trait GeneratedAssetSink: Send + Sync {
         filename: &str,
         bytes: &[u8],
     ) -> Result<Asset, crate::error::AppError>;
+
+    /// 生成结果写入指定版本槽；同一批次或继续编辑的版本共用 `slot_id`。
+    fn import_version(
+        &self,
+        project_id: ProjectId,
+        filename: &str,
+        bytes: &[u8],
+        _slot_id: SlotId,
+    ) -> Result<Asset, crate::error::AppError> {
+        self.import(project_id, filename, bytes)
+    }
+
+    fn slot_for_asset(&self, _asset_id: AssetId) -> Option<SlotId> {
+        None
+    }
+
+    /// 把本次生成实际使用的参数写为系统标签；重复标签由实现跳过。
+    fn add_generated_labels(
+        &self,
+        _asset_id: AssetId,
+        _labels: &[(String, String)],
+    ) -> Result<(), crate::error::AppError> {
+        Ok(())
+    }
+}
+
+/// 新素材进入待审队列后的自动检查调度端口。
+///
+/// 调度失败不能阻断素材入库，因此调用方会把这里视为尽力而为的旁路能力。
+pub trait ReviewAutoCheckSink: Send + Sync {
+    fn schedule(&self, asset: &Asset) -> Result<(), crate::error::AppError>;
 }
 
 /// Agent 会话仓储。消息按写入顺序追加，不原地修改。
@@ -1259,7 +1369,13 @@ pub trait AgentRepo: Send + Sync {
         Ok(self
             .list_sessions(project_id, limit, after)?
             .into_iter()
-            .filter(|session| session.identity != sdw_domain::agent::PROMPT_REFINER_IDENTITY)
+            .filter(|session| {
+                !matches!(
+                    session.identity.as_str(),
+                    sdw_domain::agent::PROMPT_REFINER_IDENTITY
+                        | sdw_domain::agent::REVIEW_CHECKER_IDENTITY
+                )
+            })
             .collect())
     }
     fn append_message(&self, message: &AgentMessage) -> RepoResult<()>;
@@ -1296,6 +1412,11 @@ pub trait ToolExecutor: Send + Sync {
         name: &str,
         arguments: &serde_json::Value,
     ) -> Result<serde_json::Value, String>;
+
+    /// 当前工程隔离工作区的绝对路径；只用于提示模型工作目录，不开放跨工程访问。
+    fn workspace_context(&self, _project_id: &ProjectId) -> Option<String> {
+        None
+    }
 }
 
 /// 一次挂起中的工具审批。

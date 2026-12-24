@@ -14,6 +14,8 @@ use crate::http::error::{from_app, HttpError};
 use crate::http::extractors::{ApiJson, IdPath, ReqId};
 use crate::state::AppState;
 
+use super::assets::asset_response;
+
 pub async fn review(
     State(state): State<Arc<AppState>>,
     IdPath(id): IdPath<AssetId>,
@@ -22,12 +24,10 @@ pub async fn review(
 ) -> Result<Json<Data<AssetResponse>>, HttpError> {
     let (asset, _note) = state
         .reviews
-        .review(id, body.action, body.note)
+        .review_with_parameters(id, body.action, body.note, body.parameters)
         .map_err(|e| from_app(e, &req.0))?;
-    Ok(Json(Data::with_request_id(
-        AssetResponse::from(asset),
-        req.0,
-    )))
+    let response = asset_response(&state, &asset).map_err(|e| from_app(e, &req.0))?;
+    Ok(Json(Data::with_request_id(response, req.0)))
 }
 
 pub async fn notes(
@@ -47,7 +47,13 @@ pub async fn batch(
 ) -> Result<Json<Data<BatchReviewResponse>>, HttpError> {
     let outcome = state
         .reviews
-        .review_many(&body.asset_ids, body.action, &body.note, body.project_id)
+        .review_many_with_parameters(
+            &body.asset_ids,
+            body.action,
+            &body.note,
+            body.parameters,
+            body.project_id,
+        )
         .map_err(|e| from_app(e, &req.0))?;
     let items = outcome
         .items

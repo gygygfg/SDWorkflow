@@ -8,7 +8,7 @@ use axum::Json;
 
 use sdw_app::sources::{SourceScore, SourceSite};
 use sdw_contract::dto::{
-    AssetLabelResponse, AssetResponse, SourceImportRequest as ImportRequest, SourceImportResponse,
+    AssetLabelResponse, SourceImportRequest as ImportRequest, SourceImportResponse,
     SourceScoreResponse, SourceSearchHitResponse, SourceSearchRequest, SourceSearchResponse,
     SourceSearchSiteResponse, SourceSiteResponse, SourcesResponse,
 };
@@ -17,6 +17,8 @@ use sdw_contract::envelope::Data;
 use crate::http::error::{from_app, HttpError};
 use crate::http::extractors::{ApiJson, ReqId};
 use crate::state::AppState;
+
+use super::assets::asset_response;
 
 fn site_response(site: SourceSite) -> SourceSiteResponse {
     SourceSiteResponse {
@@ -170,11 +172,12 @@ pub async fn import(
         })
         .await
         .map_err(|e| from_app(e, &req.0))?;
+    let asset = asset_response(&state, &outcome.asset).map_err(|e| from_app(e, &req.0))?;
     Ok((
         StatusCode::CREATED,
         Json(Data::with_request_id(
             SourceImportResponse {
-                asset: AssetResponse::from(&outcome.asset),
+                asset,
                 labels: outcome
                     .labels
                     .iter()

@@ -1,5 +1,6 @@
 import { api, type Data } from "./client";
 import type {
+	Asset,
 	BlockoutResponse,
 	BlockoutScene,
 	BlockoutVideoResponse,
@@ -14,6 +15,29 @@ export const blockoutApi = {
 		api.put<Data<BlockoutResponse>>(
 			`/api/v1/projects/${encodeURIComponent(projectId)}/blockout`,
 			{ scene, expected_revision: expectedRevision },
+		),
+	uploadFrame: (
+		projectId: string,
+		file: File,
+		meta: {
+			mode: "current" | "keys" | "sequence";
+			channel: string;
+			revision: number;
+			index?: number;
+			timeMs?: number;
+		},
+	) =>
+		api.postBytes<Data<Asset>>(
+			`/api/v1/projects/${encodeURIComponent(projectId)}/blockout/frames`,
+			file,
+			file.name,
+			{
+				mode: meta.mode,
+				channel: meta.channel,
+				revision: meta.revision > 0 ? meta.revision : undefined,
+				index: meta.index,
+				time_ms: meta.timeMs,
+			},
 		),
 	composeVideo: (
 		projectId: string,
