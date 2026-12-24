@@ -1,8 +1,7 @@
 //! 第 6 组安全边界探针：ComfyUI 网关的 `route.base_url` SSRF 边界。
 //!
 //! 探针标记：`http://127.0.0.1:1/__CR_PROBE_SSRF__`。
-//! 所有用例均不访问外部网络；回环/内网拒绝用例在实现缺少地址校验时以 `#[ignore]`
-//! 显式标出，避免伪造“已拒绝”的通过结果。
+//! 所有用例均不访问外部网络；显式 loopback 本地服务允许，私网/元数据地址拒绝。
 
 use serde_json::json;
 
@@ -59,25 +58,18 @@ async fn comfyui_run_workflow_rejects_non_http_scheme_comfyui_rs_269() {
     }
 }
 
-/// 探针标记路径 `http://127.0.0.1:1/__CR_PROBE_SSRF__`：期望网关校验目标地址，
-/// 在发起连接前拒绝回环/内网目标。
-///
-/// 现状：`ComfyUiGateway::run_workflow` 直接 `format!("{base}/prompt")` 交给 reqwest，
-/// 没有协议/主机白名单，无法在公开 API 上断言“拒绝回环/内网”而不修改实现；
-/// 因此标为 `#[ignore]` 并记录为 blocker。
+/// 私网、链路本地与云元数据地址必须在发起连接前被拒绝。
 #[tokio::test]
-#[ignore = "blocker: ComfyUiGateway::run_workflow 未校验 route.base_url 的回环/内网地址，当前会直接向 127.0.0.1 发请求"]
-async fn comfyui_run_workflow_rejects_loopback_and_private_base_url_comfyui_rs_269() {
+async fn comfyui_run_workflow_rejects_private_and_metadata_base_url() {
     let gateway = ComfyUiGateway::new();
     for base in [
-        "http://127.0.0.1:1/__CR_PROBE_SSRF__",
         "http://169.254.169.254/__CR_PROBE_SSRF__",
         "http://10.0.0.1/__CR_PROBE_SSRF__",
     ] {
         let error = gateway
             .media(&probe_route(base), &probe_request())
             .await
-            .expect_err("回环/内网 base_url 应被地址校验拒绝");
+            .expect_err("私网/元数据 base_url 应被地址校验拒绝");
         match error {
             GatewayError::Failed(message) => {
                 assert!(
@@ -85,7 +77,7 @@ async fn comfyui_run_workflow_rejects_loopback_and_private_base_url_comfyui_rs_2
                     "应以地址校验错误拒绝 {base}，实际 {message}"
                 );
             }
-            other => panic!("回环/内网 base_url={base} 应以 Failed 拒绝，实际 {other:?}"),
+            other => panic!("私网/元数据 base_url={base} 应以 Failed 拒绝，实际 {other:?}"),
         }
     }
 }

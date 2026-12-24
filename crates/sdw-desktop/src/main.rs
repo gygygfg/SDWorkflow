@@ -10,6 +10,7 @@ mod api;
 mod app;
 mod jianying_launcher;
 mod job_fields;
+mod labels;
 mod model;
 mod photo;
 mod scene3d;
@@ -21,6 +22,7 @@ mod video_preview;
 mod workflow;
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../../sdwd/assets/app.png");
+const NOTIFICATION_SCHEME: &str = "sdworkflow";
 
 /// 托盘图标与菜单：左键/「显示主窗口」恢复窗口，「退出」结束前台进程。
 fn install_tray(handle: rune::AppHandle<app::State>) -> Option<rune::Tray> {
@@ -101,85 +103,28 @@ fn on_quit(state: &mut app::State, _: &mut rune::Tx) {
     stop_service();
 }
 
-fn chinese_label(label: rune::Label<'_>) -> Option<String> {
-    Some(
-        match label {
-            rune::Label::Cut => "剪切",
-            rune::Label::Copy => "复制",
-            rune::Label::Paste => "粘贴",
-            rune::Label::SelectAll => "全选",
-            rune::Label::Undo => "撤销",
-            rune::Label::Redo => "重做",
-            rune::Label::LearnSpelling => "添加到词典",
-            rune::Label::NoGuesses => "没有拼写建议",
-            rune::Label::Spellcheck => "拼写检查",
-            rune::Label::SpellcheckLanguages => "拼写检查语言",
-            rune::Label::Menu("Edit") => "编辑",
-            rune::Label::Menu("Window") => "窗口",
-            rune::Label::Minimize => "最小化",
-            rune::Label::Maximize => "最大化",
-            rune::Label::Restore => "还原",
-            rune::Label::Zoom => "缩放",
-            rune::Label::Close => "关闭",
-            rune::Label::BringAllToFront => "前置全部窗口",
-            rune::Label::StartDictation => "开始听写",
-            rune::Label::EmojiAndSymbols => "表情符号",
-            rune::Label::SpellingAndGrammar => "拼写和语法",
-            rune::Label::CheckSpellingWhileTyping => "键入时检查拼写",
-            rune::Label::Substitutions => "文本替换建议",
-            rune::Label::SmartQuotes => "智能引号",
-            rune::Label::SmartDashes => "智能破折号",
-            rune::Label::TextReplacement => "文本替换",
-            rune::Label::About(name) => return Some(format!("关于 {name}")),
-            rune::Label::Services => "服务",
-            rune::Label::Hide(name) => return Some(format!("隐藏 {name}")),
-            rune::Label::HideOthers => "隐藏其他",
-            rune::Label::ShowAll => "全部显示",
-            rune::Label::Quit(name) => return Some(format!("退出 {name}")),
-            rune::Label::MoreNestedLines(lines) => {
-                return Some(format!("另有 {lines} 行嵌套内容"));
-            }
-            rune::Label::OpenLink => "打开链接",
-            rune::Label::CopyLink => "复制链接",
-            rune::Label::SaveImageAs => "图片另存为…",
-            rune::Label::CopyImage => "复制图片",
-            rune::Label::CopyImageAddress => "复制图片地址",
-            rune::Label::Clear => "清除",
-            rune::Label::CloseTab => "关闭标签页",
-            rune::Label::Working => "工作中",
-            rune::Label::NeedsAttention => "需要处理",
-            rune::Label::Unread => "未读",
-            rune::Label::Failed => "失败",
-            rune::Label::Saved => "已保存",
-            rune::Label::Loading => "加载中",
-            rune::Label::Search(None) => "搜索",
-            rune::Label::Search(Some(name)) => return Some(format!("搜索 {name}")),
-            rune::Label::ZoomIn => "放大",
-            rune::Label::ZoomOut => "缩小",
-            rune::Label::ZoomToFit => "适应窗口",
-            rune::Label::ContextMenu => "上下文菜单",
-            rune::Label::MoveUp => "上移",
-            rune::Label::MoveDown => "下移",
-            rune::Label::PreviousMatch => "上一个匹配",
-            rune::Label::NextMatch => "下一个匹配",
-            rune::Label::NoMatches => "没有匹配项",
-            rune::Label::MatchCount(current, total) => {
-                return Some(format!("第 {current} 个，共 {total} 个"));
-            }
-            rune::Label::ExpandFold(line) => return Some(format!("展开第 {line} 行折叠")),
-            rune::Label::CollapseFold(line) => return Some(format!("折叠第 {line} 行")),
-            rune::Label::Language(_) | rune::Label::Key(_) | rune::Label::Menu(_) => {
-                return None;
-            }
-            _ => return None,
-        }
-        .to_owned(),
-    )
+fn configure_rune_labels() {
+    labels::configure();
 }
 
-fn configure_rune_labels() {
-    rune::labels::set_locale("zh-CN");
-    rune::set_labels(chinese_label);
+fn configure_notifications() {
+    if rune::is_headless() {
+        return;
+    }
+    let identity = rune_notify::Identity::new(app::APP_INSTANCE_ID, "SDWorkflow")
+        .activation(NOTIFICATION_SCHEME);
+    if let Err(error) = rune_notify::register(&identity) {
+        eprintln!("notifications: {error}");
+    }
+    rune_notify::prepare();
+}
+
+fn on_open_url(state: &mut app::State, url: &str, _: &mut rune::Tx) {
+    if let Some(click) = rune_notify::click_from_url(url) {
+        state.open_notification_click(&click);
+    } else {
+        state.start_refresh();
+    }
 }
 
 fn configure_headless_temp_dir() {
@@ -218,10 +163,10 @@ fn configure_headless_temp_dir() {
 }
 
 fn main() {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let _ = dotenvy::from_path(dir.join(".env"));
-        }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let _ = dotenvy::from_path(dir.join(".env"));
     }
     let _ = dotenvy::dotenv();
     let headless = rune::is_headless();
@@ -233,12 +178,14 @@ fn main() {
     #[cfg(not(windows))]
     let _ = rune::set_app_icon(APP_ICON_PNG);
     configure_rune_labels();
+    configure_notifications();
     if !headless && !rune::single_instance(app::APP_INSTANCE_ID) {
         return;
     }
     let mut app = rune::App::new(app::app_spec())
         .keep_running()
-        .on_close_request(app::close_request);
+        .on_close_request(app::close_request)
+        .on_open_url(on_open_url);
     if !headless {
         app = app.on_placement(app::on_window_placement);
         if let Some(placement) = app::load_window_placement() {
@@ -257,6 +204,10 @@ fn main() {
     }
     let app = app.on_quit(on_quit);
     let handle = app.handle();
+    let notification_handle = handle.clone();
+    rune_notify::on_click(move |click| {
+        notification_handle.update(move |state, _| state.open_notification_click(&click));
+    });
     let reopen = handle.clone();
     let app = app.on_open_args(move |_, _, _| reopen.open());
     let _tray = install_tray(handle);
@@ -269,6 +220,7 @@ mod tests {
     use super::app::*;
     use super::configure_rune_labels;
     use crate::app::tests::fixture;
+    use crate::model::{AgentMessage, AgentSession, AgentSessionDetail, CharacterCard, Job};
     use crate::video_preview::VideoPreview;
     use rune::{App, Env, Key, KeyEvent, Mods, Runtime};
 
@@ -325,6 +277,48 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert!(rt.find("boot-skeleton").is_none());
         assert!(rt.find("tab-files").is_some());
+    }
+
+    #[test]
+    fn global_job_toast_is_rendered_at_the_top_right() {
+        use crate::api::Snapshot;
+
+        let mut s = fixture();
+        s.tab = Tab::Jobs;
+        let running = Job {
+            id: "j-toast".into(),
+            project_id: "p1".into(),
+            kind: "video".into(),
+            state: "running".into(),
+            ..Job::default()
+        };
+        s.apply_snapshot(Snapshot {
+            project_id: Some("p1".into()),
+            assets: s.assets.clone(),
+            jobs: vec![running.clone()],
+            ..Snapshot::default()
+        });
+        let mut failed = running;
+        failed.state = "failed".into();
+        failed.error = Some("模型超时".into());
+        s.apply_snapshot(Snapshot {
+            project_id: Some("p1".into()),
+            assets: s.assets.clone(),
+            jobs: vec![failed],
+            ..Snapshot::default()
+        });
+        let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let overlay = rect_of(&rt, "global-toast-overlay");
+        assert!(
+            overlay[0] > 1000.0,
+            "toast should sit near the right edge: {overlay:?}"
+        );
+        assert!(
+            overlay[1] < 80.0,
+            "toast should sit near the top: {overlay:?}"
+        );
+        assert!(rt.find("global-toast-1").is_some());
     }
 
     #[test]
@@ -392,7 +386,13 @@ mod tests {
             "current_version": "2.0.0",
             "configured": true,
             "available": true,
-            "latest_version": "2.1.0"
+            "latest_version": "2.1.0",
+            "mobile": {
+                "version": "2.1.0",
+                "url": "https://updates.example/SDWorkflow-mobile.apk",
+                "sha256": "a".repeat(64),
+                "size": 1024
+            }
         }));
         let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env::new(true, 1.0));
         rt.frame(0.0);
@@ -400,6 +400,14 @@ mod tests {
         assert!(
             rt.find("update-apply").is_some(),
             "有新版本时应显示安装按钮"
+        );
+        assert!(
+            rt.find("update-mobile").is_none(),
+            "桌面端不应出现移动端自更新入口"
+        );
+        assert!(
+            rt.find("update-mobile-badge").is_none(),
+            "桌面端不应展示移动端版本状态"
         );
         rt.click("update-apply");
 
@@ -423,6 +431,69 @@ mod tests {
             rt.find("update-apply").is_none(),
             "已是最新时不应显示安装按钮"
         );
+    }
+
+    #[test]
+    fn config_update_on_mobile_can_update_desktop_and_itself() {
+        let mut s = fixture();
+        s.tab = Tab::Config;
+        s.config_cat = crate::app::ConfigCat::Update;
+        s.mobile_client = true;
+        s.update = Some(serde_json::json!({
+            "current_version": "2.0.0",
+            "configured": true,
+            "available": true,
+            "latest_version": "2.1.0",
+            "mobile": {
+                "version": "2.2.0",
+                "url": "https://updates.example/SDWorkflow-mobile.apk",
+                "sha256": "a".repeat(64),
+                "size": 1024
+            }
+        }));
+        let mut rt = Runtime::new(s, crate::ui::view, (390.0, 844.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("update-apply").is_some(), "手机端应能更新桌面端");
+        assert!(rt.find("update-mobile").is_some(), "手机端应能更新自己");
+        assert!(rt.find("update-mobile-badge").is_some());
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
+        for key in ["update-check", "update-apply", "update-mobile"] {
+            let rect = rect_of(&rt, key);
+            assert!(
+                rect[0] >= 0.0 && rect[0] + rect[2] <= 391.0,
+                "{key} 超出手机视口：{rect:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn config_update_hides_mobile_update_after_install_version_matches_manifest() {
+        let mut s = fixture();
+        s.tab = Tab::Config;
+        s.config_cat = crate::app::ConfigCat::Update;
+        s.mobile_client = true;
+        s.mobile_version = "2.0.0-alpha.1".into();
+        s.update = Some(serde_json::json!({
+            "current_version": "2.0.0-alpha.1",
+            "configured": true,
+            "available": false,
+            "latest_version": "2.0.0-alpha.1",
+            "mobile": {
+                "version": "2.0.0-alpha.1",
+                "url": "https://updates.example/SDWorkflow-mobile.apk",
+                "sha256": "a".repeat(64),
+                "size": 1024
+            }
+        }));
+        let mut rt = Runtime::new(s, crate::ui::view, (390.0, 844.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("update-check").is_some());
+        assert!(
+            rt.find("update-mobile").is_none(),
+            "安装版本已等于清单版本时不应继续提示更新移动端"
+        );
+        assert!(rt.find("update-mobile-badge").is_some());
     }
 
     #[test]
@@ -620,6 +691,116 @@ mod tests {
         rt.pointer_down(x, y);
         rt.pointer_move(x + dx, y + dy);
         rt.pointer_up(x + dx, y + dy);
+        rt.frame(1.0 / 60.0);
+    }
+
+    fn click_key(rt: &mut Runtime<State>, key: &str) {
+        let rect = rect_of(rt, key);
+        let x = rect[0] + rect[2] * 0.5;
+        let y = rect[1] + rect[3] * 0.5;
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+    }
+
+    #[test]
+    fn compact_sidebars_open_as_secondary_menus_and_close_after_selection() {
+        for tab in Tab::ALL {
+            let mut state = fixture();
+            state.tab = tab;
+            let mut rt = Runtime::new(state, crate::ui::view, (390.0, 844.0), Env::new(true, 1.0));
+            rt.frame(0.0);
+            let top = rect_of(&rt, "topbar");
+            let toggle = rect_of(&rt, "mobile-sidebar-toggle");
+            let status = rect_of(&rt, "statusbar");
+            let main = rect_of(&rt, &format!("desk-main-{}", tab.id()));
+            assert!(
+                rt.find("mobile-sidebar-toggle").is_some(),
+                "{tab:?} should expose the secondary menu"
+            );
+            assert!(
+                rt.find(&format!("desk-sidebar-{}", tab.id())).is_none(),
+                "{tab:?} should not stack its sidebar above the main content"
+            );
+            assert!(
+                (top[3] - 122.0).abs() <= 0.5,
+                "unexpected compact topbar: {top:?}"
+            );
+            assert!(
+                toggle[1] >= top[1] && toggle[1] + toggle[3] <= top[1] + top[3] + 1.0,
+                "secondary menu toggle should stay inside the topbar"
+            );
+            assert!(
+                toggle[2] >= 370.0 && toggle[3] >= 30.0,
+                "secondary menu toggle should span the compact topbar: {toggle:?}"
+            );
+            assert!(
+                main[1] >= top[1] + top[3] - 1.0,
+                "{tab:?} main must stay below the secondary menu: {top:?} {main:?}"
+            );
+
+            rt.update(|state, _| state.mobile_sidebar_open = true);
+            rt.frame(1.0 / 60.0);
+            let overlay = rect_of(&rt, "mobile-sidebar-overlay");
+            let drawer = rect_of(&rt, "mobile-sidebar-drawer");
+            let sidebar = rect_of(&rt, &format!("desk-sidebar-{}", tab.id()));
+            assert!(overlay[2] >= 389.0 && overlay[3] > 500.0);
+            assert!(
+                overlay[1] >= top[1] + top[3] - 1.0 && overlay[1] + overlay[3] <= status[1] + 1.0,
+                "secondary drawer should cover only the desk body: overlay={overlay:?} status={status:?}"
+            );
+            assert!(drawer[2] <= 336.0 && drawer[2] >= 260.0);
+            assert!(sidebar[0] >= drawer[0] && sidebar[2] <= drawer[2] + 1.0);
+        }
+
+        let mut state = fixture();
+        state.tab = Tab::Config;
+        state.config_cat = ConfigCat::Models;
+        let mut rt = Runtime::new(state, crate::ui::view, (390.0, 844.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        click_key(&mut rt, "mobile-sidebar-toggle");
+        assert!(rt.state.mobile_sidebar_open);
+        click_key(&mut rt, "config-cat-creative");
+        assert!(!rt.state.mobile_sidebar_open);
+        assert_eq!(rt.state.config_cat, ConfigCat::Creative);
+        assert!(rt.find("mobile-sidebar-overlay").is_none());
+    }
+
+    #[test]
+    fn asset_drag_preview_is_a_compact_thumbnail_without_label() {
+        let mut state = fixture();
+        state.tab = Tab::Editor;
+        let mut rt = Runtime::new(state, crate::ui::view, (390.0, 844.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        click_key(&mut rt, "mobile-sidebar-toggle");
+        rt.settle_all();
+        rt.frame(0.0);
+
+        let asset = rect_of(&rt, "asset-a1");
+        let x = asset[0] + asset[2] * 0.5;
+        let y = asset[1] + asset[3] * 0.5;
+        rt.pointer_down(x, y);
+        rt.pointer_move(x + 28.0, y);
+        rt.frame(1.0 / 60.0);
+
+        let drag = rt.active_app_drag().expect("asset drag should be active");
+        assert!(
+            drag.preview_label().is_none(),
+            "asset drag preview must not fall back to a filename label"
+        );
+        let preview = rt
+            .app_drag_preview_rect()
+            .expect("custom asset drag thumbnail should be painted");
+        assert!(
+            (preview[2] - 84.0).abs() <= 2.0 && (preview[3] - 66.0).abs() <= 2.0,
+            "drag preview should be thumb-sized instead of copying the full row: {preview:?}"
+        );
+        assert!(
+            preview[2] < asset[2] * 0.5,
+            "drag preview must not include the filename row: preview={preview:?} row={asset:?}"
+        );
+
+        rt.pointer_up(x + 28.0, y);
         rt.frame(1.0 / 60.0);
     }
 
@@ -919,6 +1100,24 @@ mod tests {
         assert!(rt.find("creative-dialog-box").is_some());
         assert!(rt.find("creative-field-genre").is_some());
         assert!(rt.find("creative-field-logline").is_some());
+        assert!(rt.find("creative-preset-aspect_ratio-0").is_some());
+        assert!(rt.find("creative-preset-aspect_ratio-1").is_some());
+        assert_eq!(
+            rt.state
+                .creative_fields
+                .get("aspect_ratio")
+                .map(|field| field.text.as_str()),
+            Some("16:9")
+        );
+        rt.click("creative-preset-aspect_ratio-1");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state
+                .creative_fields
+                .get("aspect_ratio")
+                .map(|field| field.text.as_str()),
+            Some("9:16")
+        );
         assert!(rt.find("creative-style-select").is_some());
         assert!(rt.find("creative-characters-select").is_some());
         assert!(rt.find("creative-scenes").is_some());
@@ -928,7 +1127,7 @@ mod tests {
         rt.wheel(
             dialog[0] + dialog[2] * 0.5,
             dialog[1] + dialog[3] * 0.5,
-            -640.0,
+            -1600.0,
         );
         rt.frame(1.0 / 60.0);
         rt.click("creative-style-select");
@@ -976,6 +1175,40 @@ mod tests {
         rt.click("character-close");
         rt.frame(1.0 / 60.0);
         assert!(rt.find("character-dialog-box").is_none());
+    }
+
+    #[test]
+    fn resource_cards_fill_each_flex_row_without_leaving_a_half_empty_last_card() {
+        let mut s = fixture();
+        s.tab = Tab::Config;
+        s.config_cat = ConfigCat::Characters;
+        s.characters = (1..=3)
+            .map(|index| CharacterCard {
+                id: format!("c{index}"),
+                project_id: Some("p1".into()),
+                scope: "project".into(),
+                name: format!("角色 {index}"),
+                ..CharacterCard::default()
+            })
+            .collect();
+        let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let first = rect_of(&rt, "character-card-c1");
+        let second = rect_of(&rt, "character-card-c2");
+        let third = rect_of(&rt, "character-card-c3");
+        assert!(first[2] >= 350.0 && second[2] >= 350.0 && third[2] >= 350.0);
+        assert!((first[1] - second[1]).abs() < 1.0, "前两张应在同一行");
+        assert!(third[1] > first[1], "第三张应换到下一行");
+        let first_right = second[0] + second[2];
+        let third_right = third[0] + third[2];
+        assert!(
+            (first_right - third_right).abs() < 2.0,
+            "最后一张应拉伸到整行右边缘：{first:?} {second:?} {third:?}"
+        );
+        assert!(
+            third[2] > 350.0 + 20.0,
+            "单独一行的一张卡片应占满剩余宽度：{third:?}"
+        );
     }
 
     #[test]
@@ -1065,7 +1298,11 @@ mod tests {
         );
         rt.key(KeyEvent::from(Key::Text("c".into())));
         rt.frame(1.0 / 60.0);
-        assert_eq!(rt.state.timeline_tool, TimelineTool::Razor);
+        assert_eq!(rt.state.timeline_tool, TimelineTool::Select);
+        assert!(
+            crate::timeline::clip_count(rt.state.timeline_doc.as_ref().unwrap()) > 1,
+            "播放头处应被切开并自动恢复选择工具"
+        );
         rt.key(KeyEvent::from(Key::Text("v".into())));
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.timeline_tool, TimelineTool::Select);
@@ -1119,8 +1356,8 @@ mod tests {
                     created_at: 2,
                     tool_calls: vec![serde_json::json!({
                         "id": "call-1",
-                        "name": "db_query",
-                        "arguments": { "sql": "select 1" }
+                        "name": "workspace",
+                        "arguments": { "action": "query", "table": "branch" }
                     })],
                     tool_call_id: None,
                 },
@@ -1154,15 +1391,15 @@ mod tests {
             session_id: "s1".into(),
             phase: "tool_started".into(),
             step: Some(2),
-            tool: Some("db_query".into()),
-            arguments: Some(serde_json::json!({ "sql": "select 1" })),
+            tool: Some("workspace".into()),
+            arguments: Some(serde_json::json!({ "action": "query", "table": "branch" })),
             ..Default::default()
         });
         s.apply_agent_progress(AgentProgressEvent {
             session_id: "s1".into(),
             phase: "tool_finished".into(),
             step: Some(2),
-            tool: Some("db_query".into()),
+            tool: Some("workspace".into()),
             ok: Some(false),
             elapsed_ms: Some(120),
             error: Some("参数不合法: creative 不合法".into()),
@@ -1179,10 +1416,10 @@ mod tests {
         assert!(!run.active);
         assert_eq!(run.ok, Some(true));
         assert_eq!(run.steps.len(), 2);
-        assert_eq!(run.steps[1].tool.as_deref(), Some("db_query"));
+        assert_eq!(run.steps[1].tool.as_deref(), Some("workspace"));
         assert_eq!(
             run.steps[1].arguments,
-            Some(serde_json::json!({ "sql": "select 1" }))
+            Some(serde_json::json!({ "action": "query", "table": "branch" }))
         );
         assert_eq!(run.steps[1].elapsed_ms, Some(120));
         assert_eq!(
@@ -1278,8 +1515,8 @@ mod tests {
                     created_at: 2,
                     tool_calls: vec![serde_json::json!({
                         "id": "call-1",
-                        "name": "db_query",
-                        "arguments": { "sql": "select 1" }
+                        "name": "workspace",
+                        "arguments": { "action": "query", "table": "branch" }
                     })],
                     tool_call_id: None,
                 },
@@ -1423,6 +1660,45 @@ mod tests {
             rt.state.toast.as_deref(),
             Some("测试状态：动作未发送到服务")
         );
+    }
+
+    #[test]
+    fn agent_user_ask_many_options_stay_inside_a_short_viewport_and_scroll() {
+        use crate::model::{AgentUserAsk, AgentUserAskOption};
+
+        let mut s = fixture();
+        s.agent_user_ask = Some(AgentUserAsk {
+            id: "ask-many".into(),
+            session_id: "s1".into(),
+            project_id: Some("p1".into()),
+            kind: "visual_style".into(),
+            question: "请选择本轮画面方案".into(),
+            detail: "选项较多时应在弹窗内部滚动。".into(),
+            options: (0..14)
+                .map(|index| AgentUserAskOption {
+                    value: format!("option-{index}"),
+                    label: format!("方案 {index}"),
+                    description: "较长的说明文字，用来验证选项不会被撑出窗口。".into(),
+                    group: Some(format!("分组 {}", index % 4)),
+                    preview_url: None,
+                })
+                .collect(),
+            multiple: false,
+            allow_cancel: true,
+            created_at: 1,
+        });
+        let mut rt = Runtime::new(s, crate::ui::view, (480.0, 640.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let box_rect = rect_of(&rt, "agent-user-ask-box");
+        let options_rect = rect_of(&rt, "agent-user-ask-options");
+        assert!(box_rect[0] >= -0.5 && box_rect[1] >= -0.5);
+        assert!(box_rect[0] + box_rect[2] <= 480.5, "{box_rect:?}");
+        assert!(box_rect[1] + box_rect[3] <= 640.5, "{box_rect:?}");
+        assert!(
+            options_rect[3] > 0.0 && options_rect[3] < box_rect[3] - 80.0,
+            "选项区应被限制在弹窗内滚动：box={box_rect:?}, options={options_rect:?}"
+        );
+        assert!(rt.find("agent-user-ask-option-13").is_some());
     }
 
     #[test]
@@ -1782,6 +2058,111 @@ mod tests {
     }
 
     #[test]
+    fn assistant_code_blocks_have_controlled_execute_button_and_result() {
+        let mut s = fixture();
+        s.agent_session_id = Some("s1".into());
+        s.agent_detail = Some(AgentSessionDetail {
+            session: AgentSession {
+                id: "s1".into(),
+                project_id: Some("p1".into()),
+                title: "代码执行".into(),
+                ..AgentSession::default()
+            },
+            messages: vec![
+                AgentMessage {
+                    id: "m-assistant".into(),
+                    session_id: "s1".into(),
+                    role: "assistant".into(),
+                    content: "先查一下：\n```sql\nSELECT 1;\n```".into(),
+                    ..AgentMessage::default()
+                },
+                AgentMessage {
+                    id: "m-user".into(),
+                    session_id: "s1".into(),
+                    role: "user".into(),
+                    content: "```python\nprint(1)\n```".into(),
+                    ..AgentMessage::default()
+                },
+            ],
+        });
+        s.agent_code_results.insert(
+            "m-assistant:1".into(),
+            AgentCodeResult {
+                output: "{\"rows\":[[1]]}".into(),
+                is_error: false,
+            },
+        );
+        let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("agent-code-run-m-assistant:1").is_some());
+        assert!(rt.find("agent-code-result-m-assistant:1").is_some());
+        assert!(rt.find("agent-code-run-m-user:0").is_none());
+    }
+
+    #[test]
+    fn assistant_markdown_tables_render_in_agent_messages() {
+        let mut s = fixture();
+        s.agent_session_id = Some("s1".into());
+        s.agent_detail = Some(AgentSessionDetail {
+            session: AgentSession {
+                id: "s1".into(),
+                project_id: Some("p1".into()),
+                title: "Markdown 表格".into(),
+                ..AgentSession::default()
+            },
+            messages: vec![AgentMessage {
+                id: "m-table".into(),
+                session_id: "s1".into(),
+                role: "assistant".into(),
+                content:
+                    "| 工具 | 用途 | 状态 |\n| :--- | :--- | ---: |\n| `workspace` | 工作区数据库 | 可用 |"
+                        .into(),
+                ..AgentMessage::default()
+            }],
+        });
+        let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("agent-markdown-table-m-table-0").is_some());
+        assert!(rt.find("agent-markdown-table-m-table-0-head-1").is_some());
+        assert!(rt.find("agent-markdown-table-m-table-0-r0-c1").is_some());
+    }
+
+    #[test]
+    fn mobile_agent_markdown_wraps_inside_the_message_card() {
+        let mut s = fixture();
+        s.mobile_agent_open = true;
+        s.agent_session_id = Some("s1".into());
+        s.agent_detail = Some(AgentSessionDetail {
+            session: AgentSession {
+                id: "s1".into(),
+                project_id: Some("p1".into()),
+                title: "移动端换行".into(),
+                ..AgentSession::default()
+            },
+            messages: vec![AgentMessage {
+                id: "m-wrap".into(),
+                session_id: "s1".into(),
+                role: "assistant".into(),
+                content:
+                    "这是 **移动端 Agent** 的 `ask_user` 工具说明，后面跟着需要在窄屏里自动换行的很长消息，不能向右溢出屏幕，也不能被裁掉。"
+                        .repeat(6),
+                ..AgentMessage::default()
+            }],
+        });
+        let mut rt = Runtime::new(s, crate::ui::view, (390.0, 844.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
+        let card = rect_of(&rt, "agent-msg-m-wrap");
+        let markdown = rect_of(&rt, "agent-markdown-m-wrap");
+        let paragraph = rect_of(&rt, "md-block-0");
+        assert!(card[0] >= 0.0 && card[0] + card[2] <= 391.0);
+        assert!(markdown[0] + markdown[2] <= card[0] + card[2] + 0.5);
+        assert!(paragraph[0] + paragraph[2] <= card[0] + card[2] + 0.5);
+        assert!(paragraph[3] > 30.0, "长消息应换成多行而不是单行溢出");
+    }
+
+    #[test]
     fn agent_input_wraps_spaces_and_grows_within_its_limit() {
         let mut s = fixture();
         s.agent_input = rune::TextEdit::new("短句");
@@ -1865,6 +2246,20 @@ mod tests {
     }
 
     #[test]
+    fn review_config_exposes_manual_import_auto_approve_choice() {
+        let mut s = fixture();
+        s.tab = Tab::Config;
+        s.config_cat = ConfigCat::Review;
+        let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("review-manual-import-review").is_some());
+        assert!(rt.find("review-manual-import-auto-approve").is_some());
+        rt.click("review-manual-import-auto-approve");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.toast.is_some() || rt.state.review_auto_approve);
+    }
+
+    #[test]
     fn review_and_editor_render_image_thumbnails_and_review_opens_large_preview() {
         let pixel = || rune::Pixels::from_rgba(2, 2, [255u8, 90, 40, 255].repeat(4));
         let mut s = fixture();
@@ -1926,6 +2321,9 @@ mod tests {
         assert!(rt.find("review-rework-dialog").is_some());
         assert!(rt.find("review-rework-box").is_some());
         assert!(rt.find("review-rework-note").is_some());
+        assert!(rt.find("review-rework-param-width").is_some());
+        assert!(rt.find("review-rework-param-height").is_some());
+        assert!(rt.find("review-rework-extra").is_some());
 
         rt.click("review-rework-cancel");
         rt.frame(0.0);
@@ -1943,6 +2341,14 @@ mod tests {
 
         rt.update(|state, _| {
             state.review_rework_note = rune::TextEdit::new("调整构图和光线后重做");
+            state
+                .review_rework_fields
+                .get_mut("width")
+                .unwrap()
+                .replace_text("1920");
+            state
+                .review_rework_extra
+                .replace_text(r#"{"denoise": 0.55}"#);
         });
         rt.frame(0.0);
         rt.click("review-rework-submit");
@@ -1953,7 +2359,44 @@ mod tests {
     }
 
     #[test]
-    fn editor_and_photo_actions_use_side_rails() {
+    fn review_versions_default_to_latest_and_keep_the_selected_version() {
+        let mut s = fixture();
+        s.tab = Tab::Review;
+        s.review_filter = 0;
+        s.assets[0].slot_id = Some("slot-a1".into());
+        s.assets[0].created_at = 10;
+        let mut latest = s.assets[0].clone();
+        latest.id = "a1-v2".into();
+        latest.rel_path = "clips/a1-v2.png".into();
+        latest.created_at = 20;
+        s.assets.push(latest);
+        let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        rt.click("review-detail-a1");
+        rt.frame(0.0);
+        assert_eq!(rt.state.review_detail_id.as_deref(), Some("a1-v2"));
+        assert!(rt.find("review-detail-version-1").is_some());
+        assert!(rt.find("review-detail-version-2").is_some());
+
+        rt.click("review-detail-version-1");
+        rt.frame(0.0);
+        assert_eq!(rt.state.review_detail_id.as_deref(), Some("a1"));
+
+        rt.click("detail-rework");
+        rt.frame(0.0);
+        assert_eq!(rt.state.review_rework_ids, vec!["a1-v2".to_string()]);
+        assert!(rt.find("review-rework-version-1").is_some());
+        assert!(rt.find("review-rework-version-2").is_some());
+
+        rt.click("review-rework-version-1");
+        rt.frame(0.0);
+        assert_eq!(rt.state.review_rework_ids, vec!["a1".to_string()]);
+        assert_eq!(rt.state.review_detail_id.as_deref(), Some("a1"));
+    }
+
+    #[test]
+    fn editor_preview_has_no_asset_rail_and_photo_keeps_side_rail() {
         let pixel = || rune::Pixels::from_rgba(2, 2, [255u8, 90, 40, 255].repeat(4));
         let mut s = fixture();
         s.tab = Tab::Editor;
@@ -1965,15 +2408,15 @@ mod tests {
         rt.frame(0.0);
 
         let preview = rect_of(&rt, "editor-preview");
+        let body = rect_of(&rt, "editor-preview-body");
         let image = rect_of(&rt, "editor-image-preview");
-        let rail = rect_of(&rt, "editor-asset-rail");
         assert!(
-            rail[0] > image[0],
-            "素材操作应位于预览右侧：image={image:?}, rail={rail:?}"
+            rt.find("editor-asset-rail").is_none(),
+            "剪辑预览右侧不应再显示无用的素材操作栏"
         );
         assert!(
-            rail[0] >= preview[0] + preview[2] * 0.6,
-            "操作轨应贴近右侧而不是占满顶部：preview={preview:?}, rail={rail:?}"
+            image[2] >= body[2] - 14.0,
+            "预览画面应占满预览内容宽度：preview={preview:?}, body={body:?}, image={image:?}"
         );
 
         rt.click("editor-mode-photo");
@@ -2179,20 +2622,34 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.selected_clip_id, None);
         assert_eq!(rt.state.playhead_ms, 500);
-        assert_eq!(rt.state.selected_asset_id.as_deref(), Some("a1"));
+        assert_eq!(rt.state.selected_asset_id, None);
         rt.pointer_up(first_x, first_y);
         rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.selected_asset_id.as_deref(), Some("a1"));
 
         let drag_start = first[0] + first[2] * 0.25;
         let drag_end = first[0] + first[2] * 0.75;
+        rt.check_live_only(false);
+        let commits_before_down = rt.stats.commits;
         rt.pointer_down(drag_start, first_y);
         rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.stats.commits, commits_before_down,
+            "按下播放头应只更新 Live 状态，避免慢设备上整页提交阻塞手势"
+        );
+        assert!(!rt.state.timeline_is_scrubbing());
+        let commits_before_move = rt.stats.commits;
         rt.pointer_move(drag_end, first_y);
         rt.frame(1.0 / 60.0);
+        assert!(rt.state.timeline_is_scrubbing());
         assert_eq!(rt.state.selected_clip_id, None);
         assert_eq!(
             rt.state.playhead_ms, 750,
             "未选中片段拖动时应在 Move 阶段连续更新播放头"
+        );
+        assert_eq!(
+            rt.stats.commits, commits_before_move,
+            "播放头 Move 只应更新 Live 句柄，不应重建整页"
         );
         rt.pointer_up(drag_end, first_y);
         rt.frame(1.0 / 60.0);
@@ -2307,6 +2764,69 @@ mod tests {
     }
 
     #[test]
+    fn timeline_clip_drag_uses_nearest_track_gap_and_removes_outside_tracks() {
+        let mut s = fixture();
+        s.tab = Tab::Editor;
+        s.selected_clip_id = Some("c1".into());
+        s.timeline_doc = Some(serde_json::json!({
+            "fps": 30,
+            "width": 1920,
+            "height": 1080,
+            "tracks": [
+                {
+                    "id": "v1",
+                    "kind": "video",
+                    "clips": [
+                        { "id": "c1", "asset_id": "a1", "start_ms": 0, "duration_ms": 3000, "label": "一" },
+                        { "id": "c2", "asset_id": "a2", "start_ms": 3000, "duration_ms": 3000, "label": "二" }
+                    ]
+                },
+                { "id": "v2", "kind": "video", "clips": [] }
+            ]
+        }));
+        let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+
+        let clip = rect_of(&rt, "clip-c1");
+        let start_x = clip[0] + clip[2] * 0.5;
+        let start_y = clip[1] + clip[3] * 0.5;
+        let v1 = rect_of(&rt, "timeline-lane-v1");
+        let v2 = rect_of(&rt, "timeline-lane-v2");
+        let vertical = (v2[1] + v2[3] * 0.5) - (v1[1] + v1[3] * 0.5);
+        rt.pointer_down(start_x, start_y);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(start_x + 200.0, start_y + vertical);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(start_x + 200.0, start_y + vertical);
+        rt.frame(1.0 / 60.0);
+
+        let doc = rt.state.timeline_doc.as_ref().expect("timeline");
+        assert_eq!(crate::timeline::track_index_of_clip(doc, "c1"), Some(1));
+        assert_eq!(
+            crate::timeline::clip_value(doc, "c1")
+                .as_ref()
+                .map(crate::timeline::clip_start),
+            Some(3600)
+        );
+
+        let moved = rect_of(&rt, "clip-c1");
+        let start_x = moved[0] + moved[2] * 0.5;
+        let start_y = moved[1] + moved[3] * 0.5;
+        rt.pointer_down(start_x, start_y);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(start_x + 30.0, start_y + 300.0);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(start_x + 30.0, start_y + 300.0);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            crate::timeline::clip_value(rt.state.timeline_doc.as_ref().unwrap(), "c1").is_none()
+        );
+        assert_eq!(rt.state.selected_clip_id, None);
+    }
+
+    #[test]
     fn dragging_asset_into_agent_composer_inserts_reference() {
         let mut rt = Runtime::new(
             fixture(),
@@ -2355,12 +2875,14 @@ mod tests {
         s.styles = vec![serde_json::json!({
             "id": "style-project",
             "name": "工程风格",
+            "family": "graphic",
             "scope": "project",
             "tags": ["工程"]
         })];
         s.global_styles = vec![serde_json::json!({
             "id": "style-global",
             "name": "内置风格",
+            "family": "graphic",
             "scope": "global",
             "builtin": true,
             "readonly": true,
@@ -2368,6 +2890,13 @@ mod tests {
         })];
         let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env::new(true, 1.0));
         rt.frame(0.0);
+        assert!(rt.find("style-card-style-project").is_some());
+        assert!(rt.find("style-card-style-global").is_none());
+        rt.click("style-family-toggle-graphic");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("style-card-style-project").is_none());
+        rt.click("style-family-toggle-graphic");
+        rt.frame(1.0 / 60.0);
         assert!(rt.find("style-card-style-project").is_some());
         assert!(rt.find("style-card-style-global").is_none());
         rt.click("library-scope-global");

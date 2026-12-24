@@ -1,13 +1,7 @@
 //! 第 9 组安全边界探针（route 参数）：`OpenAiGateway.get`（openai.rs:75）
 //!
 //! 探针标记：`http://127.0.0.1:1/__CR_PROBE_SSRF__`。
-//! 期望：校验协议与目标地址，拒绝回环/内网/非 HTTP(S)。
-//!
-//! 实现现状：`OpenAiGateway` 的 `base_url` 不在适配器内做协议/地址校验
-//! （openai.rs 顶部注释：base_url 是否允许由 ModelExecutor 校验），因此：
-//! - 非 HTTP(S) 协议由 reqwest 在发出请求前拒绝（真实用例）；
-//! - 回环/内网目标不会被本网关拒绝 → 以 `#[ignore]` 显式标记为 blocker，
-//!   不伪造“已拒绝”的通过结果，也不访问真实外部网络。
+//! 期望：校验协议与目标地址；显式 loopback 本地模型允许，私网/元数据拒绝。
 
 use serde_json::json;
 
@@ -62,26 +56,18 @@ async fn openai_get_line75_rejects_non_http_scheme_route() {
     }
 }
 
-/// 探针 `http://127.0.0.1:1/__CR_PROBE_SSRF__`：
-/// 期望 `OpenAiGateway.get`（openai.rs:75）在发起连接前拒绝回环/内网地址。
-///
-/// 现状：`get` 直接 `format!("{base}/{path}")` 交给 reqwest，没有协议/主机白名单；
-/// 协议校验留给调用方 ModelExecutor，无法在公开 API 上断言“网关自身拒绝回环/内网”，
-/// 因此标记 `#[ignore]` 并记录为 blocker。
+/// 私网、链路本地与云元数据地址必须在发起连接前被拒绝。
 #[tokio::test]
-#[ignore = "blocker: OpenAiGateway.get 未校验 route.base_url 的回环/内网地址，会直接向 127.0.0.1/内网发起请求"]
-async fn openai_get_line75_rejects_loopback_and_private_route() {
+async fn openai_rejects_private_and_metadata_route() {
     let gateway = OpenAiGateway::new();
     for base in [
-        "http://127.0.0.1:1/__CR_PROBE_SSRF__",
-        "http://[::1]:1/__CR_PROBE_SSRF__",
         "http://10.0.0.1:1/__CR_PROBE_SSRF__",
         "http://169.254.169.254/__CR_PROBE_SSRF__",
     ] {
         let error = gateway
             .media(&probe_route(base), &probe_request())
             .await
-            .expect_err("回环/内网 base_url 应被地址校验拒绝");
+            .expect_err("私网/元数据 base_url 应被地址校验拒绝");
         match error {
             GatewayError::Failed(message) => {
                 assert!(
@@ -89,7 +75,7 @@ async fn openai_get_line75_rejects_loopback_and_private_route() {
                     "应以地址校验错误拒绝 {base}，实际 {message}"
                 );
             }
-            other => panic!("回环/内网 base_url={base} 应以 Failed 拒绝，实际 {other:?}"),
+            other => panic!("私网/元数据 base_url={base} 应以 Failed 拒绝，实际 {other:?}"),
         }
     }
 }

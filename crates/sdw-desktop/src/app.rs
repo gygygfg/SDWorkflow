@@ -1,12 +1,16 @@
 //! 原生 Rune 桌面应用状态与数据流。
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+#[cfg(not(target_os = "android"))]
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rune::{
-    AppSpec, CloseResponse, Key, KeyEvent, Latest, Pixels, TextEdit, Tx, Waker, WindowPlacement,
+    AppSpec, CloseResponse, Key, KeyEvent, Latest, Live, LiveText, Pixels, TextEdit, Tx, Waker,
+    WindowPlacement,
 };
+use semver::Version;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -38,6 +42,106 @@ pub const APP_INSTANCE_ID: &str = "com.sdworkflow.desktop";
 const WINDOW_STATE_KEY: &str = "window.state";
 const WINDOW_STATE_DEBOUNCE_SECS: f64 = 0.4;
 const THUMBNAIL_STAGGER_SECS: f64 = 0.12;
+const TIMELINE_SCRUB_INTERVAL: Duration = Duration::from_millis(80);
+const GLOBAL_TOAST_LIFETIME: Duration = Duration::from_secs(5);
+const GLOBAL_TOAST_LIMIT: usize = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastTone {
+    Info,
+    Success,
+    Danger,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NotificationTarget {
+    pub project_id: String,
+    pub asset_id: String,
+    pub job_id: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct GlobalToast {
+    pub id: u64,
+    pub title: String,
+    pub body: String,
+    pub tone: ToastTone,
+    pub target: Option<NotificationTarget>,
+    created_at: Instant,
+}
+
+#[derive(Clone, Default)]
+struct OptimisticRollback {
+    projects: Option<Vec<Project>>,
+    project_id: Option<Option<String>>,
+    assets: Option<Vec<Asset>>,
+    review_summary: Option<ReviewSummary>,
+    jobs: Option<Vec<Job>>,
+    episodes: Option<Vec<Episode>>,
+    characters: Option<Vec<CharacterCard>>,
+    global_characters: Option<Vec<CharacterCard>>,
+    styles: Option<Vec<Value>>,
+    global_styles: Option<Vec<Value>>,
+    effects: Option<Vec<Value>>,
+    global_effects: Option<Vec<Value>>,
+    workflows: Option<Vec<Workflow>>,
+    global_workflows: Option<Vec<Workflow>>,
+    workflow_runs: Option<Vec<WorkflowRun>>,
+    timeline_doc: Option<Option<Value>>,
+    timeline_dirty: Option<bool>,
+    timeline_message: Option<Option<String>>,
+    blockout_scene: Option<Option<Value>>,
+    blockout_dirty: Option<bool>,
+    blockout_message: Option<Option<String>>,
+    review_picked: Option<Vec<String>>,
+    review_detail_id: Option<Option<String>>,
+    review_rework_ids: Option<Vec<String>>,
+    review_rework_note: Option<TextEdit>,
+    review_rework_fields: Option<HashMap<String, TextEdit>>,
+    review_rework_extra: Option<TextEdit>,
+    review_auto_approve: Option<bool>,
+    cost_confirmation_enabled: Option<bool>,
+    desktop_config: Option<Option<Value>>,
+    layout: Option<LayoutPrefs>,
+    layout_dirty: Option<bool>,
+    layout_message: Option<Option<String>>,
+    job_prompt: Option<TextEdit>,
+    job_selected: Option<Option<String>>,
+    job_retry_open: Option<bool>,
+    job_retry_original: Option<Option<Value>>,
+    job_retry_fields: Option<HashMap<String, TextEdit>>,
+    episode_selected: Option<Option<String>>,
+    episode_editor_open: Option<bool>,
+    episode_message: Option<Option<String>>,
+    character_selected: Option<Option<String>>,
+    character_editor_open: Option<bool>,
+    character_message: Option<Option<String>>,
+    style_selected: Option<Option<String>>,
+    style_editor_open: Option<bool>,
+    style_message: Option<Option<String>>,
+    effect_selected: Option<Option<String>>,
+    effect_editor_open: Option<bool>,
+    effect_message: Option<Option<String>>,
+    workflow_id: Option<Option<String>>,
+    workflow_editor_open: Option<bool>,
+    workflow_new: Option<bool>,
+    workflow_doc: Option<Option<Value>>,
+    workflow_dirty: Option<bool>,
+    workflow_message: Option<Option<String>>,
+    creative_message: Option<Option<String>>,
+    creative_editor_open: Option<bool>,
+    agent_detail: Option<Option<AgentSessionDetail>>,
+    agent_run: Option<Option<AgentRunTrace>>,
+    agent_input: Option<TextEdit>,
+    agent_pending_user: Option<Option<AgentPendingUser>>,
+    agent_auto_send: Option<bool>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentCodeResult {
+    pub output: String,
+    pub is_error: bool,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SavedWindowState {
@@ -235,7 +339,7 @@ impl Tab {
         match self {
             Tab::Files => "文件：工程、工程包与导出记录（Alt+1）",
             Tab::Editor => "剪辑：素材、预览与时间轴（Alt+2）",
-            Tab::Review => "审阅：待审、返工与批量处理（Alt+3）",
+            Tab::Review => "审阅：待审、修改与批量处理（Alt+3）",
             Tab::Jobs => "任务：作业队列与运行记录（Alt+4）",
             Tab::Blockout => "3D 白模（Alt+5）",
             Tab::Sources => "素材源与评测（Alt+6）",
@@ -260,13 +364,14 @@ pub enum ConfigCat {
     Cost,
     Devices,
     Desktop,
+    Review,
     Agent,
     Update,
     Diagnostics,
 }
 
 impl ConfigCat {
-    pub const ALL: [ConfigCat; 15] = [
+    pub const ALL: [ConfigCat; 16] = [
         ConfigCat::Creative,
         ConfigCat::Prompts,
         ConfigCat::Workflows,
@@ -279,6 +384,7 @@ impl ConfigCat {
         ConfigCat::Cost,
         ConfigCat::Devices,
         ConfigCat::Desktop,
+        ConfigCat::Review,
         ConfigCat::Agent,
         ConfigCat::Update,
         ConfigCat::Diagnostics,
@@ -298,6 +404,7 @@ impl ConfigCat {
             ConfigCat::Cost => "cost",
             ConfigCat::Devices => "devices",
             ConfigCat::Desktop => "desktop",
+            ConfigCat::Review => "review",
             ConfigCat::Agent => "agent",
             ConfigCat::Update => "update",
             ConfigCat::Diagnostics => "diagnostics",
@@ -318,7 +425,8 @@ impl ConfigCat {
             ConfigCat::Cost => "用量与账单",
             ConfigCat::Devices => "设备配对",
             ConfigCat::Desktop => "桌面",
-            ConfigCat::Agent => "Agent 审批",
+            ConfigCat::Review => "审阅",
+            ConfigCat::Agent => "Agent",
             ConfigCat::Update => "更新",
             ConfigCat::Diagnostics => "诊断",
         }
@@ -338,7 +446,8 @@ impl ConfigCat {
             ConfigCat::Cost => "花费 / 对账",
             ConfigCat::Devices => "手机 / 公网",
             ConfigCat::Desktop => "关窗行为 / 后台服务",
-            ConfigCat::Agent => "工具确认",
+            ConfigCat::Review => "手动导入 / 自动通过",
+            ConfigCat::Agent => "发送方式 / 工具确认",
             ConfigCat::Update => "检查 / 安装",
             ConfigCat::Diagnostics => "计数 / 健康检查",
         }
@@ -375,7 +484,7 @@ pub const ASSET_KINDS: [(&str, &str); 6] = [
 pub const REVIEW_FILTERS: [(&str, &str); 5] = [
     ("all", "全部"),
     ("pending", "待审"),
-    ("rework", "返工"),
+    ("rework", "修改"),
     ("rejected", "打回"),
     ("approved", "通过"),
 ];
@@ -607,6 +716,94 @@ pub const CREATIVE_FIELDS: &[(&str, &str, bool)] = &[
     ("notes", "补充说明", true),
 ];
 
+pub const CREATIVE_PRESETS: &[(&str, &[&str])] = &[
+    (
+        "aspect_ratio",
+        &["16:9", "9:16", "1:1", "4:3", "3:4", "21:9"],
+    ),
+    ("language", &["中文", "English", "中英混排", "粤语", "方言"]),
+    (
+        "tone",
+        &[
+            "冷峻",
+            "悬疑",
+            "温暖",
+            "热血",
+            "轻松幽默",
+            "治愈",
+            "史诗",
+            "荒诞",
+        ],
+    ),
+    ("audience", &["全年龄", "儿童", "青少年", "青年", "成人向"]),
+    (
+        "era",
+        &["现代", "近未来", "赛博未来", "民国", "近现代", "架空古代"],
+    ),
+    ("pacing", &["快节奏", "中节奏", "慢燃", "每 6 秒一个钩子"]),
+    ("structure", &["三幕式", "单元剧", "双线", "倒叙", "环形"]),
+    (
+        "target_duration",
+        &["15 秒", "30 秒", "60 秒", "3 分钟", "5 分钟"],
+    ),
+    (
+        "color_palette",
+        &[
+            "冷蓝青橙",
+            "低饱和电影感",
+            "高对比霓虹",
+            "暖金复古",
+            "黑白灰",
+        ],
+    ),
+    (
+        "lighting",
+        &["自然光", "侧逆光", "霓虹", "低调高反差", "柔和漫射"],
+    ),
+    (
+        "camera_language",
+        &[
+            "固定机位",
+            "手持跟拍",
+            "长镜头",
+            "低机位仰拍",
+            "高机位俯拍",
+            "浅景深特写",
+        ],
+    ),
+    (
+        "composition",
+        &["三分法", "中心构图", "对称构图", "框中框", "留白"],
+    ),
+    (
+        "texture",
+        &["写实", "胶片颗粒", "湿润反光", "磨砂金属", "手绘质感"],
+    ),
+    (
+        "sound",
+        &["电影配乐", "环境声", "低频氛围", "轻快节奏", "静默留白"],
+    ),
+    (
+        "dialogue_style",
+        &["短句克制", "自然口语", "文学化", "冷幽默", "热血直白"],
+    ),
+];
+
+pub fn creative_field_presets(key: &str) -> &'static [&'static str] {
+    CREATIVE_PRESETS
+        .iter()
+        .find_map(|(field, presets)| (*field == key).then_some(*presets))
+        .unwrap_or(&[])
+}
+
+pub fn creative_field_default(key: &str) -> Option<&'static str> {
+    match key {
+        "aspect_ratio" => Some("16:9"),
+        "language" => Some("中文"),
+        _ => None,
+    }
+}
+
 pub const EPISODE_STATUSES: [(&str, &str); 3] = [
     ("planned", "规划中"),
     ("active", "制作中"),
@@ -633,6 +830,13 @@ pub struct ThumbFetch {
 pub struct VideoFetch {
     pub asset_id: String,
     pub prepared: PreparedVideo,
+}
+
+#[derive(Clone, Debug)]
+pub struct ReviewGenerationSource {
+    pub asset_id: String,
+    pub input: Option<Value>,
+    pub labels: Vec<AssetLabel>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -735,6 +939,11 @@ pub struct State {
     pub platform_verified: bool,
     pub platform_config_source: String,
     pub platform_id: Option<String>,
+    pub platform_login_watch: Option<(String, String)>,
+    pub platform_login_polling: bool,
+    pub platform_login_next_at: f64,
+    platform_login_retries: u8,
+    pub platform_login_message: Option<String>,
     pub platform_works: Option<PlatformWorks>,
     pub platform_publishes: Vec<PublishRecord>,
     pub providers: Option<ProviderStatusResponse>,
@@ -752,7 +961,10 @@ pub struct State {
     pub log_upload_loaded: bool,
     pub agent_tools: Vec<AgentTool>,
     pub agent_approval: Option<serde_json::Value>,
+    pub mobile_agent_open: bool,
+    pub mobile_sidebar_open: bool,
     pub desktop_config: Option<serde_json::Value>,
+    pub review_auto_approve: bool,
     pub layout: LayoutPrefs,
     pub layout_drag_base: Option<LayoutPrefs>,
     pub layout_dirty: bool,
@@ -764,6 +976,8 @@ pub struct State {
     pub pairing_code: Option<PairingCode>,
     pub pairing_message: Option<String>,
     pub update: Option<serde_json::Value>,
+    pub mobile_client: bool,
+    pub mobile_version: String,
     pub styles: Vec<serde_json::Value>,
     pub global_styles: Vec<serde_json::Value>,
     pub effects: Vec<serde_json::Value>,
@@ -786,6 +1000,7 @@ pub struct State {
     pub character_thumbnail: Option<String>,
     pub character_message: Option<String>,
     pub style_selected: Option<String>,
+    pub style_family_open: HashSet<String>,
     pub style_base: Option<serde_json::Value>,
     pub style_name: TextEdit,
     pub style_en: TextEdit,
@@ -858,11 +1073,12 @@ pub struct State {
     pub selected_asset_id: Option<String>,
     pub review_filter: usize,
     pub review_query: TextEdit,
-    pub review_note: TextEdit,
     pub review_picked: Vec<String>,
     pub review_detail_id: Option<String>,
     pub review_rework_ids: Vec<String>,
     pub review_rework_note: TextEdit,
+    pub review_rework_fields: HashMap<String, TextEdit>,
+    pub review_rework_extra: TextEdit,
     pub review_preview_id: Option<String>,
     pub review_preview_doc: Option<PhotoDoc>,
     pub review_preview_requested: Option<String>,
@@ -920,12 +1136,19 @@ pub struct State {
     pub agent_tool_detail_expanded: HashSet<String>,
     pub agent_pending_user: Option<AgentPendingUser>,
     pub agent_user_ask: Option<AgentUserAsk>,
+    pub agent_code_results: HashMap<String, AgentCodeResult>,
+    pub agent_code_pending: Option<String>,
+    pub agent_pending_content: Option<String>,
     pub agent_ask_selected: HashSet<String>,
     pub agent_ask_submitting: bool,
     pub agent_auto_send: bool,
     pub agent_cancelling: bool,
     pub agent_drag_over: bool,
     pub agent_live_rx: Option<std::sync::mpsc::Receiver<AgentLiveEvent>>,
+    optimistic_rollback: Option<OptimisticRollback>,
+    optimistic_quiet: bool,
+    optimistic_temp_id: Option<String>,
+    optimistic_seq: u64,
     pub project_menu_open: bool,
     pub delete_confirm: Option<String>,
     pub loading: bool,
@@ -934,13 +1157,20 @@ pub struct State {
     pub update_checking: bool,
     pub update_applying: bool,
     pub toast: Option<String>,
+    pub global_toasts: Vec<GlobalToast>,
+    toast_seq: u64,
+    jobs_seen: HashMap<String, String>,
+    jobs_context: Option<String>,
+    pending_notification: Option<NotificationTarget>,
     pub action_error: Option<String>,
     pub refresh: Latest<Result<Snapshot, String>>,
     pub action_loader: Latest<Result<ActionResult, String>>,
     pub agent_ask_loader: Latest<Result<ActionResult, String>>,
     pub agent_cancel_loader: Latest<Result<ActionResult, String>>,
+    pub platform_login_loader: Latest<Result<ActionResult, String>>,
     pub photo_loader: Latest<Result<PhotoFetch, String>>,
     pub review_preview_loader: Latest<Result<PhotoFetch, String>>,
+    pub review_rework_loader: Latest<Result<ReviewGenerationSource, String>>,
     pub editor_video_loader: Latest<Result<VideoFetch, String>>,
     pub review_video_loader: Latest<Result<VideoFetch, String>>,
     next_refresh_at: f64,
@@ -970,6 +1200,7 @@ pub struct State {
 
     // 原生编辑器：时间轴
     pub timeline_doc: Option<Value>,
+    pub timeline_saved_doc: Option<Value>,
     pub timeline_dirty: bool,
     pub timeline_autosave_at: Option<f64>,
     pub timeline_save_submitted: Option<Value>,
@@ -981,6 +1212,12 @@ pub struct State {
     pub timeline_clipboard: Option<(String, Value)>,
     pub selected_clip_id: Option<String>,
     pub playhead_ms: i64,
+    pub timeline_playhead_rect: Live<[f32; 4]>,
+    pub timeline_clock_text: LiveText,
+    timeline_playhead_layout: Cell<[f32; 3]>,
+    timeline_scrub_pending: Option<i64>,
+    timeline_scrub_due: Option<Instant>,
+    timeline_scrub_active: bool,
     pub timeline_playing: bool,
     pub timeline_preview_gap: bool,
     timeline_preview_clip_id: Option<String>,
@@ -996,6 +1233,7 @@ pub struct State {
 
     // 原生编辑器：3D 白模
     pub blockout_scene: Option<Value>,
+    pub blockout_saved_scene: Option<Value>,
     pub blockout_dirty: bool,
     pub blockout_selected: Option<String>,
     pub blockout_message: Option<String>,
@@ -1102,6 +1340,11 @@ impl State {
             platform_verified: false,
             platform_config_source: String::new(),
             platform_id: None,
+            platform_login_watch: None,
+            platform_login_polling: false,
+            platform_login_next_at: f64::INFINITY,
+            platform_login_retries: 0,
+            platform_login_message: None,
             platform_works: None,
             platform_publishes: Vec::new(),
             providers: None,
@@ -1119,7 +1362,10 @@ impl State {
             log_upload_loaded: false,
             agent_tools: Vec::new(),
             agent_approval: None,
+            mobile_agent_open: false,
+            mobile_sidebar_open: false,
             desktop_config: None,
+            review_auto_approve: false,
             layout: LayoutPrefs::default(),
             layout_drag_base: None,
             layout_dirty: false,
@@ -1131,6 +1377,8 @@ impl State {
             pairing_code: None,
             pairing_message: None,
             update: None,
+            mobile_client: cfg!(target_os = "android"),
+            mobile_version: env!("SDW_APP_VERSION").to_string(),
             styles: Vec::new(),
             global_styles: Vec::new(),
             effects: Vec::new(),
@@ -1153,6 +1401,10 @@ impl State {
             character_thumbnail: None,
             character_message: None,
             style_selected: None,
+            style_family_open: STYLE_FAMILIES
+                .iter()
+                .map(|(code, _)| (*code).to_string())
+                .collect(),
             style_base: None,
             style_name: TextEdit::default(),
             style_en: TextEdit::default(),
@@ -1223,11 +1475,12 @@ impl State {
             selected_asset_id: None,
             review_filter: 1,
             review_query: TextEdit::default(),
-            review_note: TextEdit::default(),
             review_picked: Vec::new(),
             review_detail_id: None,
             review_rework_ids: Vec::new(),
             review_rework_note: TextEdit::default(),
+            review_rework_fields: HashMap::new(),
+            review_rework_extra: TextEdit::default(),
             review_preview_id: None,
             review_preview_doc: None,
             review_preview_requested: None,
@@ -1285,12 +1538,19 @@ impl State {
             agent_tool_detail_expanded: HashSet::new(),
             agent_pending_user: None,
             agent_user_ask: None,
+            agent_code_results: HashMap::new(),
+            agent_code_pending: None,
+            agent_pending_content: None,
             agent_ask_selected: HashSet::new(),
             agent_ask_submitting: false,
             agent_auto_send: false,
             agent_cancelling: false,
             agent_drag_over: false,
             agent_live_rx: None,
+            optimistic_rollback: None,
+            optimistic_quiet: false,
+            optimistic_temp_id: None,
+            optimistic_seq: 0,
             project_menu_open: false,
             delete_confirm: None,
             loading: false,
@@ -1299,13 +1559,20 @@ impl State {
             update_checking: false,
             update_applying: false,
             toast: None,
+            global_toasts: Vec::new(),
+            toast_seq: 0,
+            jobs_seen: HashMap::new(),
+            jobs_context: None,
+            pending_notification: None,
             action_error: None,
             refresh: Latest::default(),
             action_loader: Latest::default(),
             agent_ask_loader: Latest::default(),
             agent_cancel_loader: Latest::default(),
+            platform_login_loader: Latest::default(),
             photo_loader: Latest::default(),
             review_preview_loader: Latest::default(),
+            review_rework_loader: Latest::default(),
             editor_video_loader: Latest::default(),
             review_video_loader: Latest::default(),
             next_refresh_at: f64::INFINITY,
@@ -1331,6 +1598,7 @@ impl State {
             editor_video_loading: false,
             editor_video_error: None,
             timeline_doc: None,
+            timeline_saved_doc: None,
             timeline_dirty: false,
             timeline_autosave_at: None,
             timeline_save_submitted: None,
@@ -1342,6 +1610,12 @@ impl State {
             timeline_clipboard: None,
             selected_clip_id: None,
             playhead_ms: 0,
+            timeline_playhead_rect: Live::new([8.0, 0.0, 1.5, 60.0]),
+            timeline_clock_text: LiveText::new("00:00 / 00:00"),
+            timeline_playhead_layout: Cell::new([56.0, 780.0, 60.0]),
+            timeline_scrub_pending: None,
+            timeline_scrub_due: None,
+            timeline_scrub_active: false,
             timeline_playing: false,
             timeline_preview_gap: false,
             timeline_preview_clip_id: None,
@@ -1355,6 +1629,7 @@ impl State {
             photo_last_point: None,
             photo_shape_start: None,
             blockout_scene: None,
+            blockout_saved_scene: None,
             blockout_dirty: false,
             blockout_selected: None,
             blockout_message: None,
@@ -1498,6 +1773,38 @@ impl State {
             .and_then(|id| self.assets.iter().find(|a| &a.id == id))
     }
 
+    /// 同槽素材版本按创建时间升序排列；没有槽的历史素材视为自己的 V1。
+    pub fn asset_versions(&self, asset_id: &str) -> Vec<&Asset> {
+        let Some(asset) = self.assets.iter().find(|asset| asset.id == asset_id) else {
+            return Vec::new();
+        };
+        let mut versions: Vec<&Asset> = match asset.slot_id.as_deref() {
+            Some(slot_id) => self
+                .assets
+                .iter()
+                .filter(|item| item.slot_id.as_deref() == Some(slot_id))
+                .collect(),
+            None => vec![asset],
+        };
+        versions.sort_by(|left, right| {
+            left.created_at
+                .cmp(&right.created_at)
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        versions
+    }
+
+    pub fn latest_asset_version_id(&self, asset_id: &str) -> String {
+        self.asset_versions(asset_id)
+            .last()
+            .map(|asset| asset.id.clone())
+            .unwrap_or_else(|| asset_id.to_string())
+    }
+
+    pub fn open_review_detail(&mut self, asset_id: String) {
+        self.review_detail_id = Some(self.latest_asset_version_id(&asset_id));
+    }
+
     pub fn filtered_jobs(&self) -> Vec<&Job> {
         let filter = JOB_FILTERS[self.job_filter.min(JOB_FILTERS.len() - 1)].0;
         self.jobs
@@ -1551,6 +1858,7 @@ impl State {
 
     pub fn set_tab(&mut self, tab: Tab) {
         if self.tab == tab {
+            self.mobile_sidebar_open = false;
             return;
         }
         if self.tab == Tab::Blockout {
@@ -1564,6 +1872,8 @@ impl State {
             self.close_review_preview();
         }
         self.agent_sessions_open = false;
+        self.mobile_agent_open = false;
+        self.mobile_sidebar_open = false;
         self.tab = tab;
         self.action_error = None;
         self.toast = None;
@@ -1571,7 +1881,200 @@ impl State {
         self.start_refresh();
     }
 
+    pub fn open_notification_click(&mut self, click: &rune_notify::Click) {
+        let target = NotificationTarget {
+            project_id: click.get("project_id").unwrap_or_default().to_string(),
+            asset_id: click.get("asset_id").unwrap_or_default().to_string(),
+            job_id: click.get("job_id").unwrap_or_default().to_string(),
+        };
+        if target.project_id.is_empty() && target.asset_id.is_empty() && target.job_id.is_empty() {
+            return;
+        }
+        self.pending_notification = Some(target);
+        self.apply_pending_notification();
+    }
+
+    pub fn open_notification_target(&mut self, target: NotificationTarget) {
+        self.pending_notification = Some(target);
+        self.apply_pending_notification();
+    }
+
+    fn apply_pending_notification(&mut self) {
+        let Some(target) = self.pending_notification.clone() else {
+            return;
+        };
+        if !target.project_id.is_empty()
+            && self.project_id.as_deref() != Some(target.project_id.as_str())
+        {
+            self.select_project(target.project_id);
+            return;
+        }
+        if !target.asset_id.is_empty() {
+            if !self.assets.iter().any(|asset| asset.id == target.asset_id) {
+                return;
+            }
+            if self.tab != Tab::Review {
+                self.set_tab(Tab::Review);
+            }
+            self.review_filter = 0;
+            self.selected_asset_id = Some(target.asset_id.clone());
+            self.review_detail_id = Some(target.asset_id);
+            self.pending_notification = None;
+            return;
+        }
+        if !target.job_id.is_empty() && self.jobs.iter().any(|job| job.id == target.job_id) {
+            if self.tab != Tab::Jobs {
+                self.set_tab(Tab::Jobs);
+            }
+            self.job_selected = Some(target.job_id);
+            self.job_retry_open = false;
+            self.pending_notification = None;
+        }
+    }
+
+    fn push_global_toast(
+        &mut self,
+        title: impl Into<String>,
+        body: impl Into<String>,
+        tone: ToastTone,
+        target: Option<NotificationTarget>,
+    ) {
+        self.toast_seq = self.toast_seq.wrapping_add(1);
+        self.global_toasts.push(GlobalToast {
+            id: self.toast_seq,
+            title: title.into(),
+            body: body.into(),
+            tone,
+            target,
+            created_at: Instant::now(),
+        });
+        if self.global_toasts.len() > GLOBAL_TOAST_LIMIT {
+            let drop_count = self.global_toasts.len() - GLOBAL_TOAST_LIMIT;
+            self.global_toasts.drain(0..drop_count);
+        }
+    }
+
+    fn post_system_notification(title: &str, body: &str, target: &NotificationTarget, id: &str) {
+        #[cfg(windows)]
+        {
+            let mut notification = rune_notify::Notification::new(id, title).body(body);
+            if !target.project_id.is_empty() {
+                notification = notification.info("project_id", target.project_id.clone());
+            }
+            if !target.asset_id.is_empty() {
+                notification = notification.info("asset_id", target.asset_id.clone());
+            }
+            if !target.job_id.is_empty() {
+                notification = notification.info("job_id", target.job_id.clone());
+            }
+            let _ = rune_notify::post(&notification);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (title, body, target, id);
+        }
+    }
+
+    fn notify_job_snapshot(&mut self, context_changed: bool) {
+        let jobs = self.jobs.clone();
+        let mut next_seen = HashMap::with_capacity(jobs.len());
+        if context_changed {
+            for job in &jobs {
+                next_seen.insert(job.id.clone(), job.state.clone());
+            }
+            self.jobs_seen = next_seen;
+            return;
+        }
+
+        for job in &jobs {
+            next_seen.insert(job.id.clone(), job.state.clone());
+            let previous = self.jobs_seen.get(&job.id);
+            if previous.is_none() {
+                if job.state == "succeeded" {
+                    self.notify_job_finished(job, true);
+                } else if job.state == "failed" {
+                    self.notify_job_finished(job, false);
+                } else if job.state != "cancelled" {
+                    let target = NotificationTarget {
+                        project_id: job.project_id.clone(),
+                        job_id: job.id.clone(),
+                        ..NotificationTarget::default()
+                    };
+                    let label = job_kind_label(&job.kind);
+                    let body = format!("{label}任务已加入队列");
+                    self.push_global_toast(
+                        "任务已创建",
+                        body.clone(),
+                        ToastTone::Info,
+                        Some(target.clone()),
+                    );
+                    Self::post_system_notification(
+                        "任务已创建",
+                        &body,
+                        &target,
+                        &format!("job-created-{}", job.id),
+                    );
+                }
+                continue;
+            }
+            if previous.is_some_and(|state| state != &job.state) {
+                if job.state == "succeeded" {
+                    self.notify_job_finished(job, true);
+                } else if job.state == "failed" {
+                    self.notify_job_finished(job, false);
+                }
+            }
+        }
+        self.jobs_seen = next_seen;
+    }
+
+    fn notify_job_finished(&mut self, job: &Job, succeeded: bool) {
+        let asset_id = job
+            .output
+            .get("asset_id")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                job.output
+                    .get("asset_ids")
+                    .and_then(Value::as_array)
+                    .and_then(|items| items.first())
+                    .and_then(Value::as_str)
+            })
+            .unwrap_or_default()
+            .to_string();
+        let target = NotificationTarget {
+            project_id: job.project_id.clone(),
+            asset_id: asset_id.clone(),
+            job_id: job.id.clone(),
+        };
+        let label = job_kind_label(&job.kind);
+        let (title, body, tone) = if succeeded {
+            let body = if asset_id.is_empty() {
+                format!("{label}任务已完成，点击查看任务")
+            } else {
+                format!("{label}任务已完成，点击到审阅页查看")
+            };
+            ("任务完成", body, ToastTone::Success)
+        } else {
+            let reason = job
+                .error
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .unwrap_or("任务执行失败，点击查看详情");
+            ("任务失败", reason.to_string(), ToastTone::Danger)
+        };
+        self.push_global_toast(title, body.clone(), tone, Some(target.clone()));
+        Self::post_system_notification(
+            title,
+            &body,
+            &target,
+            &format!("job-{}-{}", job.id, job.state),
+        );
+    }
+
     pub fn select_project(&mut self, id: String) {
+        self.mobile_sidebar_open = false;
         if self.project_id.as_deref() == Some(id.as_str()) {
             return;
         }
@@ -1590,6 +2093,7 @@ impl State {
         self.stop_editor_video();
         self.close_review_preview();
         self.timeline_doc = None;
+        self.timeline_saved_doc = None;
         self.timeline_dirty = false;
         self.timeline_autosave_at = None;
         self.timeline_save_submitted = None;
@@ -1601,6 +2105,10 @@ impl State {
         self.timeline_clipboard = None;
         self.selected_clip_id = None;
         self.playhead_ms = 0;
+        self.timeline_scrub_pending = None;
+        self.timeline_scrub_due = None;
+        self.timeline_scrub_active = false;
+        self.publish_timeline_playhead_live();
         self.timeline_preview_gap = false;
         self.timeline_preview_clip_id = None;
         self.timeline_message = None;
@@ -1611,6 +2119,7 @@ impl State {
         self.photo_shape_start = None;
         self.workflow_drag = None;
         self.blockout_scene = None;
+        self.blockout_saved_scene = None;
         self.blockout_dirty = false;
         self.blockout_selected = None;
         self.blockout_message = None;
@@ -1654,6 +2163,8 @@ impl State {
         self.review_preview_error = None;
         self.review_rework_ids.clear();
         self.review_rework_note = TextEdit::default();
+        self.review_rework_fields.clear();
+        self.review_rework_extra = TextEdit::default();
         self.publish_asset_id = None;
         self.publish_cover_id = None;
         self.publish_title = TextEdit::default();
@@ -1822,10 +2333,9 @@ impl State {
         }
         if self.style_editor_open
             && let Some(asset_id) = self.style_thumbnail.as_ref().filter(|id| !id.is_empty())
+            && seen.insert(asset_id.clone())
         {
-            if seen.insert(asset_id.clone()) {
-                candidates.push((asset_id.clone(), None));
-            }
+            candidates.push((asset_id.clone(), None));
         }
         if self
             .resource_picker
@@ -2011,9 +2521,23 @@ impl State {
     }
 
     pub fn open_review_rework(&mut self, asset_id: String) {
-        self.review_rework_ids = vec![asset_id];
-        self.review_rework_note = TextEdit::new(self.review_note.text.trim());
+        self.review_rework_ids = vec![self.latest_asset_version_id(&asset_id)];
+        self.review_rework_note = TextEdit::default();
+        self.prepare_review_rework_fields();
+        self.load_review_rework_generation();
         self.toast = None;
+    }
+
+    pub fn select_review_rework_version(&mut self, asset_id: String) {
+        if self.review_rework_ids.is_empty() {
+            return;
+        }
+        self.review_rework_ids[0] = asset_id.clone();
+        if self.review_detail_id.is_some() {
+            self.review_detail_id = Some(asset_id);
+        }
+        self.prepare_review_rework_fields();
+        self.load_review_rework_generation();
     }
 
     pub fn open_review_batch_rework(&mut self) {
@@ -2021,13 +2545,160 @@ impl State {
             return;
         }
         self.review_rework_ids = self.review_picked.clone();
-        self.review_rework_note = TextEdit::new(self.review_note.text.trim());
+        self.review_rework_note = TextEdit::default();
+        self.prepare_review_rework_fields();
         self.toast = None;
+    }
+
+    fn prepare_review_rework_fields(&mut self) {
+        let kind = self.review_rework_kind();
+        self.review_rework_fields = job_fields::rework_fields(kind)
+            .into_iter()
+            .map(|field| (field.path, TextEdit::default()))
+            .collect();
+        self.review_rework_extra = TextEdit::new("{}");
+    }
+
+    fn review_rework_kind(&self) -> &'static str {
+        let kinds: HashSet<&str> = self
+            .review_rework_ids
+            .iter()
+            .filter_map(|id| {
+                self.assets
+                    .iter()
+                    .find(|asset| asset.id == *id)
+                    .map(|asset| asset.kind.as_str())
+            })
+            .collect();
+        if kinds.contains("video") {
+            "video"
+        } else if kinds.contains("image") {
+            "image"
+        } else if kinds.contains("audio") {
+            "audio"
+        } else if kinds.contains("text") {
+            "text"
+        } else {
+            "other"
+        }
+    }
+
+    fn load_review_rework_generation(&mut self) {
+        if !self.live || self.review_rework_ids.len() != 1 {
+            return;
+        }
+        let asset_id = self.review_rework_ids[0].clone();
+        let client = self.client.clone();
+        let requested_id = asset_id.clone();
+        self.review_rework_loader.request(asset_id, move |_| {
+            let labels = client.fetch_asset_labels(&requested_id)?;
+            let input = labels
+                .iter()
+                .find(|label| label.key == "job_id" && label.removed_at.is_none())
+                .and_then(|label| client.fetch_job(&label.value).ok())
+                .map(|job| job.input);
+            Ok(ReviewGenerationSource {
+                asset_id: requested_id,
+                input,
+                labels,
+            })
+        });
+    }
+
+    fn apply_review_generation(&mut self, source: ReviewGenerationSource) {
+        if self.review_rework_ids.len() != 1
+            || self.review_rework_ids.first() != Some(&source.asset_id)
+        {
+            return;
+        }
+        let labels: Vec<(String, String)> = source
+            .labels
+            .into_iter()
+            .filter(|label| label.removed_at.is_none())
+            .map(|label| (label.key, label.value))
+            .collect();
+        let fields = job_fields::rework_fields_from_generation(
+            self.review_rework_kind(),
+            source.input.as_ref(),
+            &labels,
+        );
+        for field in fields {
+            let edit = self
+                .review_rework_fields
+                .entry(field.path)
+                .or_insert_with(|| TextEdit::new(""));
+            if edit.text.is_empty() && !field.value.is_empty() {
+                edit.replace_text(field.value);
+            }
+        }
+        let extra = job_fields::rework_extra_from_generation(source.input.as_ref(), &labels);
+        if !extra.is_empty() && matches!(self.review_rework_extra.text.trim(), "" | "{}") {
+            self.review_rework_extra = TextEdit::new(workflow::pretty_json(&Value::Object(extra)));
+        }
     }
 
     pub fn close_review_rework(&mut self) {
         self.review_rework_ids.clear();
         self.review_rework_note = TextEdit::default();
+        self.review_rework_fields.clear();
+        self.review_rework_extra = TextEdit::default();
+    }
+
+    pub fn submit_review_rework(&mut self) {
+        if self.action_pending || self.review_rework_ids.is_empty() {
+            return;
+        }
+        let note = self.review_rework_note.text.trim().to_owned();
+        let kind = self.review_rework_kind();
+        let mut fields = job_fields::rework_fields(kind);
+        for field in &mut fields {
+            if let Some(edit) = self.review_rework_fields.get(&field.path) {
+                field.value = edit.text.clone();
+            }
+        }
+        let extra = match parse_json_object(&self.review_rework_extra.text, "扩展参数") {
+            Ok(value) => value,
+            Err(error) => {
+                self.action_error = Some(error);
+                return;
+            }
+        };
+        let parameters = match job_fields::restore_optional_fields(&extra, &fields) {
+            Ok(value) => value
+                .as_object()
+                .filter(|object| !object.is_empty())
+                .cloned()
+                .map(Value::Object),
+            Err(error) => {
+                self.action_error = Some(error);
+                return;
+            }
+        };
+        self.action_error = None;
+        let ids = self.review_rework_ids.clone();
+        if !self.live {
+            self.close_review_rework();
+        }
+        if ids.len() == 1 {
+            self.request_action(Action::ReviewAsset {
+                asset_id: ids[0].clone(),
+                action: "rework".into(),
+                note,
+                parameters,
+            });
+            return;
+        }
+        let project_id = self.project_id.clone();
+        if !self.live {
+            self.review_picked.clear();
+        }
+        self.request_action(Action::BatchReview {
+            asset_ids: ids,
+            action: "rework".into(),
+            note,
+            parameters,
+            project_id,
+        });
     }
 
     pub fn close_review_preview(&mut self) {
@@ -2069,6 +2740,7 @@ impl State {
     }
 
     pub fn select_editor_asset(&mut self, id: String, title: String, psd_preview: bool) {
+        self.mobile_sidebar_open = false;
         self.pause_timeline_playback();
         self.timeline_preview_gap = false;
         self.timeline_preview_clip_id = None;
@@ -2314,18 +2986,18 @@ impl State {
     }
 
     pub fn photo_undo(&mut self) {
-        if let Some(doc) = &mut self.photo_doc {
-            if doc.undo() {
-                self.photo_message = Some("已撤销".into());
-            }
+        if let Some(doc) = &mut self.photo_doc
+            && doc.undo()
+        {
+            self.photo_message = Some("已撤销".into());
         }
     }
 
     pub fn photo_redo(&mut self) {
-        if let Some(doc) = &mut self.photo_doc {
-            if doc.redo() {
-                self.photo_message = Some("已重做".into());
-            }
+        if let Some(doc) = &mut self.photo_doc
+            && doc.redo()
+        {
+            self.photo_message = Some("已重做".into());
         }
     }
 
@@ -2512,6 +3184,9 @@ impl State {
     }
 
     pub fn set_timeline_playhead(&mut self, at_ms: i64) {
+        self.timeline_scrub_pending = None;
+        self.timeline_scrub_due = None;
+        self.timeline_scrub_active = false;
         self.pause_timeline_playback();
         let max_ms = self
             .timeline_doc
@@ -2519,7 +3194,118 @@ impl State {
             .map(timeline::duration_ms)
             .unwrap_or(0);
         self.playhead_ms = at_ms.clamp(0, max_ms);
+        self.publish_timeline_playhead_live();
         self.sync_timeline_preview(true);
+    }
+
+    /// 时间轴按下：只平移 Live 播放头并暂停播放，保持长按选中和手势识别可用。
+    pub fn preview_timeline_press(&mut self, at_ms: i64) {
+        if self.timeline_playing {
+            self.pause_timeline_playback();
+        }
+        let max_ms = self
+            .timeline_doc
+            .as_ref()
+            .map(timeline::duration_ms)
+            .unwrap_or(0);
+        self.playhead_ms = at_ms.clamp(0, max_ms);
+        self.timeline_scrub_pending = None;
+        self.timeline_scrub_due = None;
+        self.timeline_scrub_active = false;
+        self.publish_timeline_playhead_live();
+    }
+
+    /// 时间轴拖动中的 `Move`：只更新 Live 播放头和最新的待定位目标，避免每个鼠标事件都重建整页。
+    /// 返回 `true` 时调用方需要做一次完整同步（仅在拖动开始时仍在播放的情况下）。
+    pub fn preview_timeline_drag(&mut self, at_ms: i64) -> bool {
+        let max_ms = self
+            .timeline_doc
+            .as_ref()
+            .map(timeline::duration_ms)
+            .unwrap_or(0);
+        let next = at_ms.clamp(0, max_ms);
+        let was_playing = self.timeline_playing;
+        self.playhead_ms = next;
+        self.publish_timeline_playhead_live();
+        if was_playing {
+            self.timeline_scrub_pending = None;
+            self.timeline_scrub_due = None;
+            self.timeline_scrub_active = false;
+            return true;
+        }
+        self.timeline_scrub_pending = Some(next);
+        self.timeline_scrub_active = true;
+        if self.timeline_scrub_due.is_none() {
+            self.timeline_scrub_due = Some(Instant::now() + TIMELINE_SCRUB_INTERVAL);
+        }
+        false
+    }
+
+    pub fn timeline_is_scrubbing(&self) -> bool {
+        self.timeline_scrub_active
+    }
+
+    pub fn wake_timeline_scrub(&self, tx: &mut Tx) {
+        if let Some(due) = self.timeline_scrub_due {
+            let delay = due
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(1));
+            tx.wake_after(delay);
+        }
+    }
+
+    pub fn remember_timeline_playhead_layout(&self, pps: f32, lane_width: f32, lane_height: f32) {
+        self.timeline_playhead_layout.set([
+            pps.max(1.0),
+            lane_width.max(1.0),
+            lane_height.max(1.0),
+        ]);
+        self.publish_timeline_playhead_live();
+    }
+
+    fn publish_timeline_playhead_live(&self) {
+        let [pps, lane_width, lane_height] = self.timeline_playhead_layout.get();
+        let playhead_x = (8.0 + (self.playhead_ms.max(0) as f32 / 1000.0) * pps)
+            .clamp(0.0, (lane_width - 2.0).max(0.0));
+        self.timeline_playhead_rect
+            .set([playhead_x, 0.0, 1.5, lane_height]);
+        let duration = self
+            .timeline_doc
+            .as_ref()
+            .map(timeline::duration_ms)
+            .unwrap_or(0);
+        self.timeline_clock_text.set(format!(
+            "{} / {}",
+            timeline_clock(self.playhead_ms),
+            timeline_clock(duration)
+        ));
+    }
+
+    fn flush_timeline_scrub(&mut self) -> bool {
+        self.timeline_scrub_due = None;
+        let Some(at_ms) = self.timeline_scrub_pending.take() else {
+            return false;
+        };
+        let max_ms = self
+            .timeline_doc
+            .as_ref()
+            .map(timeline::duration_ms)
+            .unwrap_or(0);
+        self.playhead_ms = at_ms.clamp(0, max_ms);
+        self.publish_timeline_playhead_live();
+        let before_clip = self.timeline_preview_clip_id.clone();
+        let before_gap = self.timeline_preview_gap;
+        let before_selected = self.selected_asset_id.clone();
+        let before_video = self.editor_video_asset_id.clone();
+        let before_loading = self.editor_video_loading;
+        let before_error = self.editor_video_error.clone();
+        self.sync_timeline_preview(true);
+        before_clip != self.timeline_preview_clip_id
+            || before_gap != self.timeline_preview_gap
+            || before_selected != self.selected_asset_id
+            || before_video != self.editor_video_asset_id
+            || before_loading != self.editor_video_loading
+            || before_error != self.editor_video_error
     }
 
     pub fn toggle_timeline_playback(&mut self) {
@@ -2539,6 +3325,9 @@ impl State {
             self.timeline_message = Some("时间指针已在末尾".into());
             return;
         }
+        self.timeline_scrub_pending = None;
+        self.timeline_scrub_due = None;
+        self.timeline_scrub_active = false;
         self.timeline_playing = true;
         self.timeline_play_last_tick = None;
         self.sync_timeline_preview(true);
@@ -2572,6 +3361,7 @@ impl State {
             .unwrap_or(0);
         if duration <= 0 || self.playhead_ms >= duration {
             self.playhead_ms = duration.max(0);
+            self.publish_timeline_playhead_live();
             self.stop_timeline_playback();
             self.sync_timeline_preview(true);
             return true;
@@ -2592,11 +3382,13 @@ impl State {
             .saturating_add((elapsed * 1000.0).round() as i64);
         if next >= duration {
             self.playhead_ms = duration;
+            self.publish_timeline_playhead_live();
             self.stop_timeline_playback();
             self.sync_timeline_preview(true);
             return true;
         }
         self.playhead_ms = next;
+        self.publish_timeline_playhead_live();
         self.sync_timeline_preview(false);
         true
     }
@@ -2894,17 +3686,17 @@ impl State {
         self.push_timeline_undo();
         let mut changed = false;
         if let Some(doc) = &mut self.timeline_doc {
-            if start_delta != 0 {
-                if let Some(clip) = timeline::clip_value(doc, &id) {
-                    let start = timeline::clip_start(&clip);
-                    changed |= timeline::move_clip(doc, &id, start + start_delta);
-                }
+            if start_delta != 0
+                && let Some(clip) = timeline::clip_value(doc, &id)
+            {
+                let start = timeline::clip_start(&clip);
+                changed |= timeline::move_clip(doc, &id, start + start_delta);
             }
-            if duration_delta != 0 {
-                if let Some(clip) = timeline::clip_value(doc, &id) {
-                    let dur = timeline::clip_duration(&clip);
-                    changed |= timeline::trim_right(doc, &id, dur + duration_delta);
-                }
+            if duration_delta != 0
+                && let Some(clip) = timeline::clip_value(doc, &id)
+            {
+                let dur = timeline::clip_duration(&clip);
+                changed |= timeline::trim_right(doc, &id, dur + duration_delta);
             }
             if changed {
                 self.timeline_dirty = true;
@@ -2916,11 +3708,20 @@ impl State {
     }
 
     pub fn timeline_toggle_tool(&mut self, tool: TimelineTool) {
-        self.timeline_tool = tool;
-        self.timeline_message = Some(match tool {
-            TimelineTool::Select => "选择工具：拖动片段移动/修剪".into(),
-            TimelineTool::Razor => "剃刀工具：点击片段在该位置切开".into(),
-        });
+        if tool == TimelineTool::Razor {
+            self.timeline_split_all();
+            self.timeline_tool = TimelineTool::Select;
+            if self
+                .timeline_message
+                .as_deref()
+                .is_some_and(|message| message.starts_with("已在播放头分割"))
+            {
+                self.timeline_message = Some("已在播放头切开，剃刀已自动恢复选择工具".into());
+            }
+            return;
+        }
+        self.timeline_tool = TimelineTool::Select;
+        self.timeline_message = Some("选择工具：拖动片段移动/修剪".into());
     }
 
     pub fn timeline_split_all(&mut self) {
@@ -4111,7 +4912,13 @@ impl State {
             .unwrap_or(Value::Null);
         let mut fields = HashMap::new();
         for &(key, _, _) in CREATIVE_FIELDS {
-            fields.insert(key.to_string(), TextEdit::new(json_string(&creative, key)));
+            let value = json_string(&creative, key);
+            let value = if value.trim().is_empty() {
+                creative_field_default(key).unwrap_or_default().to_string()
+            } else {
+                value
+            };
+            fields.insert(key.to_string(), TextEdit::new(value));
         }
         self.creative_fields = fields;
         self.creative_scenes = TextEdit::new(
@@ -4303,7 +5110,9 @@ impl State {
             }
         }
         self.action_error = None;
-        self.job_prompt.replace_text("");
+        if !self.live {
+            self.job_prompt.replace_text("");
+        }
         self.request_action(Action::CreateJob {
             project_id,
             kind,
@@ -5281,12 +6090,1042 @@ impl State {
         if self.action_pending {
             return;
         }
-        self.cost_confirmation_enabled = enabled;
+        if !self.live {
+            self.cost_confirmation_enabled = enabled;
+        }
         self.request_action(Action::SaveCostConfirmation { enabled });
     }
 
     pub fn save_close_behavior(&mut self, tray: bool) {
         self.request_action(Action::SaveCloseBehavior { tray });
+    }
+
+    pub fn save_agent_send_mode(&mut self, mode: &str) {
+        let mode = if mode == "enter" {
+            "enter"
+        } else {
+            "ctrl_enter"
+        };
+        if self.agent_send_mode() == mode {
+            return;
+        }
+        self.request_action(Action::SaveAgentSendMode {
+            mode: mode.to_string(),
+        });
+    }
+
+    pub fn agent_send_mode(&self) -> &'static str {
+        if self
+            .desktop_config
+            .as_ref()
+            .and_then(|value| value.get("agent_send_mode"))
+            .and_then(Value::as_str)
+            == Some("enter")
+        {
+            "enter"
+        } else {
+            "ctrl_enter"
+        }
+    }
+
+    pub fn agent_enter_sends(&self) -> bool {
+        self.agent_send_mode() == "enter"
+    }
+
+    pub fn mobile_update_available(&self, latest: &str) -> bool {
+        self.mobile_client && version_is_newer(latest, &self.mobile_version)
+    }
+
+    pub fn save_review_auto_approve(&mut self, auto_approve: bool) {
+        if self.action_pending || self.review_auto_approve == auto_approve {
+            return;
+        }
+        self.request_action(Action::SaveReviewConfig { auto_approve });
+    }
+
+    fn next_optimistic_id(&mut self, prefix: &str) -> String {
+        self.optimistic_seq = self.optimistic_seq.wrapping_add(1);
+        let id = format!("local-{prefix}-{}", self.optimistic_seq);
+        self.optimistic_temp_id = Some(id.clone());
+        id
+    }
+
+    fn recompute_review_summary(&mut self) {
+        let count = |state: &str| {
+            self.assets
+                .iter()
+                .filter(|asset| asset.review_state == state)
+                .count() as u64
+        };
+        self.review_summary = ReviewSummary {
+            pending: count("pending"),
+            approved: count("approved"),
+            rejected: count("rejected"),
+            rework: count("rework"),
+            total: self.assets.len() as u64,
+        };
+    }
+
+    fn apply_review_optimistically(&mut self, ids: &[String], action: &str) {
+        if !matches!(action, "approve" | "reject" | "rework") {
+            return;
+        }
+        let target = match action {
+            "approve" => "approved",
+            "reject" => "rejected",
+            _ => "rework",
+        };
+        for asset in &mut self.assets {
+            if ids.contains(&asset.id) {
+                asset.review_state = target.to_string();
+            }
+        }
+        self.recompute_review_summary();
+    }
+
+    fn optimistic_character_from_card(
+        value: &Value,
+        id: String,
+        scope: &str,
+        project_id: Option<String>,
+    ) -> CharacterCard {
+        let mut parsed = serde_json::from_value::<CharacterCard>(value.clone()).unwrap_or_default();
+        parsed.id = id;
+        parsed.scope = scope.to_string();
+        parsed.project_id = project_id;
+        parsed
+    }
+
+    fn restore_optimistic(&mut self, rollback: OptimisticRollback) {
+        if let Some(value) = rollback.projects {
+            self.projects = value;
+        }
+        if let Some(value) = rollback.project_id {
+            self.project_id = value;
+        }
+        if let Some(value) = rollback.assets {
+            self.assets = value;
+        }
+        if let Some(value) = rollback.review_summary {
+            self.review_summary = value;
+        }
+        if let Some(value) = rollback.jobs {
+            self.jobs = value;
+        }
+        if let Some(value) = rollback.episodes {
+            self.episodes = value;
+        }
+        if let Some(value) = rollback.characters {
+            self.characters = value;
+        }
+        if let Some(value) = rollback.global_characters {
+            self.global_characters = value;
+        }
+        if let Some(value) = rollback.styles {
+            self.styles = value;
+        }
+        if let Some(value) = rollback.global_styles {
+            self.global_styles = value;
+        }
+        if let Some(value) = rollback.effects {
+            self.effects = value;
+        }
+        if let Some(value) = rollback.global_effects {
+            self.global_effects = value;
+        }
+        if let Some(value) = rollback.workflows {
+            self.workflows = value;
+        }
+        if let Some(value) = rollback.global_workflows {
+            self.global_workflows = value;
+        }
+        if let Some(value) = rollback.workflow_runs {
+            self.workflow_runs = value;
+        }
+        if let Some(value) = rollback.timeline_doc {
+            self.timeline_doc = value;
+        }
+        if let Some(value) = rollback.timeline_dirty {
+            self.timeline_dirty = value;
+        }
+        if let Some(value) = rollback.timeline_message {
+            self.timeline_message = value;
+        }
+        if let Some(value) = rollback.blockout_scene {
+            self.blockout_scene = value;
+        }
+        if let Some(value) = rollback.blockout_dirty {
+            self.blockout_dirty = value;
+        }
+        if let Some(value) = rollback.blockout_message {
+            self.blockout_message = value;
+        }
+        if let Some(value) = rollback.review_picked {
+            self.review_picked = value;
+        }
+        if let Some(value) = rollback.review_detail_id {
+            self.review_detail_id = value;
+        }
+        if let Some(value) = rollback.review_rework_ids {
+            self.review_rework_ids = value;
+        }
+        if let Some(value) = rollback.review_rework_note {
+            self.review_rework_note = value;
+        }
+        if let Some(value) = rollback.review_rework_fields {
+            self.review_rework_fields = value;
+        }
+        if let Some(value) = rollback.review_rework_extra {
+            self.review_rework_extra = value;
+        }
+        if let Some(value) = rollback.review_auto_approve {
+            self.review_auto_approve = value;
+        }
+        if let Some(value) = rollback.cost_confirmation_enabled {
+            self.cost_confirmation_enabled = value;
+        }
+        if let Some(value) = rollback.desktop_config {
+            self.desktop_config = value;
+        }
+        if let Some(value) = rollback.layout {
+            self.layout = value;
+        }
+        if let Some(value) = rollback.layout_dirty {
+            self.layout_dirty = value;
+        }
+        if let Some(value) = rollback.layout_message {
+            self.layout_message = value;
+        }
+        if let Some(value) = rollback.job_prompt {
+            self.job_prompt = value;
+        }
+        if let Some(value) = rollback.job_selected {
+            self.job_selected = value;
+        }
+        if let Some(value) = rollback.job_retry_open {
+            self.job_retry_open = value;
+        }
+        if let Some(value) = rollback.job_retry_original {
+            self.job_retry_original = value;
+        }
+        if let Some(value) = rollback.job_retry_fields {
+            self.job_retry_fields = value;
+        }
+        if let Some(value) = rollback.episode_selected {
+            self.episode_selected = value;
+        }
+        if let Some(value) = rollback.episode_editor_open {
+            self.episode_editor_open = value;
+        }
+        if let Some(value) = rollback.episode_message {
+            self.episode_message = value;
+        }
+        if let Some(value) = rollback.character_selected {
+            self.character_selected = value;
+        }
+        if let Some(value) = rollback.character_editor_open {
+            self.character_editor_open = value;
+        }
+        if let Some(value) = rollback.character_message {
+            self.character_message = value;
+        }
+        if let Some(value) = rollback.style_selected {
+            self.style_selected = value;
+        }
+        if let Some(value) = rollback.style_editor_open {
+            self.style_editor_open = value;
+        }
+        if let Some(value) = rollback.style_message {
+            self.style_message = value;
+        }
+        if let Some(value) = rollback.effect_selected {
+            self.effect_selected = value;
+        }
+        if let Some(value) = rollback.effect_editor_open {
+            self.effect_editor_open = value;
+        }
+        if let Some(value) = rollback.effect_message {
+            self.effect_message = value;
+        }
+        if let Some(value) = rollback.workflow_id {
+            self.workflow_id = value;
+        }
+        if let Some(value) = rollback.workflow_editor_open {
+            self.workflow_editor_open = value;
+        }
+        if let Some(value) = rollback.workflow_new {
+            self.workflow_new = value;
+        }
+        if let Some(value) = rollback.workflow_doc {
+            self.workflow_doc = value;
+        }
+        if let Some(value) = rollback.workflow_dirty {
+            self.workflow_dirty = value;
+        }
+        if let Some(value) = rollback.workflow_message {
+            self.workflow_message = value;
+        }
+        if let Some(value) = rollback.creative_message {
+            self.creative_message = value;
+        }
+        if let Some(value) = rollback.creative_editor_open {
+            self.creative_editor_open = value;
+        }
+        if let Some(value) = rollback.agent_detail {
+            self.agent_detail = value;
+        }
+        if let Some(value) = rollback.agent_run {
+            self.agent_run = value;
+        }
+        if let Some(value) = rollback.agent_input {
+            self.agent_input = value;
+        }
+        if let Some(value) = rollback.agent_pending_user {
+            self.agent_pending_user = value;
+        }
+        if let Some(value) = rollback.agent_auto_send {
+            self.agent_auto_send = value;
+        }
+        self.optimistic_temp_id = None;
+    }
+
+    fn begin_optimistic(&mut self, action: &Action) -> Option<OptimisticRollback> {
+        match action {
+            Action::ReviewAsset {
+                asset_id, action, ..
+            } => {
+                let mut rollback = OptimisticRollback {
+                    assets: Some(self.assets.clone()),
+                    review_summary: Some(self.review_summary.clone()),
+                    review_detail_id: Some(self.review_detail_id.clone()),
+                    ..OptimisticRollback::default()
+                };
+                if action == "rework" {
+                    rollback.review_picked = Some(self.review_picked.clone());
+                    rollback.review_rework_ids = Some(self.review_rework_ids.clone());
+                    rollback.review_rework_note = Some(self.review_rework_note.clone());
+                    rollback.review_rework_fields = Some(self.review_rework_fields.clone());
+                    rollback.review_rework_extra = Some(self.review_rework_extra.clone());
+                }
+                self.apply_review_optimistically(std::slice::from_ref(asset_id), action);
+                if action == "rework" {
+                    self.close_review_rework();
+                }
+                Some(rollback)
+            }
+            Action::BatchReview {
+                asset_ids, action, ..
+            } => {
+                let rollback = OptimisticRollback {
+                    assets: Some(self.assets.clone()),
+                    review_summary: Some(self.review_summary.clone()),
+                    review_picked: Some(self.review_picked.clone()),
+                    review_detail_id: Some(self.review_detail_id.clone()),
+                    review_rework_ids: Some(self.review_rework_ids.clone()),
+                    review_rework_note: Some(self.review_rework_note.clone()),
+                    review_rework_fields: Some(self.review_rework_fields.clone()),
+                    review_rework_extra: Some(self.review_rework_extra.clone()),
+                    ..OptimisticRollback::default()
+                };
+                self.apply_review_optimistically(asset_ids, action);
+                self.review_picked.clear();
+                if action == "rework" {
+                    self.close_review_rework();
+                }
+                Some(rollback)
+            }
+            Action::UpdateProjectCreative { id, creative } => {
+                let rollback = OptimisticRollback {
+                    projects: Some(self.projects.clone()),
+                    creative_message: Some(self.creative_message.clone()),
+                    creative_editor_open: Some(self.creative_editor_open),
+                    ..OptimisticRollback::default()
+                };
+                if let Some(project) = self.projects.iter_mut().find(|project| project.id == *id) {
+                    project.creative = creative.clone();
+                }
+                self.creative_message = Some("已保存".into());
+                self.creative_editor_open = false;
+                Some(rollback)
+            }
+            Action::UpdateProjectStatus { id, status } => {
+                let rollback = OptimisticRollback {
+                    projects: Some(self.projects.clone()),
+                    ..OptimisticRollback::default()
+                };
+                if let Some(project) = self.projects.iter_mut().find(|project| project.id == *id) {
+                    project.status = status.clone();
+                }
+                Some(rollback)
+            }
+            Action::CreateJob {
+                project_id,
+                kind,
+                input,
+            } => {
+                let rollback = OptimisticRollback {
+                    jobs: Some(self.jobs.clone()),
+                    job_prompt: Some(self.job_prompt.clone()),
+                    job_selected: Some(self.job_selected.clone()),
+                    job_retry_open: Some(self.job_retry_open),
+                    ..OptimisticRollback::default()
+                };
+                let id = self.next_optimistic_id("job");
+                let now = epoch_ms();
+                self.jobs.insert(
+                    0,
+                    Job {
+                        id: id.clone(),
+                        project_id: project_id.clone(),
+                        kind: kind.clone(),
+                        state: "queued".into(),
+                        attempt: 0,
+                        error: None,
+                        created_at: now,
+                        updated_at: now,
+                        input: input.clone(),
+                        output: Value::Null,
+                    },
+                );
+                self.job_selected = Some(id);
+                self.job_retry_open = false;
+                self.job_prompt.replace_text("");
+                Some(rollback)
+            }
+            Action::CancelJob { id } => {
+                let rollback = OptimisticRollback {
+                    jobs: Some(self.jobs.clone()),
+                    ..OptimisticRollback::default()
+                };
+                if let Some(job) = self.jobs.iter_mut().find(|job| job.id == *id)
+                    && matches!(job.state.as_str(), "queued" | "running")
+                {
+                    job.state = "cancelled".into();
+                }
+                Some(rollback)
+            }
+            Action::RetryJob { id, input } => {
+                let rollback = OptimisticRollback {
+                    jobs: Some(self.jobs.clone()),
+                    job_selected: Some(self.job_selected.clone()),
+                    job_retry_open: Some(self.job_retry_open),
+                    job_retry_original: Some(self.job_retry_original.clone()),
+                    job_retry_fields: Some(self.job_retry_fields.clone()),
+                    ..OptimisticRollback::default()
+                };
+                if let Some(original) = self.jobs.iter().find(|job| job.id == *id).cloned() {
+                    let id = self.next_optimistic_id("job");
+                    let now = epoch_ms();
+                    self.jobs.insert(
+                        0,
+                        Job {
+                            id: id.clone(),
+                            project_id: original.project_id,
+                            kind: original.kind,
+                            state: "queued".into(),
+                            attempt: 0,
+                            error: None,
+                            created_at: now,
+                            updated_at: now,
+                            input: input.clone().unwrap_or(original.input),
+                            output: Value::Null,
+                        },
+                    );
+                    self.job_selected = Some(id);
+                    self.job_retry_open = false;
+                }
+                Some(rollback)
+            }
+            Action::CreateEpisode {
+                project_id,
+                number,
+                title,
+                summary,
+                status,
+            } => {
+                let rollback = OptimisticRollback {
+                    episodes: Some(self.episodes.clone()),
+                    episode_selected: Some(self.episode_selected.clone()),
+                    episode_editor_open: Some(self.episode_editor_open),
+                    episode_message: Some(self.episode_message.clone()),
+                    ..OptimisticRollback::default()
+                };
+                let id = self.next_optimistic_id("episode");
+                let now = epoch_ms();
+                self.episodes.push(Episode {
+                    id: id.clone(),
+                    project_id: project_id.clone(),
+                    number: number.unwrap_or(0),
+                    title: title.clone(),
+                    summary: summary.clone(),
+                    status: status.clone(),
+                    created_at: now,
+                    updated_at: now,
+                });
+                self.episode_selected = Some(id);
+                self.episode_editor_open = false;
+                self.episode_message = Some("已添加集数".into());
+                Some(rollback)
+            }
+            Action::UpdateEpisode {
+                id,
+                number,
+                title,
+                summary,
+                status,
+            } => {
+                let rollback = OptimisticRollback {
+                    episodes: Some(self.episodes.clone()),
+                    episode_selected: Some(self.episode_selected.clone()),
+                    episode_editor_open: Some(self.episode_editor_open),
+                    episode_message: Some(self.episode_message.clone()),
+                    ..OptimisticRollback::default()
+                };
+                if let Some(episode) = self.episodes.iter_mut().find(|episode| episode.id == *id) {
+                    if let Some(number) = number {
+                        episode.number = *number;
+                    }
+                    episode.title = title.clone();
+                    episode.summary = summary.clone();
+                    episode.status = status.clone();
+                    episode.updated_at = epoch_ms();
+                }
+                self.episode_selected = Some(id.clone());
+                self.episode_editor_open = false;
+                self.episode_message = Some("已更新集数".into());
+                Some(rollback)
+            }
+            Action::DeleteEpisode { id } => {
+                let rollback = OptimisticRollback {
+                    episodes: Some(self.episodes.clone()),
+                    episode_selected: Some(self.episode_selected.clone()),
+                    episode_editor_open: Some(self.episode_editor_open),
+                    episode_message: Some(self.episode_message.clone()),
+                    ..OptimisticRollback::default()
+                };
+                self.episodes.retain(|episode| episode.id != *id);
+                if self.episode_selected.as_deref() == Some(id.as_str()) {
+                    self.episode_selected = None;
+                    self.episode_editor_open = false;
+                }
+                self.episode_message = Some("已删除集数".into());
+                Some(rollback)
+            }
+            Action::CreateCharacter {
+                scope,
+                project_id,
+                card,
+            } => {
+                let rollback = OptimisticRollback {
+                    characters: Some(self.characters.clone()),
+                    global_characters: Some(self.global_characters.clone()),
+                    character_selected: Some(self.character_selected.clone()),
+                    character_editor_open: Some(self.character_editor_open),
+                    character_message: Some(self.character_message.clone()),
+                    ..OptimisticRollback::default()
+                };
+                let id = self.next_optimistic_id("character");
+                let created = Self::optimistic_character_from_card(
+                    card,
+                    id.clone(),
+                    scope,
+                    project_id.clone(),
+                );
+                if scope == "global" {
+                    self.global_characters.push(created);
+                } else {
+                    self.characters.push(created);
+                }
+                self.character_selected = Some(id);
+                self.character_editor_open = false;
+                self.character_message = Some("已保存角色卡".into());
+                Some(rollback)
+            }
+            Action::UpdateCharacter { id, card } => {
+                let rollback = OptimisticRollback {
+                    characters: Some(self.characters.clone()),
+                    global_characters: Some(self.global_characters.clone()),
+                    character_selected: Some(self.character_selected.clone()),
+                    character_editor_open: Some(self.character_editor_open),
+                    character_message: Some(self.character_message.clone()),
+                    ..OptimisticRollback::default()
+                };
+                let parsed =
+                    serde_json::from_value::<CharacterCard>(card.clone()).unwrap_or_default();
+                if let Some(existing) = self
+                    .characters
+                    .iter_mut()
+                    .chain(self.global_characters.iter_mut())
+                    .find(|existing| existing.id == *id)
+                {
+                    existing.name = parsed.name;
+                    existing.appearance = parsed.appearance;
+                    existing.wardrobe = parsed.wardrobe;
+                    existing.consistency = parsed.consistency;
+                    existing.negative = parsed.negative;
+                    existing.ref_asset_ids = parsed.ref_asset_ids;
+                    existing.turnaround_asset_ids = parsed.turnaround_asset_ids;
+                    existing.thumbnail_asset_id = parsed.thumbnail_asset_id;
+                    existing.has_thumbnail = existing.thumbnail_asset_id.is_some();
+                }
+                self.character_selected = Some(id.clone());
+                self.character_editor_open = false;
+                self.character_message = Some("角色卡已保存".into());
+                Some(rollback)
+            }
+            Action::DeleteCharacter { id } => {
+                let rollback = OptimisticRollback {
+                    characters: Some(self.characters.clone()),
+                    global_characters: Some(self.global_characters.clone()),
+                    character_selected: Some(self.character_selected.clone()),
+                    character_editor_open: Some(self.character_editor_open),
+                    character_message: Some(self.character_message.clone()),
+                    ..OptimisticRollback::default()
+                };
+                self.characters.retain(|card| card.id != *id);
+                self.global_characters.retain(|card| card.id != *id);
+                if self.character_selected.as_deref() == Some(id.as_str()) {
+                    self.character_selected = None;
+                    self.character_editor_open = false;
+                }
+                self.character_message = Some("角色卡已删除".into());
+                Some(rollback)
+            }
+            Action::CreateStyle {
+                scope,
+                project_id,
+                card,
+            } => {
+                let rollback = OptimisticRollback {
+                    styles: Some(self.styles.clone()),
+                    global_styles: Some(self.global_styles.clone()),
+                    style_selected: Some(self.style_selected.clone()),
+                    style_editor_open: Some(self.style_editor_open),
+                    style_message: Some(self.style_message.clone()),
+                    ..OptimisticRollback::default()
+                };
+                let id = self.next_optimistic_id("style");
+                let mut created = card.clone();
+                if let Some(object) = created.as_object_mut() {
+                    object.insert("id".into(), Value::String(id.clone()));
+                    object.insert("scope".into(), Value::String(scope.clone()));
+                    object.insert(
+                        "project_id".into(),
+                        project_id.clone().map(Value::String).unwrap_or(Value::Null),
+                    );
+                }
+                if scope == "global" {
+                    self.global_styles.push(created);
+                } else {
+                    self.styles.push(created);
+                }
+                self.style_selected = Some(id);
+                self.style_editor_open = false;
+                self.style_message = Some("风格卡已保存".into());
+                Some(rollback)
+            }
+            Action::UpdateStyle { id, card } => {
+                let rollback = OptimisticRollback {
+                    styles: Some(self.styles.clone()),
+                    global_styles: Some(self.global_styles.clone()),
+                    style_selected: Some(self.style_selected.clone()),
+                    style_editor_open: Some(self.style_editor_open),
+                    style_message: Some(self.style_message.clone()),
+                    ..OptimisticRollback::default()
+                };
+                if let Some(existing) = self
+                    .styles
+                    .iter_mut()
+                    .chain(self.global_styles.iter_mut())
+                    .find(|card| card.get("id").and_then(Value::as_str) == Some(id.as_str()))
+                {
+                    *existing = card.clone();
+                    if let Some(object) = existing.as_object_mut() {
+                        object.insert("id".into(), Value::String(id.clone()));
+                    }
+                }
+                self.style_selected = Some(id.clone());
+                self.style_editor_open = false;
+                self.style_message = Some("风格卡已保存".into());
+                Some(rollback)
+            }
+            Action::DeleteStyle { id } => {
+                let rollback = OptimisticRollback {
+                    styles: Some(self.styles.clone()),
+                    global_styles: Some(self.global_styles.clone()),
+                    style_selected: Some(self.style_selected.clone()),
+                    style_editor_open: Some(self.style_editor_open),
+                    style_message: Some(self.style_message.clone()),
+                    ..OptimisticRollback::default()
+                };
+                self.styles
+                    .retain(|card| card.get("id").and_then(Value::as_str) != Some(id.as_str()));
+                self.global_styles
+                    .retain(|card| card.get("id").and_then(Value::as_str) != Some(id.as_str()));
+                if self.style_selected.as_deref() == Some(id.as_str()) {
+                    self.style_selected = None;
+                    self.style_editor_open = false;
+                }
+                self.style_message = Some("风格卡已删除".into());
+                Some(rollback)
+            }
+            Action::CreateEffect {
+                scope,
+                project_id,
+                card,
+            } => {
+                let rollback = OptimisticRollback {
+                    effects: Some(self.effects.clone()),
+                    global_effects: Some(self.global_effects.clone()),
+                    effect_selected: Some(self.effect_selected.clone()),
+                    effect_editor_open: Some(self.effect_editor_open),
+                    effect_message: Some(self.effect_message.clone()),
+                    ..OptimisticRollback::default()
+                };
+                let id = self.next_optimistic_id("effect");
+                let mut created = card.clone();
+                if let Some(object) = created.as_object_mut() {
+                    object.insert("id".into(), Value::String(id.clone()));
+                    object.insert("scope".into(), Value::String(scope.clone()));
+                    object.insert(
+                        "project_id".into(),
+                        project_id.clone().map(Value::String).unwrap_or(Value::Null),
+                    );
+                }
+                if scope == "global" {
+                    self.global_effects.push(created);
+                } else {
+                    self.effects.push(created);
+                }
+                self.effect_selected = Some(id);
+                self.effect_editor_open = false;
+                self.effect_message = Some("特效模板已保存".into());
+                Some(rollback)
+            }
+            Action::UpdateEffect { id, card } => {
+                let rollback = OptimisticRollback {
+                    effects: Some(self.effects.clone()),
+                    global_effects: Some(self.global_effects.clone()),
+                    effect_selected: Some(self.effect_selected.clone()),
+                    effect_editor_open: Some(self.effect_editor_open),
+                    effect_message: Some(self.effect_message.clone()),
+                    ..OptimisticRollback::default()
+                };
+                if let Some(existing) = self
+                    .effects
+                    .iter_mut()
+                    .chain(self.global_effects.iter_mut())
+                    .find(|effect| effect.get("id").and_then(Value::as_str) == Some(id.as_str()))
+                {
+                    *existing = card.clone();
+                    if let Some(object) = existing.as_object_mut() {
+                        object.insert("id".into(), Value::String(id.clone()));
+                    }
+                }
+                self.effect_selected = Some(id.clone());
+                self.effect_editor_open = false;
+                self.effect_message = Some("特效模板已保存".into());
+                Some(rollback)
+            }
+            Action::DeleteEffect { id } => {
+                let rollback = OptimisticRollback {
+                    effects: Some(self.effects.clone()),
+                    global_effects: Some(self.global_effects.clone()),
+                    effect_selected: Some(self.effect_selected.clone()),
+                    effect_editor_open: Some(self.effect_editor_open),
+                    effect_message: Some(self.effect_message.clone()),
+                    ..OptimisticRollback::default()
+                };
+                self.effects
+                    .retain(|effect| effect.get("id").and_then(Value::as_str) != Some(id.as_str()));
+                self.global_effects
+                    .retain(|effect| effect.get("id").and_then(Value::as_str) != Some(id.as_str()));
+                if self.effect_selected.as_deref() == Some(id.as_str()) {
+                    self.effect_selected = None;
+                    self.effect_editor_open = false;
+                }
+                self.effect_message = Some("特效模板已删除".into());
+                Some(rollback)
+            }
+            Action::CreateLibraryWorkflow {
+                scope,
+                project_id,
+                name,
+                doc,
+            } => {
+                let rollback = OptimisticRollback {
+                    workflows: Some(self.workflows.clone()),
+                    global_workflows: Some(self.global_workflows.clone()),
+                    workflow_id: Some(self.workflow_id.clone()),
+                    workflow_editor_open: Some(self.workflow_editor_open),
+                    workflow_new: Some(self.workflow_new),
+                    workflow_doc: Some(self.workflow_doc.clone()),
+                    workflow_dirty: Some(self.workflow_dirty),
+                    workflow_message: Some(self.workflow_message.clone()),
+                    ..OptimisticRollback::default()
+                };
+                let id = self.next_optimistic_id("workflow");
+                let now = epoch_ms();
+                let workflow = Workflow {
+                    id: id.clone(),
+                    scope: scope.clone(),
+                    project_id: project_id.clone(),
+                    name: name.clone(),
+                    doc: doc.clone(),
+                    revision: 1,
+                    created_at: now,
+                    updated_at: now,
+                    builtin: false,
+                    readonly: false,
+                };
+                if scope == "global" {
+                    self.global_workflows.push(workflow);
+                } else {
+                    self.workflows.push(workflow);
+                }
+                self.workflow_id = Some(id.clone());
+                self.workflow_loaded_id = Some(id);
+                self.workflow_doc = Some(doc.clone());
+                self.workflow_dirty = false;
+                self.workflow_new = false;
+                self.workflow_editor_open = false;
+                self.workflow_message = Some("工作流已保存".into());
+                Some(rollback)
+            }
+            Action::UpdateWorkflow { id, name, doc, .. } => {
+                let rollback = OptimisticRollback {
+                    workflows: Some(self.workflows.clone()),
+                    global_workflows: Some(self.global_workflows.clone()),
+                    workflow_id: Some(self.workflow_id.clone()),
+                    workflow_editor_open: Some(self.workflow_editor_open),
+                    workflow_doc: Some(self.workflow_doc.clone()),
+                    workflow_dirty: Some(self.workflow_dirty),
+                    workflow_message: Some(self.workflow_message.clone()),
+                    ..OptimisticRollback::default()
+                };
+                if let Some(existing) = self
+                    .workflows
+                    .iter_mut()
+                    .chain(self.global_workflows.iter_mut())
+                    .find(|workflow| workflow.id == *id)
+                {
+                    existing.name = name.clone();
+                    existing.doc = doc.clone();
+                    existing.revision += 1;
+                    existing.updated_at = epoch_ms();
+                }
+                self.workflow_doc = Some(doc.clone());
+                self.workflow_dirty = false;
+                self.workflow_editor_open = false;
+                self.workflow_message = Some("工作流已保存".into());
+                Some(rollback)
+            }
+            Action::DeleteWorkflow { id } => {
+                let rollback = OptimisticRollback {
+                    workflows: Some(self.workflows.clone()),
+                    global_workflows: Some(self.global_workflows.clone()),
+                    workflow_id: Some(self.workflow_id.clone()),
+                    workflow_editor_open: Some(self.workflow_editor_open),
+                    workflow_doc: Some(self.workflow_doc.clone()),
+                    workflow_dirty: Some(self.workflow_dirty),
+                    workflow_message: Some(self.workflow_message.clone()),
+                    ..OptimisticRollback::default()
+                };
+                self.workflows.retain(|workflow| workflow.id != *id);
+                self.global_workflows.retain(|workflow| workflow.id != *id);
+                if self.workflow_id.as_deref() == Some(id.as_str()) {
+                    self.workflow_id = None;
+                    self.workflow_doc = None;
+                    self.workflow_editor_open = false;
+                }
+                self.workflow_message = Some("工作流已删除".into());
+                Some(rollback)
+            }
+            Action::SaveAgentSendMode { .. } | Action::SaveCloseBehavior { .. } => {
+                let rollback = OptimisticRollback {
+                    desktop_config: Some(self.desktop_config.clone()),
+                    ..OptimisticRollback::default()
+                };
+                let mut value = self
+                    .desktop_config
+                    .as_ref()
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                match action {
+                    Action::SaveAgentSendMode { mode } => {
+                        value.insert("agent_send_mode".into(), Value::String(mode.clone()));
+                    }
+                    Action::SaveCloseBehavior { tray } => {
+                        value.insert(
+                            "close_behavior".into(),
+                            Value::String(if *tray { "tray" } else { "exit" }.into()),
+                        );
+                    }
+                    _ => {}
+                }
+                self.desktop_config = Some(Value::Object(value));
+                Some(rollback)
+            }
+            Action::SaveReviewConfig { auto_approve } => {
+                let rollback = OptimisticRollback {
+                    review_auto_approve: Some(self.review_auto_approve),
+                    ..OptimisticRollback::default()
+                };
+                self.review_auto_approve = *auto_approve;
+                Some(rollback)
+            }
+            Action::SaveCostConfirmation { enabled } => {
+                let rollback = OptimisticRollback {
+                    cost_confirmation_enabled: Some(self.cost_confirmation_enabled),
+                    ..OptimisticRollback::default()
+                };
+                self.cost_confirmation_enabled = *enabled;
+                Some(rollback)
+            }
+            Action::SaveDesktopConfig { value } => {
+                let rollback = OptimisticRollback {
+                    desktop_config: Some(self.desktop_config.clone()),
+                    layout: Some(LayoutPrefs::from_desktop_config(
+                        self.desktop_config.as_ref(),
+                    )),
+                    layout_dirty: Some(false),
+                    layout_message: Some(self.layout_message.clone()),
+                    ..OptimisticRollback::default()
+                };
+                self.desktop_config = Some(value.clone());
+                if value.get("layout").is_some() {
+                    self.layout = LayoutPrefs::from_desktop_config(Some(value));
+                    self.layout_dirty = false;
+                    self.layout_message = Some("布局已保存".into());
+                }
+                Some(rollback)
+            }
+            Action::SaveTimeline { .. } => Some(OptimisticRollback {
+                timeline_doc: Some(self.timeline_saved_doc.clone()),
+                timeline_dirty: Some(false),
+                timeline_message: Some(self.timeline_message.clone()),
+                ..OptimisticRollback::default()
+            }),
+            Action::SaveBlockout { .. } => Some(OptimisticRollback {
+                blockout_scene: Some(self.blockout_saved_scene.clone()),
+                blockout_dirty: Some(false),
+                blockout_message: Some(self.blockout_message.clone()),
+                ..OptimisticRollback::default()
+            }),
+            Action::SendAgentMessage { .. } | Action::CreateAgentSession { .. } => {
+                if matches!(action, Action::CreateAgentSession { .. }) && !self.agent_auto_send {
+                    return Some(OptimisticRollback::default());
+                }
+                let rollback = OptimisticRollback {
+                    agent_detail: Some(self.agent_detail.clone()),
+                    agent_run: Some(self.agent_run.clone()),
+                    agent_input: Some(self.agent_input.clone()),
+                    agent_pending_user: Some(self.agent_pending_user.clone()),
+                    agent_auto_send: Some(self.agent_auto_send),
+                    ..OptimisticRollback::default()
+                };
+                match action {
+                    Action::SendAgentMessage {
+                        session_id,
+                        content,
+                    } => self.queue_agent_user_message(session_id.clone(), content.clone()),
+                    Action::CreateAgentSession { .. } => {
+                        let content = self.agent_pending_content.take().unwrap_or_default();
+                        if !content.is_empty() {
+                            self.queue_agent_user_message(String::new(), content);
+                        }
+                    }
+                    _ => {}
+                }
+                self.agent_input.replace_text("");
+                Some(rollback)
+            }
+            _ => None,
+        }
+    }
+
+    fn reconcile_optimistic_result(&mut self, outcome: &ActionResult) {
+        let Some(temp) = self.optimistic_temp_id.take() else {
+            return;
+        };
+        let real = outcome
+            .created_project_id
+            .as_ref()
+            .or(outcome.created_job_id.as_ref())
+            .or(outcome.created_episode_id.as_ref())
+            .or(outcome.created_character_id.as_ref())
+            .or(outcome.created_style_id.as_ref())
+            .or(outcome.created_effect_id.as_ref())
+            .or(outcome.created_workflow_id.as_ref());
+        let Some(real) = real else {
+            return;
+        };
+        let replace = |value: &mut String| {
+            if *value == temp {
+                *value = real.clone();
+            }
+        };
+        for project in &mut self.projects {
+            replace(&mut project.id);
+        }
+        for job in &mut self.jobs {
+            replace(&mut job.id);
+        }
+        for episode in &mut self.episodes {
+            replace(&mut episode.id);
+        }
+        for card in self
+            .characters
+            .iter_mut()
+            .chain(self.global_characters.iter_mut())
+        {
+            replace(&mut card.id);
+        }
+        for card in self
+            .styles
+            .iter_mut()
+            .chain(self.global_styles.iter_mut())
+            .chain(self.effects.iter_mut())
+            .chain(self.global_effects.iter_mut())
+        {
+            if card.get("id").and_then(Value::as_str) == Some(temp.as_str())
+                && let Some(object) = card.as_object_mut()
+            {
+                object.insert("id".into(), Value::String(real.clone()));
+            }
+        }
+        for workflow in self
+            .workflows
+            .iter_mut()
+            .chain(self.global_workflows.iter_mut())
+        {
+            replace(&mut workflow.id);
+        }
+        if let Some(id) = &mut self.project_id {
+            replace(id);
+        }
+        if let Some(id) = &mut self.job_selected {
+            replace(id);
+        }
+        if let Some(id) = &mut self.episode_selected {
+            replace(id);
+        }
+        if let Some(id) = &mut self.character_selected {
+            replace(id);
+        }
+        if let Some(id) = &mut self.style_selected {
+            replace(id);
+        }
+        if let Some(id) = &mut self.effect_selected {
+            replace(id);
+        }
+        if let Some(id) = &mut self.workflow_id {
+            replace(id);
+        }
+        if self.workflow_loaded_id.as_deref() == Some(temp.as_str()) {
+            self.workflow_loaded_id = Some(real.clone());
+        }
     }
 
     pub fn request_action(&mut self, action: Action) {
@@ -5295,6 +7134,8 @@ impl State {
             self.toast = Some("测试状态：动作未发送到服务".into());
             return;
         }
+        self.optimistic_rollback = self.begin_optimistic(&action);
+        self.optimistic_quiet = self.optimistic_rollback.is_some();
         self.begin_action(&action);
         let client = self.client.clone();
         self.action_loader
@@ -5304,6 +7145,10 @@ impl State {
     fn begin_action(&mut self, action: &Action) {
         self.action_pending = true;
         self.agent_sending = matches!(action, Action::SendAgentMessage { .. });
+        self.agent_code_pending = match action {
+            Action::ExecuteAgentCode { key, .. } => Some(key.clone()),
+            _ => None,
+        };
         if self.agent_sending {
             self.agent_cancelling = false;
         }
@@ -5312,19 +7157,25 @@ impl State {
             _ => None,
         };
         self.update_checking = matches!(action, Action::CheckUpdate);
-        self.update_applying = matches!(action, Action::ApplyUpdate);
+        self.update_applying = matches!(action, Action::ApplyUpdate | Action::ApplyMobileUpdate);
     }
 
     fn finish_action(&mut self) {
         self.action_pending = false;
         self.agent_sending = false;
         self.agent_cancelling = false;
+        self.agent_code_pending = None;
         self.retrying_job_id = None;
         self.update_checking = false;
         self.update_applying = false;
+        self.optimistic_quiet = false;
+        self.optimistic_rollback = None;
+        self.optimistic_temp_id = None;
     }
 
     pub fn apply_snapshot(&mut self, snap: Snapshot) {
+        let snapshot_project = snap.project_id.clone();
+        let jobs_context_changed = self.jobs_context != snapshot_project;
         self.health = snap.health;
         self.projects = snap.projects;
         let prev_project = self.project_id.clone();
@@ -5345,6 +7196,8 @@ impl State {
         self.branches = snap.branches;
         self.timeline = snap.timeline;
         self.jobs = snap.jobs;
+        self.jobs_context = snapshot_project;
+        self.notify_job_snapshot(jobs_context_changed);
         self.episodes = snap.episodes;
         if self
             .episode_selected
@@ -5392,6 +7245,7 @@ impl State {
         self.agent_tools = snap.agent_tools;
         self.agent_approval = snap.agent_approval;
         self.desktop_config = snap.desktop_config;
+        self.review_auto_approve = snap.review_auto_approve;
         if !self.layout_dirty {
             self.layout = LayoutPrefs::from_desktop_config(self.desktop_config.as_ref());
         }
@@ -5511,54 +7365,61 @@ impl State {
             self.timeline_redo.clear();
             self.selected_clip_id = None;
             self.playhead_ms = 0;
+            self.timeline_scrub_pending = None;
+            self.timeline_scrub_due = None;
+            self.timeline_scrub_active = false;
+            self.publish_timeline_playhead_live();
             self.timeline_message = None;
             self.timeline_doc = None;
+            self.timeline_saved_doc = None;
         }
-        if let Some(mut raw) = snap.timeline_raw_doc {
-            if !self.timeline_dirty || self.timeline_doc.is_none() {
-                timeline::normalize(&mut raw);
-                self.timeline_doc = Some(raw);
-                self.timeline_dirty = false;
-                self.timeline_autosave_at = None;
-                self.timeline_last_failed_save = None;
-            }
+        if let Some(mut raw) = snap.timeline_raw_doc
+            && (!self.timeline_dirty || self.timeline_doc.is_none())
+        {
+            timeline::normalize(&mut raw);
+            self.timeline_saved_doc = Some(raw.clone());
+            self.timeline_doc = Some(raw);
+            self.timeline_dirty = false;
+            self.timeline_autosave_at = None;
+            self.timeline_last_failed_save = None;
         }
 
         // 白模场景
-        if let Some(mut raw) = snap.blockout_raw_scene {
-            if !self.blockout_dirty || self.blockout_scene.is_none() {
-                if !raw.is_object() {
-                    raw = json!({});
-                }
-                self.blockout_selected = self.blockout_selected.clone().filter(|id| {
-                    raw.get("objects")
-                        .and_then(Value::as_array)
-                        .is_some_and(|o| {
-                            o.iter()
-                                .any(|x| x.get("id").and_then(Value::as_str) == Some(id.as_str()))
-                        })
+        if let Some(mut raw) = snap.blockout_raw_scene
+            && (!self.blockout_dirty || self.blockout_scene.is_none())
+        {
+            if !raw.is_object() {
+                raw = json!({});
+            }
+            self.blockout_selected = self.blockout_selected.clone().filter(|id| {
+                raw.get("objects")
+                    .and_then(Value::as_array)
+                    .is_some_and(|o| {
+                        o.iter()
+                            .any(|x| x.get("id").and_then(Value::as_str) == Some(id.as_str()))
+                    })
+            });
+            self.blockout_saved_scene = Some(raw.clone());
+            self.blockout_scene = Some(raw);
+            self.blockout_dirty = false;
+            let key_count = self
+                .blockout_scene
+                .as_ref()
+                .map(scene3d::animation_keys)
+                .map(|keys| keys.len())
+                .unwrap_or(0);
+            if self
+                .blockout_selected_key
+                .is_some_and(|index| index >= key_count)
+            {
+                self.blockout_selected_key = None;
+            }
+            if key_count == 0 {
+                self.stop_blockout_playback();
+            } else if self.blockout_follow_camera {
+                self.blockout_preview_camera = self.blockout_scene.as_ref().and_then(|scene| {
+                    scene3d::camera_at(scene, self.blockout_preview_ms as f64 / 1000.0)
                 });
-                self.blockout_scene = Some(raw);
-                self.blockout_dirty = false;
-                let key_count = self
-                    .blockout_scene
-                    .as_ref()
-                    .map(scene3d::animation_keys)
-                    .map(|keys| keys.len())
-                    .unwrap_or(0);
-                if self
-                    .blockout_selected_key
-                    .is_some_and(|index| index >= key_count)
-                {
-                    self.blockout_selected_key = None;
-                }
-                if key_count == 0 {
-                    self.stop_blockout_playback();
-                } else if self.blockout_follow_camera {
-                    self.blockout_preview_camera = self.blockout_scene.as_ref().and_then(|scene| {
-                        scene3d::camera_at(scene, self.blockout_preview_ms as f64 / 1000.0)
-                    });
-                }
             }
         }
 
@@ -5623,6 +7484,7 @@ impl State {
             }
             self.export_picked_init = true;
         }
+        self.apply_pending_notification();
 
         // 平台发布表单：保持已选素材有效。
         let is_media = |id: &str| {
@@ -5666,13 +7528,14 @@ impl State {
         }
 
         // P 图：在 P 图视图中自动加载当前选中的图片/PSD。
-        if self.tab == Tab::Editor && self.editor_view == EditorView::Photo {
-            if let Some(asset) = self.selected_asset().cloned() {
-                let is_psd = asset.rel_path.to_lowercase().ends_with(".psd");
-                if asset.kind == "image" || is_psd {
-                    let title = asset.file_name().to_string();
-                    self.start_photo_load(asset.id.clone(), title, is_psd);
-                }
+        if self.tab == Tab::Editor
+            && self.editor_view == EditorView::Photo
+            && let Some(asset) = self.selected_asset().cloned()
+        {
+            let is_psd = asset.rel_path.to_lowercase().ends_with(".psd");
+            if asset.kind == "image" || is_psd {
+                let title = asset.file_name().to_string();
+                self.start_photo_load(asset.id.clone(), title, is_psd);
             }
         }
 
@@ -5706,6 +7569,10 @@ impl State {
     }
 
     fn apply_action_result(&mut self, outcome: ActionResult) {
+        let quiet = self.optimistic_quiet;
+        self.optimistic_quiet = false;
+        self.optimistic_rollback = None;
+        self.reconcile_optimistic_result(&outcome);
         let ActionResult {
             message,
             search,
@@ -5731,12 +7598,42 @@ impl State {
             export_message,
             log_upload_settings,
             desktop_config,
+            review_auto_approve,
             cancel_accepted: _,
             agent_cancelled,
+            agent_code_key,
+            agent_code_result,
+            platform_login_platform,
+            platform_login_start,
+            platform_login_status,
         } = outcome;
+        if let (Some(platform), Some(start)) = (platform_login_platform, platform_login_start)
+            && !start.session_id.is_empty()
+        {
+            self.platform_login_watch = Some((platform, start.session_id));
+            self.platform_login_polling = false;
+            self.platform_login_next_at = 0.0;
+            self.platform_login_retries = 0;
+            self.platform_login_message = Some(start.message);
+        }
+        if let Some(status) = platform_login_status {
+            self.apply_platform_login_status(status);
+        }
+        if let (Some(key), Some(result)) = (agent_code_key, agent_code_result) {
+            let output = serde_json::to_string_pretty(&result.result)
+                .unwrap_or_else(|_| result.result.to_string());
+            self.agent_code_results.insert(
+                key,
+                AgentCodeResult {
+                    output,
+                    is_error: false,
+                },
+            );
+        }
         if let Some(doc) = timeline_raw_doc {
             let mut raw = doc;
             timeline::normalize(&mut raw);
+            self.timeline_saved_doc = Some(raw.clone());
             let submitted = self.timeline_save_submitted.take();
             let unchanged = submitted
                 .as_ref()
@@ -5756,6 +7653,7 @@ impl State {
             self.timeline = Some(tl);
         }
         if let Some(scene) = blockout_scene {
+            self.blockout_saved_scene = Some(scene.clone());
             self.blockout_scene = Some(scene);
             self.blockout_dirty = false;
             self.blockout_message = Some("已保存".into());
@@ -5812,6 +7710,9 @@ impl State {
             }
             self.desktop_config = Some(config);
         }
+        if let Some(enabled) = review_auto_approve {
+            self.review_auto_approve = enabled;
+        }
         if let Some(id) = created_workflow_id {
             self.workflow_new = false;
             self.workflow_id = Some(id);
@@ -5856,18 +7757,17 @@ impl State {
             self.mark_agent_run_cancelled();
         }
         if let Some(msg) = message {
-            if msg == "消息已发送" {
-                if let Some(run) = &mut self.agent_run {
-                    if run.active {
-                        let elapsed = run.elapsed_ms();
-                        run.active = false;
-                        run.ok = Some(true);
-                        run.final_elapsed_ms = Some(elapsed);
-                        for item in &mut run.steps {
-                            if item.status == "running" {
-                                item.status = "done".into();
-                            }
-                        }
+            if msg == "消息已发送"
+                && let Some(run) = &mut self.agent_run
+                && run.active
+            {
+                let elapsed = run.elapsed_ms();
+                run.active = false;
+                run.ok = Some(true);
+                run.final_elapsed_ms = Some(elapsed);
+                for item in &mut run.steps {
+                    if item.status == "running" {
+                        item.status = "done".into();
                     }
                 }
             }
@@ -5942,7 +7842,9 @@ impl State {
                     self.publish_message = Some(msg.clone());
                 }
             }
-            self.toast = Some(msg);
+            if !quiet {
+                self.toast = Some(msg);
+            }
         }
         if let Some(id) = created_project_id {
             self.project_id = Some(id);
@@ -5986,6 +7888,53 @@ impl State {
         self.start_refresh();
         self.queue_next_thumbnail();
     }
+
+    fn apply_platform_login_status(&mut self, status: PlatformLoginStatus) {
+        self.platform_login_retries = 0;
+        self.platform_login_message = Some(status.message.clone());
+        match status.status.as_str() {
+            "logged_in" => {
+                self.platform_login_watch = None;
+                self.platform_login_polling = false;
+                self.platform_login_next_at = f64::INFINITY;
+                let suffix = if status.cookie_count > 0 {
+                    format!("（Cookie {} 条）", status.cookie_count)
+                } else {
+                    String::new()
+                };
+                let message = if status.message.trim().is_empty() {
+                    format!("平台登录成功{suffix}")
+                } else {
+                    format!("{} {suffix}", status.message)
+                };
+                self.platform_login_message = Some(message.clone());
+                self.toast = Some(message);
+                self.start_refresh();
+            }
+            "failed" | "expired" => {
+                self.platform_login_watch = None;
+                self.platform_login_polling = false;
+                self.platform_login_next_at = f64::INFINITY;
+                let message = if status.message.trim().is_empty() {
+                    "平台登录失败，请重新发起登录".to_string()
+                } else {
+                    status.message
+                };
+                self.platform_login_message = Some(message.clone());
+                self.action_error = Some(message);
+                self.start_refresh();
+            }
+            _ => {
+                self.platform_login_polling = false;
+            }
+        }
+    }
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 fn video_mime_ext(rel_path: &str) -> (String, String) {
@@ -6005,11 +7954,28 @@ fn video_mime_ext(rel_path: &str) -> (String, String) {
     (mime.to_string(), ext)
 }
 
+fn timeline_clock(ms: i64) -> String {
+    let seconds = ms.max(0) / 1000;
+    format!("{:02}:{:02}", seconds / 60, seconds % 60)
+}
+
 fn epoch_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0) as i64
+}
+
+fn version_is_newer(latest: &str, current: &str) -> bool {
+    let latest = latest.trim();
+    let current = current.trim();
+    if latest.is_empty() {
+        return false;
+    }
+    match (Version::parse(latest), Version::parse(current)) {
+        (Ok(latest), Ok(current)) => latest.cmp_precedence(&current).is_gt(),
+        _ => latest != current,
+    }
 }
 
 fn now_stamp() -> String {
@@ -6132,12 +8098,25 @@ fn parse_json_object(raw: &str, label: &str) -> Result<Value, String> {
     Ok(value)
 }
 
+fn job_kind_label(kind: &str) -> &'static str {
+    match kind {
+        "text" => "文本",
+        "image" => "图片",
+        "video" => "视频",
+        "audio" => "音频",
+        "asr" => "语音识别",
+        "vision" => "视觉分析",
+        _ => "后台",
+    }
+}
+
 pub fn setup(state: &mut State, waker: Waker) {
     let waker = state.service_waker.clone().unwrap_or(waker);
     state.refresh.set_waker(waker.clone());
     state.action_loader.set_waker(waker.clone());
     state.agent_ask_loader.set_waker(waker.clone());
     state.agent_cancel_loader.set_waker(waker.clone());
+    state.platform_login_loader.set_waker(waker.clone());
     state.photo_loader.set_waker(waker.clone());
     state.review_preview_loader.set_waker(waker.clone());
     state.editor_video_loader.set_waker(waker.clone());
@@ -6151,54 +8130,65 @@ fn ensure_service_connection(client: &Client) -> Result<(), String> {
     if client.health().is_ok() {
         return Ok(());
     }
-    if std::env::var("SDW_DESKTOP_NO_SPAWN").is_ok_and(|value| value == "1") {
-        return Err(format!(
-            "无法连接本地服务 {}（SDW_DESKTOP_NO_SPAWN=1，未自动启动）",
-            client.base()
-        ));
-    }
-    let current =
-        std::env::current_exe().map_err(|error| format!("无法取得当前程序路径：{error}"))?;
-    let candidates = service_executable_candidates(&current);
-    let Some(service_exe) = candidates.into_iter().find(|path| path.is_file()) else {
-        return Err(format!(
-            "无法连接本地服务 {}，也找不到同目录的 sdwd 可执行文件",
-            client.base()
-        ));
-    };
-    let mut command = std::process::Command::new(&service_exe);
-    command
-        .arg("--service")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    #[cfg(windows)]
+    #[cfg(target_os = "android")]
     {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000);
+        Err(format!(
+            "无法连接电脑服务 {}；请返回连接页检查地址、配对码或 P2P 连接",
+            client.base()
+        ))
     }
-    let mut child = command
-        .spawn()
-        .map_err(|error| format!("无法启动后台服务 {}：{error}", service_exe.display()))?;
-    for _ in 0..80 {
-        if client.health().is_ok() {
-            return Ok(());
-        }
-        if let Ok(Some(status)) = child.try_wait() {
+    #[cfg(not(target_os = "android"))]
+    {
+        if std::env::var("SDW_DESKTOP_NO_SPAWN").is_ok_and(|value| value == "1") {
             return Err(format!(
-                "后台服务 {} 提前退出（{status}）",
-                service_exe.display()
+                "无法连接本地服务 {}（SDW_DESKTOP_NO_SPAWN=1，未自动启动）",
+                client.base()
             ));
         }
-        std::thread::sleep(Duration::from_millis(100));
+        let current =
+            std::env::current_exe().map_err(|error| format!("无法取得当前程序路径：{error}"))?;
+        let candidates = service_executable_candidates(&current);
+        let Some(service_exe) = candidates.into_iter().find(|path| path.is_file()) else {
+            return Err(format!(
+                "无法连接本地服务 {}，也找不到同目录的 sdwd 可执行文件",
+                client.base()
+            ));
+        };
+        let mut command = std::process::Command::new(&service_exe);
+        command
+            .arg("--service")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000);
+        }
+        let mut child = command
+            .spawn()
+            .map_err(|error| format!("无法启动后台服务 {}：{error}", service_exe.display()))?;
+        for _ in 0..80 {
+            if client.health().is_ok() {
+                return Ok(());
+            }
+            if let Ok(Some(status)) = child.try_wait() {
+                return Err(format!(
+                    "后台服务 {} 提前退出（{status}）",
+                    service_exe.display()
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = child.kill();
+        Err(format!(
+            "后台服务 {} 在 8 秒内没有就绪",
+            service_exe.display()
+        ))
     }
-    let _ = child.kill();
-    Err(format!(
-        "后台服务 {} 在 8 秒内没有就绪",
-        service_exe.display()
-    ))
 }
 
+#[cfg(not(target_os = "android"))]
 fn service_executable_candidates(current: &Path) -> Vec<PathBuf> {
     if let Ok(path) = std::env::var("SDW_SERVICE_EXE") {
         let trimmed = path.trim();
@@ -6300,6 +8290,16 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         }
         changed = true;
     }
+    if let Some(result) = state.review_rework_loader.take() {
+        match result {
+            Ok(source) => state.apply_review_generation(source),
+            Err(error) if !state.review_rework_ids.is_empty() => {
+                state.action_error = Some(format!("读取原生成参数失败：{error}"));
+            }
+            Err(_) => {}
+        }
+        changed = true;
+    }
     if let Some(result) = state.editor_video_loader.take() {
         state.editor_video_loading = false;
         let current = state.editor_video_requested.take();
@@ -6388,10 +8388,11 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         state.review_video = None;
         changed = true;
     }
-    if state
-        .editor_video
-        .as_ref()
-        .is_some_and(VideoPreview::take_dirty)
+    if !state.timeline_scrub_active
+        && state
+            .editor_video
+            .as_ref()
+            .is_some_and(VideoPreview::take_dirty)
     {
         changed = true;
     }
@@ -6443,11 +8444,33 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     if let Some(result) = state.action_loader.take() {
+        let pending_code_key = state.agent_code_pending.clone();
         match result {
             Ok(outcome) => state.apply_action_result(outcome),
             Err(err) => {
                 let agent_action_failed = state.agent_auto_send || state.agent_sending;
+                let rollback = state.optimistic_rollback.take();
+                let timeline_rolled_back = rollback
+                    .as_ref()
+                    .is_some_and(|rollback| rollback.timeline_doc.is_some());
+                let blockout_rolled_back = rollback
+                    .as_ref()
+                    .is_some_and(|rollback| rollback.blockout_scene.is_some());
+                if let Some(rollback) = rollback {
+                    state.restore_optimistic(rollback);
+                }
+                state.optimistic_quiet = false;
+                state.optimistic_temp_id = None;
                 state.finish_action();
+                if let Some(key) = pending_code_key {
+                    state.agent_code_results.insert(
+                        key,
+                        AgentCodeResult {
+                            output: err.clone(),
+                            is_error: true,
+                        },
+                    );
+                }
                 if agent_action_failed {
                     state.agent_auto_send = false;
                     state.agent_pending_user = None;
@@ -6475,6 +8498,12 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                 }
                 if state.timeline_dirty {
                     state.timeline_message = Some(err.clone());
+                }
+                if timeline_rolled_back {
+                    state.timeline_message = Some(format!("保存失败，已恢复上次已保存版本：{err}"));
+                }
+                if blockout_rolled_back {
+                    state.blockout_message = Some(format!("保存失败，已恢复上次已保存版本：{err}"));
                 }
                 if state.workflow_dirty {
                     state.workflow_message = Some(err.clone());
@@ -6518,6 +8547,62 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
             }
         }
         changed = true;
+    }
+    if let Some(result) = state.platform_login_loader.take() {
+        match result {
+            Ok(outcome) => {
+                if let Some(status) = outcome.platform_login_status {
+                    state.apply_platform_login_status(status);
+                } else {
+                    state.apply_action_result(outcome);
+                }
+            }
+            Err(error) => {
+                state.platform_login_polling = false;
+                if state.platform_login_watch.is_some() && state.platform_login_retries < 3 {
+                    state.platform_login_retries += 1;
+                    state.platform_login_next_at = now + 2.0;
+                    state.platform_login_message =
+                        Some(format!("登录状态暂时读取失败，正在重试：{error}"));
+                } else {
+                    state.platform_login_watch = None;
+                    state.platform_login_next_at = f64::INFINITY;
+                    state.platform_login_message = Some(error.clone());
+                    state.action_error = Some(error);
+                }
+            }
+        }
+        changed = true;
+    }
+    if let Some((platform, session_id)) = state.platform_login_watch.clone() {
+        if !state.platform_login_polling && now >= state.platform_login_next_at {
+            state.platform_login_polling = true;
+            state.platform_login_next_at = now + 1.25;
+            let client = state.client.clone();
+            state
+                .platform_login_loader
+                .request(session_id, move |session_id| {
+                    client.execute(&Action::PlatformLoginStatus {
+                        platform,
+                        session_id,
+                    })
+                });
+        }
+        if state.platform_login_polling {
+            tx.wake_after(Duration::from_millis(250));
+        } else {
+            let delay = (state.platform_login_next_at - now).max(0.05);
+            tx.wake_after(Duration::from_secs_f64(delay));
+        }
+        changed = true;
+    }
+    if let Some(due) = state.timeline_scrub_due {
+        let now_instant = Instant::now();
+        if now_instant >= due {
+            changed |= state.flush_timeline_scrub();
+        } else {
+            tx.wake_after(due.saturating_duration_since(now_instant));
+        }
     }
     if state.advance_timeline_playback(now) {
         changed = true;
@@ -6638,6 +8723,25 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
             }
         }
     }
+    let toast_count = state.global_toasts.len();
+    state
+        .global_toasts
+        .retain(|toast| toast.created_at.elapsed() < GLOBAL_TOAST_LIFETIME);
+    if state.global_toasts.len() != toast_count {
+        changed = true;
+    }
+    if let Some(remaining) = state
+        .global_toasts
+        .iter()
+        .map(|toast| {
+            GLOBAL_TOAST_LIFETIME
+                .saturating_sub(toast.created_at.elapsed())
+                .max(Duration::from_millis(50))
+        })
+        .min()
+    {
+        tx.wake_after(remaining);
+    }
     if changed {
         tx.instant();
     }
@@ -6691,14 +8795,13 @@ pub fn on_key(state: &mut State, event: &KeyEvent, _tx: &mut Tx) -> bool {
         && event.mods.shift
         && !event.mods.alt
         && state.tab == Tab::Editor
+        && letter == Some('z')
     {
-        if letter == Some('z') {
-            match state.editor_view {
-                EditorView::Timeline => state.redo_timeline(),
-                EditorView::Photo => state.photo_redo(),
-            }
-            return true;
+        match state.editor_view {
+            EditorView::Timeline => state.redo_timeline(),
+            EditorView::Photo => state.photo_redo(),
         }
+        return true;
     }
     if (event.mods.ctrl || event.mods.cmd) && !event.mods.alt && !event.mods.shift {
         match letter {
@@ -6754,14 +8857,13 @@ pub fn on_key(state: &mut State, event: &KeyEvent, _tx: &mut Tx) -> bool {
     {
         match state.editor_view {
             EditorView::Photo => {
-                if let Some(letter) = letter {
-                    if let Some((tool, _, _)) = PHOTO_TOOLS
+                if let Some(letter) = letter
+                    && let Some((tool, _, _)) = PHOTO_TOOLS
                         .iter()
                         .find(|(_, _, shortcut)| shortcut.eq_ignore_ascii_case(&letter.to_string()))
-                    {
-                        state.choose_photo_tool(*tool);
-                        return true;
-                    }
+                {
+                    state.choose_photo_tool(*tool);
+                    return true;
                 }
             }
             EditorView::Timeline => {
@@ -7055,6 +9157,7 @@ pub(crate) mod tests {
         Asset {
             id: id.into(),
             project_id: "p1".into(),
+            slot_id: None,
             kind: kind.into(),
             rel_path: format!("clips/{id}.png"),
             review_state: review.into(),
@@ -7073,6 +9176,192 @@ pub(crate) mod tests {
         assert!(!close_to_tray(&s));
         s.desktop_config = Some(serde_json::json!({ "close_behavior": "tray" }));
         assert!(close_to_tray(&s));
+    }
+
+    #[test]
+    fn agent_send_mode_defaults_to_ctrl_enter_and_honours_enter_mode() {
+        let mut s = fixture();
+        assert_eq!(s.agent_send_mode(), "ctrl_enter");
+        assert!(!s.agent_enter_sends());
+        s.desktop_config = Some(serde_json::json!({ "agent_send_mode": "enter" }));
+        assert_eq!(s.agent_send_mode(), "enter");
+        assert!(s.agent_enter_sends());
+    }
+
+    #[test]
+    fn agent_send_mode_change_is_optimistic_and_rolls_back() {
+        let mut s = fixture();
+        let rollback = s
+            .begin_optimistic(&Action::SaveAgentSendMode {
+                mode: "enter".into(),
+            })
+            .expect("send mode should be optimistic");
+        assert_eq!(s.agent_send_mode(), "enter");
+        s.restore_optimistic(rollback);
+        assert_eq!(s.agent_send_mode(), "ctrl_enter");
+    }
+
+    #[test]
+    fn optimistic_new_session_send_clears_input_immediately() {
+        let mut s = fixture();
+        s.agent_input.replace_text("首次发送");
+        s.agent_pending_content = Some("首次发送".into());
+        s.agent_auto_send = true;
+        let rollback = s
+            .begin_optimistic(&Action::CreateAgentSession {
+                project_id: Some("p1".into()),
+            })
+            .expect("new session send should be optimistic");
+        assert_eq!(s.agent_input.text, "");
+        assert_eq!(
+            s.agent_pending_user
+                .as_ref()
+                .map(|pending| pending.content.as_str()),
+            Some("首次发送")
+        );
+
+        s.restore_optimistic(rollback);
+        assert_eq!(s.agent_input.text, "首次发送");
+        assert!(s.agent_pending_user.is_none());
+    }
+
+    #[test]
+    fn optimistic_review_changes_immediately_and_restores_on_failure() {
+        let mut s = fixture();
+        let before = s.review_summary.clone();
+        let rollback = s
+            .begin_optimistic(&Action::ReviewAsset {
+                asset_id: "a1".into(),
+                action: "approve".into(),
+                note: String::new(),
+                parameters: None,
+            })
+            .expect("review should be optimistic");
+        assert_eq!(
+            s.assets
+                .iter()
+                .find(|asset| asset.id == "a1")
+                .map(|asset| asset.review_state.as_str()),
+            Some("approved")
+        );
+        assert_eq!(s.review_summary.pending, before.pending - 1);
+        assert_eq!(s.review_summary.approved, before.approved + 1);
+
+        s.restore_optimistic(rollback);
+        assert_eq!(
+            s.assets
+                .iter()
+                .find(|asset| asset.id == "a1")
+                .map(|asset| asset.review_state.as_str()),
+            Some("pending")
+        );
+        assert_eq!(s.review_summary.pending, before.pending);
+        assert_eq!(s.review_summary.approved, before.approved);
+        assert_eq!(s.review_summary.rework, before.rework);
+        assert_eq!(s.review_summary.rejected, before.rejected);
+        assert_eq!(s.review_summary.total, before.total);
+    }
+
+    #[test]
+    fn optimistic_action_success_is_silent() {
+        let mut s = fixture();
+        s.optimistic_quiet = true;
+        s.apply_action_result(ActionResult {
+            message: Some("已保存".into()),
+            ..ActionResult::default()
+        });
+        assert!(s.toast.is_none());
+    }
+
+    #[test]
+    fn failed_timeline_save_rolls_back_to_last_saved_document() {
+        let mut s = fixture();
+        let saved = json!({
+            "fps": 30,
+            "width": 1920,
+            "height": 1080,
+            "tracks": [{ "id": "v1", "kind": "video", "clips": [] }]
+        });
+        let edited = json!({
+            "fps": 30,
+            "width": 1920,
+            "height": 1080,
+            "tracks": [{
+                "id": "v1",
+                "kind": "video",
+                "clips": [{
+                    "id": "new",
+                    "asset_id": "a1",
+                    "start_ms": 0,
+                    "duration_ms": 1000
+                }]
+            }]
+        });
+        s.timeline_saved_doc = Some(saved.clone());
+        s.timeline_doc = Some(edited.clone());
+        s.timeline_dirty = true;
+        let rollback = s
+            .begin_optimistic(&Action::SaveTimeline {
+                project_id: "p1".into(),
+                branch_id: Some("b1".into()),
+                doc: edited,
+                expected_revision: 2,
+            })
+            .expect("timeline save should be optimistic");
+        s.restore_optimistic(rollback);
+        assert_eq!(s.timeline_doc, Some(saved));
+        assert!(!s.timeline_dirty);
+    }
+
+    #[test]
+    fn review_rework_fields_default_from_generation_source() {
+        let mut s = fixture();
+        s.open_review_rework("a1".into());
+        s.apply_review_generation(ReviewGenerationSource {
+            asset_id: "a1".into(),
+            input: Some(json!({
+                "prompt": "雨夜天台",
+                "negative": "文字水印",
+                "width": 768,
+                "height": 1280
+            })),
+            labels: vec![AssetLabel {
+                key: "model".into(),
+                value: "seedream-4".into(),
+                ..AssetLabel::default()
+            }],
+        });
+        let text = |path: &str| {
+            s.review_rework_fields
+                .get(path)
+                .map(|edit| edit.text.as_str())
+        };
+        assert_eq!(text("prompt"), Some("雨夜天台"));
+        assert_eq!(text("negative"), Some("文字水印"));
+        assert_eq!(text("width"), Some("768"));
+        assert_eq!(text("height"), Some("1280"));
+        assert_eq!(text("model"), Some("seedream-4"));
+    }
+
+    #[test]
+    fn mobile_client_embeds_the_shared_build_version() {
+        let s = State::new();
+        assert_eq!(s.mobile_version, env!("SDW_APP_VERSION"));
+    }
+
+    #[test]
+    fn mobile_update_requires_a_newer_manifest_version_than_the_installed_app() {
+        let mut s = fixture();
+        s.mobile_client = true;
+        s.mobile_version = "2.0.0-alpha.1".into();
+        assert!(s.mobile_update_available("2.0.0-alpha.2"));
+        assert!(s.mobile_update_available("2.0.0"));
+        assert!(!s.mobile_update_available("2.0.0-alpha.1"));
+        assert!(!s.mobile_update_available("2.0.0-alpha.1+sdworkflow.12345678"));
+        assert!(!s.mobile_update_available("2.0.0-alpha.0"));
+
+        s.mobile_client = false;
+        assert!(!s.mobile_update_available("2.1.0"));
     }
 
     #[test]
@@ -7101,6 +9390,106 @@ pub(crate) mod tests {
         assert!(!s.update_applying);
         s.finish_action();
         assert!(!s.agent_sending);
+    }
+
+    #[test]
+    fn job_snapshot_notifies_create_and_finish_and_opens_review_target() {
+        let mut s = fixture();
+        s.project_id = Some("p1".into());
+        let queued = Job {
+            id: "j1".into(),
+            project_id: "p1".into(),
+            kind: "image".into(),
+            state: "queued".into(),
+            ..Job::default()
+        };
+        s.apply_snapshot(Snapshot {
+            project_id: Some("p1".into()),
+            jobs: vec![queued.clone()],
+            assets: vec![asset("a1", "image", "pending", "good")],
+            ..Snapshot::default()
+        });
+        assert!(
+            s.global_toasts.is_empty(),
+            "首次快照里的既有任务不应补发历史通知"
+        );
+
+        let mut done = queued;
+        done.state = "succeeded".into();
+        done.output = json!({ "asset_id": "a1" });
+        s.apply_snapshot(Snapshot {
+            project_id: Some("p1".into()),
+            jobs: vec![done],
+            assets: vec![asset("a1", "image", "pending", "good")],
+            ..Snapshot::default()
+        });
+        assert_eq!(s.global_toasts.len(), 1);
+        assert_eq!(s.global_toasts[0].title, "任务完成");
+        let target = s.global_toasts[0]
+            .target
+            .clone()
+            .expect("完成通知应带审阅目标");
+        s.open_notification_target(target);
+        assert_eq!(s.tab, Tab::Review);
+        assert_eq!(s.review_filter, 0);
+        assert_eq!(s.review_detail_id.as_deref(), Some("a1"));
+        assert_eq!(s.selected_asset_id.as_deref(), Some("a1"));
+    }
+
+    #[test]
+    fn notification_click_payload_opens_matching_review_asset() {
+        let mut s = fixture();
+        s.project_id = Some("p1".into());
+        s.assets = vec![asset("a1", "image", "pending", "good")];
+        s.open_notification_click(&rune_notify::Click {
+            id: "job-j1-succeeded".into(),
+            info: vec![
+                ("project_id".into(), "p1".into()),
+                ("asset_id".into(), "a1".into()),
+            ],
+        });
+        assert_eq!(s.tab, Tab::Review);
+        assert_eq!(s.review_detail_id.as_deref(), Some("a1"));
+    }
+
+    #[test]
+    fn platform_login_waiting_state_continues_polling_until_logged_in() {
+        let mut s = fixture();
+        s.apply_action_result(ActionResult {
+            platform_login_platform: Some("douyin".into()),
+            platform_login_start: Some(PlatformLoginStart {
+                session_id: "login-1".into(),
+                status: "waiting_user".into(),
+                login_url: "https://creator.example/login".into(),
+                message: "请在浏览器完成登录".into(),
+            }),
+            ..ActionResult::default()
+        });
+        assert_eq!(
+            s.platform_login_watch,
+            Some(("douyin".into(), "login-1".into()))
+        );
+        assert!(!s.platform_login_polling);
+
+        s.apply_platform_login_status(PlatformLoginStatus {
+            session_id: "login-1".into(),
+            status: "waiting_user".into(),
+            message: "还在登录页".into(),
+            ..PlatformLoginStatus::default()
+        });
+        assert!(s.platform_login_watch.is_some());
+        assert!(!s.platform_login_polling);
+
+        s.apply_platform_login_status(PlatformLoginStatus {
+            session_id: "login-1".into(),
+            status: "logged_in".into(),
+            message: "登录成功".into(),
+            cookie_count: 4,
+            ..PlatformLoginStatus::default()
+        });
+        assert!(s.platform_login_watch.is_none());
+        assert!(s.platform_login_message.unwrap().contains("Cookie 4"));
+        assert_eq!(s.toast.as_deref(), Some("登录成功 （Cookie 4 条）"));
     }
 
     #[test]
@@ -7151,6 +9540,18 @@ pub(crate) mod tests {
                 .get("logline")
                 .map(|field| field.text.as_str()),
             Some("雨夜的最后一班地铁")
+        );
+        assert_eq!(
+            s.creative_fields
+                .get("aspect_ratio")
+                .map(|field| field.text.as_str()),
+            Some("16:9")
+        );
+        assert_eq!(
+            s.creative_fields
+                .get("language")
+                .map(|field| field.text.as_str()),
+            Some("中文")
         );
         for (key, _, _) in CREATIVE_FIELDS {
             assert!(s.creative_fields.contains_key(*key), "缺少字段 {key}");
@@ -7605,7 +10006,7 @@ pub(crate) mod tests {
             "summary": "蓝紫霓虹与湿润反光",
             "family": "drama"
         })];
-        let base = vec![24u8, 28, 40, 255].repeat(64 * 64);
+        let base = [24u8, 28, 40, 255].repeat(64 * 64);
         s.photo_doc = Some(PhotoDoc::from_rgba(
             "a1".into(),
             "a1.png".into(),

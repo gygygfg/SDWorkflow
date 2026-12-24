@@ -12,7 +12,7 @@ test("right agent dock uses fixed assistant identity without a switch", async ({
 	await expect(dock.getByLabel("Agent 身份")).toHaveCount(0);
 
 	await dock.getByRole("button", { name: "新对话" }).click();
-	await expect(dock.getByText(/我是当前工程的助手/)).toBeVisible();
+	await expect(dock.getByText(/我是当前工作空间的助手/)).toBeVisible();
 	await expect(dock.getByText("可以直接说：")).toBeVisible();
 
 	const projectId = await page.getByTestId("project-select").inputValue();

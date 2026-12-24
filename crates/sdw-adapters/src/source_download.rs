@@ -145,7 +145,7 @@ async fn resolve_public(url: &Url) -> Result<IpAddr, String> {
     Err("目标地址只允许公网".into())
 }
 
-fn is_public_ip(ip: IpAddr) -> bool {
+pub(crate) fn is_public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_public_v4(v4),
         IpAddr::V6(v6) => {

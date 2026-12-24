@@ -30,6 +30,7 @@ pub mod frames;
 pub mod media_probe;
 pub mod minimax;
 pub mod model_download;
+mod model_route_guard;
 pub mod model_routes;
 pub mod model_scheduler;
 pub mod openai;
@@ -69,5 +70,8 @@ pub use source_download::HttpSourceDownloader;
 pub use source_search::{OpenverseSearcher, PexelsSearcher, PixabaySearcher, WikimediaSearcher};
 pub use thumbs::ThumbnailCache;
 pub use tool_approval::{ConfigToolApprovalPolicy, ToolApprovalHub};
-pub use update::{resolve_update_settings, UpdateClient, UpdateError, UpdateInfo, UpdateManifest};
+pub use update::{
+    resolve_update_settings, MobileUpdatePackage, UpdateClient, UpdateError, UpdateInfo,
+    UpdateManifest,
+};
 pub use user_ask::UserAskHub;

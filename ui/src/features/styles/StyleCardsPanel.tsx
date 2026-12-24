@@ -269,6 +269,9 @@ export function StyleCardsPanel({ projectId }: { projectId: string | null }) {
 	const [familyFilter, setFamilyFilter] = useState<"all" | StyleFamilyCode>(
 		"all",
 	);
+	const [openFamilies, setOpenFamilies] = useState<Set<StyleFamilyCode>>(
+		() => new Set(STYLE_FAMILIES.map((family) => family.code)),
+	);
 
 	useEffect(() => {
 		void projectId;
@@ -277,6 +280,8 @@ export function StyleCardsPanel({ projectId }: { projectId: string | null }) {
 		setMessage(null);
 		setEditorOpen(false);
 		setThumbnailPickerOpen(false);
+		setFamilyFilter("all");
+		setOpenFamilies(new Set(STYLE_FAMILIES.map((family) => family.code)));
 	}, [projectId]);
 
 	const list = useQuery({
@@ -287,12 +292,16 @@ export function StyleCardsPanel({ projectId }: { projectId: string | null }) {
 	});
 
 	const rows = list.data?.data ?? [];
-	const displayedRows =
-		familyFilter === "all"
-			? rows
-			: rows.filter(
-					(card) => canonicalStyleFamily(card.family) === familyFilter,
-				);
+	const familyGroups = STYLE_FAMILIES.map((family) => ({
+		family,
+		cards: rows
+			.filter((card) => canonicalStyleFamily(card.family) === family.code)
+			.sort((left, right) => Number(Boolean(right.hot)) - Number(Boolean(left.hot))),
+	})).filter(
+		(group) =>
+			group.cards.length > 0 &&
+			(familyFilter === "all" || group.family.code === familyFilter),
+	);
 	const providerCatalog = useQuery({
 		queryKey: ["provider-catalog"],
 		queryFn: async () => (await configApi.providerCatalog()).data,
@@ -392,6 +401,20 @@ export function StyleCardsPanel({ projectId }: { projectId: string | null }) {
 		setMessage(null);
 		setThumbnailPickerOpen(false);
 	};
+	const toggleFamily = (family: StyleFamilyCode) => {
+		setOpenFamilies((current) => {
+			const next = new Set(current);
+			if (next.has(family)) next.delete(family);
+			else next.add(family);
+			return next;
+		});
+	};
+	const selectFamily = (family: "all" | StyleFamilyCode) => {
+		setFamilyFilter(family);
+		if (family !== "all") {
+			setOpenFamilies((current) => new Set(current).add(family));
+		}
+	};
 	useModalEscape(editorOpen, closeEditor);
 
 	return (
@@ -425,7 +448,7 @@ export function StyleCardsPanel({ projectId }: { projectId: string | null }) {
 						className={
 							familyFilter === "all" ? "chip-button active" : "chip-button"
 						}
-						onClick={() => setFamilyFilter("all")}
+						onClick={() => selectFamily("all")}
 					>
 						全部
 					</button>
@@ -438,59 +461,111 @@ export function StyleCardsPanel({ projectId }: { projectId: string | null }) {
 									? "chip-button active"
 									: "chip-button"
 							}
-							onClick={() => setFamilyFilter(family.code)}
+							onClick={() => selectFamily(family.code)}
 						>
 							{family.label}
 						</button>
 					))}
+					<button
+						type="button"
+						className="chip-button"
+						onClick={() =>
+							setOpenFamilies(new Set(STYLE_FAMILIES.map((item) => item.code)))
+						}
+					>
+						全部展开
+					</button>
+					<button
+						type="button"
+						className="chip-button"
+						onClick={() => setOpenFamilies(new Set())}
+					>
+						全部折叠
+					</button>
 				</div>
-				<ul className="style-card-grid">
-					{displayedRows.map((card) => {
-						const active = card.id === editing?.id;
+				<div className="style-family-groups">
+					{familyGroups.map(({ family, cards }) => {
+						const open =
+							familyFilter === family.code || openFamilies.has(family.code);
+						const hotCount = cards.filter((card) => card.hot).length;
 						return (
-							<li
-								key={card.id}
-								className={
-									active ? "style-library-card on" : "style-library-card"
-								}
-							>
+							<section className="style-family-group" key={family.code}>
 								<button
 									type="button"
-									className="style-library-card-main"
-									aria-label={card.name}
-									title={card.summary || card.name}
-									onClick={() => pick(card)}
+									className="style-family-toggle"
+									aria-expanded={open}
+									onClick={() => toggleFamily(family.code)}
 								>
-									<StyleThumb
-										card={card}
-										className="style-library-thumb"
-										alt={`${card.name} 风格缩略图`}
-									/>
-									<span className="style-library-name">{card.name}</span>
-									{card.summary ? (
-										<span className="style-library-summary">
-											{card.summary}
-										</span>
+									<span>
+										{open ? "▾" : "▸"} {family.label} · {cards.length} 张
+									</span>
+									{hotCount > 0 ? (
+										<span className="badge">★ {hotCount} 爆款</span>
 									) : null}
 								</button>
-								<div className="style-library-meta">
-									<span className="badge">{styleFamilyLabel(card.family)}</span>
-									<ScopeBadges builtin={card.builtin} scope={card.scope} />
-									{card.has_frame ? (
-										<span className="badge active">真实参考图</span>
-									) : null}
-								</div>
-							</li>
+								{open ? (
+									<ul className="style-card-grid">
+										{cards.map((card) => {
+											const active = card.id === editing?.id;
+											return (
+												<li
+													key={card.id}
+													className={
+														active ? "style-library-card on" : "style-library-card"
+													}
+												>
+													<button
+														type="button"
+														className="style-library-card-main"
+														aria-label={card.hot ? `★ ${card.name}` : card.name}
+														title={card.summary || card.name}
+														onClick={() => pick(card)}
+													>
+														<StyleThumb
+															card={card}
+															className="style-library-thumb"
+															alt={`${card.name} 风格缩略图`}
+														/>
+														<span className="style-library-name">
+															{card.hot ? `★ ${card.name}` : card.name}
+														</span>
+														{card.summary ? (
+															<span className="style-library-summary">
+																{card.summary}
+															</span>
+														) : null}
+													</button>
+													<div className="style-library-meta">
+														<span className="badge">
+															{styleFamilyLabel(card.family)}
+														</span>
+														{card.hot ? (
+															<span className="badge active">爆款</span>
+														) : null}
+														<ScopeBadges
+															builtin={card.builtin}
+															scope={card.scope}
+														/>
+														{card.has_frame ? (
+															<span className="badge active">真实参考图</span>
+														) : null}
+													</div>
+												</li>
+											);
+										})}
+									</ul>
+								) : null}
+							</section>
 						);
 					})}
-				</ul>
+				</div>
 				{rows.length === 0 ? (
 					<p className="muted">
 						{scope === "project" && !projectId
 							? "先选择一个工程。"
 							: "还没有风格卡。"}
 					</p>
-				) : displayedRows.length === 0 ? (
+				) : familyGroups.length === 0 ? (
 					<p className="muted">当前家族下没有风格卡。</p>
 				) : null}
 			</section>

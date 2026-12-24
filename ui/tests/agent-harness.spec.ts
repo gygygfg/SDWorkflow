@@ -558,7 +558,7 @@ test("agent messages render markdown and the process block copies on right click
 								session_id: session.id,
 								role: "assistant",
 								content:
-									'## 完成\n\n**重点**：共 2 条素材。\n\n- 第一条\n- 第二条\n\n```json\n{"ok":true}\n```',
+									'## 完成\n\n| 工具 | 用途 | 状态 |\n| :--- | :--- | ---: |\n| `db_query` | 只读查询 \\| 安全 | 可用 |\n| `python_run` | 工程脚本 | 可用 |\n\n**重点**：共 2 条素材。\n\n- 第一条\n- 第二条\n\n```json\n{"ok":true}\n```\n\n```sql\nSELECT 1 AS n\n```',
 								created_at: now + 3,
 								tool_calls: [],
 								tool_call_id: null,
@@ -566,6 +566,25 @@ test("agent messages render markdown and the process block copies on right click
 						],
 					},
 					meta: { request_id: "req-e2e-agent-markdown" },
+				}),
+			});
+		},
+	);
+	await page.route(
+		new RegExp(`/api/v1/agent/sessions/${session.id}/execute$`),
+		async (route) => {
+			expect(route.request().postDataJSON()).toEqual({
+				language: "sql",
+				code: "SELECT 1 AS n",
+			});
+			await route.fulfill({
+				contentType: "application/json",
+				body: JSON.stringify({
+					data: {
+						language: "sql",
+						result: { rows: [[1]], row_count: 1 },
+					},
+					meta: { request_id: "req-e2e-agent-code" },
 				}),
 			});
 		},
@@ -578,9 +597,35 @@ test("agent messages render markdown and the process block copies on right click
 	await expect(answer.locator(".agent-markdown h2")).toHaveText("完成");
 	await expect(answer.locator(".agent-markdown strong")).toHaveText("重点");
 	await expect(answer.locator(".agent-markdown li")).toHaveCount(2);
-	await expect(answer.locator(".agent-markdown pre code")).toContainText(
-		'"ok":true',
+	const table = answer.locator(".agent-markdown table");
+	await expect(table.locator("thead th")).toHaveText(["工具", "用途", "状态"]);
+	await expect(table.locator("tbody tr")).toHaveCount(2);
+	await expect(table.locator("tbody tr").first().locator("td")).toHaveText([
+		"db_query",
+		"只读查询 | 安全",
+		"可用",
+	]);
+	await expect(table.locator("tbody tr").first().locator("code")).toHaveText(
+		"db_query",
 	);
+	await expect(table.locator("thead th").nth(2)).toHaveCSS(
+		"text-align",
+		"right",
+	);
+	expect(
+		await answer
+			.locator(".agent-markdown-table-wrap")
+			.evaluate((node) => getComputedStyle(node).overflowX),
+	).toBe("auto");
+	await expect(
+		answer.locator('.agent-markdown pre[data-language="json"] code'),
+	).toContainText('"ok":true');
+	const sqlBlock = answer.locator(".agent-code-block");
+	await expect(sqlBlock.locator(".agent-code-head")).toContainText(
+		"SQL · 数据库副本",
+	);
+	await sqlBlock.getByRole("button", { name: "执行" }).click();
+	await expect(sqlBlock.getByTestId("agent-code-result")).toContainText('"row_count": 1');
 
 	const process = dock.locator(".agent-process");
 	await process.locator(".agent-process-summary").click({ button: "right" });
@@ -798,7 +843,7 @@ test("agent composer overlays send button without letting text run beneath it", 
 	expect(paddingBottom).toBeGreaterThanOrEqual(must(buttonBox).height + 6);
 });
 
-test("agent composer sends on Ctrl+Space and keeps Enter as a newline", async ({
+test("agent composer sends on Ctrl+Enter and keeps Enter as a newline", async ({
 	page,
 	request,
 }) => {
@@ -853,10 +898,34 @@ test("agent composer sends on Ctrl+Space and keeps Enter as a newline", async ({
 	await input.type("第二行");
 	expect(sent).toHaveLength(0);
 
-	await input.press("Control+Space");
+	await input.press("Control+Enter");
 	await expect.poll(() => sent.length).toBe(1);
 	expect(sent[0].content).toBe("第一行\n第二行");
 	await expect(input).toHaveValue("");
+
+	await request.put("/api/v1/config/desktop/default?scope=global", {
+		data: {
+			value: { close_behavior: "tray", agent_send_mode: "enter" },
+		},
+	});
+	await page.reload();
+	const enterDock = page.getByRole("complementary", { name: "Agent 聊天栏" });
+	await selectAgentSession(enterDock, session.id);
+	const enterInput = enterDock.locator("textarea");
+	await enterInput.fill("直接发送");
+	await enterInput.press("Enter");
+	await expect.poll(() => sent.length).toBe(2);
+	expect(sent[1].content).toBe("直接发送");
+	await expect(enterInput).toHaveValue("");
+
+	await enterInput.fill("还需要换行");
+	await enterInput.press("Shift+Enter");
+	await expect(enterInput).toHaveValue("还需要换行\n");
+	await request.put("/api/v1/config/desktop/default?scope=global", {
+		data: {
+			value: { close_behavior: "tray", agent_send_mode: "ctrl_enter" },
+		},
+	});
 });
 
 test("collapsed agent rail fills the full dock height", async ({ page }) => {

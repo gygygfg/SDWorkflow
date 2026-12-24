@@ -16,6 +16,8 @@ use sdw_app::ports::{
 };
 use sdw_domain::job::JobKind;
 
+use crate::model_route_guard::validate_model_endpoint;
+
 pub struct ComfyUiGateway {
     http: reqwest::Client,
 }
@@ -60,6 +62,7 @@ impl ModelGateway for ComfyUiGateway {
                 "ComfyUI 只支持 image/video/audio 作业".into(),
             ));
         }
+        validate_model_endpoint(&route.base_url).await?;
         let workflow = resolve_workflow(&route.options)?;
         // 作业输入优先于模型配置：负面词/种子是每次生成的可变参数。
         let negative = request
@@ -107,6 +110,7 @@ impl ModelGateway for ComfyUiGateway {
         route: &ModelRoute,
         edit: &ImageEditRequest,
     ) -> Result<GeneratedMedia, GatewayError> {
+        validate_model_endpoint(&route.base_url).await?;
         let workflow = resolve_workflow(&route.options)?;
         let base = route.base_url.trim_end_matches('/');
         let first_frame = self.upload_bytes(base, &edit.bytes, &edit.mime).await?;
@@ -389,7 +393,7 @@ fn resolve_workflow(options: &Value) -> Result<Value, GatewayError> {
     };
     crate::comfy_workflows::get(id)
         .map(|(value, _)| value)
-        .map_err(|error| GatewayError::Failed(error))
+        .map_err(GatewayError::Failed)
 }
 
 /// 每次作业换一个种子；显式给了 `seed` 时才固定（复现/测试用）。

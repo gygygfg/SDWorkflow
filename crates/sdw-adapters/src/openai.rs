@@ -1,7 +1,7 @@
 //! OpenAI-compatible 本地模型网关。
 //!
 //! 只做协议适配：chat/completions 与 images/generations。base_url 是否允许
-//! 由 ModelExecutor 校验（只允许 loopback），这里不决定路由策略。
+//! 由网关安全边界校验：显式 loopback 本地模型允许，私网/元数据地址拒绝。
 
 use std::time::Duration;
 
@@ -16,6 +16,8 @@ use sdw_app::ports::{
 };
 use sdw_domain::agent::{AgentMessage, AgentRole, ToolCall, ToolSpec};
 use sdw_domain::job::JobKind;
+
+use crate::model_route_guard::{validate_model_endpoint, validate_model_url};
 
 pub struct OpenAiGateway {
     http: reqwest::Client,
@@ -42,6 +44,7 @@ impl OpenAiGateway {
         path: &str,
         body: &Value,
     ) -> Result<(u16, String), GatewayError> {
+        validate_model_endpoint(&route.base_url).await?;
         let base = route.base_url.trim_end_matches('/');
         let url = format!("{base}/{path}");
         let mut request = self
@@ -71,6 +74,7 @@ impl OpenAiGateway {
     }
 
     async fn get(&self, route: &ModelRoute, path: &str) -> Result<(u16, String), GatewayError> {
+        validate_model_endpoint(&route.base_url).await?;
         let base = route.base_url.trim_end_matches('/');
         let mut request = self
             .http
@@ -164,6 +168,7 @@ impl ModelGateway for OpenAiGateway {
         route: &ModelRoute,
         request: &TranscriptionRequest,
     ) -> Result<Transcription, GatewayError> {
+        validate_model_endpoint(&route.base_url).await?;
         let base = route.base_url.trim_end_matches('/');
         let part = reqwest::multipart::Part::bytes(request.bytes.clone())
             .file_name(request.filename.clone())
@@ -353,6 +358,7 @@ impl OpenAiGateway {
         route: &ModelRoute,
         request: &ImageEditRequest,
     ) -> Result<GeneratedMedia, GatewayError> {
+        validate_model_endpoint(&route.base_url).await?;
         if !request.mime.starts_with("image/") {
             return Err(GatewayError::Failed(format!(
                 "局部重绘底图必须是图片（当前 {}）",
@@ -608,6 +614,7 @@ impl OpenAiGateway {
         route: &ModelRoute,
         id: &str,
     ) -> Result<Vec<u8>, GatewayError> {
+        validate_model_endpoint(&route.base_url).await?;
         let base = route.base_url.trim_end_matches('/');
         let mut request = self
             .http
@@ -642,6 +649,7 @@ impl OpenAiGateway {
         route: &ModelRoute,
         request: &MediaRequest,
     ) -> Result<GeneratedMedia, GatewayError> {
+        validate_model_endpoint(&route.base_url).await?;
         let options = &request.options;
         let format = options
             .get("format")
@@ -826,15 +834,10 @@ async fn decode_first_media(
 async fn download_media(route: &ModelRoute, raw: &str) -> Result<Vec<u8>, GatewayError> {
     // 兼容绝对 URL 和 provider 返回的相对路径（相对 base_url）。
     let base = format!("{}/", route.base_url.trim_end_matches('/'));
-    let url = reqwest::Url::parse(&base)
+    let resolved = reqwest::Url::parse(&base)
         .and_then(|base| base.join(raw))
         .map_err(|e| GatewayError::Failed(format!("模型返回的媒体地址不合法: {e}")))?;
-    if !matches!(url.scheme(), "http" | "https") {
-        return Err(GatewayError::Failed(format!(
-            "模型返回的媒体地址不允许: {}",
-            url.scheme()
-        )));
-    }
+    let url = validate_model_url(resolved.as_str()).await?;
     let response = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(route.timeout_secs.max(1)))

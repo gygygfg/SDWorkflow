@@ -67,6 +67,7 @@ export function JobsDesk({ projectId }: Props) {
 	const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
 	const [retryEditing, setRetryEditing] = useState(false);
 	const [retryFields, setRetryFields] = useState<JobField[]>([]);
+	const [deleteArmed, setDeleteArmed] = useState(false);
 	const retryJobLocks = useRef(new Set<string>());
 	const retryRunLocks = useRef(new Set<string>());
 	const [retryingJobIds, setRetryingJobIds] = useState<Set<string>>(
@@ -108,8 +109,7 @@ export function JobsDesk({ projectId }: Props) {
 
 	const rows = jobs.data?.data ?? [];
 	const visible = rows.filter((job) => state === "all" || job.state === state);
-	const active =
-		visible.find((job) => job.id === selected) ?? visible[0] ?? null;
+	const active = visible.find((job) => job.id === selected) ?? null;
 
 	const activeId = active?.id;
 	const activeKind = active?.kind;
@@ -117,6 +117,7 @@ export function JobsDesk({ projectId }: Props) {
 	useEffect(() => {
 		void activeId;
 		setRetryEditing(false);
+		setDeleteArmed(false);
 		setRetryFields(activeKind ? retryJobFields(activeKind, activeInput) : []);
 	}, [activeId, activeKind, activeInput]);
 
@@ -128,8 +129,10 @@ export function JobsDesk({ projectId }: Props) {
 
 	const groups = groupJobsByProject(visible);
 
-	const refresh = () =>
-		queryClient.invalidateQueries({ queryKey: ["jobs", "desk", projectId] });
+	const refresh = () => {
+		void queryClient.invalidateQueries({ queryKey: ["jobs"] });
+		void queryClient.invalidateQueries({ queryKey: ["jobs-summary"] });
+	};
 	const beginJobRetry = (id: string) => {
 		if (retryJobLocks.current.has(id)) return false;
 		retryJobLocks.current.add(id);
@@ -193,19 +196,43 @@ export function JobsDesk({ projectId }: Props) {
 
 	const cancel = useMutation({
 		mutationFn: (id: string) => jobsApi.cancel(id),
-		onSuccess: () => void refresh(),
+		onSuccess: () => {
+			setDeleteArmed(false);
+			refresh();
+		},
+	});
+	const removeJob = useMutation({
+		mutationFn: (id: string) => jobsApi.remove(id),
+		onSuccess: (_result, id) => {
+			setSelected((current) => (current === id ? null : current));
+			setSelectedIds((current) => current.filter((item) => item !== id));
+			setDeleteArmed(false);
+			setMessage("作业已删除");
+			refresh();
+		},
+		onError: (error) =>
+			setMessage(error instanceof Error ? error.message : "删除失败"),
 	});
 	const claim = useMutation({
 		mutationFn: (id: string) => jobsApi.claim(id),
-		onSuccess: () => void refresh(),
+		onSuccess: () => {
+			setDeleteArmed(false);
+			refresh();
+		},
 	});
 	const complete = useMutation({
 		mutationFn: (id: string) => jobsApi.complete(id, { text: "E2E 完成" }),
-		onSuccess: () => void refresh(),
+		onSuccess: () => {
+			setDeleteArmed(false);
+			refresh();
+		},
 	});
 	const fail = useMutation({
 		mutationFn: (id: string) => jobsApi.fail(id, "E2E 失败"),
-		onSuccess: () => void refresh(),
+		onSuccess: () => {
+			setDeleteArmed(false);
+			refresh();
+		},
 	});
 	const retryJob = useMutation({
 		mutationFn: ({ id, input }: { id: string; input?: unknown }) =>
@@ -276,6 +303,36 @@ export function JobsDesk({ projectId }: Props) {
 				? current.filter((item) => item !== id)
 				: [...current, id],
 		);
+	const batchBar = (testId: string) =>
+		tab === "jobs" && selectedIds.length > 0 ? (
+			<div
+				className={`jobs-batch-bar${testId === "jobs-batch-bar-sidebar" ? " jobs-batch-sidebar" : ""}`}
+				role="region"
+				aria-label="已选任务操作"
+				data-testid={testId}
+			>
+				<strong>已选 {selectedIds.length} 项</strong>
+				<div className="jobs-batch-actions">
+					<button
+						type="button"
+						className="ghost small"
+						onClick={() => setSelectedIds([])}
+					>
+						清空
+					</button>
+					<button
+						type="button"
+						className="ghost small danger-text"
+						onClick={() => batchCancel.mutate()}
+						disabled={batchCancel.isPending}
+					>
+						{batchCancel.isPending
+							? "取消中…"
+							: `取消选中（${selectedIds.length}）`}
+					</button>
+				</div>
+			</div>
+		) : null;
 
 	return (
 		<>
@@ -284,6 +341,7 @@ export function JobsDesk({ projectId }: Props) {
 					任务
 					<span>{tab === "jobs" ? rows.length : runRows.length}</span>
 				</div>
+				{batchBar("jobs-batch-bar-sidebar")}
 
 				<div className="job-tabs" role="tablist" aria-label="任务视图">
 					<button
@@ -377,16 +435,6 @@ export function JobsDesk({ projectId }: Props) {
 							))}
 						</select>
 
-						{selectedIds.length > 0 ? (
-							<button
-								type="button"
-								className="ghost small jobs-batch"
-								onClick={() => batchCancel.mutate()}
-								disabled={batchCancel.isPending}
-							>
-								取消选中（{selectedIds.length}）
-							</button>
-						) : null}
 						<div className="muted job-count">{visible.length} 条</div>
 						{message ? <p className="muted job-message">{message}</p> : null}
 
@@ -404,12 +452,16 @@ export function JobsDesk({ projectId }: Props) {
 									<ul className="job-list">
 										{list.map((job) => (
 											<li key={job.id}>
-												<input
-													type="checkbox"
-													aria-label={`选择作业 ${job.kind}`}
-													checked={selectedIds.includes(job.id)}
-													onChange={() => toggle(job.id)}
-												/>
+												{job.state === "queued" || job.state === "running" ? (
+													<input
+														type="checkbox"
+														aria-label={`选择作业 ${job.kind}`}
+														checked={selectedIds.includes(job.id)}
+														onChange={() => toggle(job.id)}
+													/>
+												) : (
+													<span className="muted">·</span>
+												)}
 												<button
 													type="button"
 													className={`job-row ${active?.id === job.id ? "on" : ""}`}
@@ -501,6 +553,7 @@ export function JobsDesk({ projectId }: Props) {
 				allowHide={false}
 				className="content jobs-desk"
 			>
+				{batchBar("jobs-batch-bar")}
 				{tab === "runs" ? (
 					!activeRun ? (
 						<div className="main empty">
@@ -668,6 +721,26 @@ export function JobsDesk({ projectId }: Props) {
 								>
 									取消
 								</button>
+								<button
+									type="button"
+									className={deleteArmed ? "danger" : "ghost danger-text"}
+									onClick={() => {
+										if (deleteArmed) removeJob.mutate(active.id);
+										else setDeleteArmed(true);
+									}}
+									disabled={removeJob.isPending || active.state === "running"}
+									title={
+										active.state === "running"
+											? "运行中的作业请先取消，再删除"
+											: undefined
+									}
+								>
+									{removeJob.isPending
+										? "删除中…"
+										: deleteArmed
+											? "确认删除"
+											: "删除…"}
+								</button>
 							</div>
 						</header>
 
@@ -735,6 +808,9 @@ export function JobsDesk({ projectId }: Props) {
 						</section>
 						{cancel.error instanceof Error ? (
 							<p className="form-error">{cancel.error.message}</p>
+						) : null}
+						{removeJob.error instanceof Error ? (
+							<p className="form-error">{removeJob.error.message}</p>
 						) : null}
 						{retryJob.error instanceof Error ? (
 							<p className="form-error">{retryJob.error.message}</p>
