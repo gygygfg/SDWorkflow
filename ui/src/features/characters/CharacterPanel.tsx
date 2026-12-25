@@ -1,7 +1,10 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import { charactersApi } from "../../shared/api/characters";
+import {
+	charactersApi,
+	charactersQueryKey,
+} from "../../shared/api/characters";
 import type {
 	CharacterCard,
 	CharacterInput,
@@ -117,7 +120,10 @@ export function CharacterPanel({ projectId }: { projectId: string | null }) {
 	>(null);
 
 	const cards = useQuery({
-		queryKey: ["characters", "library", scope, projectId],
+		queryKey: charactersQueryKey(
+			scope === "project" ? projectId : null,
+			scope,
+		),
 		enabled: scope === "global" || !!projectId,
 		queryFn: () =>
 			charactersApi.listLibrary({

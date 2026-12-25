@@ -24,7 +24,8 @@ pub async fn review(
 ) -> Result<Json<Data<AssetResponse>>, HttpError> {
     let (asset, _note) = state
         .reviews
-        .review_with_parameters(id, body.action, body.note, body.parameters)
+        .review_with_parameters_async(id, body.action, body.note, body.parameters)
+        .await
         .map_err(|e| from_app(e, &req.0))?;
     let response = asset_response(&state, &asset).map_err(|e| from_app(e, &req.0))?;
     Ok(Json(Data::with_request_id(response, req.0)))
@@ -47,13 +48,14 @@ pub async fn batch(
 ) -> Result<Json<Data<BatchReviewResponse>>, HttpError> {
     let outcome = state
         .reviews
-        .review_many_with_parameters(
+        .review_many_with_parameters_async(
             &body.asset_ids,
             body.action,
             &body.note,
             body.parameters,
             body.project_id,
         )
+        .await
         .map_err(|e| from_app(e, &req.0))?;
     let items = outcome
         .items

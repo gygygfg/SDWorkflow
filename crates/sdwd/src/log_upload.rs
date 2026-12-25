@@ -331,13 +331,14 @@ fn write_config(home: &Path, config: &LogUploadConfig) -> Result<(), String> {
 /// 收集本机日志尾部与诊断快照并上传。`note` 会显示在本机日志索引里。
 pub async fn upload(
     home: &Path,
+    started_at_ms: i64,
     note: &str,
     diagnostics: Option<Value>,
 ) -> Result<LogUploadResponse, String> {
     let cfg = config(home).ok_or_else(|| {
         "日志上传未配置：请在「配置 → 诊断」填写地址和 Token（或由安装包 .env 内置）".to_string()
     })?;
-    let (log, files, bytes) = collect_logs(home)?;
+    let (log, files, bytes) = collect_logs_since(home, started_at_ms)?;
     let note: String = note.chars().take(MAX_NOTE_CHARS).collect();
     let host = hostname();
     let payload = json!({
@@ -392,10 +393,13 @@ struct ServerReply {
     id: String,
 }
 
-fn collect_logs(home: &Path) -> Result<(String, Vec<String>, u64), String> {
+fn collect_logs_since(
+    home: &Path,
+    started_at_ms: i64,
+) -> Result<(String, Vec<String>, u64), String> {
     let path = crate::logging::log_path_hint(home);
     let mut targets = Vec::new();
-    for index in (1..=2).rev() {
+    for index in (1..=3).rev() {
         targets.push(rotated(&path, index));
     }
     targets.push(path);
@@ -413,6 +417,10 @@ fn collect_logs(home: &Path) -> Result<(String, Vec<String>, u64), String> {
             continue;
         }
         let tail = read_tail(&path, remaining)?;
+        let tail = filter_since(&tail, started_at_ms);
+        if tail.is_empty() {
+            continue;
+        }
         let took = tail.len() as u64;
         remaining = remaining.saturating_sub(took);
         let name = path
@@ -421,16 +429,38 @@ fn collect_logs(home: &Path) -> Result<(String, Vec<String>, u64), String> {
             .unwrap_or_else(|| "sdwd.log".into());
         out.push_str(&format!("===== {name} =====\n"));
         out.push_str(&tail);
-        if !tail.ends_with('\n') {
-            out.push('\n');
-        }
         files.push(name);
     }
     if out.is_empty() {
-        out.push_str("(没有日志内容)\n");
+        out.push_str("(本次启动以来没有日志内容)\n");
     }
     let bytes = out.len() as u64;
     Ok((out, files, bytes))
+}
+
+fn filter_since(text: &str, started_at_ms: i64) -> String {
+    let mut out = String::new();
+    let mut keep_block = false;
+    for line in text.lines() {
+        match serde_json::from_str::<Value>(line) {
+            Ok(value) => {
+                keep_block = value
+                    .get("ts")
+                    .and_then(Value::as_i64)
+                    .is_some_and(|ts| ts >= started_at_ms);
+                if keep_block {
+                    out.push_str(line);
+                    out.push('\n');
+                }
+            }
+            Err(_) if keep_block => {
+                out.push_str(line);
+                out.push('\n');
+            }
+            Err(_) => {}
+        }
+    }
+    out
 }
 
 fn read_tail(path: &Path, limit: u64) -> Result<String, String> {
@@ -522,11 +552,21 @@ mod tests {
             sdw_domain::time::now_ms()
         ));
         std::fs::create_dir_all(dir.join("logs")).unwrap();
-        std::fs::write(dir.join("logs").join("sdwd.log"), "newest\n").unwrap();
-        std::fs::write(dir.join("logs").join("sdwd.log.1"), "older\n").unwrap();
-        let (log, files, bytes) = collect_logs(&dir).unwrap();
+        std::fs::write(
+            dir.join("logs").join("sdwd.log"),
+            "{\"ts\":300,\"event\":\"newest\"}\n{\"ts\":100,\"event\":\"previous\"}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("logs").join("sdwd.log.1"),
+            "{\"ts\":250,\"event\":\"rotated-current\"}\n{\"ts\":50,\"event\":\"rotated-old\"}\n",
+        )
+        .unwrap();
+        let (log, files, bytes) = collect_logs_since(&dir, 200).unwrap();
         assert!(log.contains("newest"));
-        assert!(log.contains("older"));
+        assert!(log.contains("rotated-current"));
+        assert!(!log.contains("previous"));
+        assert!(!log.contains("rotated-old"));
         assert!(files.contains(&"sdwd.log".to_string()));
         assert!(bytes > 0);
         let _ = std::fs::remove_dir_all(dir);

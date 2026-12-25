@@ -6,6 +6,18 @@ import type {
 	WorkflowRun,
 } from "./types";
 
+export function workflowsQueryKey(
+	projectId?: string | null,
+	scope?: ResourceScope,
+) {
+	return [
+		"workflows",
+		"library",
+		scope ?? "all",
+		scope === "global" ? null : (projectId ?? null),
+	] as const;
+}
+
 export const workflowsApi = {
 	list: (projectId: string, limit = 50, cursor?: string) =>
 		api.get<List<Workflow>>(

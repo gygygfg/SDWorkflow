@@ -73,11 +73,12 @@ impl JobRepo for Db {
     ) -> RepoResult<Vec<Job>> {
         self.with_conn(|conn| {
             let mut out = Vec::new();
+            // 任务列表按最新在前返回（UUID v7 按时间递增，因此 id DESC 即创建时间倒序）。
             let sql = match (project_id.is_some(), after.is_some()) {
-                (true, true) => format!("SELECT {COLUMNS} FROM job WHERE project_id = ?1 AND id > ?2 ORDER BY id ASC LIMIT ?3"),
-                (true, false) => format!("SELECT {COLUMNS} FROM job WHERE project_id = ?1 ORDER BY id ASC LIMIT ?2"),
-                (false, true) => format!("SELECT {COLUMNS} FROM job WHERE id > ?1 ORDER BY id ASC LIMIT ?2"),
-                (false, false) => format!("SELECT {COLUMNS} FROM job ORDER BY id ASC LIMIT ?1"),
+                (true, true) => format!("SELECT {COLUMNS} FROM job WHERE project_id = ?1 AND id < ?2 ORDER BY id DESC LIMIT ?3"),
+                (true, false) => format!("SELECT {COLUMNS} FROM job WHERE project_id = ?1 ORDER BY id DESC LIMIT ?2"),
+                (false, true) => format!("SELECT {COLUMNS} FROM job WHERE id < ?1 ORDER BY id DESC LIMIT ?2"),
+                (false, false) => format!("SELECT {COLUMNS} FROM job ORDER BY id DESC LIMIT ?1"),
             };
             let mut stmt = conn.prepare(&sql)?;
             let rows = match (project_id, after) {
@@ -220,9 +221,12 @@ mod tests {
 
         let page = JobRepo::list(&db, Some(&p1.id), 2, None).unwrap();
         assert_eq!(page.len(), 2);
+        // 最新任务在最上面。
+        assert_eq!(page[0].id, ids[2]);
+        assert_eq!(page[1].id, ids[1]);
         let next = JobRepo::list(&db, Some(&p1.id), 2, Some(&page[1].id.to_string())).unwrap();
         assert_eq!(next.len(), 1);
-        assert_eq!(next[0].id, ids[2]);
+        assert_eq!(next[0].id, ids[0]);
     }
 
     #[test]

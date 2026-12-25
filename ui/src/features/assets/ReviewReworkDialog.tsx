@@ -6,6 +6,7 @@ import { jobsApi } from "../../shared/api/jobs";
 import type { Asset } from "../../shared/api/types";
 import {
 	AssetVersionPicker,
+	useAssetVersions,
 	useSelectedAssetVersion,
 } from "./AssetVersionPicker";
 
@@ -24,6 +25,7 @@ type FieldDef = {
 	step?: number;
 	media?: "image" | "video" | "audio";
 	aliases?: string[];
+	readOnly?: boolean;
 };
 
 const FIELDS: FieldDef[] = [
@@ -71,7 +73,7 @@ const FIELDS: FieldDef[] = [
 	},
 	{
 		key: "seed",
-		label: "种子",
+		label: "首次生成种子",
 		kind: "number",
 		min: 0,
 		media: "image",
@@ -148,15 +150,17 @@ const FIELDS: FieldDef[] = [
 	},
 	{
 		key: "provider",
-		label: "调用渠道",
+		label: "调用渠道（沿用首次生成）",
 		kind: "text",
-		placeholder: "留空沿用项目路由",
+		placeholder: "沿用首次生成模型",
+		readOnly: true,
 	},
 	{
 		key: "model",
-		label: "调用模型",
+		label: "调用模型（沿用首次生成）",
 		kind: "text",
-		placeholder: "留空沿用项目路由",
+		placeholder: "沿用首次生成模型",
+		readOnly: true,
 	},
 	{
 		key: "style_id",
@@ -177,6 +181,14 @@ const FIELDS: FieldDef[] = [
 		media: "video",
 		placeholder: "素材 id",
 		aliases: ["reference_first_frame"],
+	},
+	{
+		key: "last_frame_asset_id",
+		label: "末帧素材",
+		kind: "text",
+		media: "video",
+		placeholder: "素材 id",
+		aliases: ["reference_last_frame"],
 	},
 	{
 		key: "asset_id",
@@ -221,6 +233,8 @@ const GENERATION_KNOWN_KEYS = new Set([
 	"aspect_ratio",
 	"first_frame_asset_id",
 	"reference_first_frame",
+	"last_frame_asset_id",
+	"reference_last_frame",
 	"asset_id",
 	"reference_base",
 	"mask_asset_id",
@@ -241,10 +255,13 @@ const GENERATION_METADATA_KEYS = new Set([
 	"created_at",
 	"updated_at",
 	"prompt_session_id",
+	"agent_session_id",
 	"revision_of",
+	"revision_asset_id",
 	"revision_request",
 	"revision_index",
 	"first_frame_image",
+	"last_frame_image",
 	"reference_base_image",
 	"reference_mask_image",
 ]);
@@ -427,6 +444,8 @@ export function ReviewReworkDialog({
 		selectedVersionId,
 		setSelectedVersionId,
 	);
+	const firstAssetVersions = useAssetVersions(first);
+	const firstVersion = firstAssetVersions.versions[0] ?? first;
 	const activeAssets =
 		assets.length === 1
 			? [versionState.selected ?? first].filter(
@@ -447,6 +466,11 @@ export function ReviewReworkDialog({
 		enabled: !!activeAsset?.id,
 		queryFn: () => assetsApi.labels(activeAsset?.id as string),
 	});
+	const firstLabels = useQuery({
+		queryKey: ["asset-labels", firstVersion?.id],
+		enabled: !!firstVersion?.id,
+		queryFn: () => assetsApi.labels(firstVersion?.id as string),
+	});
 	const generationJobId = labels.data?.data.find(
 		(label) => label.key === "job_id",
 	)?.value;
@@ -456,26 +480,49 @@ export function ReviewReworkDialog({
 		queryFn: () => jobsApi.get(generationJobId as string),
 		retry: false,
 	});
+	const firstGenerationJobId = firstLabels.data?.data.find(
+		(label) => label.key === "job_id",
+	)?.value;
+	const firstGenerationJob = useQuery({
+		queryKey: ["job", firstGenerationJobId],
+		enabled: !!firstGenerationJobId,
+		queryFn: () => jobsApi.get(firstGenerationJobId as string),
+		retry: false,
+	});
 
 	useEffect(() => {
-		const key = `${activeAsset?.id ?? ""}:${generationJobId ?? ""}:${[...kinds].sort().join(",")}`;
+		const key = `${activeAsset?.id ?? ""}:${generationJobId ?? ""}:${firstVersion?.id ?? ""}:${firstGenerationJobId ?? ""}:${[...kinds].sort().join(",")}`;
+		const waitingForVersions =
+			assets.length === 1 &&
+			(!versionState.ready || !firstAssetVersions.ready);
 		const waitingForJob = !!generationJobId && !generationJob.isFetched;
+		const waitingForFirstJob =
+			!!firstGenerationJobId && !firstGenerationJob.isFetched;
 		if (
 			!activeAsset ||
+			!firstVersion ||
+			waitingForVersions ||
 			!labels.isFetched ||
 			waitingForJob ||
+			!firstLabels.isFetched ||
+			waitingForFirstJob ||
 			initializedFor.current === key
 		) {
 			return;
 		}
 		initializedFor.current = key;
-		setValues(
-			generationValues(
-				fields,
-				labels.data?.data ?? [],
-				generationJob.data?.data.input,
-			),
+		const nextValues = generationValues(
+			fields,
+			labels.data?.data ?? [],
+			generationJob.data?.data.input,
 		);
+		const firstSeed = generationValues(
+			fields,
+			firstLabels.data?.data ?? [],
+			firstGenerationJob.data?.data.input,
+		).seed;
+		if (firstSeed !== undefined) nextValues.seed = firstSeed;
+		setValues(nextValues);
 		const extra = generationExtra(
 			labels.data?.data ?? [],
 			generationJob.data?.data.input,
@@ -483,6 +530,12 @@ export function ReviewReworkDialog({
 		setAdvanced(Object.keys(extra).length > 0 ? JSON.stringify(extra, null, 2) : "");
 	}, [
 		activeAsset,
+		firstGenerationJob.data,
+		firstGenerationJob.isFetched,
+		firstGenerationJobId,
+		firstLabels.data,
+		firstLabels.isFetched,
+		firstVersion,
 		fields,
 		generationJob.data,
 		generationJob.isFetched,
@@ -490,6 +543,8 @@ export function ReviewReworkDialog({
 		kinds,
 		labels.data,
 		labels.isFetched,
+		firstAssetVersions.ready,
+		versionState.ready,
 	]);
 
 	useEffect(() => {
@@ -566,17 +621,42 @@ export function ReviewReworkDialog({
 					</button>
 				</header>
 				<div className="modal-body review-rework-body">
-						{assets.length === 1 ? (
-							<AssetVersionPicker
-								versions={versionState.versions}
-								selectedId={versionState.selected?.id ?? activeAsset?.id}
-								onSelect={(id) => {
-									setSelectedVersionId(id);
-									onVersionSelected?.(id);
-								}}
-								testId="review-rework-versions"
-							/>
-						) : null}
+					<div className="review-rework-preview">
+						<div className="review-rework-thumb">
+							{activeAsset &&
+							(activeAsset.kind === "image" || activeAsset.kind === "video") ? (
+								<img
+									data-testid="review-rework-thumb"
+									src={`/api/v1/assets/${encodeURIComponent(activeAsset.id)}/thumb?w=480`}
+									alt={activeAsset.rel_path}
+								/>
+							) : (
+								<span className="asset-thumb placeholder">
+									{activeAsset?.kind ?? "无素材"}
+								</span>
+							)}
+						</div>
+						<div className="review-rework-preview-meta">
+							{assets.length === 1 ? (
+								<AssetVersionPicker
+									versions={versionState.versions}
+									selectedId={versionState.selected?.id ?? activeAsset?.id}
+									onSelect={(id) => {
+										setSelectedVersionId(id);
+										onVersionSelected?.(id);
+									}}
+									testId="review-rework-versions"
+								/>
+							) : (
+								<span className="muted">批量修改 {assets.length} 个素材</span>
+							)}
+							{activeAsset ? (
+								<span className="muted review-rework-filename" title={activeAsset.rel_path}>
+									{activeAsset.rel_path.split(/[\\/]/).pop() || activeAsset.id}
+								</span>
+							) : null}
+						</div>
+					</div>
 					<label className="job-field review-rework-note">
 						<span className="job-field-label">修改要求</span>
 						<textarea
@@ -628,6 +708,7 @@ export function ReviewReworkDialog({
 										step={field.step}
 										value={values[field.key] ?? ""}
 										placeholder={field.placeholder}
+										readOnly={field.readOnly}
 										onChange={(event) =>
 											setValues((current) => ({
 												...current,

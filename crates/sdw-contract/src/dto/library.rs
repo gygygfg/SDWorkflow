@@ -26,8 +26,7 @@ pub struct EffectTemplateResponse {
     pub name: String,
     pub category: String,
     pub summary: String,
-    pub prompt: String,
-    pub negative: String,
+    pub renderer: String,
     pub tags: Vec<String>,
     #[schema(value_type = Object)]
     pub params: serde_json::Value,
@@ -46,8 +45,7 @@ impl EffectTemplateResponse {
             name: effect.name,
             category: effect.category,
             summary: effect.summary,
-            prompt: effect.prompt,
-            negative: effect.negative,
+            renderer: effect.renderer,
             tags: effect.tags,
             params: effect.params,
             scope: effect.scope,
@@ -76,9 +74,7 @@ pub struct EffectTemplateInput {
     #[serde(default)]
     pub summary: String,
     #[serde(default)]
-    pub prompt: String,
-    #[serde(default)]
-    pub negative: String,
+    pub renderer: String,
     #[serde(default)]
     pub tags: Vec<String>,
     #[serde(default)]

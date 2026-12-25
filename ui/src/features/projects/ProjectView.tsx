@@ -190,12 +190,16 @@ export function ProjectView({ projectId, onDeleted, onOpenReview }: Props) {
 				parameters: input.parameters,
 				projectId,
 			}),
-		onSuccess: () => {
+		onSuccess: (_result, input) => {
 			setSelectedAssets([]);
 			setBatchReworkOpen(false);
 			invalidateProjectAssets(queryClient, projectId);
 			void queryClient.invalidateQueries({ queryKey: ["asset-reviews"] });
 			void queryClient.invalidateQueries({ queryKey: ["export-check"] });
+			if (input.action === "rework") {
+				void queryClient.invalidateQueries({ queryKey: ["jobs"] });
+				void queryClient.invalidateQueries({ queryKey: ["jobs-summary"] });
+			}
 		},
 	});
 

@@ -92,6 +92,8 @@ pub struct AppState {
     pub events: Arc<EventBus>,
     pub db: Arc<Db>,
     pub home: PathBuf,
+    /// 生产运行期模型判活结果；路由、Agent 与供应商目录共用。
+    pub model_availability: sdw_adapters::ModelAvailabilityStore,
     /// 自签 HTTPS 模式下，非回环请求必须携带已配对设备 token；回环桌面端仍可直接访问。
     pub require_device_auth_remote: bool,
     /// 后台本地模型安装状态，按模型 id 记录下载中/最近错误。

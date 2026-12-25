@@ -316,6 +316,13 @@ pub enum ComposeTransition {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct ComposeEffect {
+    pub kind: sdw_domain::timeline::EffectKind,
+    pub duration_ms: u64,
+    pub params: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct ComposeClip {
     pub rel_path: String,
     pub kind: AssetKind,
@@ -324,6 +331,7 @@ pub struct ComposeClip {
     pub duration_ms: u64,
     /// 与前一个片段之间的转场；`None`/0 表示硬切。
     pub transition: Option<(ComposeTransition, u64)>,
+    pub effect: Option<ComposeEffect>,
     pub source_in_ms: u64,
     pub speed: f64,
     pub volume: f64,
@@ -338,6 +346,7 @@ pub struct ComposeOverlay {
     pub kind: AssetKind,
     pub start_ms: u64,
     pub duration_ms: u64,
+    pub effect: Option<ComposeEffect>,
     pub source_in_ms: u64,
     pub speed: f64,
     pub fade_in_ms: u64,
@@ -527,6 +536,9 @@ pub trait AgentDatabase: Send + Sync {
         role: &str,
         patch: &serde_json::Value,
     ) -> Result<(), String>;
+
+    /// 从隔离副本中移除不可用模型，避免 Python/Shell 绕过工具层直接读到。
+    fn remove_agent_model_config(&self, mirror_path: &Path, role: &str) -> Result<(), String>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -1163,6 +1175,35 @@ pub trait ModelGateway: Send + Sync {
     }
 }
 
+/// 供 Agent 工具和路由层读取生产环境的模型判活结果。
+pub trait ModelAvailability: Send + Sync {
+    fn can_try(&self, provider: &str, base_url: &str, model: &str) -> bool;
+
+    /// 判断一份模型配置能否进入生产候选链。实现可用供应商标准环境变量
+    /// 修正旧配置里遗留的 `SDW_*` env 名，再叠加真实调用判活结果。
+    fn configured_available(
+        &self,
+        provider: &str,
+        base_url: &str,
+        model: &str,
+        key_env: Option<&str>,
+    ) -> bool {
+        if let Some(name) = key_env {
+            if !std::env::var(name)
+                .map(|value| !value.trim().is_empty())
+                .unwrap_or(false)
+            {
+                return false;
+            }
+        }
+        self.can_try(provider, base_url, model)
+    }
+
+    fn unavailable_reason(&self, _provider: &str, _base_url: &str, _model: &str) -> Option<String> {
+        None
+    }
+}
+
 /// 视频镜头切分结果（纯检测，不生成素材）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct DetectedShots {
@@ -1260,6 +1301,11 @@ pub trait ShotDetector: Send + Sync {
 /// 从视频里抽一帧（镜头分析用，纯本地、不产生费用）。
 pub trait FrameExtractor: Send + Sync {
     fn extract(&self, bytes: &[u8], extension: &str, at_s: f64) -> Result<AssetBytes, String>;
+
+    /// 从视频里抽最后一帧（用于把已有视频尾帧作为下一个视频的首帧）。
+    fn extract_last(&self, _bytes: &[u8], _extension: &str) -> Result<AssetBytes, String> {
+        Err("未装配末帧抽取（需要 ffmpeg）".into())
+    }
 
     /// 顺序抽帧并把每一帧立即交给调用方。
     ///
@@ -1413,6 +1459,18 @@ pub trait ToolExecutor: Send + Sync {
         arguments: &serde_json::Value,
     ) -> Result<serde_json::Value, String>;
 
+    /// 在 Agent 会话上下文执行工具。默认与普通执行一致；
+    /// 作业工具会用它记录异步结果应回传的会话。
+    fn execute_for_agent_session(
+        &self,
+        project_id: &ProjectId,
+        _session_id: AgentSessionId,
+        name: &str,
+        arguments: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        self.execute(project_id, name, arguments)
+    }
+
     /// 当前工程隔离工作区的绝对路径；只用于提示模型工作目录，不开放跨工程访问。
     fn workspace_context(&self, _project_id: &ProjectId) -> Option<String> {
         None
@@ -1492,6 +1550,14 @@ pub trait StyleChoiceProvider: Send + Sync {
 /// 对话模型路由：允许不绑定工程的全局会话。
 pub trait AgentRouteResolver: Send + Sync {
     fn resolve_text(&self, project_id: Option<ProjectId>) -> Result<Option<ModelRoute>, String>;
+
+    /// 按优先级返回文本模型候选；某一路由在真实调用中不可用时，本轮即可切换下一项。
+    fn resolve_text_candidates(
+        &self,
+        project_id: Option<ProjectId>,
+    ) -> Result<Vec<ModelRoute>, String> {
+        Ok(self.resolve_text(project_id)?.into_iter().collect())
+    }
 }
 
 /// 程序侧估价。实现只读价格表，不接受调用方传金额。

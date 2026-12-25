@@ -31,11 +31,36 @@ usage() {
 自动发布读取 .env / 环境变量中的 SDW_UPDATE_URL_BASE（或从 SDW_UPDATE_URL 推导）、
 SDW_UPDATE_SIGNING_KEY、SDW_UPDATE_PUBKEY_FILE、SDW_UPDATE_SITE（默认 /srv/sdw-update）
 以及 SDW_CODESIGN_* 代码签名配置；未配置更新地址时跳过发布并提示。
+
+并发：默认按 CPU 核数多线程编译（CARGO_BUILD_JOBS / make / CMake / Gradle 并行），
+可用 SDW_BUILD_JOBS（并发任务数）覆盖；codegen-units 保持 profile 里的 1，不覆写。
 EOF
 }
 
 cd "$(dirname "$0")/.."
 ROOT="$(pwd)"
+# 多线程编译：只显式传递并发度（cargo 默认也会按 CPU 核数并行），
+# 不覆写 profile 的 codegen-units —— 本项目 lto = "thin"，把 codegen-units
+# 从 1 调大会让每个 crate 产出多份 bitcode 并在 ThinLTO 阶段真做跨模块优化，
+# 整体反而更慢（还会因为 profile 变更导致全量重编依赖）。
+# 需要限制资源时用 SDW_BUILD_JOBS 覆盖。
+if [ -z "${SDW_BUILD_JOBS:-}" ]; then
+  if command -v nproc >/dev/null 2>&1; then
+    SDW_BUILD_JOBS="$(nproc)"
+  elif command -v sysctl >/dev/null 2>&1; then
+    SDW_BUILD_JOBS="$(sysctl -n hw.ncpu 2>/dev/null || echo 1)"
+  else
+    SDW_BUILD_JOBS=1
+  fi
+fi
+case "$SDW_BUILD_JOBS" in
+  ''|*[!0-9]*|0) echo "拒绝打包：SDW_BUILD_JOBS 必须是正整数，当前为 '$SDW_BUILD_JOBS'" >&2; exit 2 ;;
+esac
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$SDW_BUILD_JOBS}"
+export MAKEFLAGS="${MAKEFLAGS:--j$CARGO_BUILD_JOBS}"
+export CMAKE_BUILD_PARALLEL_LEVEL="${CMAKE_BUILD_PARALLEL_LEVEL:-$SDW_BUILD_JOBS}"
+export GRADLE_OPTS="${GRADLE_OPTS:-} -Dorg.gradle.workers.max=$SDW_BUILD_JOBS"
+echo "编译并发：jobs=$CARGO_BUILD_JOBS"
 # 安装包里的更新源、日志上传、公网中转等运行时配置都来自仓库 .env；
 # 这里安全解析并导出，再交给 Windows 构建脚本写进安装包。
 # shellcheck source=scripts/lib/load-env.sh

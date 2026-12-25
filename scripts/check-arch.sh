@@ -40,7 +40,7 @@ while IFS= read -r line; do
     ui/src/shared/api/client.ts:*) ;;
     *) fail_msg "前端只有 shared/api/client.ts 允许 fetch：$line" ;;
   esac
-done < <(grep -RIn --include='*.ts' --include='*.tsx' 'fetch(' ui/src || true)
+done < <(grep -RInE --include='*.ts' --include='*.tsx' '(^|[^[:alnum:]_])fetch[[:space:]]*\(' ui/src || true)
 
 # 5) 旧实现目录已删除（对照完成），不能再被引用
 if [ -d legacy ] || grep -Eq 'legacy/' Cargo.toml; then

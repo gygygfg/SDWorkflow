@@ -258,7 +258,7 @@ pub fn default_style_image_models(family: &str) -> Vec<String> {
     let flash = "ark:doubao-seedream-5-0-flash-260915";
     let pro = "ark:doubao-seedream-5-0-pro-260628";
     let v55 = "ark:doubao-seedream-5-5-261028";
-    let v40 = "ark:doubao-seedream-4-0-260415";
+    let v40 = "ark:doubao-seedream-4-0-20260415";
     let order = match canonical_style_family(family) {
         "film" | "sci_fi" => [pro, v55, flash, v40],
         "anime" => [v55, pro, v40, flash],
@@ -666,6 +666,12 @@ pub const PHOTO_COLORS: [&str; 7] = [
 
 pub const PHOTO_BRUSHES: [f32; 5] = [3.0, 7.0, 14.0, 26.0, 44.0];
 pub const PHOTO_TEXT_SIZES: [f32; 4] = [20.0, 32.0, 48.0, 72.0];
+pub const EFFECT_RENDERERS: [(&str, &str); 4] = [
+    ("fade", "淡入淡出"),
+    ("whip_pan", "甩镜"),
+    ("freeze_zoom", "定格推近"),
+    ("title_pop", "标题弹入"),
+];
 
 pub const CREATIVE_FIELDS: &[(&str, &str, bool)] = &[
     ("genre", "题材/类型", false),
@@ -822,6 +828,7 @@ pub struct ReviewGenerationSource {
     pub asset_id: String,
     pub input: Option<Value>,
     pub labels: Vec<AssetLabel>,
+    pub first_seed: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1023,8 +1030,7 @@ pub struct State {
     pub effect_name: TextEdit,
     pub effect_category: TextEdit,
     pub effect_summary: TextEdit,
-    pub effect_prompt: TextEdit,
-    pub effect_negative: TextEdit,
+    pub effect_renderer: TextEdit,
     pub effect_tags: TextEdit,
     pub effect_params: TextEdit,
     pub effect_editor_open: bool,
@@ -1084,6 +1090,8 @@ pub struct State {
     pub job_ai_refine: bool,
     pub job_ai_refine_rounds: u32,
     pub job_first_frame_id: Option<String>,
+    pub job_last_frame_id: Option<String>,
+    pub job_base_asset_id: Option<String>,
     pub job_retry_open: bool,
     pub job_retry_original: Option<Value>,
     pub job_retry_fields: HashMap<String, TextEdit>,
@@ -1129,6 +1137,7 @@ pub struct State {
     pub agent_auto_send: bool,
     pub agent_cancelling: bool,
     pub agent_drag_over: bool,
+    pub file_drop_over: bool,
     pub agent_live_rx: Option<std::sync::mpsc::Receiver<AgentLiveEvent>>,
     optimistic_rollback: Option<OptimisticRollback>,
     optimistic_quiet: bool,
@@ -1412,8 +1421,7 @@ impl State {
             effect_name: TextEdit::default(),
             effect_category: TextEdit::default(),
             effect_summary: TextEdit::default(),
-            effect_prompt: TextEdit::default(),
-            effect_negative: TextEdit::default(),
+            effect_renderer: TextEdit::new("fade"),
             effect_tags: TextEdit::default(),
             effect_params: TextEdit::new("{}"),
             effect_editor_open: false,
@@ -1471,6 +1479,8 @@ impl State {
             job_ai_refine: true,
             job_ai_refine_rounds: 2,
             job_first_frame_id: None,
+            job_last_frame_id: None,
+            job_base_asset_id: None,
             job_retry_open: false,
             job_retry_original: None,
             job_retry_fields: HashMap::new(),
@@ -1516,6 +1526,7 @@ impl State {
             agent_auto_send: false,
             agent_cancelling: false,
             agent_drag_over: false,
+            file_drop_over: false,
             agent_live_rx: None,
             optimistic_rollback: None,
             optimistic_quiet: false,
@@ -1655,6 +1666,10 @@ impl State {
         self
     }
 
+    pub(crate) fn timeline_preview_clip_id(&self) -> Option<&str> {
+        self.timeline_preview_clip_id.as_deref()
+    }
+
     pub fn project(&self) -> Option<&Project> {
         self.project_id
             .as_ref()
@@ -1702,7 +1717,8 @@ impl State {
         self.assets
             .iter()
             .filter(|a| {
-                (kind == "all" || a.kind == kind)
+                a.review_state == "approved"
+                    && (kind == "all" || a.kind == kind)
                     && (review == "all" || a.review_state == review)
                     && (quality == "all" || a.quality == quality)
                     && (needle.is_empty()
@@ -2239,8 +2255,7 @@ impl State {
         self.effect_name = TextEdit::default();
         self.effect_category = TextEdit::default();
         self.effect_summary = TextEdit::default();
-        self.effect_prompt = TextEdit::default();
-        self.effect_negative = TextEdit::default();
+        self.effect_renderer = TextEdit::new("fade");
         self.effect_tags = TextEdit::default();
         self.effect_params = TextEdit::new("{}");
         self.effect_editor_open = false;
@@ -2260,6 +2275,8 @@ impl State {
         self.job_retry_original = None;
         self.job_retry_fields.clear();
         self.job_first_frame_id = None;
+        self.job_last_frame_id = None;
+        self.job_base_asset_id = None;
         self.retrying_job_id = None;
         self.episode_selected = None;
         self.episode_number = TextEdit::default();
@@ -2374,6 +2391,7 @@ impl State {
             }
         }
         let cards_visible = self.character_editor_open
+            || self.resource_picker == Some(ResourcePickerTarget::CreativeCharacters)
             || (self.tab == Tab::Config && self.config_cat == ConfigCat::Characters);
         if cards_visible {
             for card in self.characters.iter().chain(self.global_characters.iter()) {
@@ -2400,6 +2418,7 @@ impl State {
             }
         }
         let styles_visible = self.style_editor_open
+            || self.resource_picker == Some(ResourcePickerTarget::CreativeStyle)
             || (self.tab == Tab::Config && self.config_cat == ConfigCat::Styles);
         if styles_visible {
             for card in self.styles.iter().chain(self.global_styles.iter()) {
@@ -2540,6 +2559,7 @@ impl State {
         self.review_rework_note = TextEdit::default();
         self.prepare_review_rework_fields();
         self.load_review_rework_generation();
+        self.queue_next_thumbnail();
         self.toast = None;
     }
 
@@ -2553,6 +2573,7 @@ impl State {
         }
         self.prepare_review_rework_fields();
         self.load_review_rework_generation();
+        self.queue_next_thumbnail();
     }
 
     pub fn open_review_batch_rework(&mut self) {
@@ -2603,6 +2624,12 @@ impl State {
             return;
         }
         let asset_id = self.review_rework_ids[0].clone();
+        let first_asset_id = self
+            .asset_versions(&asset_id)
+            .first()
+            .map(|asset| asset.id.clone())
+            .unwrap_or_else(|| asset_id.clone());
+        let kind = self.review_rework_kind().to_string();
         let client = self.client.clone();
         let requested_id = asset_id.clone();
         self.review_rework_loader.request(asset_id, move |_| {
@@ -2612,10 +2639,31 @@ impl State {
                 .find(|label| label.key == "job_id" && label.removed_at.is_none())
                 .and_then(|label| client.fetch_job(&label.value).ok())
                 .map(|job| job.input);
+            let first_seed = client
+                .fetch_asset_labels(&first_asset_id)
+                .ok()
+                .and_then(|labels| {
+                    let pairs: Vec<(String, String)> = labels
+                        .into_iter()
+                        .filter(|label| label.removed_at.is_none())
+                        .map(|label| (label.key, label.value))
+                        .collect();
+                    let input = pairs
+                        .iter()
+                        .find(|(key, _)| key == "job_id")
+                        .and_then(|(_, value)| client.fetch_job(value).ok())
+                        .map(|job| job.input);
+                    job_fields::rework_fields_from_generation(&kind, input.as_ref(), &pairs)
+                        .into_iter()
+                        .find(|field| field.path == "seed")
+                        .map(|field| field.value)
+                        .filter(|value| !value.is_empty())
+                });
             Ok(ReviewGenerationSource {
                 asset_id: requested_id,
                 input,
                 labels,
+                first_seed,
             })
         });
     }
@@ -2637,6 +2685,15 @@ impl State {
             source.input.as_ref(),
             &labels,
         );
+        if let Some(seed) = source.first_seed {
+            let edit = self
+                .review_rework_fields
+                .entry("seed".into())
+                .or_insert_with(|| TextEdit::new(""));
+            if edit.text.is_empty() {
+                edit.replace_text(seed);
+            }
+        }
         for field in fields {
             let edit = self
                 .review_rework_fields
@@ -3687,6 +3744,85 @@ impl State {
             Some(kind) => {
                 self.timeline_dirty = true;
                 self.timeline_message = Some(format!("转场：{kind}（未保存）"));
+            }
+            None => {
+                self.timeline_undo.pop();
+            }
+        }
+    }
+
+    pub fn timeline_cycle_selected_effect(&mut self) {
+        let Some(id) = self.selected_clip_id.clone() else {
+            return;
+        };
+        let mut seen = HashSet::new();
+        let templates: Vec<(String, String, Value)> = self
+            .effects
+            .iter()
+            .chain(self.global_effects.iter())
+            .filter_map(|effect| {
+                let id = effect.get("id").and_then(Value::as_str)?.trim().to_string();
+                if id.is_empty() || !seen.insert(id.clone()) {
+                    return None;
+                }
+                let renderer = effect
+                    .get("renderer")
+                    .and_then(Value::as_str)?
+                    .trim()
+                    .to_string();
+                if !matches!(
+                    renderer.as_str(),
+                    "fade" | "whip_pan" | "freeze_zoom" | "title_pop"
+                ) {
+                    return None;
+                }
+                let params = effect.get("params").cloned().unwrap_or_else(|| json!({}));
+                Some((id, renderer, params))
+            })
+            .collect();
+        let current = self
+            .timeline_doc
+            .as_ref()
+            .and_then(|doc| timeline::clip_value(doc, &id))
+            .and_then(|clip| clip.get("effect").cloned())
+            .and_then(|effect| {
+                effect
+                    .get("template_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            });
+        self.push_timeline_undo();
+        let changed = if templates.is_empty() {
+            self.timeline_doc
+                .as_mut()
+                .and_then(|doc| timeline::cycle_effect(doc, &id))
+                .map(|kind| (kind.clone(), kind))
+        } else {
+            let next = if let Some(current) = current.as_deref() {
+                templates
+                    .iter()
+                    .position(|(id, _, _)| id == current)
+                    .and_then(|index| templates.get(index + 1))
+            } else {
+                templates.first()
+            };
+            self.timeline_doc.as_mut().and_then(|doc| match next {
+                Some((template_id, renderer, params)) => timeline::set_effect_with_template(
+                    doc,
+                    &id,
+                    renderer,
+                    Some(template_id),
+                    params,
+                )
+                .then(|| (renderer.clone(), template_id.clone())),
+                None => timeline::set_effect(doc, &id, "none")
+                    .then(|| ("无".to_string(), "无".to_string())),
+            })
+        };
+        match changed {
+            Some((kind, label)) => {
+                self.timeline_dirty = true;
+                self.timeline_message = Some(format!("程序特效：{label} · {kind}（未保存）"));
             }
             None => {
                 self.timeline_undo.pop();
@@ -5052,6 +5188,11 @@ impl State {
                 };
                 input["seed"] = json!(seed);
             }
+            if kind == "image" {
+                if let Some(base) = self.job_base_asset_id.clone() {
+                    input["asset_id"] = json!(base);
+                }
+            }
             if kind == "video" {
                 let duration = match parse_f64_range(&self.job_duration_s.text, "时长", 0.1, 60.0)
                 {
@@ -5072,6 +5213,9 @@ impl State {
                 input["fps"] = json!(fps);
                 if let Some(first_frame) = self.job_first_frame_id.clone() {
                     input["first_frame_asset_id"] = json!(first_frame);
+                }
+                if let Some(last_frame) = self.job_last_frame_id.clone() {
+                    input["last_frame_asset_id"] = json!(last_frame);
                 }
             }
         }
@@ -5375,6 +5519,12 @@ impl State {
         };
         self.resource_picker_query = TextEdit::default();
         self.resource_picker = Some(target);
+        if matches!(
+            target,
+            ResourcePickerTarget::CreativeStyle | ResourcePickerTarget::CreativeCharacters
+        ) {
+            self.start_refresh();
+        }
         self.queue_next_thumbnail();
     }
 
@@ -5382,6 +5532,14 @@ impl State {
         self.resource_picker = None;
         self.resource_picker_selected.clear();
         self.resource_picker_query = TextEdit::default();
+    }
+
+    pub fn use_style_card_from_picker(&mut self, id: String) {
+        if self.resource_picker != Some(ResourcePickerTarget::CreativeStyle) {
+            return;
+        }
+        self.creative_style_id = Some(id);
+        self.close_resource_picker();
     }
 
     pub fn toggle_resource_picker_choice(&mut self, id: String) {
@@ -5698,8 +5856,7 @@ impl State {
         self.effect_name = TextEdit::default();
         self.effect_category = TextEdit::default();
         self.effect_summary = TextEdit::default();
-        self.effect_prompt = TextEdit::default();
-        self.effect_negative = TextEdit::default();
+        self.effect_renderer = TextEdit::new("fade");
         self.effect_tags = TextEdit::default();
         self.effect_params = TextEdit::new("{}");
         self.effect_message = None;
@@ -5714,8 +5871,12 @@ impl State {
         self.effect_name = TextEdit::new(json_string(&effect, "name"));
         self.effect_category = TextEdit::new(json_string(&effect, "category"));
         self.effect_summary = TextEdit::new(json_string(&effect, "summary"));
-        self.effect_prompt = TextEdit::new(json_string(&effect, "prompt"));
-        self.effect_negative = TextEdit::new(json_string(&effect, "negative"));
+        let renderer = json_string(&effect, "renderer");
+        self.effect_renderer = TextEdit::new(if renderer.is_empty() {
+            "fade".into()
+        } else {
+            renderer
+        });
         self.effect_tags = TextEdit::new(json_string_list(&effect, "tags"));
         let params = effect.get("params").cloned().unwrap_or_else(|| json!({}));
         self.effect_params = TextEdit::new(workflow::pretty_json(&params));
@@ -5779,8 +5940,7 @@ impl State {
         card["name"] = json!(name);
         card["category"] = json!(self.effect_category.text.trim());
         card["summary"] = json!(self.effect_summary.text.trim());
-        card["prompt"] = json!(self.effect_prompt.text.trim());
-        card["negative"] = json!(self.effect_negative.text.trim());
+        card["renderer"] = json!(self.effect_renderer.text.trim());
         card["tags"] = json!(workflow::parse_string_list(&self.effect_tags.text));
         card["params"] = params;
         self.effect_message = Some("保存中…".into());
@@ -5895,6 +6055,28 @@ impl State {
         self.adobe_import_result = None;
         self.adobe_sequence = 0;
         self.request_action(Action::AdobeOpen { project_id, path });
+    }
+
+    /// 从资源管理器拖入文件：Adobe 工程沿用现有解析入口，媒体文件走素材导入接口。
+    pub fn import_dropped_files(&mut self, paths: &[std::path::PathBuf]) {
+        self.file_drop_over = false;
+        if paths.is_empty() {
+            return;
+        }
+        if let Some(path) = paths.iter().find(|path| is_adobe_drop_path(path)) {
+            self.adobe_path = TextEdit::new(path.display().to_string());
+            self.submit_adobe_open();
+            return;
+        }
+        let Some(project_id) = self.project_id.clone() else {
+            self.toast = Some("先选择一个工程，再拖入素材".into());
+            return;
+        };
+        self.toast = Some(format!("正在导入 {} 个素材…", paths.len()));
+        self.request_action(Action::ImportAssets {
+            project_id,
+            paths: paths.to_vec(),
+        });
     }
 
     pub fn submit_adobe_import(&mut self) {
@@ -7114,8 +7296,15 @@ impl State {
         self.optimistic_quiet = self.optimistic_rollback.is_some();
         self.begin_action(&action);
         let client = self.client.clone();
-        self.action_loader
-            .request(action, move |a| client.execute(&a));
+        self.action_loader.request(action, move |a| {
+            if matches!(
+                &a,
+                Action::CheckUpdate | Action::ApplyUpdate | Action::ApplyMobileUpdate
+            ) {
+                ensure_service_connection(&client)?;
+            }
+            client.execute(&a)
+        });
     }
 
     fn begin_action(&mut self, action: &Action) {
@@ -7160,13 +7349,32 @@ impl State {
             self.reset_project_editors();
         }
         self.assets = snap.assets;
-        if self.job_first_frame_id.as_ref().is_some_and(|id| {
+        let is_frame_asset = |id: &str| {
+            self.assets
+                .iter()
+                .any(|asset| asset.id == id && matches!(asset.kind.as_str(), "image" | "video"))
+        };
+        if self
+            .job_first_frame_id
+            .as_deref()
+            .is_some_and(|id| !is_frame_asset(id))
+        {
+            self.job_first_frame_id = None;
+        }
+        if self
+            .job_last_frame_id
+            .as_deref()
+            .is_some_and(|id| !is_frame_asset(id))
+        {
+            self.job_last_frame_id = None;
+        }
+        if self.job_base_asset_id.as_deref().is_some_and(|id| {
             !self
                 .assets
                 .iter()
-                .any(|asset| &asset.id == id && asset.kind == "image")
+                .any(|asset| asset.id == id && asset.kind == "image")
         }) {
-            self.job_first_frame_id = None;
+            self.job_base_asset_id = None;
         }
         self.review_summary = snap.review_summary.unwrap_or_default();
         self.branches = snap.branches;
@@ -7552,6 +7760,7 @@ impl State {
             created_style_id,
             created_effect_id,
             created_asset_id,
+            imported_assets,
             timeline: updated_timeline,
             timeline_raw_doc,
             blockout_scene,
@@ -7716,6 +7925,22 @@ impl State {
         if let Some(id) = created_asset_id {
             self.selected_asset_id = Some(id);
             self.photo_message = Some("已保存为新素材".into());
+        }
+        if let Some(target) = imported_assets
+            .iter()
+            .rev()
+            .find(|asset| asset.review_state != "approved")
+        {
+            if self.tab != Tab::Review {
+                self.set_tab(Tab::Review);
+            }
+            self.review_filter = 1;
+            self.review_query = TextEdit::default();
+            self.review_picked = vec![target.id.clone()];
+            self.review_detail_id = Some(target.id.clone());
+            self.selected_asset_id = Some(target.id.clone());
+        } else if let Some(asset) = imported_assets.last() {
+            self.selected_asset_id = Some(asset.id.clone());
         }
         if agent_cancelled {
             self.mark_agent_run_cancelled();
@@ -7892,6 +8117,17 @@ impl State {
     }
 }
 
+fn is_adobe_drop_path(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "psd" | "fla" | "xfl" | "prproj"
+            )
+        })
+}
+
 impl Default for State {
     fn default() -> Self {
         Self::new()
@@ -7934,7 +8170,14 @@ fn version_is_newer(latest: &str, current: &str) -> bool {
         return false;
     }
     match (Version::parse(latest), Version::parse(current)) {
-        (Ok(latest), Ok(current)) => latest.cmp_precedence(&current).is_gt(),
+        (Ok(latest), Ok(current)) => match latest.cmp_precedence(&current) {
+            std::cmp::Ordering::Greater => true,
+            std::cmp::Ordering::Less => false,
+            std::cmp::Ordering::Equal => {
+                let latest_build = latest.build.as_str();
+                !latest_build.is_empty() && latest_build != current.build.as_str()
+            }
+        },
         _ => latest != current,
     }
 }
@@ -9261,6 +9504,39 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn dropped_import_opens_review_and_selects_pending_asset() {
+        let mut s = fixture();
+        s.tab = Tab::Editor;
+        s.review_filter = 0;
+        s.review_picked.clear();
+        s.review_detail_id = None;
+        s.apply_action_result(ActionResult {
+            imported_assets: vec![asset("imported", "image", "pending", "pass")],
+            message: Some("已导入 1 个素材".into()),
+            ..ActionResult::default()
+        });
+        assert_eq!(s.tab, Tab::Review);
+        assert_eq!(s.review_filter, 1);
+        assert_eq!(s.review_picked, vec!["imported".to_string()]);
+        assert_eq!(s.review_detail_id.as_deref(), Some("imported"));
+        assert_eq!(s.toast.as_deref(), Some("已导入 1 个素材"));
+    }
+
+    #[test]
+    fn dropped_import_keeps_auto_approved_asset_in_current_tab() {
+        let mut s = fixture();
+        s.tab = Tab::Editor;
+        s.apply_action_result(ActionResult {
+            imported_assets: vec![asset("approved", "image", "approved", "pass")],
+            message: Some("已导入 1 个素材".into()),
+            ..ActionResult::default()
+        });
+        assert_eq!(s.tab, Tab::Editor);
+        assert_eq!(s.selected_asset_id.as_deref(), Some("approved"));
+        assert_eq!(s.review_detail_id, None);
+    }
+
+    #[test]
     fn failed_timeline_save_rolls_back_to_last_saved_document() {
         let mut s = fixture();
         let saved = json!({
@@ -9310,13 +9586,15 @@ pub(crate) mod tests {
                 "prompt": "雨夜天台",
                 "negative": "文字水印",
                 "width": 768,
-                "height": 1280
+                "height": 1280,
+                "seed": 222
             })),
             labels: vec![AssetLabel {
                 key: "model".into(),
                 value: "seedream-4".into(),
                 ..AssetLabel::default()
             }],
+            first_seed: Some("111".into()),
         });
         let text = |path: &str| {
             s.review_rework_fields
@@ -9328,6 +9606,7 @@ pub(crate) mod tests {
         assert_eq!(text("width"), Some("768"));
         assert_eq!(text("height"), Some("1280"));
         assert_eq!(text("model"), Some("seedream-4"));
+        assert_eq!(text("seed"), Some("111"));
     }
 
     #[test]
@@ -9340,12 +9619,17 @@ pub(crate) mod tests {
     fn mobile_update_requires_a_newer_manifest_version_than_the_installed_app() {
         let mut s = fixture();
         s.mobile_client = true;
-        s.mobile_version = "2.0.0-alpha.1".into();
+        s.mobile_version = "2.0.0-alpha.1+sdworkflow.aaaaaaaa".into();
         assert!(s.mobile_update_available("2.0.0-alpha.2"));
         assert!(s.mobile_update_available("2.0.0"));
+        assert!(s.mobile_update_available("2.0.0-alpha.1+sdworkflow.bbbbbbbb"));
+        assert!(!s.mobile_update_available("2.0.0-alpha.1+sdworkflow.aaaaaaaa"));
         assert!(!s.mobile_update_available("2.0.0-alpha.1"));
-        assert!(!s.mobile_update_available("2.0.0-alpha.1+sdworkflow.12345678"));
         assert!(!s.mobile_update_available("2.0.0-alpha.0"));
+
+        s.mobile_version = "2.0.0-alpha.1".into();
+        assert!(s.mobile_update_available("2.0.0-alpha.1+sdworkflow.bbbbbbbb"));
+        assert!(!s.mobile_update_available("2.0.0-alpha.1"));
 
         s.mobile_client = false;
         assert!(!s.mobile_update_available("2.1.0"));
@@ -9685,6 +9969,18 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn style_picker_use_applies_the_card_and_closes_the_dialog() {
+        let mut s = fixture();
+        s.open_resource_picker(ResourcePickerTarget::CreativeStyle);
+
+        s.use_style_card_from_picker("style-global".into());
+
+        assert_eq!(s.creative_style_id.as_deref(), Some("style-global"));
+        assert_eq!(s.resource_picker, None);
+        assert!(s.resource_picker_selected.is_empty());
+    }
+
+    #[test]
     fn episode_workflow_creates_edits_and_deletes_in_modal_state() {
         let mut s = fixture();
         s.episodes = vec![Episode {
@@ -9837,6 +10133,7 @@ pub(crate) mod tests {
                         duration_ms: 3000,
                         label: "镜头一".into(),
                         text: None,
+                        effect: None,
                         enabled: true,
                         speed: 1.0,
                         volume: 1.0,

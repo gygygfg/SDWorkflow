@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useState } from "react";
-import { effectsApi } from "../../shared/api/effects";
+import { effectsApi, effectsQueryKey } from "../../shared/api/effects";
 import type {
 	EffectTemplate,
 	EffectTemplateInput,
@@ -13,7 +13,6 @@ import {
 	handleResourceMutationError,
 	invalidateResourceQueries,
 	LabeledInput,
-	LabeledTextarea,
 	ResourceEditorFooter,
 	ResourceMessage,
 	ResourceModalHeader,
@@ -27,8 +26,7 @@ const EMPTY: EffectTemplateInput = {
 	name: "",
 	category: "transition",
 	summary: "",
-	prompt: "",
-	negative: "",
+	renderer: "fade",
 	tags: [],
 	params: {},
 };
@@ -39,8 +37,7 @@ function toInput(effect: EffectTemplate): EffectTemplateInput {
 		name: effect.name,
 		category: effect.category,
 		summary: effect.summary,
-		prompt: effect.prompt,
-		negative: effect.negative,
+		renderer: effect.renderer,
 		tags: effect.tags,
 		params: effect.params,
 	};
@@ -78,7 +75,10 @@ export function EffectTemplatesPanel({
 	useModalEscape(editorOpen, closeEditor);
 
 	const list = useQuery({
-		queryKey: ["effects", "library", scope, projectId],
+		queryKey: effectsQueryKey(
+			scope === "project" ? projectId : null,
+			scope,
+		),
 		enabled: scope === "global" || !!projectId,
 		queryFn: () =>
 			effectsApi.list({
@@ -170,7 +170,7 @@ export function EffectTemplatesPanel({
 				<div>
 					<h1>特效模板</h1>
 					<p className="muted">
-						统一管理转场、强调和文字特效提示词与参数；全局项会自动出现在工程中，内置项可编辑另存。
+						统一管理程序化转场、强调和文字特效渲染器；全局项会自动出现在工程中，内置项可编辑另存。
 					</p>
 				</div>
 				<span className="badge">{rows.length} 个</span>
@@ -318,16 +318,20 @@ export function EffectTemplatesPanel({
 								value={form.summary}
 								onChange={(summary) => setForm({ ...form, summary })}
 							/>
-							<LabeledTextarea
-								label="提示词"
-								value={form.prompt}
-								onChange={(prompt) => setForm({ ...form, prompt })}
-							/>
-							<LabeledInput
-								label="负面提示"
-								value={form.negative}
-								onChange={(negative) => setForm({ ...form, negative })}
-							/>
+							<label className="prompt-field">
+								程序渲染器
+								<select
+									value={form.renderer}
+									onChange={(event) =>
+										setForm({ ...form, renderer: event.target.value })
+									}
+								>
+									<option value="fade">淡入淡出</option>
+									<option value="whip_pan">甩镜</option>
+									<option value="freeze_zoom">定格推近</option>
+									<option value="title_pop">标题弹入</option>
+								</select>
+							</label>
 							<label className="prompt-field">
 								参数 JSON
 								<textarea

@@ -216,6 +216,13 @@ pub struct DiscoveredModelResponse {
     pub needs_review: bool,
     /// `remote` 为在线 `/models` 返回；`preset` 为仓库价格表里的已知默认模型。
     pub source: String,
+    /// 生产运行期真实调用结论；`None` 表示尚未实际调用。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub availability_checked_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub availability_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]

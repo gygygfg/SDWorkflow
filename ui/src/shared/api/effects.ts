@@ -5,6 +5,18 @@ import type {
 	ResourceScope,
 } from "./types";
 
+export function effectsQueryKey(
+	projectId?: string | null,
+	scope?: ResourceScope,
+) {
+	return [
+		"effects",
+		"library",
+		scope ?? "all",
+		scope === "global" ? null : (projectId ?? null),
+	] as const;
+}
+
 export const effectsApi = {
 	list: (params: { scope?: ResourceScope; project_id?: string | null } = {}) =>
 		api.get<List<EffectTemplate>>(`/api/v1/effects${queryString(params)}`),

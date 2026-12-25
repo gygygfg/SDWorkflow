@@ -1,6 +1,18 @@
 import { api, type Data, type List, queryString } from "./client";
 import type { CharacterCard, CharacterInput, ResourceScope } from "./types";
 
+export function charactersQueryKey(
+	projectId?: string | null,
+	scope?: ResourceScope,
+) {
+	return [
+		"characters",
+		"library",
+		scope ?? "all",
+		scope === "global" ? null : (projectId ?? null),
+	] as const;
+}
+
 export const charactersApi = {
 	list: (projectId: string) =>
 		api.get<List<CharacterCard>>(

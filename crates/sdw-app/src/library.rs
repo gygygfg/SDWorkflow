@@ -80,14 +80,16 @@ struct BuiltinEffect {
     category: String,
     #[serde(default)]
     summary: String,
-    #[serde(default)]
-    prompt: String,
-    #[serde(default)]
-    negative: String,
+    #[serde(default = "default_builtin_renderer")]
+    renderer: String,
     #[serde(default)]
     tags: Vec<String>,
     #[serde(default)]
     params: serde_json::Value,
+}
+
+fn default_builtin_renderer() -> String {
+    "fade".into()
 }
 
 #[derive(Debug, Clone, Default)]
@@ -166,8 +168,7 @@ impl BuiltinLibrary {
                 name: item.name,
                 category: item.category,
                 summary: item.summary,
-                prompt: item.prompt,
-                negative: item.negative,
+                renderer: item.renderer,
                 tags: item.tags,
                 params: if item.params.is_null() {
                     serde_json::json!({})
@@ -752,10 +753,10 @@ mod tests {
             .workflows()
             .iter()
             .all(|workflow| workflow.scope == ResourceScope::Global));
-        assert!(library
-            .effects()
-            .iter()
-            .all(|effect| !effect.prompt.trim().is_empty()));
+        assert!(library.effects().iter().all(|effect| {
+            sdw_domain::timeline::EffectKind::parse(&effect.renderer).is_some()
+                && effect.params.is_object()
+        }));
     }
 
     #[test]

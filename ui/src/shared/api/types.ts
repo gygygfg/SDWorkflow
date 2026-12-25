@@ -69,6 +69,10 @@ export type BatchCancelJobs = Schemas["BatchCancelJobsResponse"];
 export type BlockoutScene = Schemas["BlockoutScene"];
 export type BlockoutObject = Schemas["BlockoutObject"];
 export type ClipTransform = Schemas["ClipTransform"];
+export type EffectKind = Schemas["EffectKind"];
+export type ClipEffect = Omit<Schemas["ClipEffect"], "params"> & {
+	params?: unknown;
+};
 
 export type JobKind = Schemas["JobKind"];
 export type JobState = Schemas["JobState"];
@@ -99,10 +103,11 @@ export type TrackKind = Schemas["TrackKind"];
 export type TransitionKind = Schemas["TransitionKind"];
 export type TimelineClip = Omit<
 	Schemas["TimelineClip"],
-	"asset_id" | "label"
+	"asset_id" | "label" | "effect"
 > & {
 	asset_id: string | null;
 	label: string;
+	effect?: ClipEffect | null;
 };
 export type TimelineTrack = Omit<Schemas["TimelineTrack"], "clips"> & {
 	clips: TimelineClip[];

@@ -4,6 +4,7 @@
 //! 数据库写入先落在隔离副本，合并前逐表校验并强制绑定当前作用域。
 //! 归档/删除/审阅/花费确认不暴露给 Agent。
 
+mod process;
 mod python;
 mod shell;
 
@@ -19,12 +20,12 @@ use thiserror::Error;
 
 use sdw_app::config::ConfigService;
 use sdw_app::job::{JobService, NewJob};
-use sdw_app::ports::{AgentDatabase, ToolExecutor};
+use sdw_app::ports::{AgentDatabase, ModelAvailability, ToolExecutor};
 use sdw_app::project::ProjectService;
 use sdw_app::prompt::PromptService;
 use sdw_app::workspace::ProjectWorkspace;
 use sdw_domain::agent::ToolSpec;
-use sdw_domain::ids::{JobId, ProjectId};
+use sdw_domain::ids::{AgentSessionId, JobId, ProjectId};
 use sdw_domain::job::JobKind;
 use sdw_domain::prompt::PromptRequest;
 
@@ -60,6 +61,7 @@ pub struct ToolRegistry {
     config: Arc<ConfigService>,
     database: Arc<dyn AgentDatabase>,
     home: PathBuf,
+    model_availability: Option<Arc<dyn ModelAvailability>>,
 }
 
 static DB_OPERATION_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -127,7 +129,21 @@ impl ToolRegistry {
             config,
             database,
             home: home.to_path_buf(),
+            model_availability: None,
         }
+    }
+
+    /// 接入生产运行期模型判活结果，避免把真实调用已失败的模型暴露给 Agent。
+    pub fn with_model_availability(
+        mut self,
+        availability: impl ModelAvailability + 'static,
+    ) -> Self {
+        self.model_availability = Some(Arc::new(availability));
+        self
+    }
+
+    fn model_config_available(&self, value: &Value) -> bool {
+        model_config_available_with(value, self.model_availability.as_deref())
     }
 
     pub fn execute(
@@ -136,16 +152,37 @@ impl ToolRegistry {
         name: &str,
         args: &Value,
     ) -> Result<Value, ToolError> {
-        match name {
+        self.execute_with_session(project_id, None, name, args)
+    }
+
+    pub fn execute_for_agent_session(
+        &self,
+        project_id: &ProjectId,
+        session_id: AgentSessionId,
+        name: &str,
+        args: &Value,
+    ) -> Result<Value, ToolError> {
+        self.execute_with_session(project_id, Some(session_id), name, args)
+    }
+
+    fn execute_with_session(
+        &self,
+        project_id: &ProjectId,
+        session_id: Option<AgentSessionId>,
+        name: &str,
+        args: &Value,
+    ) -> Result<Value, ToolError> {
+        let result = match name {
             "workspace" => self.execute_workspace(project_id, args),
-            "job" => self.execute_job(project_id, args),
+            "job" => self.execute_job(project_id, session_id, args),
             "python_run" => self.run_python(project_id, args),
             "ui_guide" => {
                 let guide = ui_guide_script(args)?;
                 Ok(json!({ "guide": guide }))
             }
             other => Err(ToolError::Unknown(other.to_string())),
-        }
+        };
+        result.map_err(|error| invalid_args_with_example(error, name, args))
     }
 
     fn execute_workspace(&self, project_id: &ProjectId, args: &Value) -> Result<Value, ToolError> {
@@ -180,10 +217,15 @@ impl ToolRegistry {
         }
     }
 
-    fn execute_job(&self, project_id: &ProjectId, args: &Value) -> Result<Value, ToolError> {
+    fn execute_job(
+        &self,
+        project_id: &ProjectId,
+        session_id: Option<AgentSessionId>,
+        args: &Value,
+    ) -> Result<Value, ToolError> {
         reject_explicit_project_arg(args)?;
         match required_str(args, "action")? {
-            "create" => self.create_job(project_id, args),
+            "create" => self.create_job(project_id, session_id, args),
             "compile" => self.compile_prompt(project_id, args),
             "update" => {
                 let id = required_str(args, "job_id")?
@@ -201,12 +243,21 @@ impl ToolRegistry {
                 {
                     object.insert("prompt".into(), json!(prompt));
                 }
+                // 顶层统一参数同样适用于 update；可选指定 provider/model，未指定时自动路由。
+                apply_canonical_job_args(args, object)?;
                 if object.is_empty() {
                     return Err(ToolError::InvalidArgs(
-                        "更新作业至少需要 input 或 prompt".into(),
+                        "更新作业至少需要 input、prompt 或统一生成参数".into(),
                     ));
                 }
-                let (job, previous) = self.jobs.revise(*project_id, id, patch).map_err(failed)?;
+                let (job, previous) = match session_id {
+                    Some(session_id) => {
+                        self.jobs
+                            .revise_for_agent(*project_id, id, patch, session_id)
+                    }
+                    None => self.jobs.revise(*project_id, id, patch),
+                }
+                .map_err(failed)?;
                 Ok(json!({
                     "job": job,
                     "revision_of": id,
@@ -220,25 +271,28 @@ impl ToolRegistry {
         }
     }
 
-    fn create_job(&self, project_id: &ProjectId, args: &Value) -> Result<Value, ToolError> {
+    fn create_job(
+        &self,
+        project_id: &ProjectId,
+        session_id: Option<AgentSessionId>,
+        args: &Value,
+    ) -> Result<Value, ToolError> {
         let kind = required_str(args, "kind")?;
         let kind = JobKind::parse(kind).map_err(|e| ToolError::InvalidArgs(e.to_string()))?;
         let prompt = required_str(args, "prompt")?;
-        let mut input = json!({ "prompt": prompt });
-        if let Some(auto) = args.get("ai_refine").and_then(Value::as_bool) {
-            input["ai_refine"] = json!(auto);
+        let mut input = Map::new();
+        input.insert("prompt".into(), json!(prompt));
+        apply_canonical_job_args(args, &mut input)?;
+        let input = NewJob {
+            project_id: *project_id,
+            kind,
+            input: Value::Object(input),
+        };
+        let job = match session_id {
+            Some(session_id) => self.jobs.create_for_agent(input, session_id),
+            None => self.jobs.create(input),
         }
-        if let Some(rounds) = args.get("refine_rounds").and_then(Value::as_u64) {
-            input["ai_refine_rounds"] = json!(rounds.clamp(1, 3));
-        }
-        let job = self
-            .jobs
-            .create(NewJob {
-                project_id: *project_id,
-                kind,
-                input,
-            })
-            .map_err(failed)?;
+        .map_err(failed)?;
         Ok(json!({ "job": job }))
     }
 
@@ -263,17 +317,30 @@ impl ToolRegistry {
             .resolve(kind, name, Some(*project_id))
             .map_err(failed)?;
         match resolved {
-            Some(value) => Ok(json!({
-                "value": sanitize_agent_model_config(&value.value),
-                "sources": value.sources
-            })),
+            Some(value) => {
+                if kind == "models"
+                    && MODEL_ROLES.contains(&name)
+                    && !self.model_config_available(&value.value)
+                {
+                    return Ok(json!({
+                        "value": null,
+                        "sources": [],
+                        "available": false
+                    }));
+                }
+                Ok(json!({
+                    "value": sanitize_agent_model_config(&value.value),
+                    "sources": value.sources,
+                    "available": true
+                }))
+            }
             None => Ok(json!({ "value": null, "sources": [] })),
         }
     }
 
     fn query_database(&self, project_id: &ProjectId, args: &Value) -> Result<Value, ToolError> {
         let table = required_str(args, "table")?;
-        let columns = match args.get("columns") {
+        let visible_columns = match args.get("columns") {
             None | Some(Value::Null) => None,
             Some(Value::Array(items)) => {
                 let mut columns = Vec::with_capacity(items.len());
@@ -289,6 +356,24 @@ impl ToolRegistry {
                 return Err(ToolError::InvalidArgs("columns 必须是字符串数组".into()));
             }
         };
+        let mut columns = visible_columns.clone();
+        if table.eq_ignore_ascii_case("model_config") {
+            if let Some(selected) = columns.as_mut() {
+                for required in [
+                    "role",
+                    "provider",
+                    "base_url",
+                    "model",
+                    "key_env",
+                    "enabled",
+                    "options_json",
+                ] {
+                    if !selected.iter().any(|column| column == required) {
+                        selected.push(required.to_string());
+                    }
+                }
+            }
+        }
         let filters = parse_filters(args.get("filters"))?;
         let order_by = args
             .get("order_by")
@@ -315,10 +400,51 @@ impl ToolRegistry {
                 },
             )
             .map_err(ToolError::Failed)?;
+        let mut result_columns = result.columns;
+        let mut rows = result.rows;
+        if table.eq_ignore_ascii_case("model_config") {
+            rows.retain(|row| {
+                let row_value = row_model_config_value(&result_columns, row);
+                let role = row_value
+                    .as_ref()
+                    .and_then(|value| value.get("role"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let effective = if MODEL_ROLES.contains(&role) {
+                    self.config
+                        .resolve("models", role, Some(*project_id))
+                        .ok()
+                        .flatten()
+                        .map(|resolved| resolved.value)
+                } else {
+                    None
+                }
+                .or(row_value);
+                effective.is_some_and(|value| self.model_config_available(&value))
+            });
+            if let Some(visible) = visible_columns {
+                let indices = visible
+                    .iter()
+                    .map(|name| result_columns.iter().position(|column| column == name))
+                    .collect::<Vec<_>>();
+                rows = rows
+                    .into_iter()
+                    .map(|row| {
+                        indices
+                            .iter()
+                            .map(|index| index.and_then(|index| row.get(index).cloned()))
+                            .map(|value| value.unwrap_or(Value::Null))
+                            .collect()
+                    })
+                    .collect();
+                result_columns = visible;
+            }
+        }
+        let row_count = rows.len();
         Ok(json!({
-            "columns": result.columns,
-            "rows": result.rows,
-            "row_count": result.rows.len(),
+            "columns": result_columns,
+            "rows": rows,
+            "row_count": row_count,
             "truncated": result.truncated,
             "elapsed_ms": result.elapsed_ms
         }))
@@ -376,6 +502,7 @@ impl ToolRegistry {
             output["database_message"] = json!("命令未成功结束，本次数据库修改未合并");
             return Ok(output);
         }
+        self.validate_database_model_configs(&copy.mirror)?;
         let merged = self
             .database
             .merge_agent_database(project_id, &copy.mirror, &copy.baseline)
@@ -388,6 +515,42 @@ impl ToolRegistry {
             "tables": merged.tables
         });
         Ok(output)
+    }
+
+    fn validate_database_model_configs(&self, mirror_path: &Path) -> Result<(), ToolError> {
+        let result = self
+            .database
+            .query_agent_database(
+                mirror_path,
+                &sdw_app::ports::AgentDatabaseQuery {
+                    table: "model_config".into(),
+                    columns: None,
+                    filters: BTreeMap::new(),
+                    order_by: None,
+                    descending: false,
+                    limit: 100,
+                },
+            )
+            .map_err(ToolError::Failed)?;
+        for row in result.rows {
+            let Some(value) = row_model_config_value(&result.columns, &row) else {
+                return Err(ToolError::Failed(
+                    "数据库副本中的 model_config 行不完整，本次修改未合并".into(),
+                ));
+            };
+            let role = value
+                .get("role")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            if !MODEL_ROLES.contains(&role) || !self.model_config_available(&value) {
+                return Err(ToolError::Failed(format!(
+                    "数据库副本把不可用模型写入了 model_config/{role}，本次修改未合并；\
+                     模型必须启用、具备可解析的 provider/base_url/model/密钥环境，\
+                     且当前生产调用未被判定为不可用"
+                )));
+            }
+        }
+        Ok(())
     }
 
     fn workspace(&self, project_id: &ProjectId) -> Result<ProjectWorkspace, ToolError> {
@@ -417,6 +580,20 @@ impl ToolRegistry {
         self.database
             .export_agent_database(project_id, &mirror)
             .map_err(ToolError::Failed)?;
+        for role in MODEL_ROLES {
+            let resolved = self
+                .config
+                .resolve("models", *role, Some(*project_id))
+                .map_err(failed)?;
+            if !resolved
+                .as_ref()
+                .is_some_and(|item| self.model_config_available(&item.value))
+            {
+                self.database
+                    .remove_agent_model_config(&mirror, role)
+                    .map_err(ToolError::Failed)?;
+            }
+        }
         if let Err(error) = fs::copy(&mirror, &baseline) {
             cleanup_sqlite(&mirror);
             cleanup_sqlite(&baseline);
@@ -435,95 +612,14 @@ impl ToolRegistry {
     }
 
     fn set_model_config(&self, project_id: &ProjectId, args: &Value) -> Result<Value, ToolError> {
-        let object = args
-            .as_object()
-            .ok_or_else(|| ToolError::InvalidArgs("参数必须是 JSON 对象".into()))?;
-        reject_secret_model_fields(args, "$")?;
-
-        let role = required_str(args, "role")?;
-        if !MODEL_ROLES.contains(&role) {
-            return Err(ToolError::InvalidArgs(format!(
-                "role 不支持: {role}；可选 {}",
-                MODEL_ROLES.join("/")
-            )));
-        }
-
-        const ALLOWED_FIELDS: &[&str] = &[
-            "role",
-            "provider",
-            "base_url",
-            "model",
-            "timeout_secs",
-            "enabled",
-            "workflow",
-            "workflow_ref",
-            "call_method",
-        ];
-        if object.contains_key("scope") || object.contains_key("project_id") {
-            return Err(ToolError::InvalidArgs(
-                "模型配置自动作用于当前工作空间，不要显式传作用域字段".into(),
-            ));
-        }
-        if let Some(unknown) = object
-            .keys()
-            .find(|key| !ALLOWED_FIELDS.contains(&key.as_str()))
-        {
-            return Err(ToolError::InvalidArgs(format!(
-                "model_config_set 不支持字段 {unknown}"
-            )));
-        }
-
+        let (role, patch) = parse_model_config_patch(args)?;
         let project_id = *project_id;
-
-        let mut patch = Map::new();
-        for field in [
-            "provider",
-            "base_url",
-            "model",
-            "workflow_ref",
-            "call_method",
-        ] {
-            if let Some(value) = object.get(field) {
-                let Some(text) = value.as_str().map(str::trim) else {
-                    return Err(ToolError::InvalidArgs(format!("{field} 必须是字符串")));
-                };
-                if text.is_empty() {
-                    return Err(ToolError::InvalidArgs(format!("{field} 不能为空")));
-                }
-                patch.insert(field.to_string(), Value::String(text.to_string()));
-            }
-        }
-        if let Some(value) = object.get("timeout_secs") {
-            let seconds = value
-                .as_u64()
-                .filter(|seconds| (1..=3600).contains(seconds))
-                .ok_or_else(|| {
-                    ToolError::InvalidArgs("timeout_secs 必须是 1 到 3600 的整数".into())
-                })?;
-            patch.insert("timeout_secs".into(), Value::from(seconds));
-        }
-        if let Some(value) = object.get("enabled") {
-            let enabled = value
-                .as_bool()
-                .ok_or_else(|| ToolError::InvalidArgs("enabled 必须是布尔值".into()))?;
-            patch.insert("enabled".into(), Value::Bool(enabled));
-        }
-        if let Some(value) = object.get("workflow") {
-            if !value.is_object() {
-                return Err(ToolError::InvalidArgs("workflow 必须是 JSON 对象".into()));
-            }
-            patch.insert("workflow".into(), value.clone());
-        }
-        if patch.is_empty() {
-            return Err(ToolError::InvalidArgs(
-                "至少提供一个要修改的模型配置字段".into(),
-            ));
-        }
 
         let copy = self.prepare_database_copy(&project_id)?;
         self.database
-            .set_agent_model_config(&copy.mirror, role, &Value::Object(patch))
+            .set_agent_model_config(&copy.mirror, &role, &patch)
             .map_err(ToolError::Failed)?;
+        self.validate_database_model_configs(&copy.mirror)?;
         let merged = self
             .database
             .merge_agent_database(&project_id, &copy.mirror, &copy.baseline)
@@ -534,7 +630,7 @@ impl ToolRegistry {
             .config
             .get(
                 "models",
-                role,
+                role.clone(),
                 sdw_domain::config::ConfigScope::Project,
                 Some(project_id),
             )
@@ -555,6 +651,90 @@ impl ToolRegistry {
     }
 }
 
+fn parse_model_config_patch(args: &Value) -> Result<(String, Value), ToolError> {
+    let object = args
+        .as_object()
+        .ok_or_else(|| ToolError::InvalidArgs("参数必须是 JSON 对象".into()))?;
+    reject_secret_model_fields(args, "$")?;
+
+    let role = required_str(args, "role")?;
+    if !MODEL_ROLES.contains(&role) {
+        return Err(ToolError::InvalidArgs(format!(
+            "role 不支持: {role}；可选 {}",
+            MODEL_ROLES.join("/")
+        )));
+    }
+
+    const ALLOWED_FIELDS: &[&str] = &[
+        "role",
+        "provider",
+        "base_url",
+        "model",
+        "timeout_secs",
+        "enabled",
+        "workflow",
+        "workflow_ref",
+        "call_method",
+    ];
+    if object.contains_key("scope") || object.contains_key("project_id") {
+        return Err(ToolError::InvalidArgs(
+            "模型配置自动作用于当前工作空间，不要显式传作用域字段".into(),
+        ));
+    }
+    if let Some(unknown) = object
+        .keys()
+        .find(|key| !ALLOWED_FIELDS.contains(&key.as_str()))
+    {
+        return Err(ToolError::InvalidArgs(format!(
+            "model_config_set 不支持字段 {unknown}"
+        )));
+    }
+
+    let mut patch = Map::new();
+    for field in [
+        "provider",
+        "base_url",
+        "model",
+        "workflow_ref",
+        "call_method",
+    ] {
+        if let Some(value) = object.get(field) {
+            let Some(text) = value.as_str().map(str::trim) else {
+                return Err(ToolError::InvalidArgs(format!("{field} 必须是字符串")));
+            };
+            if text.is_empty() {
+                return Err(ToolError::InvalidArgs(format!("{field} 不能为空")));
+            }
+            patch.insert(field.to_string(), Value::String(text.to_string()));
+        }
+    }
+    if let Some(value) = object.get("timeout_secs") {
+        let seconds = value
+            .as_u64()
+            .filter(|seconds| (1..=3600).contains(seconds))
+            .ok_or_else(|| ToolError::InvalidArgs("timeout_secs 必须是 1 到 3600 的整数".into()))?;
+        patch.insert("timeout_secs".into(), Value::from(seconds));
+    }
+    if let Some(value) = object.get("enabled") {
+        let enabled = value
+            .as_bool()
+            .ok_or_else(|| ToolError::InvalidArgs("enabled 必须是布尔值".into()))?;
+        patch.insert("enabled".into(), Value::Bool(enabled));
+    }
+    if let Some(value) = object.get("workflow") {
+        if !value.is_object() {
+            return Err(ToolError::InvalidArgs("workflow 必须是 JSON 对象".into()));
+        }
+        patch.insert("workflow".into(), value.clone());
+    }
+    if patch.is_empty() {
+        return Err(ToolError::InvalidArgs(
+            "至少提供一个要修改的模型配置字段".into(),
+        ));
+    }
+    Ok((role.to_string(), Value::Object(patch)))
+}
+
 impl ToolExecutor for ToolRegistry {
     fn specs(&self) -> Vec<ToolSpec> {
         static_specs()
@@ -567,6 +747,17 @@ impl ToolExecutor for ToolRegistry {
         arguments: &Value,
     ) -> Result<Value, String> {
         ToolRegistry::execute(self, project_id, name, arguments).map_err(|e| e.to_string())
+    }
+
+    fn execute_for_agent_session(
+        &self,
+        project_id: &ProjectId,
+        session_id: AgentSessionId,
+        name: &str,
+        arguments: &Value,
+    ) -> Result<Value, String> {
+        ToolRegistry::execute_for_agent_session(self, project_id, session_id, name, arguments)
+            .map_err(|e| e.to_string())
     }
 
     fn workspace_context(&self, project_id: &ProjectId) -> Option<String> {
@@ -645,18 +836,35 @@ fn static_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "job".into(),
-            description: "作业统一入口。action=compile 编译提示词；action=create 创建并排队作业；action=update 修改指定作业并自动重新排队（运行中的旧执行会被取消，结果不会覆盖新版本）。图片/视频创建前会自动引用当前设定并细化提示词。作用域由系统自动绑定。".into(),
+            description: "作业统一入口。action=compile 编译提示词；action=create 创建并排队作业；action=update 修改指定作业并自动重新排队（运行中的旧执行会被取消，结果不会覆盖新版本）。图片/视频创建前会自动引用当前设定并细化提示词。所有供应商共用同一套参数（width/height/duration_s/fps/count/seed/negative/aspect_ratio/首尾帧素材等），并可选指定 provider/model；不指定时系统自动路由。系统会把统一参数转换成各供应商协议参数。作用域由系统自动绑定。".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["create", "compile", "update"] },
                     "kind": { "type": "string", "enum": ["text", "image", "video", "audio", "asr", "vision", "other"] },
                     "prompt": { "type": "string" },
+                    "provider": { "type": "string", "description": "可选：指定调用渠道（如 ark/minimax/bailian）；不填则系统自动路由" },
+                    "model": { "type": "string", "description": "可选：指定模型 ID；不填则系统自动路由，指定时优先使用该模型，失败仍可按系统后备顺序降级" },
                     "ai_refine": { "type": "boolean", "description": "是否在生成前让文本模型循环细化提示词；默认开启（局部重绘默认关闭）" },
                     "refine_rounds": { "type": "integer", "minimum": 1, "maximum": 3, "default": 2 },
+                    "width": { "type": "integer", "minimum": 1, "maximum": 8192, "description": "统一输出宽度；各供应商自动转换尺寸/画幅/分辨率" },
+                    "height": { "type": "integer", "minimum": 1, "maximum": 8192, "description": "统一输出高度；各供应商自动转换尺寸/画幅/分辨率" },
+                    "count": { "type": "integer", "minimum": 1, "maximum": 64, "description": "统一生成数量；系统按供应商调用方式拆分" },
+                    "duration_s": { "type": "number", "minimum": 0.1, "maximum": 60, "description": "统一时长（秒）；系统换算为各供应商支持的秒数档位" },
+                    "fps": { "type": "integer", "minimum": 1, "maximum": 120, "description": "统一帧率" },
+                    "seed": { "type": "integer", "minimum": 0, "maximum": 2147483647, "description": "统一随机种子；不支持的供应商自动忽略" },
+                    "negative": { "type": "string", "description": "统一负面提示词；不支持负向词的供应商自动忽略" },
+                    "aspect_ratio": { "type": "string", "description": "统一画幅，如 16:9 / 9:16 / 1:1；未填 width/height 时系统据此换算尺寸与比例" },
+                    "first_frame_asset_id": { "type": "string", "description": "视频首帧素材 ID（可传图片或视频，系统自动抽帧/转换）" },
+                    "last_frame_asset_id": { "type": "string", "description": "视频末帧素材 ID（可传图片或视频，系统自动抽帧/转换）" },
+                    "asset_id": { "type": "string", "description": "参考底图/输入素材 ID（图片编辑、视觉/转写等）" },
+                    "mask_asset_id": { "type": "string", "description": "局部重绘遮罩素材 ID（不支持的模型会明确报错）" },
+                    "generate_audio": { "type": "boolean", "description": "统一视频是否生成音频；不支持的供应商自动忽略" },
+                    "watermark": { "type": "boolean", "description": "统一水印开关，默认关闭；系统映射到各家水印字段" },
+                    "prompt_extend": { "type": "boolean", "description": "统一提示词改写开关；不支持的供应商自动忽略" },
                     "request": { "type": "object", "description": "compile 使用的 PromptRequest" },
                     "job_id": { "type": "string", "description": "update 要修改的作业 ID" },
-                    "input": { "type": "object", "description": "update 时合并进原作业输入的对象" }
+                    "input": { "type": "object", "description": "update 时合并进原作业输入的对象；同样使用统一生成参数" }
                 },
                 "required": ["action"],
                 "additionalProperties": false
@@ -705,8 +913,347 @@ fn static_specs() -> Vec<ToolSpec> {
     ]
 }
 
+/// Agent 作业工具的统一参数：不同供应商共用同一套字段，供应商差异由
+/// 执行器/网关按各自协议转换（例如 width/height → size/ratio/resolution，
+/// duration_s → duration/档位，negative → negative_prompt，watermark →
+/// aigc_watermark 等）。Agent 不允许指定 provider/model，始终自动路由。
+fn apply_canonical_job_args(args: &Value, input: &mut Map<String, Value>) -> Result<(), ToolError> {
+    if let Some(auto) = optional_bool_arg(args, "ai_refine")? {
+        input.insert("ai_refine".into(), json!(auto));
+    }
+    if let Some(rounds) = optional_u64_arg(args, "refine_rounds", 1, 3)? {
+        input.insert("ai_refine_rounds".into(), json!(rounds));
+    }
+    if let Some(value) = optional_u64_arg(args, "width", 1, 8192)? {
+        input.insert("width".into(), json!(value));
+    }
+    if let Some(value) = optional_u64_arg(args, "height", 1, 8192)? {
+        input.insert("height".into(), json!(value));
+    }
+    if let Some(value) = optional_u64_arg(args, "count", 1, 64)? {
+        input.insert("count".into(), json!(value));
+    }
+    if let Some(value) = optional_u64_arg(args, "fps", 1, 120)? {
+        input.insert("fps".into(), json!(value));
+    }
+    if let Some(value) = optional_u64_arg(args, "seed", 0, 2_147_483_647)? {
+        input.insert("seed".into(), json!(value));
+    }
+    if let Some(value) = optional_f64_arg(args, "duration_s", 0.1, 60.0)? {
+        input.insert("duration_s".into(), json!(value));
+    }
+    if let Some(value) = optional_string_arg(args, "negative")? {
+        input.insert("negative".into(), json!(value));
+    }
+    if let Some(value) = optional_string_arg(args, "aspect_ratio")? {
+        if value != "auto" && parse_aspect_ratio_arg(&value).is_none() {
+            return Err(ToolError::InvalidArgs(
+                "aspect_ratio 必须是 16:9 / 9:16 / 1:1 这样的宽高比，或 auto".into(),
+            ));
+        }
+        if value != "auto" {
+            input.insert("aspect_ratio".into(), json!(value));
+        }
+    }
+    for key in [
+        "first_frame_asset_id",
+        "last_frame_asset_id",
+        "asset_id",
+        "mask_asset_id",
+    ] {
+        if let Some(value) = optional_string_arg(args, key)? {
+            input.insert(key.into(), json!(value));
+        }
+    }
+    for key in ["generate_audio", "watermark", "prompt_extend"] {
+        if let Some(value) = optional_bool_arg(args, key)? {
+            input.insert(key.into(), json!(value));
+        }
+    }
+    // 可选指定模型/渠道；不填时由系统自动路由。
+    if let Some(value) = optional_string_arg(args, "provider")? {
+        input.insert("provider".into(), json!(value));
+    }
+    if let Some(value) = optional_string_arg(args, "model")? {
+        input.insert("model".into(), json!(value));
+    }
+    Ok(())
+}
+
+fn optional_bool_arg(args: &Value, key: &str) -> Result<Option<bool>, ToolError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(ToolError::InvalidArgs(format!("{key} 必须是布尔值"))),
+    }
+}
+
+fn optional_u64_arg(args: &Value, key: &str, min: u64, max: u64) -> Result<Option<u64>, ToolError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .filter(|value| *value >= min && *value <= max)
+            .map(Some)
+            .ok_or_else(|| ToolError::InvalidArgs(format!("{key} 必须是 {min}~{max} 的整数"))),
+    }
+}
+
+fn optional_f64_arg(args: &Value, key: &str, min: f64, max: f64) -> Result<Option<f64>, ToolError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_f64()
+            .filter(|value| value.is_finite() && *value >= min && *value <= max)
+            .map(Some)
+            .ok_or_else(|| ToolError::InvalidArgs(format!("{key} 必须是 {min}~{max} 的数字"))),
+    }
+}
+
+fn optional_string_arg(args: &Value, key: &str) -> Result<Option<String>, ToolError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => {
+            let value = value.trim();
+            Ok((!value.is_empty()).then(|| value.to_string()))
+        }
+        Some(_) => Err(ToolError::InvalidArgs(format!("{key} 必须是字符串"))),
+    }
+}
+
+fn parse_aspect_ratio_arg(value: &str) -> Option<(u32, u32)> {
+    let (left, right) = value.split_once(':')?;
+    let width: u32 = left.trim().parse().ok()?;
+    let height: u32 = right.trim().parse().ok()?;
+    (width > 0 && height > 0 && width <= 300 && height <= 300).then_some((width, height))
+}
+
 fn failed(error: impl std::fmt::Display) -> ToolError {
     ToolError::Failed(error.to_string())
+}
+
+fn invalid_args_with_example(error: ToolError, tool: &str, args: &Value) -> ToolError {
+    match error {
+        ToolError::InvalidArgs(message) if !message.contains("正确调用示例") => {
+            let example = correct_call_example(tool, args.get("action").and_then(Value::as_str));
+            ToolError::InvalidArgs(format!("{message}。正确调用示例：{example}"))
+        }
+        other => other,
+    }
+}
+
+fn correct_call_example(tool: &str, action: Option<&str>) -> String {
+    let example = match (tool, action) {
+        ("workspace", Some("list") | None) => json!({
+            "action": "list",
+            "path": ""
+        }),
+        ("workspace", Some("read")) => json!({
+            "action": "read",
+            "path": "notes/input.txt"
+        }),
+        ("workspace", Some("write")) => json!({
+            "action": "write",
+            "path": "notes/input.txt",
+            "content": "hello"
+        }),
+        ("workspace", Some("shell")) => json!({
+            "action": "shell",
+            "command": "python3 scripts/run.py",
+            "timeout_ms": 15000
+        }),
+        ("workspace", Some("query")) => json!({
+            "action": "query",
+            "table": "asset",
+            "columns": ["id", "kind"],
+            "filters": {"kind": "image"},
+            "order_by": "created_at",
+            "descending": true,
+            "max_rows": 20
+        }),
+        ("workspace", Some("config_resolve")) => json!({
+            "action": "config_resolve",
+            "kind": "models",
+            "name": "text"
+        }),
+        ("workspace", Some("model_config_set")) => json!({
+            "action": "model_config_set",
+            "role": "text",
+            "provider": "ark",
+            "base_url": "https://ark.cn-beijing.volces.com/api/v3",
+            "model": "doubao-seed-1-6",
+            "enabled": true
+        }),
+        ("job", Some("compile")) => json!({
+            "action": "compile",
+            "request": {
+                "provider": "generic",
+                "language": "zh",
+                "subject": "雨夜对峙",
+                "action": "拔剑回身"
+            }
+        }),
+        ("job", Some("update")) => json!({
+            "action": "update",
+            "job_id": "01900000-0000-7000-8000-000000000001",
+            "input": {"prompt": "雨夜对峙，低机位近景"}
+        }),
+        ("job", Some("create") | None) => json!({
+            "action": "create",
+            "kind": "image",
+            "prompt": "雨夜对峙，低机位近景",
+            "ai_refine": true,
+            "refine_rounds": 2,
+            "width": 1024,
+            "height": 1024,
+            "count": 1,
+            "seed": 42,
+            "aspect_ratio": "1:1"
+        }),
+        ("python_run", _) => json!({
+            "code": "import os, sqlite3\ncon = sqlite3.connect(os.environ['SDW_DATABASE'])\nprint(con.execute('select count(*) from asset').fetchone()[0])",
+            "timeout_ms": 8000
+        }),
+        ("ui_guide", _) => json!({
+            "title": "新建工程",
+            "intro": "按顺序完成工程创建",
+            "steps": [
+                {"selector": "new-project-name", "instruction": "填写工程名", "wait_for": "input"}
+            ]
+        }),
+        _ => json!({"action": "list", "path": ""}),
+    };
+    example.to_string()
+}
+
+fn row_model_config_value(columns: &[String], row: &[Value]) -> Option<Value> {
+    let mut object = Map::new();
+    for (name, value) in columns.iter().zip(row) {
+        object.insert(name.clone(), value.clone());
+    }
+    let options = object
+        .get("options_json")
+        .and_then(Value::as_str)
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|value| value.as_object().cloned());
+    if let Some(options) = options {
+        for field in ["provider", "base_url", "model", "workflow", "workflow_ref"] {
+            if object
+                .get(field)
+                .is_none_or(|value| value.is_null() || value.as_str() == Some(""))
+            {
+                if let Some(value) = options.get(field) {
+                    object.insert(field.to_string(), value.clone());
+                }
+            }
+        }
+        if object
+            .get("key_env")
+            .is_none_or(|value| value.is_null() || value.as_str() == Some(""))
+        {
+            if let Some(value) = options
+                .get("api_key_env")
+                .or_else(|| options.get("key_env"))
+            {
+                object.insert("key_env".into(), value.clone());
+            }
+        }
+    }
+    Some(Value::Object(object))
+}
+
+#[cfg(test)]
+fn model_config_available(value: &Value) -> bool {
+    model_config_available_with(value, None)
+}
+
+fn model_config_available_with(
+    value: &Value,
+    availability: Option<&dyn ModelAvailability>,
+) -> bool {
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    if object
+        .get("enabled")
+        .is_some_and(|value| value == &Value::Bool(false) || value.as_i64() == Some(0))
+    {
+        return false;
+    }
+    let provider = object
+        .get("provider")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let base_url = object
+        .get("base_url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    let model = object
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if provider.is_empty() || base_url.is_empty() || model.is_empty() {
+        return false;
+    }
+    let key_env = object
+        .get("key_env")
+        .or_else(|| object.get("api_key_env"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    let workflow_ready = object
+        .get("workflow")
+        .and_then(Value::as_object)
+        .is_some_and(|workflow| !workflow.is_empty())
+        || object
+            .get("workflow_ref")
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.trim().is_empty());
+    let default_local_openai = provider == "openai_compatible"
+        && base_url == "http://127.0.0.1:8080/v1"
+        && (model == "local-text" || model.starts_with("local-"));
+    let default_local_comfy =
+        provider == "comfyui" && base_url == "http://127.0.0.1:8188" && !workflow_ready;
+    if default_local_openai || default_local_comfy {
+        return false;
+    }
+    if let Some(availability) = availability {
+        return availability.configured_available(&provider, &base_url, &model, key_env);
+    }
+    if let Some(name) = key_env {
+        if !std::env::var(name)
+            .map(|value| !value.trim().is_empty())
+            .unwrap_or(false)
+        {
+            return false;
+        }
+    } else {
+        const CLOUD_PROVIDERS: &[&str] = &[
+            "ark",
+            "doubao",
+            "deepseek",
+            "minimax",
+            "dashscope",
+            "bailian",
+            "openai",
+            "anthropic",
+            "gemini",
+            "google",
+            "openrouter",
+            "siliconflow",
+        ];
+        if CLOUD_PROVIDERS.contains(&provider.as_str()) {
+            return false;
+        }
+    }
+    true
 }
 
 const WORKSPACE_TEXT_LIMIT: u64 = 512 * 1024;
@@ -1072,6 +1619,128 @@ mod tests {
     }
 
     #[test]
+    fn invalid_arguments_include_a_parseable_call_example() {
+        let error = invalid_args_with_example(
+            ToolError::InvalidArgs("content 必须是字符串".into()),
+            "workspace",
+            &json!({"action": "write", "path": "a.txt"}),
+        );
+        let ToolError::InvalidArgs(message) = error else {
+            panic!("应保持 InvalidArgs");
+        };
+        let example = message
+            .split_once("正确调用示例：")
+            .map(|(_, example)| example)
+            .expect("缺少调用示例");
+        let parsed: Value = serde_json::from_str(example).expect("调用示例必须是合法 JSON");
+        assert_eq!(parsed["action"], "write");
+        assert!(parsed["content"].is_string());
+
+        let missing = invalid_args_with_example(
+            ToolError::InvalidArgs("缺少 kind".into()),
+            "job",
+            &json!({"action": "create"}),
+        );
+        assert!(missing.to_string().contains("\"kind\":\"image\""));
+    }
+
+    #[test]
+    fn model_config_example_is_a_valid_tool_call_without_forbidden_fields() {
+        let error = invalid_args_with_example(
+            ToolError::InvalidArgs("缺少字段".into()),
+            "workspace",
+            &json!({"action": "model_config_set"}),
+        );
+        let ToolError::InvalidArgs(message) = error else {
+            panic!("应保持 InvalidArgs");
+        };
+        let example = message
+            .split_once("正确调用示例：")
+            .map(|(_, example)| example)
+            .expect("缺少调用示例");
+        assert!(!example.contains("api_key"));
+        let mut parsed: Value = serde_json::from_str(example).expect("调用示例必须是合法 JSON");
+        parsed.as_object_mut().unwrap().remove("action");
+        let (role, patch) = parse_model_config_patch(&parsed).unwrap();
+        assert_eq!(role, "text");
+        assert_eq!(patch["provider"], "ark");
+        assert_eq!(patch["enabled"], true);
+        assert!(patch.get("api_key_env").is_none());
+    }
+
+    #[test]
+    fn unavailable_or_placeholder_models_are_hidden_from_agent() {
+        assert!(!model_config_available(&json!({
+            "provider": "ark",
+            "base_url": "https://ark.example/v1",
+            "model": "doubao",
+            "key_env": "SDW_TEST_DEFINITELY_MISSING_KEY",
+            "enabled": 1
+        })));
+        assert!(!model_config_available(&json!({
+            "provider": "ark",
+            "base_url": "https://ark.example/v1",
+            "model": "doubao",
+            "enabled": true
+        })));
+        assert!(!model_config_available(&json!({
+            "provider": "openai_compatible",
+            "base_url": "http://127.0.0.1:8080/v1",
+            "model": "local-text",
+            "enabled": true
+        })));
+        assert!(model_config_available(&json!({
+            "provider": "comfyui",
+            "base_url": "http://127.0.0.1:8188",
+            "model": "local-video",
+            "workflow": {"node": "workflow.json"},
+            "enabled": true
+        })));
+        assert!(!model_config_available(&json!({
+            "provider": "comfyui",
+            "base_url": "http://127.0.0.1:8188",
+            "model": "local-video",
+            "enabled": false
+        })));
+        let columns = vec![
+            "provider".to_string(),
+            "base_url".to_string(),
+            "model".to_string(),
+            "key_env".to_string(),
+            "enabled".to_string(),
+            "options_json".to_string(),
+        ];
+        let row = vec![
+            json!("openai_compatible"),
+            json!("http://127.0.0.1:8080/v1"),
+            json!("local-text"),
+            Value::Null,
+            json!(1),
+            json!("{}"),
+        ];
+        assert!(row_model_config_value(&columns, &row)
+            .is_some_and(|value| !model_config_available(&value)));
+    }
+
+    #[test]
+    fn runtime_model_failure_is_hidden_from_agent_views() {
+        struct FailedModel;
+        impl ModelAvailability for FailedModel {
+            fn can_try(&self, provider: &str, _base_url: &str, model: &str) -> bool {
+                !(provider == "openai_compatible" && model == "broken-model")
+            }
+        }
+        let value = json!({
+            "provider": "openai_compatible",
+            "base_url": "http://127.0.0.1:9001/v1",
+            "model": "broken-model",
+            "enabled": true
+        });
+        assert!(model_config_available(&value));
+        assert!(!model_config_available_with(&value, Some(&FailedModel)));
+    }
+
+    #[test]
     fn ui_guide_validates_and_normalizes_steps() {
         let guide = ui_guide_script(&json!({
             "title": "新建工程",
@@ -1154,5 +1823,97 @@ mod tests {
             .iter()
             .any(|entry| entry["name"] == "platforms"));
         let _ = std::fs::remove_dir_all(home);
+    }
+    #[test]
+    fn job_schema_exposes_unified_media_parameters_and_optional_model() {
+        let spec = static_specs()
+            .into_iter()
+            .find(|spec| spec.name == "job")
+            .expect("job tool spec");
+        let props = spec.parameters["properties"].as_object().unwrap();
+        for key in [
+            "width",
+            "height",
+            "count",
+            "duration_s",
+            "fps",
+            "seed",
+            "negative",
+            "aspect_ratio",
+            "first_frame_asset_id",
+            "last_frame_asset_id",
+            "asset_id",
+            "mask_asset_id",
+            "generate_audio",
+            "watermark",
+            "prompt_extend",
+        ] {
+            assert!(props.contains_key(key), "job schema 缺少统一参数 {key}");
+        }
+        assert!(props.contains_key("provider"));
+        assert!(props.contains_key("model"));
+        assert!(!props.contains_key("resolution"));
+        assert!(!props.contains_key("ratio"));
+    }
+
+    #[test]
+    fn canonical_job_args_keep_unified_fields_and_reject_bad_values() {
+        let args = json!({
+            "width": 1280,
+            "height": 720,
+            "count": 2,
+            "duration_s": 5.5,
+            "fps": 24,
+            "seed": 42,
+            "negative": "  模糊, 水印  ",
+            "aspect_ratio": "16:9",
+            "first_frame_asset_id": "asset-a",
+            "last_frame_asset_id": "asset-b",
+            "asset_id": "asset-c",
+            "mask_asset_id": "asset-d",
+            "generate_audio": false,
+            "watermark": true,
+            "prompt_extend": false,
+            "ai_refine": false,
+            "refine_rounds": 3,
+            "provider": "minimax",
+            "model": "MiniMax-H3",
+            "resolution": "2K"
+        });
+        let mut input = Map::new();
+        apply_canonical_job_args(&args, &mut input).unwrap();
+        let input = Value::Object(input);
+        assert_eq!(input["width"], 1280);
+        assert_eq!(input["height"], 720);
+        assert_eq!(input["count"], 2);
+        assert_eq!(input["duration_s"], 5.5);
+        assert_eq!(input["fps"], 24);
+        assert_eq!(input["seed"], 42);
+        assert_eq!(input["negative"], "模糊, 水印");
+        assert_eq!(input["aspect_ratio"], "16:9");
+        assert_eq!(input["first_frame_asset_id"], "asset-a");
+        assert_eq!(input["last_frame_asset_id"], "asset-b");
+        assert_eq!(input["asset_id"], "asset-c");
+        assert_eq!(input["mask_asset_id"], "asset-d");
+        assert_eq!(input["generate_audio"], false);
+        assert_eq!(input["watermark"], true);
+        assert_eq!(input["prompt_extend"], false);
+        assert_eq!(input["ai_refine"], false);
+        assert_eq!(input["ai_refine_rounds"], 3);
+        assert_eq!(input["provider"], "minimax");
+        assert_eq!(input["model"], "MiniMax-H3");
+        assert!(input.get("resolution").is_none());
+
+        // 不指定模型/渠道时保持缺省，交给系统自动路由。
+        let mut input = Map::new();
+        apply_canonical_job_args(&json!({"width": 1024, "height": 1024}), &mut input).unwrap();
+        assert!(!input.contains_key("provider"));
+        assert!(!input.contains_key("model"));
+
+        let mut input = Map::new();
+        assert!(apply_canonical_job_args(&json!({"width": 0}), &mut input).is_err());
+        assert!(apply_canonical_job_args(&json!({"aspect_ratio": "wide"}), &mut input).is_err());
+        assert!(apply_canonical_job_args(&json!({"duration_s": 0.0}), &mut input).is_err());
+        assert!(apply_canonical_job_args(&json!({"watermark": "yes"}), &mut input).is_err());
     }
 }

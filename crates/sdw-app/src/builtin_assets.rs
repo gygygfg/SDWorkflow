@@ -7,95 +7,8 @@ use std::path::{Path, PathBuf};
 
 const IMAGE_EXTENSIONS: [&str; 4] = ["jpg", "jpeg", "png", "webp"];
 
-/// 新增风格优先复用语义最接近的随包真实参考帧，避免卡片出现空白占位。
-/// 这些文件本身都是模型生成的真实栅格图；用户仍可在风格卡里绑定工程缩略图
-/// 或由模型重新生成专属参考帧。
-const STYLE_FRAME_ALIASES: &[(&str, &str)] = &[
-    ("film-35mm", "film-grain"),
-    ("film-japanese-healing", "warm-memory"),
-    ("film-commercial-product", "aurora-glass"),
-    ("film-documentary", "warm-memory"),
-    ("film-photoreal-cg", "ink-cinema"),
-    ("film-hk-90s", "neon-cyber"),
-    ("film-warm-fade", "warm-memory"),
-    ("film-monochrome", "ink-cinema"),
-    ("film-tilt-shift", "isometric"),
-    ("film-found-footage", "rain-night"),
-    ("film-vlog-fisheye", "rain-night"),
-    ("film-action-cam", "rain-night"),
-    ("chinese-blue-green", "ink-wash"),
-    ("chinese-dunhuang", "ink-cinema"),
-    ("chinese-xianxia", "ink-cinema"),
-    ("chinese-gongbi", "ink-wash"),
-    ("chinese-period-court", "ink-cinema"),
-    ("chinese-guochao-3d", "sticker-explainer"),
-    ("chinese-shadow-puppet", "collage"),
-    ("chinese-ukiyoe", "ink-wash"),
-    ("chinese-gold-manuscript", "ink-cinema"),
-    ("anime-ghibli", "cel-boil"),
-    ("anime-shinkai", "warm-memory"),
-    ("anime-cel", "cel-boil"),
-    ("anime-thick-paint", "cel-boil"),
-    ("anime-shoujo-shonen", "cel-boil"),
-    ("anime-showa", "film-grain"),
-    ("anime-dark-beauty", "neon-cyber"),
-    ("anime-pixar-disney", "sticker-explainer"),
-    ("anime-3d-to-2d", "cel-boil"),
-    ("anime-western", "sticker-explainer"),
-    ("anime-chibi", "sticker-explainer"),
-    ("anime-comic-panel", "pixel-art"),
-    ("anime-motion-comic", "cel-boil"),
-    ("scifi-vaporwave-y2k", "synthwave"),
-    ("scifi-steampunk", "hud-fui"),
-    ("scifi-wasteland", "film-grain"),
-    ("scifi-solarpunk", "aurora-glass"),
-    ("scifi-hard-industrial", "hud-fui"),
-    ("scifi-tech-noir", "rain-night"),
-    ("scifi-win95-terminal", "hud-fui"),
-    ("painting-watercolor", "ink-wash"),
-    ("painting-colored-pencil", "line-art"),
-    ("painting-oil-impasto", "collage"),
-    ("painting-pastel", "warm-memory"),
-    ("painting-whiteboard", "line-art"),
-    ("painting-night-lightpaint", "neon-cyber"),
-    ("painting-tarot-zine", "collage"),
-    ("painting-psychedelic", "synthwave"),
-    ("painting-glass-deco", "bauhaus"),
-    ("painting-ebru-type", "liquid"),
-    ("craft-clay", "sticker-explainer"),
-    ("craft-designer-toy", "isometric"),
-    ("craft-felt-origami", "collage"),
-    ("craft-lowpoly-voxel", "isometric"),
-    ("craft-miniature-tokusatsu", "pixel-art"),
-    ("retro-newspaper", "collage"),
-    ("retro-printmaking", "line-art"),
-    ("retro-halftone", "pixel-art"),
-    ("retro-vhs", "film-grain"),
-    ("retro-crt-vector", "hud-fui"),
-    ("retro-lightleak", "film-grain"),
-    ("graphic-wabi-sabi", "ink-wash"),
-    ("graphic-memphis", "bauhaus"),
-    ("graphic-brutalist", "flat-vector"),
-    ("graphic-swiss", "bauhaus"),
-    ("graphic-infographic", "flat-vector"),
-    ("graphic-transit", "flat-vector"),
-    ("graphic-blueprint", "line-art"),
-    ("graphic-meme", "sticker-explainer"),
-    ("experimental-mixed-media", "collage"),
-    ("experimental-dreamcore", "aurora-glass"),
-    ("experimental-glitch", "neon-cyber"),
-    ("experimental-cctv-dv", "rain-night"),
-    ("experimental-soft-focus", "warm-memory"),
-    ("experimental-game-cg", "hud-fui"),
-];
-
 pub fn style_frame_path(style_id: &str) -> Option<PathBuf> {
-    image_path("style-frames", style_id).or_else(|| {
-        STYLE_FRAME_ALIASES
-            .iter()
-            .find_map(|(alias, source)| (*alias == style_id).then_some(*source))
-            .and_then(|source| image_path("style-frames", source))
-    })
+    image_path("style-frames", style_id)
 }
 
 pub fn character_thumbnail_path(character_id: &str) -> Option<PathBuf> {
@@ -156,6 +69,15 @@ mod tests {
 
     #[test]
     fn bundled_real_images_resolve_for_builtin_cards() {
+        let catalog =
+            crate::styles::StyleCatalog::from_yaml(crate::styles::EMBEDDED_STYLES).unwrap();
+        for style in catalog.styles() {
+            assert!(
+                style_frame_path(&style.id).is_some(),
+                "风格卡 {} 缺少独立随包参考图",
+                style.id
+            );
+        }
         assert!(style_frame_path("flat-vector").is_some());
         assert!(style_frame_path("film-35mm").is_some());
         assert!(style_frame_path("experimental-game-cg").is_some());

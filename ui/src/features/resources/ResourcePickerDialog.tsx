@@ -22,6 +22,7 @@ type Props = {
 	emptyText?: string;
 	onClose: () => void;
 	onConfirm: (ids: string[]) => void;
+	onUse?: (id: string) => void;
 };
 
 /** 风格卡、角色卡与工程图片共用的选择弹窗；选择动作只在这个弹窗内完成。 */
@@ -37,6 +38,7 @@ export function ResourcePickerDialog({
 	emptyText = "没有可选择的条目",
 	onClose,
 	onConfirm,
+	onUse,
 }: Props) {
 	const [query, setQuery] = useState("");
 	const [draft, setDraft] = useState<string[]>(selectedIds);
@@ -131,33 +133,47 @@ export function ResourcePickerDialog({
 						aria-label={`搜索${title}`}
 					/>
 				</div>
-				<div
-					className="resource-picker-grid"
-					role="listbox"
-					aria-multiselectable={multiple}
-				>
+				<div className="resource-picker-grid">
 					{visible.map((item) => {
 						const active = draft.includes(item.id);
 						return (
-							<button
-								type="button"
+							<div
 								key={item.id}
 								className={`resource-picker-card${active ? " active" : ""}`}
-								aria-label={item.name}
-								aria-pressed={active}
-								disabled={item.disabled}
-								onClick={() => toggle(item)}
 							>
-								<span className="resource-picker-visual">{item.visual}</span>
-								<span className="resource-picker-copy">
-									<strong>{item.name}</strong>
-									{item.description ? <small>{item.description}</small> : null}
-									{item.meta ? <em>{item.meta}</em> : null}
-								</span>
-								<span className="resource-picker-check" aria-hidden="true">
-									{active ? "✓" : ""}
-								</span>
-							</button>
+								<button
+									type="button"
+									className="resource-picker-card-main"
+									aria-label={item.name}
+									aria-pressed={active}
+									disabled={item.disabled}
+									onClick={() => toggle(item)}
+								>
+									<span className="resource-picker-visual">{item.visual}</span>
+									<span className="resource-picker-copy">
+										<strong>{item.name}</strong>
+										{item.description ? (
+											<small>{item.description}</small>
+										) : null}
+										{item.meta ? <em>{item.meta}</em> : null}
+									</span>
+									<span className="resource-picker-check" aria-hidden="true">
+										{active ? "✓" : ""}
+									</span>
+								</button>
+								{onUse ? (
+									<button
+										type="button"
+										className="primary resource-picker-use"
+										data-testid={`resource-picker-use-${item.id}`}
+										aria-label={`使用 ${item.name}`}
+										disabled={item.disabled}
+										onClick={() => onUse(item.id)}
+									>
+										使用
+									</button>
+								) : null}
+							</div>
 						);
 					})}
 					{visible.length === 0 ? <p className="muted">{emptyText}</p> : null}

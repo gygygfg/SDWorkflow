@@ -95,6 +95,8 @@ pub fn install_and_launch(source_draft: &Path, requested_name: &str) -> Result<S
 
 #[cfg(windows)]
 fn activate_installed_draft(draft_name: &str) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+
     let helper = crate::system_files::locate_service_helper()
         .ok_or_else(|| "找不到同目录的 sdwd.exe，无法自动点开剪映草稿".to_string())?;
     let output = Command::new(&helper)
@@ -104,6 +106,7 @@ fn activate_installed_draft(draft_name: &str) -> Result<(), String> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
+        .creation_flags(0x0800_0000)
         .output()
         .map_err(|error| format!("调用剪映自动打开助手失败：{error}"))?;
     if output.status.success() {
@@ -227,6 +230,11 @@ pub fn launch_draft(draft_dir: &Path, app: &Path) -> Result<(), String> {
     command.args(args);
     if !is_macos_app(app) {
         command.current_dir(draft_dir);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
     }
     command
         .stdin(Stdio::null())

@@ -1023,6 +1023,59 @@ async fn audio_and_video_jobs_are_accepted() {
         assert_eq!(job["state"], "queued");
     }
 
+    // 图生视频直接建作业：首帧/末帧参数都可以传图片 ID 或视频 ID，系统执行时自动抽帧。
+    let resp = router
+        .clone()
+        .oneshot(post_json(
+            "/api/v1/jobs",
+            json!({
+                "project_id": project_id,
+                "kind": "video",
+                "input": {
+                    "prompt": "承接上个镜头继续",
+                    "first_frame_asset_id": "0190f000-0000-7000-8000-000000000011",
+                    "last_frame_asset_id": "0190f000-0000-7000-8000-000000000012"
+                }
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let video_job = json_body(resp).await["data"].clone();
+    assert_eq!(video_job["state"], "queued");
+    assert_eq!(
+        video_job["input"]["first_frame_asset_id"],
+        "0190f000-0000-7000-8000-000000000011"
+    );
+    assert_eq!(
+        video_job["input"]["last_frame_asset_id"],
+        "0190f000-0000-7000-8000-000000000012"
+    );
+
+    // 图生图直接建作业：asset_id 可传任意版本素材 ID 作为模板底图。
+    let resp = router
+        .clone()
+        .oneshot(post_json(
+            "/api/v1/jobs",
+            json!({
+                "project_id": project_id,
+                "kind": "image",
+                "input": {
+                    "prompt": "换成雪景",
+                    "asset_id": "0190f000-0000-7000-8000-000000000021"
+                }
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let image_job = json_body(resp).await["data"].clone();
+    assert_eq!(image_job["state"], "queued");
+    assert_eq!(
+        image_job["input"]["asset_id"],
+        "0190f000-0000-7000-8000-000000000021"
+    );
+
     // ASR 作业只需要音频素材 id，不需要 prompt。
     let resp = router
         .clone()
@@ -2815,6 +2868,23 @@ async fn agent_chat_without_model_is_503_and_missing_session_is_404() {
         .unwrap();
     let project = create_project(&router, "agent-no-model").await;
     let project_id = project["id"].as_str().unwrap();
+    let parsed_project_id = project_id.parse().unwrap();
+    state
+        .config
+        .set(
+            "models",
+            "video",
+            ConfigScope::Project,
+            Some(parsed_project_id),
+            json!({
+                "provider": "ark",
+                "base_url": "https://ark.cn-beijing.volces.com/api/v3",
+                "model": "unavailable-video-model",
+                "api_key_env": "SDW_TEST_DEFINITELY_MISSING_KEY",
+                "enabled": true
+            }),
+        )
+        .unwrap();
     let resp = router
         .clone()
         .oneshot(post_json(
@@ -2929,8 +2999,8 @@ async fn agent_session_delete_cascades_messages_and_model_config_is_sql_operable
             &json!({
                 "action": "model_config_set",
                 "role": "text",
-                "provider": "ark",
-                "base_url": "https://ark.example/v1",
+                "provider": "openai_compatible",
+                "base_url": "http://127.0.0.1:9001/v1",
                 "model": "doubao-agent",
                 "enabled": true,
                 "timeout_secs": 90
@@ -2958,6 +3028,76 @@ async fn agent_session_delete_cascades_messages_and_model_config_is_sql_operable
 }
 
 #[tokio::test]
+async fn agent_views_hide_models_runtime_marked_unavailable() {
+    let (_router, state) = app();
+    let project = state
+        .projects
+        .create(sdw_app::project::NewProject {
+            name: "agent-runtime-model-availability".into(),
+            root_path: "/tmp/agent-runtime-model-availability".into(),
+        })
+        .unwrap();
+    let base_url = "http://127.0.0.1:9001/v1";
+    state
+        .config
+        .set(
+            "models",
+            "text",
+            ConfigScope::Project,
+            Some(project.id),
+            json!({
+                "provider": "openai_compatible",
+                "base_url": base_url,
+                "model": "runtime-blocked",
+                "enabled": true
+            }),
+        )
+        .unwrap();
+    assert!(state.model_availability.record_failure(
+        "openai_compatible",
+        Some(base_url),
+        "runtime-blocked",
+        "ModelNotOpen",
+    ));
+    let tools = ToolRegistry::new(
+        state.projects.clone(),
+        state.jobs.clone(),
+        state.prompts.clone(),
+        state.config.clone(),
+        state.db.clone(),
+        &state.home,
+    )
+    .with_model_availability(state.model_availability.clone());
+
+    let resolved = tools
+        .execute(
+            &project.id,
+            "workspace",
+            &json!({
+                "action": "config_resolve",
+                "kind": "models",
+                "name": "text"
+            }),
+        )
+        .unwrap();
+    assert_eq!(resolved["available"], false);
+    assert!(resolved["value"].is_null());
+
+    let rows = tools
+        .execute(
+            &project.id,
+            "workspace",
+            &json!({
+                "action": "query",
+                "table": "model_config",
+                "filters": {"role": "text"}
+            }),
+        )
+        .unwrap();
+    assert_eq!(rows["row_count"], 0);
+}
+
+#[tokio::test]
 async fn agent_workspace_uses_copy_validation_and_revisable_jobs() {
     let (_router, state) = app();
     let project = state
@@ -2980,7 +3120,8 @@ async fn agent_workspace_uses_copy_validation_and_revisable_jobs() {
             ConfigScope::Project,
             Some(project_id),
             json!({
-                "provider": "ark",
+                "provider": "openai_compatible",
+                "base_url": "http://127.0.0.1:9001/v1",
                 "model": "old-model",
                 "api_key": "must-stay-local"
             }),
@@ -3033,6 +3174,10 @@ assert all(not name.startswith("project_") for name in tables), tables
 for table in tables:
     columns = [row[1] for row in connection.execute(f'PRAGMA table_info("{table}")')]
     assert "project_id" not in columns and "scope" not in columns, (table, columns)
+model_roles = [row[0] for row in connection.execute(
+    "SELECT role FROM model_config ORDER BY role"
+)]
+assert model_roles == ["text"], model_roles
 connection.execute(
     "INSERT INTO episode (id, number, title, summary, status, created_at, updated_at) "
     "VALUES ('agent-episode-9', 9, '第九集', '', 'planned', 1, 1)"
@@ -3097,6 +3242,42 @@ connection.commit()
         })
         .unwrap();
     assert_eq!(count, 0, "任一表校验失败必须整批回滚");
+
+    let rejected_model = tools
+        .execute(
+            &project_id,
+            "python_run",
+            &json!({
+                "code": r#"
+import os, sqlite3
+connection = sqlite3.connect(os.environ["SDW_DATABASE"])
+connection.execute(
+    "INSERT INTO model_config "
+    "(role, provider, base_url, model, key_env, enabled, timeout_secs, options_json, updated_at) "
+    "VALUES ('video', 'ark', 'https://ark.cn-beijing.volces.com/api/v3', "
+    "'unavailable-video-model', 'SDW_TEST_DEFINITELY_MISSING_KEY', 1, 60, '{}', 1)"
+)
+connection.commit()
+"#,
+                "timeout_ms": 5_000
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(rejected_model.contains("不可用模型"), "{rejected_model}");
+    assert!(rejected_model.contains("未合并"), "{rejected_model}");
+    let unavailable_video_count = state
+        .db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM model_config \
+                 WHERE role = 'video' AND project_id = ?1",
+                [project_id.to_string()],
+                |row| row.get::<_, i64>(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(unavailable_video_count, 0);
 
     let shell = tools
         .execute(
@@ -3166,6 +3347,69 @@ connection.commit()
         state.jobs.get(old_id).unwrap().state,
         sdw_domain::job::JobState::Cancelled
     );
+
+    // Agent 创建媒体作业可用统一参数并可选指定模型/渠道；不指定时自动路由。
+    let video = tools
+        .execute(
+            &project_id,
+            "job",
+            &json!({
+                "action": "create",
+                "kind": "video",
+                "prompt": "海边日落，镜头缓慢推进",
+                "width": 1280,
+                "height": 720,
+                "duration_s": 5,
+                "fps": 24,
+                "count": 2,
+                "seed": 42,
+                "negative": "模糊",
+                "aspect_ratio": "16:9",
+                "generate_audio": false,
+                "watermark": true,
+                "prompt_extend": false,
+                "first_frame_asset_id": "01900000-0000-7000-8000-000000000201",
+                "provider": "minimax",
+                "model": "MiniMax-H3"
+            }),
+        )
+        .unwrap();
+    let input = &video["job"]["input"];
+    assert_eq!(input["width"], 1280);
+    assert_eq!(input["height"], 720);
+    assert_eq!(input["duration_s"], 5.0);
+    assert_eq!(input["fps"], 24);
+    assert_eq!(input["count"], 2);
+    assert_eq!(input["seed"], 42);
+    assert_eq!(input["negative"], "模糊");
+    assert_eq!(input["aspect_ratio"], "16:9");
+    assert_eq!(input["generate_audio"], false);
+    assert_eq!(input["watermark"], true);
+    assert_eq!(input["prompt_extend"], false);
+    assert_eq!(
+        input["first_frame_asset_id"],
+        "01900000-0000-7000-8000-000000000201"
+    );
+    assert_eq!(input["provider"], "minimax");
+    assert_eq!(input["model"], "MiniMax-H3");
+
+    let auto_video = tools
+        .execute(
+            &project_id,
+            "job",
+            &json!({
+                "action": "create",
+                "kind": "video",
+                "prompt": "雨夜街景，镜头拉远",
+                "width": 1280,
+                "height": 720,
+                "duration_s": 5
+            }),
+        )
+        .unwrap();
+    let auto_input = &auto_video["job"]["input"];
+    assert!(auto_input.get("provider").is_none());
+    assert!(auto_input.get("model").is_none());
 }
 
 #[tokio::test]
@@ -4498,6 +4742,135 @@ async fn review_writes_label_and_note() {
     assert_eq!(notes["data"][2]["note"], "");
     assert_eq!(notes["data"][2]["parameters"]["width"], 1280);
     assert_eq!(notes["data"][2]["parameters"]["prompt"], "fix hands");
+}
+
+#[tokio::test]
+async fn review_rework_queues_job_with_original_model_and_selected_version() {
+    let (router, state) = app();
+    let project = create_project(&router, "rework-queue").await;
+    let project_id: sdw_domain::ids::ProjectId = project["id"].as_str().unwrap().parse().unwrap();
+    let resp = router
+        .clone()
+        .oneshot(post_bytes(
+            &format!("/api/v1/projects/{}/assets?filename=rework.png", project_id),
+            PNG_2X2_RED,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let asset_id: sdw_domain::ids::AssetId = json_body(resp).await["data"]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    let source = state
+        .jobs
+        .create_internal(sdw_app::job::NewJob {
+            project_id,
+            kind: sdw_domain::job::JobKind::Image,
+            input: json!({
+                "prompt": "雨夜天台上的原创画面",
+                "provider": "ark",
+                "model": "doubao-seedream-5-0-pro-260628",
+                "width": 1024,
+                "height": 1024,
+                "seed": 111
+            }),
+        })
+        .unwrap();
+    let source_session = source.input["prompt_session_id"].clone();
+    state
+        .assets
+        .add_system_labels(
+            asset_id,
+            "generation",
+            &[
+                ("job_id".into(), source.id.to_string()),
+                ("provider".into(), "ark".into()),
+                ("model".into(), "doubao-seedream-5-0-pro-260628".into()),
+                ("width".into(), "1024".into()),
+                ("height".into(), "1024".into()),
+                ("seed".into(), "111".into()),
+            ],
+        )
+        .unwrap();
+
+    let resp = router
+        .clone()
+        .oneshot(post_json(
+            &format!("/api/v1/assets/{asset_id}/review"),
+            json!({
+                "action": "rework",
+                "note": "改成更紧的竖构图",
+                "parameters": {
+                    "provider": "should-not-switch",
+                    "model": "should-not-switch",
+                    "width": 768,
+                    "seed": 999
+                }
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(json_body(resp).await["data"]["review_state"], "rework");
+
+    let jobs = state.jobs.list(Some(project_id), 10, None).unwrap().items;
+    let queued = jobs
+        .iter()
+        .find(|job| job.id != source.id)
+        .expect("rework 应创建新的修改作业");
+    assert_eq!(queued.state, sdw_domain::job::JobState::Queued);
+    assert_eq!(queued.kind, sdw_domain::job::JobKind::Image);
+    assert_eq!(queued.input["provider"], "ark");
+    assert_eq!(queued.input["model"], "doubao-seedream-5-0-pro-260628");
+    assert_eq!(queued.input["width"], 768);
+    assert_eq!(queued.input["seed"], 999);
+    assert_eq!(queued.input["revision_of"], source.id.to_string());
+    assert_eq!(queued.input["revision_asset_id"], asset_id.to_string());
+    assert_eq!(queued.input["revision_request"], "改成更紧的竖构图");
+    assert_eq!(queued.input["prompt_session_id"], source_session);
+
+    // 素材已经是 rework 状态时再次提交修改，也必须新建修订作业而不是 409。
+    let resp = router
+        .clone()
+        .oneshot(post_json(
+            &format!("/api/v1/assets/{asset_id}/review"),
+            json!({
+                "action": "rework",
+                "note": "再收紧一点",
+                "parameters": { "width": 960 }
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let jobs = state.jobs.list(Some(project_id), 10, None).unwrap().items;
+    let revisions: Vec<_> = jobs.iter().filter(|job| job.id != source.id).collect();
+    assert_eq!(revisions.len(), 2, "重复修改应各自生成一个修订作业");
+    let second = revisions
+        .iter()
+        .find(|job| job.input["revision_request"] == "再收紧一点")
+        .expect("应创建第二次修改作业");
+    assert_eq!(second.state, sdw_domain::job::JobState::Queued);
+    assert_eq!(second.input["width"], 960);
+    assert_eq!(second.input["revision_asset_id"], asset_id.to_string());
+
+    let resp = router
+        .clone()
+        .oneshot(get(&format!("/api/v1/jobs?project_id={project_id}")))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    assert!(body["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|job| job["id"] == queued.id.to_string()
+            && job["state"] == "queued"
+            && job["input"]["revision_request"] == "改成更紧的竖构图"));
 }
 
 #[tokio::test]
@@ -6972,6 +7345,12 @@ async fn provider_catalog_auto_loads_cached_models_and_types() {
         },
     );
     sdw_adapters::provider_catalog::save_provider_model_cache(&path, &cache).unwrap();
+    assert!(state.model_availability.record_failure(
+        "bailian",
+        Some("https://dashscope.aliyuncs.com/compatible-mode/v1"),
+        "qwen-vl-max",
+        "ModelNotOpen",
+    ));
 
     let resp = router
         .oneshot(get("/api/v1/providers/catalog"))
@@ -6992,6 +7371,9 @@ async fn provider_catalog_auto_loads_cached_models_and_types() {
     assert_eq!(model["model_type"], "vision");
     assert_eq!(model["call_method"], "chat_completions");
     assert_eq!(model["capabilities"], json!(["text", "vision"]));
+    assert_eq!(model["available"], false);
+    assert_eq!(model["availability_reason"], "ModelNotOpen");
+    assert!(model["availability_checked_at"].as_i64().is_some());
 }
 
 #[tokio::test]
@@ -8563,11 +8945,12 @@ async fn builtin_and_scoped_resource_libraries_work() {
         json!({
             "scope": "project",
             "project_id": project_id,
-            "card": { "name": "工程特效", "prompt": "白光闪入" }
+            "card": { "name": "工程特效", "renderer": "fade" }
         }),
     )
     .await;
     assert_eq!(effect["scope"], "project");
+    assert_eq!(effect["renderer"], "fade");
     let effect_id = effect["id"].as_str().unwrap().to_string();
 
     // 全局自定义资源：应同时出现在全局列表与工程继承列表里。
@@ -8604,10 +8987,11 @@ async fn builtin_and_scoped_resource_libraries_work() {
         "/api/v1/effects".into(),
         json!({
             "scope": "global",
-            "card": { "name": "全局特效", "prompt": "柔和缩放" }
+            "card": { "name": "全局特效", "renderer": "freeze_zoom" }
         }),
     )
     .await;
+    assert_eq!(global_effect["renderer"], "freeze_zoom");
     let global_effect_id = global_effect["id"].as_str().unwrap().to_string();
 
     let project_workflows = get_list(format!(

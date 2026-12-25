@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::DomainError;
 use crate::ids::ProjectId;
+use crate::timeline::{validate_effect_params, validate_effect_template_id};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -73,10 +74,8 @@ pub struct EffectTemplate {
     pub category: String,
     #[serde(default)]
     pub summary: String,
-    #[serde(default)]
-    pub prompt: String,
-    #[serde(default)]
-    pub negative: String,
+    #[serde(default = "default_effect_renderer")]
+    pub renderer: String,
     #[serde(default)]
     pub tags: Vec<String>,
     #[serde(default)]
@@ -92,22 +91,13 @@ pub struct EffectTemplate {
     pub updated_at: i64,
 }
 
+fn default_effect_renderer() -> String {
+    "fade".into()
+}
+
 impl EffectTemplate {
     pub fn validate(&self) -> Result<(), DomainError> {
-        let id = self.id.trim();
-        if id.is_empty() || id.chars().count() > 80 {
-            return Err(DomainError::validation(
-                "特效模板 id 不能为空且不超过 80 字",
-            ));
-        }
-        if !id
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
-        {
-            return Err(DomainError::validation(
-                "特效模板 id 只能包含字母数字、点、下划线和短横线",
-            ));
-        }
+        validate_effect_template_id(&self.id)?;
         let name = self.name.trim();
         if name.is_empty() {
             return Err(DomainError::validation("特效模板名称不能为空"));
@@ -115,12 +105,7 @@ impl EffectTemplate {
         if name.chars().count() > 80 {
             return Err(DomainError::validation("特效模板名称最多 80 字"));
         }
-        if self.prompt.chars().count() > 8000 || self.negative.chars().count() > 2000 {
-            return Err(DomainError::validation("特效模板提示词过长"));
-        }
-        if !self.params.is_object() {
-            return Err(DomainError::validation("特效模板 params 必须是 JSON 对象"));
-        }
+        validate_effect_params(self.renderer.trim(), &self.params)?;
         self.scope.validate_project(self.project_id)
     }
 }
@@ -148,8 +133,7 @@ mod tests {
             name: "干净淡入淡出".into(),
             category: "transition".into(),
             summary: String::new(),
-            prompt: "淡入淡出".into(),
-            negative: String::new(),
+            renderer: "fade".into(),
             tags: vec!["transition".into()],
             params: serde_json::json!({"duration_ms": 400}),
             scope: ResourceScope::Global,
@@ -161,5 +145,9 @@ mod tests {
         let mut bad = template;
         bad.id = "../bad".into();
         assert!(bad.validate().is_err());
+        let mut bad_renderer = bad;
+        bad_renderer.id = "fade-clean".into();
+        bad_renderer.renderer = "ask_ai".into();
+        assert!(bad_renderer.validate().is_err());
     }
 }

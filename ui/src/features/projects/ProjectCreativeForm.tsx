@@ -1,8 +1,11 @@
 import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 
-import { charactersApi } from "../../shared/api/characters";
-import { stylesApi } from "../../shared/api/styles";
+import {
+	charactersApi,
+	charactersQueryKey,
+} from "../../shared/api/characters";
+import { stylesApi, stylesQueryKey } from "../../shared/api/styles";
 import type { ProjectCreative } from "../../shared/api/types";
 import { CharacterThumb } from "../characters/CharacterPanel";
 import { ResourcePickerDialog } from "../resources/ResourcePickerDialog";
@@ -337,11 +340,19 @@ export function ProjectCreativeForm({
 	};
 
 	const styles = useQuery({
-		queryKey: ["styles", "creative", projectId ?? "global"],
-		queryFn: () => stylesApi.list(projectId ?? null),
+		queryKey: stylesQueryKey(projectId, projectId ? "project" : "global"),
+		queryFn: () =>
+			stylesApi.list(projectId ?? null, projectId ? "project" : "global"),
 	});
+	const openStylePicker = () => {
+		setPicker("style");
+		void styles.refetch();
+	};
 	const characters = useQuery({
-		queryKey: ["characters", "creative", projectId ?? "global"],
+		queryKey: charactersQueryKey(
+			projectId,
+			projectId ? "project" : "global",
+		),
 		queryFn: () =>
 			charactersApi.listLibrary(
 				projectId
@@ -349,6 +360,10 @@ export function ProjectCreativeForm({
 					: { scope: "global" },
 			),
 	});
+	const openCharacterPicker = () => {
+		setPicker("characters");
+		void characters.refetch();
+	};
 	const styleRows = styles.data?.data ?? [];
 	const characterRows = characters.data?.data ?? [];
 	const selectedStyleId = value.visual_style_id ?? "";
@@ -388,7 +403,7 @@ export function ProjectCreativeForm({
 							className="ghost small"
 							data-guide-id="creative-style-select"
 							data-testid="creative-pick-style"
-							onClick={() => setPicker("style")}
+							onClick={openStylePicker}
 						>
 							选择风格卡
 						</button>
@@ -469,7 +484,7 @@ export function ProjectCreativeForm({
 							type="button"
 							className="ghost small"
 							data-testid="creative-pick-characters"
-							onClick={() => setPicker("characters")}
+							onClick={openCharacterPicker}
 						>
 							选择角色卡
 						</button>
@@ -593,6 +608,10 @@ export function ProjectCreativeForm({
 				selectedIds={selectedStyleId ? [selectedStyleId] : []}
 				emptyText="还没有风格卡，可在配置 → 风格卡新增。"
 				onClose={() => setPicker(null)}
+				onUse={(id) => {
+					patch("visual_style_id", id);
+					setPicker(null);
+				}}
 				onConfirm={(ids) => {
 					patch("visual_style_id", ids[0] ?? "");
 					setPicker(null);

@@ -3009,6 +3009,13 @@ export interface components {
             turnaround_asset_ids?: components["schemas"]["AssetId"][];
             wardrobe?: string;
         };
+        ClipEffect: {
+            /** Format: int64 */
+            duration_ms: number;
+            kind: components["schemas"]["EffectKind"];
+            params?: Record<string, never>;
+            template_id?: string | null;
+        };
         /**
          * @description 叠加轨（第二条及以后的视频轨）的画面变换。
          *
@@ -3318,6 +3325,11 @@ export interface components {
             provider: string;
         };
         DiscoveredModelResponse: {
+            /** Format: int64 */
+            availability_checked_at?: number | null;
+            availability_reason?: string | null;
+            /** @description 生产运行期真实调用结论；`None` 表示尚未实际调用。 */
+            available?: boolean | null;
             call_method: string;
             capabilities: string[];
             /** @description 输入 × 输出的完整二部图组合，例如 `text->image`。 */
@@ -3346,13 +3358,14 @@ export interface components {
             /** @description 讨论结束后是否让主持人总结。 */
             synthesis?: boolean;
         };
+        /** @enum {string} */
+        EffectKind: "fade" | "whip_pan" | "freeze_zoom" | "title_pop";
         EffectTemplateInput: {
             category?: string;
             id?: string | null;
             name: string;
-            negative?: string;
             params?: Record<string, never>;
-            prompt?: string;
+            renderer?: string;
             summary?: string;
             tags?: string[];
         };
@@ -3363,11 +3376,10 @@ export interface components {
             created_at: number;
             id: string;
             name: string;
-            negative: string;
             params: Record<string, never>;
             project_id?: null | components["schemas"]["ProjectId"];
-            prompt: string;
             readonly: boolean;
+            renderer: string;
             scope: components["schemas"]["ResourceScope"];
             summary: string;
             tags: string[];
@@ -4375,6 +4387,7 @@ export interface components {
             asset_id?: null | components["schemas"]["AssetId"];
             /** Format: int64 */
             duration_ms: number;
+            effect?: null | components["schemas"]["ClipEffect"];
             /** @description 关闭后保留在时间轴上，但预览和导出会跳过。 */
             enabled?: boolean;
             /** Format: int64 */

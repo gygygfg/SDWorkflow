@@ -143,6 +143,11 @@ fn configure_headless_temp_dir() {
     }
     let mut command = std::process::Command::new(&exe);
     command.args(std::env::args_os().skip(1));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -769,6 +774,12 @@ mod tests {
     #[test]
     fn asset_drag_preview_is_a_compact_thumbnail_without_label() {
         let mut state = fixture();
+        state
+            .assets
+            .iter_mut()
+            .find(|asset| asset.id == "a1")
+            .expect("a1 fixture")
+            .review_state = "approved".into();
         state.tab = Tab::Editor;
         let mut rt = Runtime::new(state, crate::ui::view, (390.0, 844.0), Env::new(true, 1.0));
         rt.frame(0.0);
@@ -1126,6 +1137,40 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert!(!rt.state.creative_editor_open);
         assert!(rt.find("creative-dialog-box").is_none());
+    }
+
+    #[test]
+    fn creative_style_picker_merges_visible_cards_and_supports_one_click_use() {
+        let mut s = fixture();
+        s.tab = Tab::Config;
+        s.config_cat = ConfigCat::Creative;
+        s.creative_editor_open = true;
+        s.global_styles = vec![serde_json::json!({
+            "id": "style-global",
+            "name": "全局风格",
+            "summary": "全局数据库中的风格卡",
+            "family": "graphic",
+            "scope": "global",
+            "has_frame": true
+        })];
+        s.open_resource_picker(ResourcePickerTarget::CreativeStyle);
+        let pixel = rune::Pixels::from_rgba(2, 2, [90u8, 120, 220, 255].repeat(4));
+        s.thumbnails
+            .insert(State::style_frame_key("style-global"), pixel);
+        let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        assert!(rt.find("resource-picker-item-style1").is_some());
+        assert!(rt.find("resource-picker-item-style-global").is_some());
+        assert!(rt.find("resource-picker-use-style-global").is_some());
+        assert!(rt.find("resource-picker-thumb-style-global").is_some());
+
+        rt.click("resource-picker-use-style-global");
+        rt.frame(1.0 / 60.0);
+
+        assert_eq!(rt.state.creative_style_id.as_deref(), Some("style-global"));
+        assert_eq!(rt.state.resource_picker, None);
+        assert!(rt.find("resource-picker-box").is_none());
     }
 
     #[test]
@@ -2242,6 +2287,11 @@ mod tests {
     fn review_and_editor_render_image_thumbnails_and_review_opens_large_preview() {
         let pixel = || rune::Pixels::from_rgba(2, 2, [255u8, 90, 40, 255].repeat(4));
         let mut s = fixture();
+        s.assets
+            .iter_mut()
+            .find(|asset| asset.id == "a1")
+            .expect("a1 fixture")
+            .review_state = "approved".into();
         s.tab = Tab::Review;
         s.review_filter = 0;
         s.thumbnails.insert("a1".into(), pixel());
@@ -2280,6 +2330,10 @@ mod tests {
 
         rt.click("tab-editor");
         rt.frame(0.0);
+        assert!(
+            rt.find("asset-a3").is_none(),
+            "未通过素材不应出现在剪辑素材库"
+        );
         rt.click("asset-a1");
         rt.frame(0.0);
         assert!(rt.find("asset-thumb-a1").is_some());
@@ -2367,11 +2421,20 @@ mod tests {
         assert_eq!(rt.state.review_rework_ids, vec!["a1-v2".to_string()]);
         assert!(rt.find("review-rework-version-1").is_some());
         assert!(rt.find("review-rework-version-2").is_some());
+        assert!(
+            rt.find("review-rework-thumb-a1-v2").is_some(),
+            "修改素材弹窗应显示当前版本缩略图"
+        );
 
         rt.click("review-rework-version-1");
         rt.frame(0.0);
         assert_eq!(rt.state.review_rework_ids, vec!["a1".to_string()]);
         assert_eq!(rt.state.review_detail_id.as_deref(), Some("a1"));
+        assert!(
+            rt.find("review-rework-thumb-a1").is_some(),
+            "切换版本后缩略图应跟随 V1"
+        );
+        assert!(rt.find("review-rework-thumb-a1-v2").is_none());
     }
 
     #[test]
@@ -2807,12 +2870,14 @@ mod tests {
 
     #[test]
     fn dragging_asset_into_agent_composer_inserts_reference() {
-        let mut rt = Runtime::new(
-            fixture(),
-            crate::ui::view,
-            (1440.0, 900.0),
-            Env::new(true, 1.0),
-        );
+        let mut state = fixture();
+        state
+            .assets
+            .iter_mut()
+            .find(|asset| asset.id == "a1")
+            .expect("a1 fixture")
+            .review_state = "approved".into();
+        let mut rt = Runtime::new(state, crate::ui::view, (1440.0, 900.0), Env::new(true, 1.0));
         rt.frame(0.0);
         let (sx, sy) = rt.find("asset-a1").expect("asset item");
         rt.pointer_down(sx, sy);
@@ -2830,6 +2895,56 @@ mod tests {
             rt.state.agent_input.text.contains("[素材: a1.png (a1)]"),
             "input={:?}",
             rt.state.agent_input.text
+        );
+    }
+
+    #[test]
+    fn dragging_review_asset_into_agent_composer_inserts_reference() {
+        let mut state = fixture();
+        state.tab = Tab::Review;
+        let mut rt = Runtime::new(state, crate::ui::view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let card = rect_of(&rt, "review-card-a1");
+        let sx = card[0] + card[2] * 0.5;
+        let sy = card[1] + card[3] * 0.5;
+        rt.pointer_down(sx, sy);
+        rt.pointer_move(sx + 18.0, sy);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.is_app_dragging(), "审阅素材应进入应用内拖拽");
+        let (dx, dy) = rt.find("agent-composer").expect("agent composer");
+        rt.pointer_move(dx, dy);
+        rt.frame(2.0 / 60.0);
+        rt.pointer_up(dx, dy);
+        rt.frame(3.0 / 60.0);
+        assert!(!rt.is_app_dragging());
+        assert!(
+            rt.state.agent_input.text.contains("[素材: a1.png (a1)]"),
+            "input={:?}",
+            rt.state.agent_input.text
+        );
+    }
+
+    #[test]
+    fn dropping_media_file_anywhere_requests_import_and_shows_overlay() {
+        let mut rt = Runtime::new(
+            fixture(),
+            crate::ui::view,
+            (1440.0, 900.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let path = std::path::PathBuf::from("/tmp/dropped-picture.png");
+        rt.drag_files(vec![path.clone()], Some((720.0, 420.0)));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.file_drop_over);
+        assert!(rt.find("global-file-drop-overlay").is_some());
+
+        rt.drop_files(vec![path], Some((720.0, 420.0)));
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.file_drop_over);
+        assert_eq!(
+            rt.state.toast.as_deref(),
+            Some("测试状态：动作未发送到服务")
         );
     }
 

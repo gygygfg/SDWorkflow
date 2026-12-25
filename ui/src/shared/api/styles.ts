@@ -7,6 +7,13 @@ import type {
 	StyleCardInput,
 } from "./types";
 
+export function stylesQueryKey(
+	projectId?: string | null,
+	scope?: ResourceScope,
+) {
+	return ["styles", scope ?? "all", projectId ?? null] as const;
+}
+
 export const stylesApi = {
 	list: (projectId?: string | null, scope?: ResourceScope) =>
 		api.get<List<StyleCard>>(

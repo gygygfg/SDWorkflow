@@ -23,7 +23,7 @@ const DISCOVERY_TIMEOUT_SECS: u64 = 15;
 pub const MODEL_CACHE_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 /// 抓取失败时的短缓存，避免每次打开页面都卡在失败的请求上。
 pub const MODEL_CACHE_ERROR_TTL_MS: i64 = 5 * 60 * 1000;
-const MODEL_CACHE_VERSION: u32 = 2;
+const MODEL_CACHE_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DefaultModel {
@@ -61,6 +61,12 @@ pub const PROVIDERS: [ProviderDefinition; 4] = [
                 model_type: "text",
                 call_method: "chat_completions",
                 note: "百炼轻量文本模型",
+            },
+            DefaultModel {
+                id: "qwen-image-2.0",
+                model_type: "image",
+                call_method: "images_generations",
+                note: "千问图像生成与编辑 2.0（支持文生图 / 图生图 / 图像编辑）",
             },
             DefaultModel {
                 id: "wan2.2-t2i-flash",
@@ -105,7 +111,7 @@ pub const PROVIDERS: [ProviderDefinition; 4] = [
                 note: "Seedream 5.0 Pro 高画质",
             },
             DefaultModel {
-                id: "doubao-seedream-4-0-260415",
+                id: "doubao-seedream-4-0-20260415",
                 model_type: "image",
                 call_method: "images_generations",
                 note: "Seedream 4.0 组图与分镜",
@@ -138,7 +144,7 @@ pub const PROVIDERS: [ProviderDefinition; 4] = [
         key_env: "MINIMAX_API_KEY",
         fallback_key_envs: &[],
         docs_url: "https://platform.minimaxi.com/document",
-        summary: "MiniMax 文本、语音与 Hailuo/H3 视频；视频走原生 v2 任务协议。",
+        summary: "MiniMax 文本、H3-Image 图片与 Hailuo/H3 视频；媒体走原生同步/异步协议。",
         default_models: &[
             DefaultModel {
                 id: "MiniMax-M3.1-Flash",
@@ -147,10 +153,22 @@ pub const PROVIDERS: [ProviderDefinition; 4] = [
                 note: "MiniMax 文本模型",
             },
             DefaultModel {
+                id: "MiniMax-H3-Image",
+                model_type: "image",
+                call_method: "images_generations",
+                note: "MiniMax H3-Image 文生图与图片编辑（原生 /v1/images）",
+            },
+            DefaultModel {
+                id: "MiniMax-H3-Image-Highspeed",
+                model_type: "image",
+                call_method: "images_generations",
+                note: "MiniMax H3-Image Highspeed 文生图与图片编辑",
+            },
+            DefaultModel {
                 id: "MiniMax-Hailuo-2.3-Fast",
                 model_type: "video",
-                call_method: "minimax_video_v2",
-                note: "Hailuo 视频生成（v2 异步任务）",
+                call_method: "minimax_video_v1",
+                note: "Hailuo 2.3 Fast 图生视频（v1 异步任务）",
             },
             DefaultModel {
                 id: "MiniMax-H3",
@@ -627,36 +645,41 @@ pub fn classify_model(provider: &str, id: &str, hints: &ModelHints<'_>) -> Class
     }
 
     // 3) 视频生成（先于图片，避免 wan2.2-i2v / t2v 因 "wan2" 被误判成文生图）。
-    if has_any(
-        &combined,
-        &[
-            "seedance",
-            "hailuo",
-            "minimax-h3",
-            "h3-",
-            "video",
-            "sora",
-            "veo",
-            "kling",
-            "i2v",
-            "t2v",
-            "flf2v",
-            "kf2v",
-            "text2video",
-            "text-to-video",
-        ],
-    ) || declared_says("video")
-        || metadata_says("video_generation")
-        || metadata_says("video-generation")
+    // MiniMax-H3-Image 虽然带 `h3-`，但它是图片模型，必须先排除。
+    let minimax_h3_image = provider_id == "minimax" && model.contains("h3-image");
+    if !minimax_h3_image
+        && (has_any(
+            &combined,
+            &[
+                "seedance",
+                "hailuo",
+                "minimax-h3",
+                "h3-",
+                "video",
+                "sora",
+                "veo",
+                "kling",
+                "i2v",
+                "t2v",
+                "flf2v",
+                "kf2v",
+                "text2video",
+                "text-to-video",
+            ],
+        ) || declared_says("video")
+            || metadata_says("video_generation")
+            || metadata_says("video-generation"))
     {
         push_cap("video");
         let method = match provider_id {
-            "minimax" => "minimax_video_v2",
+            "minimax" if model.contains("h3") => "minimax_video_v2",
+            "minimax" => "minimax_video_v1",
             "ark" => "ark_video_tasks",
             _ => "video_async",
         };
         let reason = match provider_id {
-            "minimax" => "MiniMax 视频模型走原生 v2 异步任务协议",
+            "minimax" if model.contains("h3") => "MiniMax H3 走原生 v2 异步任务协议",
+            "minimax" => "MiniMax Hailuo 走原生 v1 异步任务协议",
             "ark" => "火山方舟视频模型走 contents/generations/tasks 异步任务协议",
             _ => "模型名/元数据表明支持视频生成",
         };
@@ -724,12 +747,46 @@ pub fn classify_model(provider: &str, id: &str, hints: &ModelHints<'_>) -> Class
         ) || metadata_says("inpaint")
             || metadata_says("image_edit")
             || metadata_says("image-edit");
-        let (method, reason) = if edit {
+        // 火山方舟 Seedream 4.x / 5.x 的图生图与参考图编辑仍走
+        // `images/generations`（请求里带 `image` 字段），不是 OpenAI 的
+        // `images/edits`。这里必须把图片输入模态标出来，否则图生图作业在
+        // 路由阶段就会被误判成“未配置 models/image”。
+        let ark_seedream_reference =
+            provider_id == "ark" && (model.contains("seedream-4") || model.contains("seedream-5"));
+        // 阿里百炼 qwen-image 系列通过原生多模态接口支持参考图/图生图，
+        // 兼容层没有 images/edits；调用方式仍记为 images_generations，
+        // 实际由 BailianGateway 走 DashScope 原生协议。
+        let bailian_native_reference = provider_id == "bailian" && model.starts_with("qwen-image");
+        // MiniMax-H3-Image 通过 /v1/images/edits 支持参考图编辑，但路由调用方式
+        // 统一记 images_generations，由 MiniMaxGateway 按 media/edit_image 分发。
+        let minimax_image_reference = provider_id == "minimax" && model.contains("h3-image");
+        let native_reference =
+            ark_seedream_reference || bailian_native_reference || minimax_image_reference;
+        let supports_image_input = edit || native_reference;
+        let (method, reason) = if edit && !ark_seedream_reference {
             ("images_edits", "模型名/元数据表明支持图片编辑或局部重绘")
+        } else if ark_seedream_reference {
+            (
+                "images_generations",
+                "火山方舟 Seedream 支持参考图输入，图生图走 images/generations",
+            )
+        } else if bailian_native_reference {
+            (
+                "images_generations",
+                "阿里百炼 qwen-image 支持参考图输入，图生图走原生多模态接口",
+            )
+        } else if minimax_image_reference {
+            (
+                "images_generations",
+                "MiniMax-H3-Image 支持参考图输入，图生图走 /v1/images/edits",
+            )
         } else {
             ("images_generations", "模型名/元数据表明支持图片生成")
         };
-        let inputs = if edit {
+        if native_reference {
+            push_cap("image_edit");
+        }
+        let inputs = if supports_image_input {
             vec![ModelModality::Text, ModelModality::Image]
         } else {
             vec![ModelModality::Text]
@@ -1148,12 +1205,7 @@ pub async fn discover_models(
         }
         Err(message) => Some(message),
     };
-    let mut models: Vec<DiscoveredModel> = remote.into_values().collect();
-    for preset in preset_models(provider) {
-        if !models.iter().any(|model| model.id == preset.id) {
-            models.push(preset);
-        }
-    }
+    let mut models = merge_discovered_models(provider, remote.into_values().collect(), &error);
     models.sort_by(|a, b| {
         let source_rank = |source: &str| match source {
             "remote" => 0,
@@ -1176,6 +1228,24 @@ pub async fn discover_models(
         error,
         fetched_at,
     })
+}
+
+/// 在线列表成功时以供应商返回为准，不再把本地预设冒充成账号可用模型；
+/// 只有在列表接口失败或无 Key 时才用内建目录兜底展示。
+fn merge_discovered_models(
+    provider: &ProviderDefinition,
+    remote: Vec<DiscoveredModel>,
+    error: &Option<String>,
+) -> Vec<DiscoveredModel> {
+    let mut models = remote;
+    if error.is_some() {
+        for preset in preset_models(provider) {
+            if !models.iter().any(|model| model.id == preset.id) {
+                models.push(preset);
+            }
+        }
+    }
+    models
 }
 
 #[cfg(test)]
@@ -1236,7 +1306,15 @@ mod tests {
 
         let c = classify_model("minimax", "MiniMax-Hailuo-2.3-Fast", &ModelHints::default());
         assert_eq!(c.model_type, "video");
+        assert_eq!(c.call_method, "minimax_video_v1");
+        let c = classify_model("minimax", "MiniMax-H3", &ModelHints::default());
+        assert_eq!(c.model_type, "video");
         assert_eq!(c.call_method, "minimax_video_v2");
+        let c = classify_model("minimax", "MiniMax-H3-Image", &ModelHints::default());
+        assert_eq!(c.model_type, "image");
+        assert_eq!(c.call_method, "images_generations");
+        assert!(c.input_modalities.contains(&ModelModality::Image));
+        assert!(c.capabilities.iter().any(|cap| cap == "image_edit"));
 
         let c = classify_model("bailian", "paraformer-v2", &ModelHints::default());
         assert_eq!(c.model_type, "asr");
@@ -1264,6 +1342,30 @@ mod tests {
 
         let edit = classify_model("bailian", "qwen-image-edit", &ModelHints::default());
         assert_eq!(edit.capability_edges, vec!["text->image", "image->image"]);
+
+        let seedream = classify_model(
+            "ark",
+            "doubao-seedream-5-0-flash-260915",
+            &ModelHints::default(),
+        );
+        assert_eq!(seedream.call_method, "images_generations");
+        assert!(seedream.capabilities.iter().any(|cap| cap == "image_edit"));
+        assert_eq!(
+            seedream.input_modalities,
+            vec![ModelModality::Text, ModelModality::Image]
+        );
+        assert_eq!(
+            seedream.capability_edges,
+            vec!["text->image", "image->image"]
+        );
+
+        let qwen = classify_model("bailian", "qwen-image-2.0", &ModelHints::default());
+        assert_eq!(qwen.call_method, "images_generations");
+        assert!(qwen.capabilities.iter().any(|cap| cap == "image_edit"));
+        assert_eq!(
+            qwen.input_modalities,
+            vec![ModelModality::Text, ModelModality::Image]
+        );
 
         let text_to_video = classify_model("bailian", "wan2.2-t2v-plus", &ModelHints::default());
         assert_eq!(text_to_video.capability_edges, vec!["text->video"]);
@@ -1369,6 +1471,24 @@ mod tests {
         let models = raw_models_from_value(&result);
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].id, "qwen-flash");
+    }
+
+    #[test]
+    fn successful_remote_list_does_not_pad_unreturned_presets() {
+        let provider = find_provider("ark").unwrap();
+        let remote = vec![discovered_for_test(
+            provider,
+            "doubao-seedance-2-0-fast-260128",
+        )];
+        let models = merge_discovered_models(provider, remote, &None);
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "doubao-seedance-2-0-fast-260128");
+
+        let fallback = merge_discovered_models(provider, Vec::new(), &Some("timeout".into()));
+        assert!(fallback
+            .iter()
+            .any(|model| model.id == "doubao-seedream-5-0-pro-260628"));
+        assert!(fallback.iter().all(|model| model.source == "preset"));
     }
 
     #[tokio::test]
@@ -1500,5 +1620,31 @@ mod tests {
         std::fs::write(&path, b"{not-json").unwrap();
         assert!(load_provider_model_cache(&path).providers.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn discovered_for_test(provider: &ProviderDefinition, id: &str) -> DiscoveredModel {
+        let classified = classify_model(
+            provider.id,
+            id,
+            &ModelHints {
+                declared_type: None,
+                modalities: None,
+                capabilities: None,
+                owned_by: None,
+            },
+        );
+        DiscoveredModel {
+            id: id.to_string(),
+            model_type: classified.model_type,
+            call_method: classified.call_method,
+            confidence: classified.confidence,
+            reason: classified.reason,
+            capabilities: classified.capabilities,
+            input_modalities: classified.input_modalities,
+            output_modalities: classified.output_modalities,
+            capability_edges: classified.capability_edges,
+            needs_review: classified.needs_review,
+            source: "remote".into(),
+        }
     }
 }

@@ -13,10 +13,10 @@ use serde_json::Value;
 use crate::api::Action;
 use crate::app::{
     AGENT_INPUT_MAX_CHARS, ASSET_KINDS, AgentRunTrace, AssetDragPayload, CREATIVE_FIELDS,
-    ConfigCat, EPISODE_STATUSES, EditorView, JOB_FILTERS, JOB_KINDS, PHOTO_BRUSHES, PHOTO_COLORS,
-    PHOTO_TEXT_SIZES, PHOTO_TOOLS, PhotoTool, QUALITY_FILTERS, REVIEW_FILTERS,
-    ResourcePickerTarget, SOURCE_KINDS, STYLE_FAMILIES, State, Tab, TimelineDrag, TimelineDragMode,
-    TimelineTool, ToastTone, canonical_style_family, creative_field_presets,
+    ConfigCat, EFFECT_RENDERERS, EPISODE_STATUSES, EditorView, JOB_FILTERS, JOB_KINDS,
+    PHOTO_BRUSHES, PHOTO_COLORS, PHOTO_TEXT_SIZES, PHOTO_TOOLS, PhotoTool, QUALITY_FILTERS,
+    REVIEW_FILTERS, ResourcePickerTarget, SOURCE_KINDS, STYLE_FAMILIES, State, Tab, TimelineDrag,
+    TimelineDragMode, TimelineTool, ToastTone, canonical_style_family, creative_field_presets,
     default_style_image_models, default_style_video_models, style_family_label,
 };
 use crate::model::*;
@@ -1375,6 +1375,9 @@ fn review_thumbnail_button(
     let title = asset.file_name().to_string();
     let psd_preview = asset.rel_path.to_lowercase().ends_with(".psd");
     let is_video = asset.kind == "video";
+    let drag_id = asset.id.clone();
+    let drag_name = title.clone();
+    let drag_asset = asset.clone();
     el().key(format!("{prefix}-{}", asset.id))
         .role("button")
         .label(format!(
@@ -1394,6 +1397,16 @@ fn review_thumbnail_button(
         .press_on_return()
         .cursor(Cursor::Pointer)
         .shrink()
+        .on_drag_payload(move |_: &State| {
+            Some(
+                DragPayload::new(AssetDragPayload {
+                    id: drag_id.clone(),
+                    name: drag_name.clone(),
+                })
+                .with_tag("text/asset-id"),
+            )
+        })
+        .drag_preview(asset_drag_preview_builder(drag_asset, *p))
         .on_press(move |s: &mut State| {
             s.open_review_preview(asset_id.clone(), title.clone(), psd_preview);
         })
@@ -2142,6 +2155,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     if !s.review_rework_ids.is_empty() {
         root = root.child(review_rework_dialog(s, &p).key("review-rework-dialog"));
     }
+    if s.file_drop_over {
+        root = root.child(global_file_drop_overlay(s, &p));
+    }
     if !s.global_toasts.is_empty() {
         root = root.child(global_toast_stack(
             s,
@@ -2158,7 +2174,15 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         || s.photo_shape_start.is_some()
         || s.editor_video.is_some()
         || s.review_video.is_some()
+        || s.file_drop_over
         || !s.global_toasts.is_empty();
+    let root = root
+        .on_drop_files(|s: &mut State, files: &[std::path::PathBuf], _| {
+            s.import_dropped_files(files);
+        })
+        .on_drop_hover(|s: &mut State, over, _| {
+            s.file_drop_over = over;
+        });
     let root = if live_visual {
         root
     } else {
@@ -2166,6 +2190,35 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         root.cache()
     };
     with_android_video_warmup(root)
+}
+
+fn global_file_drop_overlay(s: &State, p: &Palette) -> El {
+    let (headline, detail) = if s.project_id.is_some() {
+        (
+            "松开导入素材",
+            "图片、视频或音频会导入当前工程；待审素材随即打开审阅",
+        )
+    } else {
+        ("先选择一个工程", "选择工程后再把素材拖进窗口")
+    };
+    el().key("global-file-drop-overlay")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .center()
+        .fill(p.accent_alt.alpha(0.16))
+        .border(2.0, p.accent_alt)
+        .child(
+            col()
+                .padding(18.0)
+                .gap(5.0)
+                .radius(10.0)
+                .fill(p.panel)
+                .border(1.0, p.accent_alt)
+                .shadow(4.0, 18.0, p.shadow_alt)
+                .child(text(headline).font(theme::TITLE).color(p.text))
+                .child(text(detail).font(theme::small()).color(p.muted)),
+        )
 }
 
 pub struct DeskParts {
@@ -6095,6 +6148,19 @@ fn editor_desk(s: &State, p: &Palette, compact: bool, available_width: f32) -> D
             p,
         ));
     }
+    if !s.timeline_preview_gap
+        && !photo_ready
+        && let Some(doc) = s.timeline_doc.as_ref()
+        && let Some(clip_id) = s.timeline_preview_clip_id()
+    {
+        let effect = timeline::clip_effect_at(doc, clip_id, s.playhead_ms);
+        if effect != timeline::VisualEffect::default() {
+            screen = screen
+                .opacity(effect.opacity)
+                .scale(effect.scale)
+                .transform_matrix([1.0, 0.0, 0.0, 1.0, effect.translate_x, 0.0]);
+        }
+    }
     let preview_body = row()
         .key("editor-preview-body")
         .w_full()
@@ -7413,6 +7479,12 @@ fn timeline_panel(s: &State, p: &Palette, compact: bool, available_width: f32) -
         let volume = timeline::clip_number(&clip, "volume", 1.0);
         let fade_in = clip.get("fade_in_ms").and_then(Value::as_i64).unwrap_or(0);
         let fade_out = clip.get("fade_out_ms").and_then(Value::as_i64).unwrap_or(0);
+        let effect = clip
+            .get("effect")
+            .and_then(|value| value.get("kind"))
+            .and_then(Value::as_str)
+            .unwrap_or("none")
+            .to_string();
         let locked = timeline::clip_locked(doc, sel_id);
         let mut inspector = row()
                 .key("timeline-inspector")
@@ -7424,7 +7496,7 @@ fn timeline_panel(s: &State, p: &Palette, compact: bool, available_width: f32) -
                 .child(mono(short_id(sel_id), p))
                 .child(muted(
                     format!(
-                        "{} · 起点 {:.1}s · 时长 {:.1}s · 速度 {:.2}x · 音量 {:.2} · 淡入 {:.1}s · 淡出 {:.1}s · 转场 {}{}",
+                        "{} · 起点 {:.1}s · 时长 {:.1}s · 速度 {:.2}x · 音量 {:.2} · 淡入 {:.1}s · 淡出 {:.1}s · 转场 {} · 特效 {}{}",
                         track_kind,
                         start as f64 / 1000.0,
                         dur as f64 / 1000.0,
@@ -7433,6 +7505,7 @@ fn timeline_panel(s: &State, p: &Palette, compact: bool, available_width: f32) -
                         fade_in as f64 / 1000.0,
                         fade_out as f64 / 1000.0,
                         transition,
+                        effect,
                         if locked { " · 已锁定" } else { "" }
                     ),
                     p,
@@ -7460,6 +7533,10 @@ fn timeline_panel(s: &State, p: &Palette, compact: bool, available_width: f32) -
                 .child(
                     button("clip-transition", "切换转场", p, false)
                         .on_press(|s: &mut State| s.timeline_cycle_selected_transition()),
+                )
+                .child(
+                    button("clip-effect", "切换特效", p, false)
+                        .on_press(|s: &mut State| s.timeline_cycle_selected_effect()),
                 )
                 .child(
                     button(
@@ -7735,6 +7812,9 @@ fn review_desk(s: &State, p: &Palette) -> DeskParts {
         let picked = s.review_picked.contains(&asset.id);
         let detail_on = s.review_detail_id.as_deref() == Some(asset.id.as_str());
         let asset_id = asset.id.clone();
+        let drag_id = asset.id.clone();
+        let drag_name = asset.file_name().to_string();
+        let drag_asset = (*asset).clone();
         if asset.ai_review.as_deref() == Some("checking") {
             let checking_thumb = if matches!(asset.kind.as_str(), "image" | "video") {
                 review_thumbnail_button(s, asset, "review-auto-check-thumb", 92.0, 64.0, p)
@@ -7744,6 +7824,16 @@ fn review_desk(s: &State, p: &Palette) -> DeskParts {
             grid = grid.child(
                 col()
                     .key(format!("review-card-{}", asset.id))
+                    .on_drag_payload(move |_: &State| {
+                        Some(
+                            DragPayload::new(AssetDragPayload {
+                                id: drag_id.clone(),
+                                name: drag_name.clone(),
+                            })
+                            .with_tag("text/asset-id"),
+                        )
+                    })
+                    .drag_preview(asset_drag_preview_builder(drag_asset, *p))
                     .w_full()
                     .padding(10.0)
                     .gap(8.0)
@@ -7799,6 +7889,9 @@ fn review_desk(s: &State, p: &Palette) -> DeskParts {
         let approve_id = asset.id.clone();
         let rework_id = asset.id.clone();
         let reject_id = asset.id.clone();
+        let drag_id = asset.id.clone();
+        let drag_name = asset.file_name().to_string();
+        let drag_asset = (*asset).clone();
         let ai_badge = match asset.ai_review.as_deref() {
             Some("passed") => ("AI 通过", p.ok),
             Some("needs_attention") => ("AI 需关注", p.danger),
@@ -7813,6 +7906,16 @@ fn review_desk(s: &State, p: &Palette) -> DeskParts {
         };
         let card = col()
             .key(format!("review-card-{}", asset.id))
+            .on_drag_payload(move |_: &State| {
+                Some(
+                    DragPayload::new(AssetDragPayload {
+                        id: drag_id.clone(),
+                        name: drag_name.clone(),
+                    })
+                    .with_tag("text/asset-id"),
+                )
+            })
+            .drag_preview(asset_drag_preview_builder(drag_asset, *p))
             .w_full()
             .padding(10.0)
             .gap(7.0)
@@ -8353,6 +8456,10 @@ fn review_rework_dialog(s: &State, p: &Palette) -> El {
         "other"
     };
     let fields = job_fields::rework_fields(kind);
+    let active_asset = s
+        .review_rework_ids
+        .first()
+        .and_then(|id| s.assets.iter().find(|asset| asset.id == *id));
     let rework_versions: Vec<(String, bool)> = if count == 1 {
         let selected_id = &s.review_rework_ids[0];
         s.asset_versions(selected_id)
@@ -8370,7 +8477,24 @@ fn review_rework_dialog(s: &State, p: &Palette) -> El {
             .get(&field.path)
             .unwrap_or(&empty_field);
         let placeholder = retry_field_placeholder(&field.path);
-        let input = if field.multiline {
+        let field_label = if field.path == "seed" {
+            "首次生成种子"
+        } else {
+            field.label.as_str()
+        };
+        let locked_model = matches!(field.path.as_str(), "provider" | "model");
+        let mut input = if locked_model {
+            readonly_field(
+                edit.text.clone(),
+                format!("review-rework-param-{}", field.path),
+                if edit.text.trim().is_empty() {
+                    "沿用首次生成模型".to_string()
+                } else {
+                    edit.text.clone()
+                },
+                p,
+            )
+        } else if field.multiline {
             area_field(
                 edit,
                 format!("review-rework-param-{}", field.path),
@@ -8386,17 +8510,19 @@ fn review_rework_dialog(s: &State, p: &Palette) -> El {
                 p,
             )
         };
-        let field_path = field.path.clone();
-        let input = input.on_edit(move |s: &mut State| {
-            s.review_rework_fields
-                .entry(field_path.clone())
-                .or_default()
-        });
+        if !locked_model {
+            let field_path = field.path.clone();
+            input = input.on_edit(move |s: &mut State| {
+                s.review_rework_fields
+                    .entry(field_path.clone())
+                    .or_default()
+            });
+        }
         parameter_grid = parameter_grid.child(
             col()
                 .w(if field.multiline { 704.0 } else { 340.0 })
                 .gap(2.0)
-                .child(label(&field.label, p))
+                .child(label(field_label, p))
                 .child(input),
         );
     }
@@ -8461,7 +8587,53 @@ fn review_rework_dialog(s: &State, p: &Palette) -> El {
                 .color(p.muted)
                 .wrap(),
         );
-    if rework_versions.len() > 1 {
+    if let Some(asset) = active_asset {
+        let thumb = if matches!(asset.kind.as_str(), "image" | "video") {
+            asset_thumbnail(s, asset, "review-rework-thumb", 144.0, 96.0, p)
+        } else {
+            preview_thumb(
+                None,
+                format!("review-rework-thumb-{}", asset.id),
+                &asset.kind,
+                144.0,
+                96.0,
+                p,
+            )
+        };
+        let mut meta = col().w_full().grow(1.0).min_w(0.0).gap(5.0).child(
+            text(asset.file_name().to_string())
+                .font(theme::LABEL)
+                .color(p.text)
+                .truncate(),
+        );
+        if rework_versions.len() > 1 {
+            meta = meta.child(version_picker(
+                "review-rework",
+                &rework_versions,
+                p,
+                VersionPickerTarget::Rework,
+            ));
+        }
+        meta = meta.child(
+            muted(
+                if count > 1 {
+                    format!("批量修改 {count} 个素材，仅预览第一个")
+                } else {
+                    format!("{} · {}", asset.kind, short_id(&asset.id))
+                },
+                p,
+            )
+            .font(theme::small()),
+        );
+        box_col = box_col.child(
+            row()
+                .w_full()
+                .gap(10.0)
+                .items_start()
+                .child(thumb)
+                .child(meta),
+        );
+    } else if rework_versions.len() > 1 {
         box_col = box_col.child(version_picker(
             "review-rework",
             &rework_versions,
@@ -8727,51 +8899,124 @@ fn jobs_desk(s: &State, p: &Palette) -> DeskParts {
                     }),
                 ),
             );
-        if kind_label == "video" {
-            let image_options: Vec<(String, String)> = s
+        if kind_label == "image" {
+            let base_options: Vec<(String, String)> = s
                 .assets
                 .iter()
                 .filter(|asset| asset.kind == "image")
                 .map(|asset| (asset.id.clone(), asset.file_name().to_string()))
                 .collect();
-            let first_frame_label = s
-                .job_first_frame_id
+            let base_label = s
+                .job_base_asset_id
                 .as_ref()
                 .and_then(|id| {
-                    image_options
+                    base_options
                         .iter()
                         .find(|(asset_id, _)| asset_id == id)
                         .map(|(_, name)| name.clone())
                 })
-                .map(|name| format!("首帧：{name}"))
-                .unwrap_or_else(|| "首帧：无".into());
-            let image_options_for_click = image_options.clone();
+                .map(|name| format!("底图：{name}"))
+                .unwrap_or_else(|| "底图：无".into());
+            let base_options_for_click = base_options.clone();
             params = params.child(
-                col().w(190.0).gap(2.0).child(label("视频首帧", p)).child(
-                    button("job-first-frame", first_frame_label, p, false)
-                        .w_full()
-                        .disabled(image_options.is_empty())
-                        .on_press(move |s: &mut State| {
-                            let choices = image_options_for_click.len() + 1;
-                            let current = s
-                                .job_first_frame_id
-                                .as_ref()
-                                .and_then(|id| {
-                                    image_options_for_click
-                                        .iter()
-                                        .position(|(asset_id, _)| asset_id == id)
-                                })
-                                .map(|index| index + 1)
-                                .unwrap_or(0);
-                            let next = (current + 1) % choices;
-                            s.job_first_frame_id = if next == 0 {
-                                None
-                            } else {
-                                Some(image_options_for_click[next - 1].0.clone())
-                            };
-                        }),
-                ),
+                col()
+                    .w(200.0)
+                    .gap(2.0)
+                    .child(label("以图生图底图（任意版本）", p))
+                    .child(
+                        button("job-base-asset", base_label, p, false)
+                            .w_full()
+                            .disabled(base_options.is_empty())
+                            .on_press(move |s: &mut State| {
+                                let choices = base_options_for_click.len() + 1;
+                                let current = s
+                                    .job_base_asset_id
+                                    .as_ref()
+                                    .and_then(|id| {
+                                        base_options_for_click
+                                            .iter()
+                                            .position(|(asset_id, _)| asset_id == id)
+                                    })
+                                    .map(|index| index + 1)
+                                    .unwrap_or(0);
+                                let next = (current + 1) % choices;
+                                s.job_base_asset_id = if next == 0 {
+                                    None
+                                } else {
+                                    Some(base_options_for_click[next - 1].0.clone())
+                                };
+                            }),
+                    ),
             );
+        }
+        if kind_label == "video" {
+            let frame_options: Vec<(String, String)> = s
+                .assets
+                .iter()
+                .filter(|asset| matches!(asset.kind.as_str(), "image" | "video"))
+                .map(|asset| {
+                    (
+                        asset.id.clone(),
+                        format!("{}（{}）", asset.file_name(), asset.kind),
+                    )
+                })
+                .collect();
+            for (test_id, column_label, field_label, is_last) in [
+                ("job-first-frame", "视频首帧（图片/视频）", "首帧", false),
+                ("job-last-frame", "视频末帧（图片/视频）", "末帧", true),
+            ] {
+                let selected = if is_last {
+                    &s.job_last_frame_id
+                } else {
+                    &s.job_first_frame_id
+                };
+                let button_label = selected
+                    .as_ref()
+                    .and_then(|id| {
+                        frame_options
+                            .iter()
+                            .find(|(asset_id, _)| asset_id == id)
+                            .map(|(_, name)| name.clone())
+                    })
+                    .map(|name| format!("{field_label}：{name}"))
+                    .unwrap_or_else(|| format!("{field_label}：无"));
+                let options_for_click = frame_options.clone();
+                params = params.child(
+                    col().w(230.0).gap(2.0).child(label(column_label, p)).child(
+                        button(test_id, button_label, p, false)
+                            .w_full()
+                            .disabled(frame_options.is_empty())
+                            .on_press(move |s: &mut State| {
+                                let choices = options_for_click.len() + 1;
+                                let current_id = if is_last {
+                                    s.job_last_frame_id.clone()
+                                } else {
+                                    s.job_first_frame_id.clone()
+                                };
+                                let current = current_id
+                                    .as_ref()
+                                    .and_then(|id| {
+                                        options_for_click
+                                            .iter()
+                                            .position(|(asset_id, _)| asset_id == id)
+                                    })
+                                    .map(|index| index + 1)
+                                    .unwrap_or(0);
+                                let next = (current + 1) % choices;
+                                let value = if next == 0 {
+                                    None
+                                } else {
+                                    Some(options_for_click[next - 1].0.clone())
+                                };
+                                if is_last {
+                                    s.job_last_frame_id = value;
+                                } else {
+                                    s.job_first_frame_id = value;
+                                }
+                            }),
+                    ),
+                );
+            }
         }
         params = params.child(muted(
             "提示词硬约束：大于 200 字符；AI 细化会给每个任务维护无工具子会话循环补足。",
@@ -8927,11 +9172,23 @@ fn jobs_desk(s: &State, p: &Palette) -> DeskParts {
                     .child(label("输入参数", p))
                     .child(job_field_grid("job-input-field", &job.input, p)),
             );
+        if let Some(execution) = job
+            .output
+            .get("execution")
+            .filter(|execution| execution.is_object())
+        {
+            detail = detail.child(
+                inset_card(p)
+                    .key("job-execution-detail")
+                    .child(label("完整执行参数", p))
+                    .child(job_field_grid("job-execution-field", execution, p)),
+            );
+        }
         if !job.output.is_null() && job.output != serde_json::json!({}) {
             detail = detail.child(
                 inset_card(p)
                     .key("job-output-detail")
-                    .child(label("输出结果", p))
+                    .child(label("完整输出结果", p))
                     .child(job_field_grid("job-output-field", &job.output, p)),
             );
         }
@@ -9077,8 +9334,9 @@ fn retry_field_placeholder(path: &str) -> &'static str {
         "prompt" => "提示词",
         "description" => "说明",
         "negative" => "负面词",
-        "first_frame_asset_id" => "首帧素材 id（可空）",
-        "asset_id" => "底图素材 id（可空）",
+        "first_frame_asset_id" => "首帧素材 id（图片或视频，可空）",
+        "last_frame_asset_id" => "末帧素材 id（图片或视频，可空）",
+        "asset_id" => "底图素材 id（任意版本，可空）",
         "mask_asset_id" => "遮罩素材 id（可空）",
         "seed" => "留空由模型生成",
         "width" => "宽度",
@@ -12492,10 +12750,14 @@ fn resource_picker_dialog(s: &State, p: &Palette) -> El {
     let mut entries = Vec::new();
     match target {
         ResourcePickerTarget::CreativeStyle => {
-            for style in &s.styles {
+            let mut seen = std::collections::HashSet::new();
+            for style in s.styles.iter().chain(s.global_styles.iter()) {
                 let Some(id) = style.get("id").and_then(Value::as_str) else {
                     continue;
                 };
+                if !seen.insert(id) {
+                    continue;
+                }
                 let family = style.get("family").and_then(Value::as_str).unwrap_or("");
                 let scope = style.get("scope").and_then(Value::as_str).unwrap_or("");
                 entries.push(ResourcePickerEntry {
@@ -12520,7 +12782,11 @@ fn resource_picker_dialog(s: &State, p: &Palette) -> El {
             }
         }
         ResourcePickerTarget::CreativeCharacters => {
-            for card in &s.characters {
+            let mut seen = std::collections::HashSet::new();
+            for card in s.characters.iter().chain(s.global_characters.iter()) {
+                if !seen.insert(card.id.as_str()) {
+                    continue;
+                }
                 entries.push(ResourcePickerEntry {
                     id: card.id.clone(),
                     name: card.name.clone(),
@@ -12584,25 +12850,17 @@ fn resource_picker_dialog(s: &State, p: &Palette) -> El {
             copy = copy.child(muted(entry.meta.clone(), p).truncate());
         }
         let pick_id = entry.id.clone();
-        let card = row()
+        let select_item = row()
             .key(format!("resource-picker-item-{}", entry.id))
             .role("button")
             .label(entry.name.clone())
             .focusable(true)
             .press_on_return()
             .cursor(Cursor::Pointer)
-            .w(270.0)
-            .padding(8.0)
+            .grow(1.0)
+            .min_w(0.0)
             .gap(8.0)
             .items_start()
-            .radius(8.0)
-            .fill(if active {
-                p.accent.alpha(0.16)
-            } else {
-                p.card2
-            })
-            .border(1.0, if active { p.accent } else { p.border })
-            .hover_fill(p.hover)
             .on_press(move |s: &mut State| {
                 s.toggle_resource_picker_choice(pick_id.clone());
             })
@@ -12620,6 +12878,34 @@ fn resource_picker_dialog(s: &State, p: &Palette) -> El {
                     .font(theme::LABEL)
                     .color(p.accent_alt_strong),
             );
+        let mut card = row()
+            .w(if target == ResourcePickerTarget::CreativeStyle {
+                310.0
+            } else {
+                270.0
+            })
+            .padding(8.0)
+            .gap(6.0)
+            .items_start()
+            .radius(8.0)
+            .fill(if active {
+                p.accent.alpha(0.16)
+            } else {
+                p.card2
+            })
+            .border(1.0, if active { p.accent } else { p.border })
+            .hover_fill(p.hover)
+            .child(select_item);
+        if target == ResourcePickerTarget::CreativeStyle {
+            let use_id = entry.id.clone();
+            card = card.child(
+                purple_button(format!("resource-picker-use-{}", entry.id), "使用", p).on_press(
+                    move |s: &mut State| {
+                        s.use_style_card_from_picker(use_id.clone());
+                    },
+                ),
+            );
+        }
         grid = grid.child(card);
     }
     if entries.is_empty() {
@@ -14024,14 +14310,9 @@ fn creative_dialog(s: &State, p: &Palette, compact: bool) -> El {
     let style_name = s
         .creative_style_id
         .as_deref()
-        .and_then(|id| {
-            s.styles
-                .iter()
-                .find(|style| style.get("id").and_then(Value::as_str) == Some(id))
-                .and_then(|style| style.get("name").and_then(Value::as_str))
-        })
-        .unwrap_or("不使用风格卡")
-        .to_string();
+        .and_then(|id| s.find_style(id))
+        .and_then(|style| style.get("name").and_then(Value::as_str).map(str::to_owned))
+        .unwrap_or_else(|| "不使用风格卡".to_string());
     let mut body = scroll_col()
         .key("creative-dialog-scroll")
         .w_full()
@@ -14136,7 +14417,7 @@ fn creative_dialog(s: &State, p: &Palette, compact: bool) -> El {
                 p,
                 s.creative_style_id.is_some(),
             )
-            .disabled(s.styles.is_empty())
+            .disabled(s.styles.is_empty() && s.global_styles.is_empty())
             .on_press(|s: &mut State| {
                 s.open_resource_picker(ResourcePickerTarget::CreativeStyle);
             }),
@@ -14172,7 +14453,7 @@ fn creative_dialog(s: &State, p: &Palette, compact: bool) -> El {
             }),
         );
     for id in &s.creative_character_ids {
-        if let Some(card) = s.characters.iter().find(|card| &card.id == id) {
+        if let Some(card) = s.find_character(id) {
             character_row = character_row.child(badge(card.name.clone(), p.accent_alt, p));
         }
     }
@@ -14770,7 +15051,7 @@ fn workflow_dialog(s: &State, p: &Palette) -> El {
                         .flex_wrap()
                         .child(
                             field_box(
-                                "选项 options（JSON，如 width / height / seconds / voice / first_frame_asset_id）",
+                                "选项 options（JSON，如 width / height / seconds / voice / first_frame_asset_id / last_frame_asset_id）",
                                 area_field(
                                     &s.workflow_node_options,
                                     "workflow-node-options",
@@ -16426,10 +16707,10 @@ fn config_effects(s: &State, p: &Palette) -> El {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        let prompt = effect
-            .get("prompt")
+        let renderer = effect
+            .get("renderer")
             .and_then(Value::as_str)
-            .unwrap_or("")
+            .unwrap_or("fade")
             .to_string();
         let builtin = effect
             .get("builtin")
@@ -16488,9 +16769,19 @@ fn config_effects(s: &State, p: &Palette) -> El {
         if !summary.is_empty() {
             card = card.child(muted(summary, p).wrap());
         }
-        if !prompt.is_empty() {
-            card = card.child(text(prompt).font(theme::small()).color(p.muted).wrap());
-        }
+        card = card.child(
+            text(format!(
+                "程序渲染器：{}",
+                EFFECT_RENDERERS
+                    .iter()
+                    .find(|(id, _)| *id == renderer)
+                    .map(|(_, label)| *label)
+                    .unwrap_or(renderer.as_str())
+            ))
+            .font(theme::small())
+            .color(p.muted)
+            .wrap(),
+        );
         let tags: Vec<String> = effect
             .get("tags")
             .and_then(Value::as_array)
@@ -16612,9 +16903,28 @@ fn effect_dialog(s: &State, p: &Palette) -> El {
                 .items_start()
                 .flex_wrap()
                 .child(field_box(
-                    "提示词",
-                    area_field(&s.effect_prompt, "effect-prompt", "特效提示词", 62.0, p)
-                        .on_edit(|s: &mut State| &mut s.effect_prompt),
+                    "程序渲染器",
+                    button(
+                        "effect-renderer",
+                        EFFECT_RENDERERS
+                            .iter()
+                            .find(|(id, _)| *id == s.effect_renderer.text.trim())
+                            .map(|(_, label)| {
+                                format!("{} · {}", s.effect_renderer.text.trim(), label)
+                            })
+                            .unwrap_or_else(|| s.effect_renderer.text.clone()),
+                        p,
+                        false,
+                    )
+                    .on_press(|s: &mut State| {
+                        let current = s.effect_renderer.text.trim();
+                        let index = EFFECT_RENDERERS
+                            .iter()
+                            .position(|(id, _)| *id == current)
+                            .map(|index| (index + 1) % EFFECT_RENDERERS.len())
+                            .unwrap_or(0);
+                        s.effect_renderer = TextEdit::new(EFFECT_RENDERERS[index].0);
+                    }),
                 ))
                 .child(field_box(
                     "参数 JSON",
@@ -16628,11 +16938,6 @@ fn effect_dialog(s: &State, p: &Palette) -> El {
                     .on_edit(|s: &mut State| &mut s.effect_params),
                 )),
         )
-        .child(field_box(
-            "负面提示",
-            text_field(&s.effect_negative, "effect-negative", "负面提示", p)
-                .on_edit(|s: &mut State| &mut s.effect_negative),
-        ))
         .child(
             row()
                 .w_full()

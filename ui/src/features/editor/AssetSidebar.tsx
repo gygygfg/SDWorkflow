@@ -18,7 +18,11 @@ import {
 	ReviewFilterSelect,
 } from "../assets/AssetFilterSelects";
 import { AssetLabels } from "../assets/AssetLabels";
-import { assetDragLeave, assetDragOver } from "../assets/assetDrag";
+import {
+	assetDragLeave,
+	assetDragOver,
+	setAssetDragData,
+} from "../assets/assetDrag";
 import { ReviewActions } from "../assets/ReviewActions";
 import { ReviewReworkDialog } from "../assets/ReviewReworkDialog";
 import { promptReviewNote } from "../assets/reviewAction";
@@ -149,13 +153,17 @@ export function AssetSidebar({
 				parameters: input.parameters,
 				projectId,
 			}),
-		onSuccess: (result) => {
+		onSuccess: (result, input) => {
 			setMessage(
 				`已更新 ${result.data.ok_count} · 失败 ${result.data.failed_count}`,
 			);
 			setSelectedIds([]);
 			setBatchReworkOpen(false);
 			invalidateProjectAssets(queryClient, projectId);
+			if (input.action === "rework") {
+				void queryClient.invalidateQueries({ queryKey: ["jobs"] });
+				void queryClient.invalidateQueries({ queryKey: ["jobs-summary"] });
+			}
 		},
 	});
 
@@ -169,7 +177,13 @@ export function AssetSidebar({
 		batch.mutate({ action, note });
 	};
 
-	const all = assets.data?.data ?? [];
+	const all = useMemo(
+		() =>
+			(assets.data?.data ?? []).filter(
+				(asset) => showTrash || asset.review_state === "approved",
+			),
+		[assets.data, showTrash],
+	);
 	const scoped = scope.data?.data;
 	const cur = useMemo(() => new Set(scoped?.current ?? []), [scoped]);
 	const others = useMemo(() => new Set(scoped?.others ?? []), [scoped]);
@@ -388,25 +402,11 @@ export function AssetSidebar({
 								data-testid="pool-item"
 								data-kind={asset.kind}
 								onDragStart={(event) => {
-									event.dataTransfer.setData("text/asset-id", asset.id);
-									event.dataTransfer.setData("text/asset-kind", asset.kind);
-									event.dataTransfer.setData(
-										"text/asset-name",
-										asset.rel_path.split(/[\\/]/).pop() || asset.id,
+									setAssetDragData(
+										event,
+										asset,
+										event.currentTarget.querySelector(".asset-thumb"),
 									);
-									event.dataTransfer.effectAllowed = "copy";
-									const thumb =
-										event.currentTarget.querySelector<HTMLElement>(
-											".asset-thumb",
-										);
-									if (thumb) {
-										const rect = thumb.getBoundingClientRect();
-										event.dataTransfer.setDragImage(
-											thumb,
-											rect.width / 2,
-											rect.height / 2,
-										);
-									}
 								}}
 								onClick={() => onSelect(asset.id)}
 								onDoubleClick={() => (showTrash ? undefined : onOpen(asset))}

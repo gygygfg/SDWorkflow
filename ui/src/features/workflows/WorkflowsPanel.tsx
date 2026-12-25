@@ -13,7 +13,10 @@ import type {
 	Workflow,
 	WorkflowRun,
 } from "../../shared/api/types";
-import { workflowsApi } from "../../shared/api/workflows";
+import {
+	workflowsApi,
+	workflowsQueryKey,
+} from "../../shared/api/workflows";
 import { must } from "../../shared/must";
 import { activePolling } from "../../shared/query";
 import { WorkflowInputEditor } from "./WorkflowInputEditor";
@@ -678,7 +681,10 @@ export function WorkflowsPanel({ projectId }: { projectId: string | null }) {
 	}, [selectionKey]);
 
 	const list = useQuery({
-		queryKey: ["workflows", "library", scope, projectId],
+		queryKey: workflowsQueryKey(
+			scope === "project" ? projectId : null,
+			scope,
+		),
 		enabled: scope === "global" || !!projectId,
 		queryFn: () =>
 			workflowsApi.listLibrary({

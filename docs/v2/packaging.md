@@ -157,7 +157,7 @@ NSIS 安装器使用 solid LZMA 和 64 MB 字典压缩完整安装载荷，`scri
 | ComfyUI 工作流 | `config/comfy-workflows/*.json` + 二进制内置一份 | 从重构前 `config/workflows` 迁入；配置 `workflow_ref` 使用 |
 | ComfyUI 自定义节点 | `config/comfy_nodes/` | UnlimitedSVG 等节点源码，供用户装到 ComfyUI |
 | 模型清单 | `config/models.yaml` / `models.lock.yaml` | 下载目标 `$SDW_HOME/models`，见 `sdwd models`；ModelScope 优先 → hf-mirror 回落，支持 `.part` 续传/离线 `--file` |
-| 内置风格首帧 | `config/library/style-frames/` | 20 张火山方舟 Seedream 真实生成图，随安装包提供；用户在 `$SDW_HOME/style-assets/generated` 的覆盖图优先 |
+| 内置风格首帧 | `config/library/style-frames/` | 96 张火山方舟 Seedream 真实生成图，每张风格卡独立文件，随安装包提供；用户在 `$SDW_HOME/style-assets/generated` 的覆盖图优先 |
 | 内置角色缩略图 | `config/library/character-thumbnails/` | 3 张火山方舟 Seedream 真实生成肖像，通过 `/api/v1/characters/:id/thumbnail` 提供；工程角色仍绑定工程内真实图片 |
 | 风格参考图生成 | 用户目录 | `sdwd style-assets generate` 调火山方舟 Seedream 真实生图，落地 `$SDW_HOME/style-assets/generated`，优先于随包首帧 |
 | 风格参考包 | 不随包分发 | `sdwd style-assets install <id>` 或提示词页「下载参考包」，落地 `$SDW_HOME/style-assets` |

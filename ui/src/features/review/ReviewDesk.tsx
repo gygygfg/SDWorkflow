@@ -12,6 +12,7 @@ import {
 } from "../assets/AssetVersionPicker";
 import { ReviewActions } from "../assets/ReviewActions";
 import { ReviewReworkDialog } from "../assets/ReviewReworkDialog";
+import { setAssetDragData } from "../assets/assetDrag";
 import { promptReviewNote } from "../assets/reviewAction";
 import { StructuredJobFields } from "../jobs/jobsShared";
 
@@ -85,13 +86,17 @@ export function ReviewDesk({
 				parameters: input.parameters,
 				projectId: must(projectId),
 			}),
-		onSuccess: () => {
+		onSuccess: (_result, input) => {
 			setSelected([]);
 			setBatchReworkOpen(false);
 			void queryClient.invalidateQueries({
 				queryKey: ["review-assets", projectId],
 			});
 			invalidateProjectAssets(queryClient, projectId);
+			if (input.action === "rework") {
+				void queryClient.invalidateQueries({ queryKey: ["jobs"] });
+				void queryClient.invalidateQueries({ queryKey: ["jobs-summary"] });
+			}
 		},
 	});
 
@@ -327,12 +332,22 @@ export function ReviewDesk({
 									{rows.map((asset: Asset) => (
 										<li
 											key={asset.id}
+											draggable={asset.media_state !== "missing"}
 											className={`review-card ${
 												selected.includes(asset.id) ? "picked" : ""
 											} ${detailId === asset.id ? "detail-on" : ""} ${
 												asset.ai_review === "checking" ? "ai-checking" : ""
 											}`}
 											aria-busy={asset.ai_review === "checking"}
+											onDragStart={(event) =>
+												setAssetDragData(
+													event,
+													asset,
+													event.currentTarget.querySelector(
+														".review-shot img, .review-shot video",
+													),
+												)
+											}
 											onClick={(event) => {
 												if (
 													(event.target as HTMLElement).closest(
@@ -581,7 +596,17 @@ function ReviewDetail({
 					testId="review-detail-versions"
 				/>
 
-			<div className="review-detail-shot">
+			<div
+				className="review-detail-shot"
+				draggable={asset.media_state !== "missing"}
+				onDragStart={(event) =>
+					setAssetDragData(
+						event,
+						asset,
+						event.currentTarget.querySelector("img, video"),
+					)
+				}
+			>
 				{asset.kind === "image" ? (
 					<img
 						src={`/api/v1/assets/${encodeURIComponent(asset.id)}/file`}

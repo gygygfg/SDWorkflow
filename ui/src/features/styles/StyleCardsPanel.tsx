@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { configApi } from "../../shared/api/config";
-import { stylesApi } from "../../shared/api/styles";
+import { stylesApi, stylesQueryKey } from "../../shared/api/styles";
 import type {
 	ProviderCatalogItem,
 	ResourceScope,
@@ -113,7 +113,12 @@ function buildModelOptions(
 	const options: ModelOption[] = [];
 	for (const provider of providers) {
 		for (const model of provider.models) {
-			if (model.model_type !== kind || model.needs_review) continue;
+			if (
+				model.model_type !== kind ||
+				model.needs_review ||
+				model.available === false
+			)
+				continue;
 			const value = `${provider.id}:${model.id}`;
 			if (seen.has(value)) continue;
 			seen.add(value);
@@ -122,7 +127,9 @@ function buildModelOptions(
 				model.reason;
 			options.push({
 				value,
-				label: `${provider.name} · ${model.id}${note ? ` · ${note}` : ""}`,
+				label: `${provider.name} · ${model.id}${
+					model.available === true ? " · 实测可用" : ""
+				}${note ? ` · ${note}` : ""}`,
 			});
 		}
 	}
@@ -285,7 +292,10 @@ export function StyleCardsPanel({ projectId }: { projectId: string | null }) {
 	}, [projectId]);
 
 	const list = useQuery({
-		queryKey: ["styles", "library", scope, projectId],
+		queryKey: stylesQueryKey(
+			scope === "project" ? projectId : null,
+			scope,
+		),
 		enabled: scope === "global" || !!projectId,
 		queryFn: () =>
 			stylesApi.list(scope === "project" ? projectId : null, scope),

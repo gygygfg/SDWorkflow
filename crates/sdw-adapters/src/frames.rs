@@ -31,6 +31,46 @@ impl FrameExtractor for FfmpegFrameExtractor {
             .ok_or_else(|| "没有抽到帧".to_string())
     }
 
+    fn extract_last(&self, bytes: &[u8], extension: &str) -> Result<AssetBytes, String> {
+        if bytes.is_empty() {
+            return Err("视频文件为空".into());
+        }
+        let ext = sanitize_extension(extension);
+        let stamp = uuid::Uuid::now_v7();
+        let input = std::env::temp_dir().join(format!("sdw-lastframe-in-{stamp}.{ext}"));
+        let output = std::env::temp_dir().join(format!("sdw-lastframe-out-{stamp}.jpg"));
+        let _guard = TempFiles([input.clone(), output.clone()]);
+        std::fs::write(&input, bytes).map_err(|e| format!("写入临时视频失败: {e}"))?;
+        // 取最后 1 秒倒序抽第一帧，拿到真正的最后一帧；视频不足 1 秒时从头开始。
+        let scale = format!("reverse,scale='min({MAX_WIDTH},iw)':-2");
+        let status = hidden_command("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-sseof",
+                "-1",
+                "-i",
+            ])
+            .arg(&input)
+            .args(["-frames:v", "1", "-vf", &scale, "-q:v", "3"])
+            .arg(&output)
+            .status()
+            .map_err(|e| format!("ffmpeg 启动失败: {e}"))?;
+        if !status.success() {
+            return Err("ffmpeg 末帧抽取失败".into());
+        }
+        let frame = std::fs::read(&output).map_err(|e| format!("读取末帧结果失败: {e}"))?;
+        if frame.is_empty() {
+            return Err("末帧结果为空".into());
+        }
+        Ok(AssetBytes {
+            bytes: frame,
+            mime: "image/jpeg".into(),
+        })
+    }
+
     /// 逐镜头分析一次抽很多帧；临时视频只写一次，避免整段视频被反复落盘。
     fn extract_many(
         &self,
@@ -172,6 +212,24 @@ mod tests {
         assert_eq!(frame.mime, "image/jpeg");
         assert_eq!(&frame.bytes[..2], &[0xFF, 0xD8]);
         assert!(frame.bytes.len() > 100);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn extracts_last_frame_distinct_from_first() {
+        if hidden_command("ffmpeg").arg("-version").output().is_err() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("sdw-frame-last-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = make_video(&dir);
+        let bytes = std::fs::read(&path).unwrap();
+        let extractor = FfmpegFrameExtractor::new();
+        let first = extractor.extract(&bytes, "mp4", 0.0).unwrap();
+        let last = extractor.extract_last(&bytes, "mp4").unwrap();
+        assert_eq!(last.mime, "image/jpeg");
+        assert_eq!(&last.bytes[..2], &[0xFF, 0xD8]);
+        assert_ne!(first.bytes, last.bytes, "末帧不应误抽成首帧");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

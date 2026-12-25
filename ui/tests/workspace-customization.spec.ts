@@ -157,6 +157,65 @@ test("project creative scaffold feeds prompts and shows AI refine rounds", async
 	);
 });
 
+test("project style picker refreshes database cards and applies one in a click", async ({
+	page,
+	request,
+}) => {
+	await page.goto("/ui/");
+	const projectName = `STYLE-PICKER-${Date.now()}`;
+	await createProject(page, projectName);
+	const projects = (
+		await (await request.get("/api/v1/projects?limit=100")).json()
+	).data as Array<{ id: string; name: string }>;
+	const projectId = must(projects.find((item) => item.name === projectName)).id;
+
+	await page.getByTestId("tab-config").click();
+	await page.getByTestId("config-cat-creative").click();
+	await page.getByTestId("edit-project-creative").click();
+	const editor = page.getByRole("dialog", { name: "编辑项目设定" });
+	await editor.getByTestId("creative-pick-style").click();
+	const picker = page.getByTestId("resource-picker-dialog");
+	await expect(picker).toBeVisible();
+	await picker.getByRole("button", { name: "取消" }).click();
+
+	const styleName = `即时刷新风格-${Date.now()}`;
+	const createdResponse = await request.post("/api/v1/styles", {
+		data: {
+			scope: "project",
+			project_id: projectId,
+			card: {
+				name: styleName,
+				family: "graphic",
+				summary: "刚写入数据库，应立即出现在选择器中",
+				image_prompt: "minimal graphic test style",
+				video_prompt: "minimal graphic test style motion",
+			},
+		},
+	});
+	expect(createdResponse.ok()).toBeTruthy();
+	const style = (await createdResponse.json()).data as { id: string };
+
+	await editor.getByTestId("creative-pick-style").click();
+	await expect(
+		picker.getByRole("button", { name: styleName, exact: true }),
+	).toBeVisible();
+	await picker.getByTestId(`resource-picker-use-${style.id}`).click();
+
+	await expect(picker).toHaveCount(0);
+	await expect(editor.locator(".resource-selection-current")).toContainText(
+		styleName,
+	);
+	await editor.getByTestId("save-project-creative").click();
+	await expect
+		.poll(async () => {
+			const project = (
+				await (await request.get(`/api/v1/projects/${projectId}`)).json()
+			).data as { creative: { visual_style_id?: string } };
+			return project.creative.visual_style_id;
+		})
+		.toBe(style.id);
+});
+
 test("agent ui guide highlights targets, waits for clicks and can exit", async ({
 	page,
 }) => {

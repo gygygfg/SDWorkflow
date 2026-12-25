@@ -228,6 +228,7 @@ fn safe_rel(raw: &Path) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use crate::styles::StyleCatalog;
+    use sha2::{Digest, Sha256};
 
     fn catalog() -> StyleCatalog {
         StyleCatalog::from_yaml(crate::styles::EMBEDDED_STYLES).unwrap()
@@ -285,20 +286,62 @@ mod tests {
         assert!(save_generated_frame(&home, "../escape", "image/jpeg", b"x").is_err());
         std::fs::remove_dir_all(home).ok();
     }
-}
 
     #[test]
     fn every_embedded_style_card_has_a_real_reference_frame() {
         let catalog = catalog();
-        let home = std::env::temp_dir().join(format!(
-            "sdw-style-frames-empty-{}",
-            uuid::Uuid::new_v4()
-        ));
-        for style in catalog.styles() {
+        let home =
+            std::env::temp_dir().join(format!("sdw-style-frames-empty-{}", uuid::Uuid::new_v4()));
+        let styles = catalog.styles();
+        let workers = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .clamp(1, 8);
+        let chunk_size = styles.len().div_ceil(workers);
+        let checked: Vec<(String, Vec<u8>)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = styles
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    let assets = catalog.assets();
+                    let home = home.clone();
+                    scope.spawn(move || {
+                        chunk
+                            .iter()
+                            .map(|style| {
+                                let path = frame_path(assets, &home, style).unwrap_or_else(|| {
+                                    panic!("风格卡 {} 缺少真实参考帧", style.id)
+                                });
+                                let bytes = std::fs::read(&path).unwrap_or_else(|error| {
+                                    panic!("读取 {} 失败: {error}", path.display())
+                                });
+                                let image =
+                                    image::load_from_memory(&bytes).unwrap_or_else(|error| {
+                                        panic!("{} 不是可解码图片: {error}", path.display())
+                                    });
+                                assert!(
+                                    image.width() >= 256 && image.height() >= 256,
+                                    "{} 分辨率过小: {}x{}",
+                                    path.display(),
+                                    image.width(),
+                                    image.height()
+                                );
+                                (style.id.clone(), Sha256::digest(&bytes).to_vec())
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|handle| handle.join().expect("图片校验线程不能崩溃"))
+                .collect()
+        });
+        let mut hashes = std::collections::HashSet::new();
+        for (style_id, digest) in checked {
             assert!(
-                frame_path(catalog.assets(), &home, style).is_some(),
-                "风格卡 {} 缺少真实参考帧",
-                style.id
+                hashes.insert(digest),
+                "风格卡 {style_id} 与另一张卡复用了同一张图片"
             );
         }
     }
+}

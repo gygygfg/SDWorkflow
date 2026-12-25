@@ -16,9 +16,12 @@ use sdw_app::ports::{
 };
 use sdw_domain::agent::{AgentMessage, ToolSpec};
 
+use crate::model_availability::ModelAvailabilityStore;
+
 pub struct ScheduledModelGateway<G> {
     inner: Arc<G>,
     local: Arc<Semaphore>,
+    availability: Option<ModelAvailabilityStore>,
 }
 
 impl<G> ScheduledModelGateway<G> {
@@ -26,6 +29,31 @@ impl<G> ScheduledModelGateway<G> {
         Self {
             inner,
             local: Arc::new(Semaphore::new(1)),
+            availability: None,
+        }
+    }
+
+    pub fn with_availability(mut self, availability: ModelAvailabilityStore) -> Self {
+        self.availability = Some(availability);
+        self
+    }
+
+    fn observe<T>(&self, route: &ModelRoute, result: &Result<T, GatewayError>) {
+        let Some(availability) = &self.availability else {
+            return;
+        };
+        match result {
+            Ok(_) => {
+                availability.record_success(&route.provider, Some(&route.base_url), &route.model)
+            }
+            Err(GatewayError::Unavailable(message) | GatewayError::Failed(message)) => {
+                availability.record_failure(
+                    &route.provider,
+                    Some(&route.base_url),
+                    &route.model,
+                    message,
+                );
+            }
         }
     }
 
@@ -52,7 +80,9 @@ impl<G: ModelGateway> ModelGateway for ScheduledModelGateway<G> {
         max_tokens: u64,
     ) -> Result<String, GatewayError> {
         let _permit = self.local_permit(route).await;
-        self.inner.chat(route, prompt, max_tokens).await
+        let result = self.inner.chat(route, prompt, max_tokens).await;
+        self.observe(route, &result);
+        result
     }
 
     async fn chat_with_usage(
@@ -62,7 +92,9 @@ impl<G: ModelGateway> ModelGateway for ScheduledModelGateway<G> {
         max_tokens: u64,
     ) -> Result<(String, UsageStats), GatewayError> {
         let _permit = self.local_permit(route).await;
-        self.inner.chat_with_usage(route, prompt, max_tokens).await
+        let result = self.inner.chat_with_usage(route, prompt, max_tokens).await;
+        self.observe(route, &result);
+        result
     }
 
     async fn vision(
@@ -71,7 +103,9 @@ impl<G: ModelGateway> ModelGateway for ScheduledModelGateway<G> {
         request: &VisionRequest,
     ) -> Result<VisionResult, GatewayError> {
         let _permit = self.local_permit(route).await;
-        self.inner.vision(route, request).await
+        let result = self.inner.vision(route, request).await;
+        self.observe(route, &result);
+        result
     }
 
     async fn transcribe(
@@ -80,7 +114,9 @@ impl<G: ModelGateway> ModelGateway for ScheduledModelGateway<G> {
         request: &TranscriptionRequest,
     ) -> Result<Transcription, GatewayError> {
         let _permit = self.local_permit(route).await;
-        self.inner.transcribe(route, request).await
+        let result = self.inner.transcribe(route, request).await;
+        self.observe(route, &result);
+        result
     }
 
     async fn media(
@@ -89,7 +125,9 @@ impl<G: ModelGateway> ModelGateway for ScheduledModelGateway<G> {
         request: &MediaRequest,
     ) -> Result<GeneratedMedia, GatewayError> {
         let _permit = self.local_permit(route).await;
-        self.inner.media(route, request).await
+        let result = self.inner.media(route, request).await;
+        self.observe(route, &result);
+        result
     }
 
     async fn edit_image(
@@ -98,7 +136,9 @@ impl<G: ModelGateway> ModelGateway for ScheduledModelGateway<G> {
         request: &ImageEditRequest,
     ) -> Result<GeneratedMedia, GatewayError> {
         let _permit = self.local_permit(route).await;
-        self.inner.edit_image(route, request).await
+        let result = self.inner.edit_image(route, request).await;
+        self.observe(route, &result);
+        result
     }
 }
 
@@ -112,9 +152,12 @@ impl<G: AgentModel> AgentModel for ScheduledModelGateway<G> {
         max_output_tokens: u64,
     ) -> Result<AgentReply, GatewayError> {
         let _permit = self.local_permit(route).await;
-        self.inner
+        let result = self
+            .inner
             .chat(route, messages, tools, max_output_tokens)
-            .await
+            .await;
+        self.observe(route, &result);
+        result
     }
 }
 
@@ -126,6 +169,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::model_availability::ModelAvailabilityStore;
 
     #[derive(Default)]
     struct ProbeGateway {
@@ -318,5 +362,37 @@ mod tests {
         }
         assert_eq!(inner.calls.load(Ordering::SeqCst), 5);
         assert!(inner.max_active.load(Ordering::SeqCst) >= 2);
+    }
+
+    #[test]
+    fn availability_store_observes_real_routes_without_rewriting_errors() {
+        let dir = std::env::temp_dir().join(format!(
+            "sdw-scheduler-availability-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let store = ModelAvailabilityStore::new(&dir);
+        let gateway = ScheduledModelGateway::new(Arc::new(ProbeGateway::default()))
+            .with_availability(store.clone());
+        let route = ModelRoute {
+            provider: "ark".into(),
+            base_url: "https://ark.cn-beijing.volces.com/api/v3".into(),
+            model: "doubao-seedream-5-0-flash-260915".into(),
+            api_key_env: None,
+            timeout_secs: 30,
+            options: serde_json::json!({}),
+        };
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            ModelGateway::chat(&gateway, &route, "ok", 10)
+                .await
+                .unwrap();
+        });
+        assert_eq!(
+            store
+                .snapshot(&route.provider, Some(&route.base_url), &route.model)
+                .map(|item| item.available),
+            Some(true)
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

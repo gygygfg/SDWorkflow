@@ -57,7 +57,7 @@ pub async fn upload_logs(
     Json(body): Json<LogUploadRequest>,
 ) -> Result<Json<Data<LogUploadResponse>>, HttpError> {
     let diagnostics = serde_json::to_value(crate::diagnostics::snapshot(&state)).ok();
-    crate::log_upload::upload(&state.home, &body.note, diagnostics)
+    crate::log_upload::upload(&state.home, state.started_at_ms, &body.note, diagnostics)
         .await
         .map(|result| Json(Data::with_request_id(result, req.0)))
         .map_err(|message| HttpError::validation(format!("日志上传失败：{message}")))

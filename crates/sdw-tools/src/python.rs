@@ -8,12 +8,14 @@ use std::io::Read;
 use std::path::Path;
 #[cfg(test)]
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
+
+use crate::process::hidden_command;
 
 const MAX_CODE_BYTES: usize = 24 * 1024;
 const MAX_OUTPUT_BYTES: usize = 32 * 1024;
@@ -126,7 +128,7 @@ fn run_in_workdir(
     let _ = fs::create_dir_all(&tmp_dir);
     let temp_root = if tmp_dir.is_dir() { &tmp_dir } else { workdir };
 
-    let mut command = Command::new(program);
+    let mut command = hidden_command(program);
     command
         .args(prefix)
         .arg("-I")
@@ -231,7 +233,7 @@ fn find_python() -> Option<(String, Vec<&'static str>)> {
 }
 
 fn probe_python(program: &str, prefix: &[&str]) -> bool {
-    Command::new(program)
+    hidden_command(program)
         .args(prefix)
         .arg("--version")
         .stdin(Stdio::null())

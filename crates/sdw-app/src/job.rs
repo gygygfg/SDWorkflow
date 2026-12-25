@@ -10,6 +10,11 @@ use crate::page::{clamp_limit, finish, Page};
 use crate::ports::{JobRepo, SharedEventSink};
 use crate::worker::JobTerminalHook;
 
+/// Agent 创建/修改作业时写入的系统关联字段；外部输入不允许伪造。
+pub const AGENT_SESSION_ID_KEY: &str = "agent_session_id";
+/// 审阅修改作业要追加到的素材版本槽；外部输入不允许伪造。
+pub const REVISION_ASSET_ID_KEY: &str = "revision_asset_id";
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewJob {
     pub project_id: ProjectId,
@@ -47,7 +52,7 @@ pub struct BatchCancelOutcome {
 pub struct JobService {
     repo: Arc<dyn JobRepo>,
     events: SharedEventSink,
-    terminal_hook: Option<Arc<dyn JobTerminalHook>>,
+    terminal_hooks: Vec<Arc<dyn JobTerminalHook>>,
 }
 
 impl JobService {
@@ -55,21 +60,44 @@ impl JobService {
         Self {
             repo,
             events,
-            terminal_hook: None,
+            terminal_hooks: Vec::new(),
         }
     }
 
     pub fn with_terminal_hook(mut self, hook: Arc<dyn JobTerminalHook>) -> Self {
-        self.terminal_hook = Some(hook);
+        self.terminal_hooks.push(hook);
         self
     }
 
     pub fn create(&self, input: NewJob) -> Result<Job, AppError> {
-        if has_review_internal_keys(&input.input) {
+        if has_system_internal_keys(&input.input) {
             return Err(AppError::Domain(sdw_domain::DomainError::validation(
                 "作业输入包含系统保留字段，不能由外部创建",
             )));
         }
+        self.insert_new(input)
+    }
+
+    /// Agent 工具创建作业：由系统写入会话关联，终态后把结果消息送回该会话。
+    pub fn create_for_agent(
+        &self,
+        mut input: NewJob,
+        session_id: AgentSessionId,
+    ) -> Result<Job, AppError> {
+        if has_system_internal_keys(&input.input) {
+            return Err(AppError::Domain(sdw_domain::DomainError::validation(
+                "作业输入包含系统保留字段，不能由 Agent 工具伪造",
+            )));
+        }
+        let object = input.input.as_object_mut().ok_or_else(|| {
+            AppError::Domain(sdw_domain::DomainError::validation(
+                "作业输入必须是 JSON 对象",
+            ))
+        })?;
+        object.insert(
+            AGENT_SESSION_ID_KEY.into(),
+            serde_json::Value::String(session_id.to_string()),
+        );
         self.insert_new(input)
     }
 
@@ -277,7 +305,12 @@ impl JobService {
             }
         }
         input = serde_json::Value::Object(object);
-        self.create(NewJob {
+        if has_review_internal_keys(&input) {
+            return Err(AppError::Domain(sdw_domain::DomainError::validation(
+                "自动检查作业由系统管理，不能手动重做",
+            )));
+        }
+        self.insert_new(NewJob {
             project_id: original.project_id,
             kind: original.kind,
             input,
@@ -293,6 +326,27 @@ impl JobService {
         project_id: ProjectId,
         id: JobId,
         patch: serde_json::Value,
+    ) -> Result<(Job, Job), AppError> {
+        self.revise_inner(project_id, id, patch, None)
+    }
+
+    /// Agent 修改作业：新版本继续绑定当前 Agent 会话，终态后自动回报结果。
+    pub fn revise_for_agent(
+        &self,
+        project_id: ProjectId,
+        id: JobId,
+        patch: serde_json::Value,
+        session_id: AgentSessionId,
+    ) -> Result<(Job, Job), AppError> {
+        self.revise_inner(project_id, id, patch, Some(session_id))
+    }
+
+    fn revise_inner(
+        &self,
+        project_id: ProjectId,
+        id: JobId,
+        patch: serde_json::Value,
+        agent_session: Option<AgentSessionId>,
     ) -> Result<(Job, Job), AppError> {
         let original = self.get(id)?;
         if original.project_id != project_id {
@@ -311,7 +365,7 @@ impl JobService {
                 ))
             })?
             .clone();
-        if patch.keys().any(|key| is_review_internal_key(key)) {
+        if patch.keys().any(|key| is_system_internal_key(key)) {
             return Err(AppError::Domain(sdw_domain::DomainError::validation(
                 "作业修改包含系统保留字段，已拒绝",
             )));
@@ -319,6 +373,12 @@ impl JobService {
         let mut input = original.input.as_object().cloned().unwrap_or_default();
         let old_prompt = input.get("prompt").cloned();
         input.extend(patch);
+        if let Some(session_id) = agent_session {
+            input.insert(
+                AGENT_SESSION_ID_KEY.into(),
+                serde_json::Value::String(session_id.to_string()),
+            );
+        }
         let new_prompt = input
             .get("prompt")
             .and_then(serde_json::Value::as_str)
@@ -357,7 +417,7 @@ impl JobService {
             )));
         }
         if job.state.is_terminal() {
-            if let Some(hook) = &self.terminal_hook {
+            for hook in &self.terminal_hooks {
                 hook.on_terminal(job);
             }
         }
@@ -375,6 +435,16 @@ fn has_review_internal_keys(input: &serde_json::Value) -> bool {
     input
         .as_object()
         .is_some_and(|object| object.keys().any(|key| is_review_internal_key(key)))
+}
+
+fn has_system_internal_keys(input: &serde_json::Value) -> bool {
+    input
+        .as_object()
+        .is_some_and(|object| object.keys().any(|key| is_system_internal_key(key)))
+}
+
+fn is_system_internal_key(key: &str) -> bool {
+    is_review_internal_key(key) || matches!(key, AGENT_SESSION_ID_KEY | REVISION_ASSET_ID_KEY)
 }
 
 fn is_review_internal_key(key: &str) -> bool {
@@ -532,6 +602,18 @@ mod tests {
                 input: json!({
                     "asset_id": AssetId::new().to_string(),
                     "review_auto_check": true
+                }),
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("系统保留字段"));
+
+        let error = svc
+            .create(NewJob {
+                project_id,
+                kind: JobKind::Image,
+                input: json!({
+                    "prompt": "cat",
+                    "revision_asset_id": AssetId::new().to_string()
                 }),
             })
             .unwrap_err();

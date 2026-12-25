@@ -9,7 +9,10 @@ import type {
 	Workflow,
 	WorkflowRun,
 } from "../../shared/api/types";
-import { workflowsApi } from "../../shared/api/workflows";
+import {
+	workflowsApi,
+	workflowsQueryKey,
+} from "../../shared/api/workflows";
 import { must } from "../../shared/must";
 import { activePolling } from "../../shared/query";
 import { AiRefineRoundsSelect } from "./AiRefineRoundsSelect";
@@ -45,6 +48,12 @@ function hasOutput(value: unknown): boolean {
 	return true;
 }
 
+function executionParameters(value: unknown): unknown {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+	const execution = (value as { execution?: unknown }).execution;
+	return execution && typeof execution === "object" ? execution : null;
+}
+
 function runDuration(run: WorkflowRun): string {
 	if (!run.started_at || !run.finished_at) return "—";
 	const ms = Math.max(0, run.finished_at - run.started_at);
@@ -62,6 +71,9 @@ export function JobsDesk({ projectId }: Props) {
 	const [prompt, setPrompt] = useState("");
 	const [aiRefine, setAiRefine] = useState(true);
 	const [aiRefineRounds, setAiRefineRounds] = useState(2);
+	const [baseAssetId, setBaseAssetId] = useState("");
+	const [firstFrameId, setFirstFrameId] = useState("");
+	const [lastFrameId, setLastFrameId] = useState("");
 	const [message, setMessage] = useState<string | null>(null);
 	const [runWorkflowId, setRunWorkflowId] = useState<string | null>(null);
 	const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
@@ -81,9 +93,14 @@ export function JobsDesk({ projectId }: Props) {
 	const { names } = useProjectNames();
 
 	const workflows = useQuery({
-		queryKey: ["workflows", projectId],
+		queryKey: workflowsQueryKey(projectId, "project"),
 		enabled: !!projectId && tab === "runs",
-		queryFn: () => workflowsApi.list(must(projectId), 50),
+		queryFn: () =>
+			workflowsApi.listLibrary({
+				scope: "project",
+				project_id: must(projectId),
+				limit: 100,
+			}),
 	});
 
 	const workflowList = workflows.data?.data ?? [];
@@ -166,6 +183,15 @@ export function JobsDesk({ projectId }: Props) {
 								description: prompt,
 								ai_refine: aiRefine,
 								ai_refine_rounds: aiRefineRounds,
+								...(kind === "image" && baseAssetId.trim()
+									? { asset_id: baseAssetId.trim() }
+									: {}),
+								...(kind === "video" && firstFrameId.trim()
+									? { first_frame_asset_id: firstFrameId.trim() }
+									: {}),
+								...(kind === "video" && lastFrameId.trim()
+									? { last_frame_asset_id: lastFrameId.trim() }
+									: {}),
 							}
 						: kind === "text"
 							? { prompt }
@@ -173,6 +199,9 @@ export function JobsDesk({ projectId }: Props) {
 			}),
 		onSuccess: (result) => {
 			setPrompt("");
+			setBaseAssetId("");
+			setFirstFrameId("");
+			setLastFrameId("");
 			setSelected(result.data.id);
 			setMessage("作业已创建");
 			void refresh();
@@ -394,6 +423,30 @@ export function JobsDesk({ projectId }: Props) {
 									value={prompt}
 									onChange={(event) => setPrompt(event.target.value)}
 								/>
+								{kind === "image" ? (
+									<input
+										aria-label="底图素材 ID"
+										placeholder="底图素材 ID（任意版本，可空）"
+										value={baseAssetId}
+										onChange={(event) => setBaseAssetId(event.target.value)}
+									/>
+								) : null}
+								{kind === "video" ? (
+									<>
+										<input
+											aria-label="视频首帧素材 ID"
+											placeholder="首帧素材 ID（图片或视频，可空）"
+											value={firstFrameId}
+											onChange={(event) => setFirstFrameId(event.target.value)}
+										/>
+										<input
+											aria-label="视频末帧素材 ID"
+											placeholder="末帧素材 ID（图片或视频，可空）"
+											value={lastFrameId}
+											onChange={(event) => setLastFrameId(event.target.value)}
+										/>
+									</>
+								) : null}
 								{kind === "image" || kind === "video" ? (
 									<label className="muted inline-check">
 										<input
@@ -795,8 +848,16 @@ export function JobsDesk({ projectId }: Props) {
 							<div className="section-title">输入</div>
 							<StructuredJobFields value={active.input} />
 						</section>
+						{executionParameters(active.output) ? (
+							<section className="panel" data-testid="job-execution-params">
+								<div className="section-title">完整执行参数</div>
+								<StructuredJobFields
+									value={executionParameters(active.output)}
+								/>
+							</section>
+						) : null}
 						<section className="panel">
-							<div className="section-title">输出</div>
+							<div className="section-title">完整输出结果</div>
 							{hasOutput(active.output) ? (
 								<StructuredJobFields value={active.output} />
 							) : (

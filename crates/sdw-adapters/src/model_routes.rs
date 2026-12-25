@@ -11,12 +11,14 @@ use serde_json::Value;
 
 use sdw_app::config::ConfigService;
 use sdw_app::ports::{
-    AgentRouteResolver, ModelModality, ModelRoute, ModelRouteRequirement, ModelRouteResolver,
+    AgentRouteResolver, ModelAvailability, ModelModality, ModelRoute, ModelRouteRequirement,
+    ModelRouteResolver,
 };
 use sdw_app::styles::StyleFamily;
 use sdw_domain::ids::ProjectId;
 use sdw_domain::job::JobKind;
 
+use crate::model_availability::ModelAvailabilityStore;
 use crate::provider_catalog::{
     canonical_route_provider, find_provider, load_provider_model_cache, normalize_provider_alias,
     preset_models_for, provider_key_env_name, provider_model_cache_path, DiscoveredModel,
@@ -29,21 +31,34 @@ const CONFIG_ROLES: [&str; 6] = ["text", "image", "video", "vision", "asr", "aud
 const ARK_SEEDREAM_FLASH: &str = "doubao-seedream-5-0-flash-260915";
 const ARK_SEEDREAM_PRO: &str = "doubao-seedream-5-0-pro-260628";
 const ARK_SEEDREAM_55: &str = "doubao-seedream-5-5-261028";
-const ARK_SEEDREAM_40: &str = "doubao-seedream-4-0-260415";
+const ARK_SEEDREAM_40: &str = "doubao-seedream-4-0-20260415";
 
 pub struct ConfigRouteResolver {
     config: Arc<ConfigService>,
     home: Option<PathBuf>,
+    availability: Option<ModelAvailabilityStore>,
 }
 
 impl ConfigRouteResolver {
     pub fn new(config: Arc<ConfigService>) -> Self {
-        Self { config, home: None }
+        Self {
+            config,
+            home: None,
+            availability: None,
+        }
     }
 
     /// 启用读取 `$SDW_HOME/state/provider-models.json`，让自动选型能使用在线刷新过的模型。
     pub fn with_home(mut self, home: impl Into<PathBuf>) -> Self {
-        self.home = Some(home.into());
+        let home = home.into();
+        self.availability = Some(ModelAvailabilityStore::new(&home));
+        self.home = Some(home);
+        self
+    }
+
+    /// 与网关共享同一份运行期判活结果。
+    pub fn with_availability(mut self, availability: ModelAvailabilityStore) -> Self {
+        self.availability = Some(availability);
         self
     }
 
@@ -86,12 +101,6 @@ impl ConfigRouteResolver {
             if resolved.value.get("enabled").and_then(Value::as_bool) == Some(false) {
                 return Ok(Vec::new());
             }
-            if !requirement.model_order.is_empty() {
-                let ordered = self.auto_routes_for(project_id, requirement);
-                if !ordered.is_empty() {
-                    return Ok(ordered);
-                }
-            }
             configured = parse_route(&resolved.value)?;
             if configured.is_none() {
                 return Ok(Vec::new());
@@ -122,14 +131,13 @@ impl ConfigRouteResolver {
         }
 
         let supported = self.known_route_supported(&route, requirement);
-        if supported && route_key_available(&route) {
-            return Ok(vec![route]);
-        }
         let auto = self.auto_routes_for(project_id, requirement);
-        if !auto.is_empty() {
-            return Ok(auto);
+        let configured = (supported && route_key_available(&route)).then_some(route.clone());
+        let candidates = combine_route_candidates(configured, auto, self.availability.as_ref());
+        if !candidates.is_empty() {
+            return Ok(candidates);
         }
-        if supported {
+        if supported && self.route_can_attempt(&route) {
             return Ok(vec![route]);
         }
         Ok(Vec::new())
@@ -153,7 +161,7 @@ impl ConfigRouteResolver {
                     .map(|resolved| resolved.value)
             })
             .collect::<Vec<_>>();
-        auto_routes_with(
+        let routes = auto_routes_with(
             requirement,
             |provider| {
                 let extra_envs = configured
@@ -171,25 +179,31 @@ impl ConfigRouteResolver {
                 provider_key_env_name(provider, &extra_envs)
             },
             |provider| self.models_for(provider),
-        )
+        );
+        filter_available_routes(routes, self.availability.as_ref())
     }
 
     fn models_for(&self, provider: &ProviderDefinition) -> Vec<DiscoveredModel> {
         let mut seen = HashSet::new();
         let mut models = Vec::new();
-        for model in preset_models_for(provider.id).unwrap_or_default() {
-            if seen.insert(model.id.clone()) {
-                models.push(model);
-            }
-        }
         if let Some(home) = &self.home {
             let cache = load_provider_model_cache(&provider_model_cache_path(home));
             if let Some(entry) = cache.providers.get(provider.id) {
+                let remote_authoritative = entry.error.is_none()
+                    && entry.models.iter().any(|model| model.source == "remote");
+                if remote_authoritative {
+                    return entry.models.clone();
+                }
                 for model in &entry.models {
                     if seen.insert(model.id.clone()) {
                         models.push(model.clone());
                     }
                 }
+            }
+        }
+        for model in preset_models_for(provider.id).unwrap_or_default() {
+            if seen.insert(model.id.clone()) {
+                models.push(model);
             }
         }
         models
@@ -203,7 +217,7 @@ impl ConfigRouteResolver {
         let Some(provider) = provider_for_route(route) else {
             return true;
         };
-        if provider.id == "bailian" && matches!(requirement.kind, JobKind::Image | JobKind::Video) {
+        if provider.id == "bailian" && requirement.kind == JobKind::Video {
             return false;
         }
         let Some(model) = self
@@ -216,6 +230,13 @@ impl ConfigRouteResolver {
         supports_requirement(&model, requirement)
             && call_method_matches(&model, requirement)
             && provider_supports_call_method(provider, &model.call_method)
+            && model_supports_media_mode(provider.id, &model, requirement)
+    }
+
+    fn route_can_attempt(&self, route: &ModelRoute) -> bool {
+        self.availability.as_ref().is_none_or(|availability| {
+            availability.can_try(&route.provider, &route.base_url, &route.model)
+        })
     }
 }
 
@@ -245,6 +266,16 @@ impl AgentRouteResolver for ConfigRouteResolver {
     fn resolve_text(&self, project_id: Option<ProjectId>) -> Result<Option<ModelRoute>, String> {
         self.resolve_requirement(project_id, &ModelRouteRequirement::for_kind(JobKind::Text))
     }
+
+    fn resolve_text_candidates(
+        &self,
+        project_id: Option<ProjectId>,
+    ) -> Result<Vec<ModelRoute>, String> {
+        self.resolve_candidates_requirement(
+            project_id,
+            &ModelRouteRequirement::for_kind(JobKind::Text),
+        )
+    }
 }
 
 fn role_for_kind(kind: JobKind) -> Option<&'static str> {
@@ -266,6 +297,46 @@ fn route_key_available(route: &ModelRoute) -> bool {
             .map(|value| !value.trim().is_empty())
             .unwrap_or(false),
     }
+}
+
+fn filter_available_routes(
+    routes: Vec<ModelRoute>,
+    availability: Option<&ModelAvailabilityStore>,
+) -> Vec<ModelRoute> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(routes.len());
+    for mut route in routes {
+        if availability.is_some_and(|availability| {
+            !availability.can_try(&route.provider, &route.base_url, &route.model)
+        }) {
+            continue;
+        }
+        let key = format!(
+            "{}\0{}",
+            route.provider.to_ascii_lowercase(),
+            route.model.to_ascii_lowercase()
+        );
+        if !seen.insert(key) {
+            continue;
+        }
+        let index = out.len();
+        if let Some(options) = route.options.as_object_mut() {
+            options.insert("fallback_index".into(), Value::from(index as u64));
+        }
+        out.push(route);
+    }
+    out
+}
+
+fn combine_route_candidates(
+    configured: Option<ModelRoute>,
+    automatic: Vec<ModelRoute>,
+    availability: Option<&ModelAvailabilityStore>,
+) -> Vec<ModelRoute> {
+    filter_available_routes(
+        configured.into_iter().chain(automatic).collect(),
+        availability,
+    )
 }
 
 fn is_placeholder_base(base_url: &str) -> bool {
@@ -478,6 +549,7 @@ where
                 || !supports_requirement(&model, requirement)
                 || !call_method_matches(&model, requirement)
                 || !provider_supports_call_method(provider, &model.call_method)
+                || !model_supports_media_mode(provider.id, &model, requirement)
             {
                 continue;
             }
@@ -553,10 +625,7 @@ fn model_route_score(
     if model.source == "preset" {
         score += 100;
     }
-    if requirement.kind == JobKind::Image
-        && !requirement.inputs.contains(&ModelModality::Image)
-        && provider.id == "ark"
-    {
+    if requirement.kind == JobKind::Image && provider.id == "ark" {
         let order = seedream_model_order(requirement.style_family);
         if let Some(rank) = order.iter().position(|id| *id == model.id) {
             score += 4000 - rank as i32 * 100;
@@ -639,14 +708,22 @@ fn call_method_matches(model: &DiscoveredModel, requirement: &ModelRouteRequirem
         JobKind::Text | JobKind::Vision => model.call_method == "chat_completions",
         JobKind::Image => {
             if requirement.inputs.contains(&ModelModality::Image) {
+                // 通用 OpenAI 协议用 images/edits；火山方舟 Seedream 的图生图
+                // 复用 images/generations，请求体里带参考图 `image`。
                 model.call_method == "images_edits"
+                    || (model.call_method == "images_generations"
+                        && model.input_modalities.contains(&ModelModality::Image))
             } else {
                 model.call_method == "images_generations"
             }
         }
         JobKind::Video => matches!(
             model.call_method.as_str(),
-            "ark_video_tasks" | "minimax_video_v2" | "video_async" | "video_sync"
+            "ark_video_tasks"
+                | "minimax_video_v1"
+                | "minimax_video_v2"
+                | "video_async"
+                | "video_sync"
         ),
         JobKind::Audio => model.call_method == "audio_speech",
         JobKind::Asr => model.call_method == "audio_transcriptions",
@@ -655,13 +732,26 @@ fn call_method_matches(model: &DiscoveredModel, requirement: &ModelRouteRequirem
 }
 
 fn provider_supports_call_method(provider: &ProviderDefinition, call_method: &str) -> bool {
-    // DashScope compatible-mode 没有 OpenAI 的 `/images/*` 与 `/videos` 路由。
-    // 百炼图片/视频需要单独的原生协议适配器；不能误路由到通用网关拿 404。
-    !(provider.id == "bailian"
-        && matches!(
-            call_method,
-            "images_generations" | "images_edits" | "video_async" | "video_sync"
-        ))
+    // 百炼图片已由 BailianGateway 走原生多模态接口；百炼视频仍没有原生适配器，
+    // 不能误路由到通用网关拿 404。
+    !(provider.id == "bailian" && matches!(call_method, "video_async" | "video_sync"))
+}
+
+/// 官方模型能力细分：MiniMax-Hailuo-2.3-Fast 只支持图生视频，
+/// 纯文生视频自动路由时必须跳过它，否则会先拿到 400/2013 再降级。
+fn model_supports_media_mode(
+    provider_id: &str,
+    model: &DiscoveredModel,
+    requirement: &ModelRouteRequirement,
+) -> bool {
+    if provider_id == "minimax"
+        && model.id.eq_ignore_ascii_case("MiniMax-Hailuo-2.3-Fast")
+        && requirement.kind == JobKind::Video
+        && !requirement.inputs.contains(&ModelModality::Image)
+    {
+        return false;
+    }
+    true
 }
 
 fn fill_route_options(route: &mut ModelRoute, call_method: Option<&str>, auto_selected: bool) {
@@ -912,7 +1002,37 @@ mod tests {
         assert_eq!(route.model, "doubao-seedream-5-0-flash-260915");
         assert_eq!(route.options["call_method"], "images_generations");
 
+        let route = auto_route_with(
+            &image,
+            |provider| (provider.id == "bailian").then(|| "DASHSCOPE_API_KEY".into()),
+            |provider| preset_models_for(provider.id).unwrap_or_default(),
+        )
+        .expect("百炼文生图自动路由");
+        assert_eq!(route.provider, "bailian");
+        assert_eq!(route.model, "qwen-image-2.0");
+        assert_eq!(route.options["call_method"], "images_generations");
+
+        let route = auto_route_with(
+            &image,
+            |provider| (provider.id == "minimax").then(|| "MINIMAX_API_KEY".into()),
+            |provider| preset_models_for(provider.id).unwrap_or_default(),
+        )
+        .expect("MiniMax 文生图自动路由");
+        assert_eq!(route.provider, "minimax");
+        assert_eq!(route.model, "MiniMax-H3-Image");
+        assert_eq!(route.options["call_method"], "images_generations");
+
         let edit = image.clone().with_image_input();
+        let route = auto_route_with(
+            &edit,
+            |provider| (provider.id == "minimax").then(|| "MINIMAX_API_KEY".into()),
+            |provider| preset_models_for(provider.id).unwrap_or_default(),
+        )
+        .expect("MiniMax 图生图自动路由");
+        assert_eq!(route.provider, "minimax");
+        assert_eq!(route.model, "MiniMax-H3-Image");
+        assert_eq!(route.options["call_method"], "images_generations");
+
         let route = auto_route_with(
             &edit,
             |provider| (provider.id == "bailian").then(|| "DASHSCOPE_API_KEY".into()),
@@ -926,13 +1046,42 @@ mod tests {
                     Vec::new()
                 }
             },
-        );
-        assert!(
-            route.is_none(),
-            "百炼 compatible-mode 没有 OpenAI images/edits 路由，不能误选"
-        );
+        )
+        .expect("百炼图片编辑自动路由");
+        assert_eq!(route.provider, "bailian");
+        assert_eq!(route.model, "qwen-image-edit");
+        assert_eq!(route.options["call_method"], "images_edits");
+
+        let route = auto_route_with(
+            &edit,
+            |provider| (provider.id == "bailian").then(|| "DASHSCOPE_API_KEY".into()),
+            |provider| preset_models_for(provider.id).unwrap_or_default(),
+        )
+        .expect("百炼 qwen-image 图生图自动路由");
+        assert_eq!(route.provider, "bailian");
+        assert_eq!(route.model, "qwen-image-2.0");
+        assert_eq!(route.options["call_method"], "images_generations");
+
+        let route = auto_route_with(
+            &edit,
+            |provider| (provider.id == "ark").then(|| "ARK_API_KEY".into()),
+            |provider| preset_models_for(provider.id).unwrap_or_default(),
+        )
+        .expect("方舟 Seedream 图生图自动路由");
+        assert_eq!(route.provider, "ark");
+        assert_eq!(route.model, ARK_SEEDREAM_FLASH);
+        assert_eq!(route.options["call_method"], "images_generations");
 
         let video = ModelRouteRequirement::for_kind(JobKind::Video).with_image_input();
+        let bailian_video = auto_route_with(
+            &video,
+            |provider| (provider.id == "bailian").then(|| "DASHSCOPE_API_KEY".into()),
+            |_provider| vec![discovered("bailian", "wan2.6-i2v")],
+        );
+        assert!(
+            bailian_video.is_none(),
+            "百炼视频尚无原生适配器，不能误路由到 OpenAI 兼容网关"
+        );
         let route = auto_route_with(
             &video,
             |provider| (provider.id == "minimax").then(|| "MINIMAX_API_KEY".into()),
@@ -940,6 +1089,17 @@ mod tests {
         )
         .expect("图生视频自动路由");
         assert_eq!(route.provider, "minimax");
+        assert_eq!(route.model, "MiniMax-Hailuo-2.3-Fast");
+        assert_eq!(route.options["call_method"], "minimax_video_v1");
+
+        let t2v = ModelRouteRequirement::for_kind(JobKind::Video);
+        let route = auto_route_with(
+            &t2v,
+            |provider| (provider.id == "minimax").then(|| "MINIMAX_API_KEY".into()),
+            |provider| preset_models_for(provider.id).unwrap_or_default(),
+        )
+        .expect("MiniMax 文生视频自动路由");
+        assert_eq!(route.model, "MiniMax-H3");
         assert_eq!(route.options["call_method"], "minimax_video_v2");
 
         let asr = ModelRouteRequirement::for_kind(JobKind::Asr);
@@ -1150,6 +1310,38 @@ mod tests {
         assert_eq!(routes[0].model, "MiniMax-H3");
         assert_eq!(routes[1].provider, "ark");
         assert_eq!(routes[1].model, "doubao-seedance-2-0-fast-260128");
+    }
+
+    #[test]
+    fn unavailable_primary_is_skipped_and_fallback_indices_are_rebuilt() {
+        let dir =
+            std::env::temp_dir().join(format!("sdw-route-availability-{}", uuid::Uuid::new_v4()));
+        let store = ModelAvailabilityStore::new(&dir);
+        let primary = ModelRoute {
+            provider: "ark".into(),
+            base_url: "https://ark.cn-beijing.volces.com/api/v3".into(),
+            model: ARK_SEEDREAM_FLASH.into(),
+            api_key_env: Some("ARK_API_KEY".into()),
+            timeout_secs: 60,
+            options: json!({"fallback_index": 0}),
+        };
+        let backup = ModelRoute {
+            model: ARK_SEEDREAM_PRO.into(),
+            options: json!({"fallback_index": 1}),
+            ..primary.clone()
+        };
+        assert!(store.record_failure(
+            "ark",
+            Some(&primary.base_url),
+            &primary.model,
+            "ModelNotOpen",
+        ));
+
+        let routes = combine_route_candidates(Some(primary), vec![backup.clone()], Some(&store));
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].model, ARK_SEEDREAM_PRO);
+        assert_eq!(routes[0].options["fallback_index"], json!(0));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

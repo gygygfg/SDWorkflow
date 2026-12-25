@@ -477,6 +477,7 @@ impl OpenAiGateway {
             body["seed"] = json!(seed);
         }
         apply_first_frame(&mut body, route, request);
+        apply_last_frame(&mut body, route, request);
         let (status, text) = self.post(route, "videos/generations", &body).await?;
         if matches!(status, 404 | 405) {
             return Ok(None);
@@ -525,6 +526,7 @@ impl OpenAiGateway {
             body["seed"] = json!(seed);
         }
         apply_first_frame(&mut body, route, request);
+        apply_last_frame(&mut body, route, request);
         let (status, text) = self.post(route, "videos", &body).await?;
         if !(200..300).contains(&status) {
             return Err(GatewayError::Failed(format!(
@@ -751,6 +753,27 @@ fn apply_first_frame(body: &mut Value, route: &ModelRoute, request: &MediaReques
         .map(str::trim)
         .filter(|field| !field.is_empty())
         .unwrap_or("first_frame_image");
+    body[field] = Value::String(image.to_string());
+}
+
+/// 末帧字段同样支持覆盖：`models.video.options.video_last_frame_field`。
+fn apply_last_frame(body: &mut Value, route: &ModelRoute, request: &MediaRequest) {
+    let Some(image) = request
+        .options
+        .get("last_frame_image")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|image| !image.is_empty())
+    else {
+        return;
+    };
+    let field = route
+        .options
+        .get("video_last_frame_field")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|field| !field.is_empty())
+        .unwrap_or("last_frame_image");
     body[field] = Value::String(image.to_string());
 }
 
@@ -1584,6 +1607,25 @@ mod tests {
         let requests = mock.requests.lock().unwrap();
         assert_eq!(requests[0].0["image"], "data:image/png;base64,AA");
         assert!(requests[0].0.get("first_frame_image").is_none());
+    }
+
+    #[tokio::test]
+    async fn video_last_frame_uses_configurable_field() {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(b"mp4");
+        let (base, mock) = server(
+            StatusCode::OK,
+            json!({"data":[{"b64_json": encoded, "mime_type": "video/mp4"}]}),
+        )
+        .await;
+        let mut route = route(&base);
+        route.options = json!({"video_last_frame_field": "tail"});
+        let mut request = media_request("海浪", JobKind::Video);
+        request.options = json!({"last_frame_image": "data:image/png;base64,BB"});
+        let gateway = OpenAiGateway::new();
+        gateway.media(&route, &request).await.unwrap();
+        let requests = mock.requests.lock().unwrap();
+        assert_eq!(requests[0].0["tail"], "data:image/png;base64,BB");
+        assert!(requests[0].0.get("last_frame_image").is_none());
     }
 
     #[tokio::test]

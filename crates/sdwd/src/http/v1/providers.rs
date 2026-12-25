@@ -223,7 +223,17 @@ pub async fn catalog(
                         note: model.note.to_string(),
                     })
                     .collect(),
-                models: models.into_iter().map(discovered_model_response).collect(),
+                models: models
+                    .into_iter()
+                    .map(|model| {
+                        discovered_model_response(
+                            model,
+                            provider.id,
+                            provider.base_url,
+                            &state.model_availability,
+                        )
+                    })
+                    .collect(),
                 models_error,
                 models_fetched_at,
                 models_from_cache,
@@ -274,7 +284,7 @@ pub async fn discover(
         let _ = save_provider_model_cache(&cache_path, &cache);
     }
     Ok(Json(Data::with_request_id(
-        discovery_response(discovery),
+        discovery_response(discovery, &state.model_availability),
         req.0,
     )))
 }
@@ -334,7 +344,11 @@ fn provider_runtime_infos(state: &AppState) -> Vec<ProviderRuntimeInfo> {
 
 fn discovered_model_response(
     model: sdw_adapters::provider_catalog::DiscoveredModel,
+    provider_id: &str,
+    base_url: &str,
+    availability: &sdw_adapters::ModelAvailabilityStore,
 ) -> DiscoveredModelResponse {
+    let status = availability.snapshot(provider_id, Some(base_url), &model.id);
     DiscoveredModelResponse {
         id: model.id,
         model_type: model.model_type,
@@ -355,12 +369,18 @@ fn discovered_model_response(
         capability_edges: model.capability_edges,
         needs_review: model.needs_review,
         source: model.source,
+        available: status.as_ref().map(|item| item.available),
+        availability_checked_at: status.as_ref().map(|item| item.checked_at),
+        availability_reason: status.and_then(|item| item.reason),
     }
 }
 
 fn discovery_response(
     discovery: sdw_adapters::provider_catalog::ProviderDiscovery,
+    availability: &sdw_adapters::ModelAvailabilityStore,
 ) -> ProviderDiscoveryResponse {
+    let provider_id = discovery.provider.clone();
+    let base_url = discovery.base_url.clone();
     ProviderDiscoveryResponse {
         provider: discovery.provider,
         name: discovery.name,
@@ -371,7 +391,7 @@ fn discovery_response(
         models: discovery
             .models
             .into_iter()
-            .map(discovered_model_response)
+            .map(|model| discovered_model_response(model, &provider_id, &base_url, availability))
             .collect(),
         error: discovery.error,
         fetched_at: discovery.fetched_at,

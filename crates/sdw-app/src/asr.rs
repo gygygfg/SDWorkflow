@@ -118,6 +118,7 @@ impl AsrService {
                 transition: None,
                 text: text.chars().take(2000).collect(),
                 transform: None,
+                effect: None,
                 enabled: true,
                 speed: 1.0,
                 volume: 1.0,

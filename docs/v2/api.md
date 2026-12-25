@@ -348,10 +348,15 @@ POST /api/v1/providers/discover
 - `POST /api/v1/providers/discover` 请求体为 `{"provider":"bailian"}`，用于强制刷新单家供应商，
   服务端只允许四家内置供应商且不接受调用方传 URL。密钥只从环境变量或 `.env` 读取，响应只回显
   `key_present` 与前 4 位打码 `key_hint`。
+- 生产调用会持续写入 `$SDW_HOME/state/model-availability.json`：真实调用成功记为可用；遇到明确的
+  `ModelNotOpen`、模型不存在或无该模型权限时，短时标记不可用并由路由、Agent 与风格卡选项自动跳过，
+  30 分钟后重新尝试。`/models` 成功返回时以在线列表为准，不再混入本地预设冒充账号可用模型。
 - 每个模型返回 `model_type`（`text/vision/image/video/asr/audio/embedding/unknown`）、
   `call_method`（如 `chat_completions`、`images_generations`、`images_edits`、
   `ark_video_tasks`、`minimax_video_v2`、`audio_transcriptions`、`audio_speech`）、
-  `confidence`、`reason`、`capabilities`、`needs_review` 和 `source`（`remote`/`preset`）。
+  `confidence`、`reason`、`capabilities`、`needs_review`、`source`（`remote`/`preset`），以及
+  运行期判活字段 `available`、`availability_checked_at`、`availability_reason`；
+  `available=null` 表示尚未真实调用，不代表已开通。
   `embedding` 与 `unknown` 会标 `needs_review`；界面只展示列表，不提供搜索按钮、角色下拉、
   应用按钮或手填服务地址/模型名。
 - 未设置 key 或在线拉取失败时如实返回 `error`，并仅列出 `source="preset"` 的内置已知模型，
@@ -836,14 +841,21 @@ ComfyUI：
 
 - `models/text`、`models/image`、`models/video` 是当前支持的路由。
 - `provider` 支持 `openai_compatible`、`comfyui`、`minimax`。
-- `provider: minimax` 走 MiniMax H3 原生 v2 协议（不是 OpenAI-compatible）：
+- 所有供应商共用统一作业参数：`width` / `height` / `duration_s` / `fps` / `count` /
+  `seed` / `negative` / `aspect_ratio` / `first_frame_asset_id` / `last_frame_asset_id` /
+  `asset_id` / `mask_asset_id` / `generate_audio` / `watermark` / `prompt_extend`。
+  系统默认自动路由到可用模型，也可在输入里可选指定 `provider` / `model`；由对应网关转换成各家协议参数（尺寸/画幅/分辨率/时长/负向词/水印等），
+  不支持的参数由网关忽略或按官方限制收敛。
+- `provider: minimax` 视频按模型分流：H3 系列走原生 v2 协议，Hailuo 2.3/02 走原生 v1 协议；
+  `MiniMax-H3-Image` 走 `/v1/images/generations` 与 `/v1/images/edits`：
   `POST /v2/video_generation` 提交，`GET /v2/query/video_generation/{task_id}` 轮询，
   成功后立刻下载 `task.content.url`（有时效）。字段映射：
   - `resolution`：作业高度 ≥1080 → `2K`，≥720 → `768P`，否则 `480P`（可用 `options.resolution` 覆盖）
   - `duration`：作业秒数取整并夹到 4–15
   - `ratio`：有首帧时固定 `adaptive`，否则按宽高比就近取 `16:9/9:16/4:3/3:4/1:1/21:9`
   - `generate_audio`：默认 true；`input.generate_audio=false` 出无声视频
-  - 首帧：`first_frame_asset_id` 转成 data URL 放进 `content[].image_url`（`role=first_frame`）
+  - 首帧/末帧：`first_frame_asset_id` / `last_frame_asset_id` 接受图片 ID 或视频 ID（视频自动取尾帧/首帧），
+  转成 data URL 放进 `content[].image_url`（`role=first_frame` / `role=last_frame`）
   - key：`api_key_env` 指向环境变量（例如 `MINIMAX_API_KEY`），接口/日志都不回显
   - 用量：`usage.output_seconds` 回写花费账本
 - ComfyUI 调用 `/prompt` → 轮询 `/history/:id` → 下载 `/view`；
@@ -1169,10 +1181,16 @@ POST   /api/v1/workflow-runs/:id/retry
   `count` 为次数。
 - 循环：`loop: {var: "shot", items: ["近景", "远景"]}` 是单变量矩阵的语法糖，
   模板里可用 `{{shot}}` 或 `{{item}}`；同一节点不能同时用 matrix/loop 定义同一变量。
-- 首帧：视频节点可写 `options.first_frame_asset_id: "{{n1.asset_id}}"`，执行器读取图片素材
-  并转成 data URL；OpenAI-compatible 默认字段 `first_frame_image`，可用
-  `models/video.options.video_first_frame_field` 改名；ComfyUI workflow 可用
-  `__FIRST_FRAME__` 占位。
+- 首帧/末帧：视频节点可写 `options.first_frame_asset_id` / `options.last_frame_asset_id`，
+  支持图片素材 ID 和视频素材 ID。引用图片时直接编码成 data URL；引用视频时系统自动转换：
+  首帧字段取该视频**尾帧**（继续生成下一个视频），末帧字段取该视频**首帧**（向前补生成上一个视频）。
+  直接 `POST /api/v1/jobs` 创建 `kind=video` 作业时同样支持这两个字段，无需新建工作流。
+  OpenAI-compatible 默认字段 `first_frame_image` / `last_frame_image`，可用
+  `models/video.options.video_first_frame_field` / `video_last_frame_field` 改名；
+  ComfyUI workflow 可用 `__FIRST_FRAME__` / `__LAST_FRAME__` 或 `{{first_frame}}` /
+  `{{last_frame}}` 占位，`workflow_ref: h3_i2v` 收到末帧时自动切到 `h3_flf2v`。
+- 图生图：直接 `POST /api/v1/jobs` 创建 `kind=image` 作业，`input.asset_id` 可传任意版本素材 ID
+  作为模板底图，生成结果写入该素材槽的新版本，无需配置工作流。
 - 讨论：`discussion: {participants: ["导演","摄影"], rounds: 2, synthesis: true}`，
   只用于 `text` 节点，且不能叠加 matrix/loop。按轮次让参与者依次发言，最后可让主持人总结；
   结果里 `outputs` 是每条发言，`transcript` 是全文，`text` 优先取总结。
@@ -1204,6 +1222,9 @@ POST   /api/v1/workflow-runs/:id/retry
 - 工具面收敛为：`workspace`（`list/read/write/shell/query/config_resolve/model_config_set`）、
   `job`（`compile/create/update`）、`python_run`（工作区 Python）、`ui_guide`
   （界面高亮/操作引导脚本），以及服务端注入的 `agent_subtask` 和 `ask_user`。
+- `job` 的 `create/update` 接受与界面/API 一致的统一生成参数（`width`/`height`/`count`/
+  `duration_s`/`fps`/`seed`/`negative`/`aspect_ratio`/首尾帧/`asset_id`/`watermark` 等）；
+  可选的 `provider`/`model` 用于指定模型，未指定时系统统一自动路由并映射到各供应商参数。
 - `workspace action=query` 只接受白名单表、列、标量过滤、排序和行数，不接受 SQL 文本；
   `config_resolve` 读取生效配置，`model_config_set` 修改当前作用域的模型路由覆盖。
 - Python、Shell 和配置修改都先操作当前作用域数据库副本。副本剥离 `project_id`、`scope`

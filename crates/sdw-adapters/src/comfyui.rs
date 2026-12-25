@@ -63,7 +63,24 @@ impl ModelGateway for ComfyUiGateway {
             ));
         }
         validate_model_endpoint(&route.base_url).await?;
-        let workflow = resolve_workflow(&route.options)?;
+        let mut workflow = resolve_workflow(&route.options)?;
+        // 有末帧时，默认 h3_i2v 自动升级为支持首尾帧的 h3_flf2v。
+        let has_last_frame = request
+            .options
+            .get("last_frame_image")
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.trim().is_empty());
+        if has_last_frame
+            && route
+                .options
+                .get("workflow_ref")
+                .and_then(Value::as_str)
+                .is_some_and(|value| value.trim() == "h3_i2v")
+        {
+            if let Ok((flf, _)) = crate::comfy_workflows::get("h3_flf2v") {
+                workflow = flf;
+            }
+        }
         // 作业输入优先于模型配置：负面词/种子是每次生成的可变参数。
         let negative = request
             .options
@@ -98,8 +115,25 @@ impl ModelGateway for ComfyUiGateway {
             Some(raw) if !raw.trim().is_empty() => raw.to_string(),
             _ => String::new(),
         };
+        let last_frame = match request
+            .options
+            .get("last_frame_image")
+            .and_then(Value::as_str)
+        {
+            Some(raw) if raw.starts_with("data:") => self.upload_data_url(base, raw).await?,
+            Some(raw) if !raw.trim().is_empty() => raw.to_string(),
+            _ => String::new(),
+        };
         let workflow = with_defaults(
-            substitute(workflow, request, negative, seed, &first_frame, ""),
+            substitute(
+                workflow,
+                request,
+                negative,
+                seed,
+                &first_frame,
+                &last_frame,
+                "",
+            ),
             &request.options,
         );
         return self.run_workflow(route, request, workflow).await;
@@ -148,7 +182,7 @@ impl ModelGateway for ComfyUiGateway {
             .or_else(|| route.options.get("seed").and_then(Value::as_u64))
             .unwrap_or_else(fresh_seed);
         let workflow = with_defaults(
-            substitute(workflow, &request, negative, seed, &first_frame, &mask),
+            substitute(workflow, &request, negative, seed, &first_frame, "", &mask),
             &options,
         );
         self.run_workflow(route, &request, workflow).await
@@ -413,6 +447,7 @@ fn substitute(
     negative: &str,
     seed: u64,
     first_frame: &str,
+    last_frame: &str,
     mask: &str,
 ) -> Value {
     let seconds = if request.duration_s.fract() == 0.0 {
@@ -436,6 +471,7 @@ fn substitute(
                 .replace("__SECONDS__", &seconds)
                 .replace("__COUNT__", &request.count.to_string())
                 .replace("__FIRST_FRAME__", first_frame)
+                .replace("__LAST_FRAME__", last_frame)
                 .replace("__MASK__", mask)
                 .replace("__JOB_ID__", job_id)
                 // v1 迁移过来的 workflow 用 {{key}} 占位。
@@ -448,13 +484,16 @@ fn substitute(
                 .replace("{{seconds}}", &seconds)
                 .replace("{{count}}", &request.count.to_string())
                 .replace("{{first_frame}}", first_frame)
+                .replace("{{last_frame}}", last_frame)
                 .replace("{{mask}}", mask)
                 .replace("{{job_id}}", job_id),
         ),
         Value::Array(items) => Value::Array(
             items
                 .into_iter()
-                .map(|item| substitute(item, request, negative, seed, first_frame, mask))
+                .map(|item| {
+                    substitute(item, request, negative, seed, first_frame, last_frame, mask)
+                })
                 .collect(),
         ),
         Value::Object(map) => Value::Object(
@@ -462,7 +501,15 @@ fn substitute(
                 .map(|(key, value)| {
                     (
                         key,
-                        substitute(value, request, negative, seed, first_frame, mask),
+                        substitute(
+                            value,
+                            request,
+                            negative,
+                            seed,
+                            first_frame,
+                            last_frame,
+                            mask,
+                        ),
                     )
                 })
                 .collect(),
@@ -757,6 +804,25 @@ mod tests {
         assert_eq!(wf["9"]["inputs"]["text"], "blurry");
     }
 
+    /// 视频末帧走 `MediaRequest.options.last_frame_image` 也要上传并替换占位。
+    #[tokio::test]
+    async fn uploads_video_last_frame_and_upgrades_h3_i2v() {
+        let (base, mock) = server().await;
+        let mut route = route(&base);
+        route.options = json!({ "workflow_ref": "h3_i2v" });
+        let mut request = request("转身", JobKind::Video);
+        request.options = json!({
+            "first_frame_image": "data:image/png;base64,cG5n",
+            "last_frame_image": "data:image/png;base64,bGFzdA=="
+        });
+        ComfyUiGateway::new().media(&route, &request).await.unwrap();
+        assert_eq!(mock.uploads.lock().unwrap().len(), 2);
+        let submitted = mock.submitted.lock().unwrap();
+        let wf = &submitted[0]["prompt"];
+        assert_eq!(wf["7"]["inputs"]["image"], "uploaded.png");
+        assert_eq!(wf["17"]["inputs"]["image"], "uploaded.png");
+    }
+
     /// 视频首帧走 `MediaRequest.options.first_frame_image`（data URL）也要上传。
     #[tokio::test]
     async fn uploads_video_first_frame() {
@@ -793,6 +859,7 @@ mod tests {
             &req,
             "",
             7,
+            "",
             "",
             "",
         );

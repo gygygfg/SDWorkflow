@@ -85,6 +85,10 @@ providers:
       doubao-seedream-5-0-pro-260628:
         output: 0.30
         input: 0.00
+      doubao-seedream-4-0-20260415:
+        output: 0.20
+        input: 0.00
+      # 历史配置/旧文档里的别名，保留同价，避免估价退化成保守确认。
       doubao-seedream-4-0-260415:
         output: 0.20
         input: 0.00
@@ -130,6 +134,49 @@ providers:
     image:
       wan2.2-t2i-flash:
         output: 0.14
+        input: 0.00
+      # 千问图像生成与编辑（2026-12 阿里云百炼价格页，华北 2 北京）
+      qwen-image-2.0:
+        output: 0.20
+        input: 0.00
+      qwen-image-2.0-2026-03-03:
+        output: 0.20
+        input: 0.00
+      qwen-image-2.0-pro:
+        output: 0.50
+        input: 0.00
+      qwen-image-2.0-pro-2026-03-03:
+        output: 0.50
+        input: 0.00
+      qwen-image-2.0-pro-2026-04-22:
+        output: 0.50
+        input: 0.00
+      qwen-image-2.0-pro-2026-06-22:
+        output: 0.50
+        input: 0.00
+      qwen-image-2.1-pro:
+        output: 0.25
+        input: 0.00
+      qwen-image-2.1-turbo:
+        output: 0.10
+        input: 0.00
+      qwen-image-3.0:
+        output: 0.18
+        input: 0.00
+      qwen-image-3.0-pro:
+        output: 0.50
+        input: 0.00
+      wan2.7-image:
+        output: 0.20
+        input: 0.00
+      wan2.7-image-pro:
+        output: 0.50
+        input: 0.00
+      wan2.6-image:
+        output: 0.20
+        input: 0.00
+      z-image-turbo:
+        output: 0.20
         input: 0.00
 
   minimax:

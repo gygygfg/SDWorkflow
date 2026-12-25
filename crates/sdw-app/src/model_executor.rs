@@ -21,6 +21,7 @@ use sdw_domain::prompt::{compile, PromptCharacter, PromptLanguage, PromptProvide
 use crate::character::CharacterService;
 use crate::cost::CostService;
 use crate::error::AppError;
+use crate::job::REVISION_ASSET_ID_KEY;
 use crate::library::ResourceCardService;
 use crate::ports::{
     AgentRepo, AssetBytes, AssetFileSource, DetectedShots, ExecutorError, FrameExtractor,
@@ -46,6 +47,12 @@ pub const MAX_SHOT_FRAMES: usize = 60;
 
 /// 白模 JSON 生成输出上限（对象多时 4096 token 容易截断）。
 pub const BLOCKOUT_OUTPUT_TOKENS: u64 = 8192;
+
+/// 图生图底图模板的硬约束：只改要求的风格/细节，不允许替换人物或改姿势。
+const IMAGE_EDIT_PRESERVE_PROMPT: &str = "严格以底图为模板进行图生图：必须完整保留底图中人物的身份、脸型、五官比例、肤色、发型、发色、服饰、体型与配饰，保持人物姿势、动作、表情、视线方向、构图、机位、景别、主体位置和背景布局不变；除了修改要求明确指定的风格、材质、色彩、光影或局部细节外，不新增、不删除、不替换任何主体，不改变人物长相和姿势，不重新构图，不把画面改写成另一张人物设定图，仅允许按要求改变画风、材质、色彩与光影，输出保持底图原有人物与姿态的完成图。";
+const IMAGE_EDIT_PRESERVE_PROMPT_EXTRA: &str = "只调整画风与渲染细节：线条干净、轮廓清晰，色块与阴影层次柔和，肤色与发丝过渡自然，光影方向与底图一致，保留原背景和全部现有元素；严格禁止新增或改写服装、道具、背景、场景、人物、字幕、文字、水印、签名或边框，输出保持底图构图、比例和画面内容的完成图。";
+const IMAGE_EDIT_PRESERVE_NEGATIVE: &str = "替换人物，改变人物身份，改变脸型五官，改变发型发色，改变服饰，改变姿势动作，改变表情，改变构图，改变机位景别，改变主体位置，改变背景布局，新增场景，更换背景，新增文字，字幕，水印，签名，边框";
+const IMAGE_EDIT_REFINE_INSTRUCTION: &str = "这是图生图底图模板编辑任务：底图已经确定人物身份、脸型、发型、服饰、体型、姿势动作、表情、构图、机位、景别、主体位置和背景布局。只能补全与修改要求一致的画风、材质、色彩、光影、局部细节和画质描述；不得凭空新增人物特征、改变动作姿势、替换主体、改变背景布局或重新构图，并保留用户原始修改要求。";
 
 struct NoAssetSource;
 
@@ -327,6 +334,7 @@ impl ModelExecutor {
             .routes
             .resolve_candidates_for(job.project_id, &requirement)
             .map_err(ExecutorError::Unavailable)?;
+        let routes = prioritize_job_routes(routes, &job.input);
         if routes.is_empty() {
             return Err(ExecutorError::Unavailable(
                 "未配置 models/vision，请先在配置页启用视觉模型".into(),
@@ -686,13 +694,21 @@ impl JobExecutor for ModelExecutor {
             .routes
             .resolve_candidates_for(job.project_id, &requirement)
             .map_err(ExecutorError::Unavailable)?;
+        let routes = prioritize_job_routes(routes, &job.input);
         if routes.is_empty() {
             return Err(ExecutorError::Unavailable(format!(
                 "未配置 models/{}，请先在配置页启用模型",
                 kind_key(job.kind)
             )));
         }
-        let (mut prompt, compiled_negative) = if job.kind == JobKind::Asr {
+        let has_edit_base = job.kind == JobKind::Image
+            && job
+                .input
+                .get("asset_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|value| !value.is_empty());
+        let (mut prompt, mut compiled_negative) = if job.kind == JobKind::Asr {
             (
                 job.input
                     .get("prompt")
@@ -713,16 +729,27 @@ impl JobExecutor for ModelExecutor {
         } else {
             (prompt_from_input(&job.input)?, String::new())
         };
-        let mut refine_info = None;
+        if has_edit_base {
+            prompt = append_clause(&prompt, IMAGE_EDIT_PRESERVE_PROMPT);
+            prompt = append_clause(&prompt, IMAGE_EDIT_PRESERVE_PROMPT_EXTRA);
+        }
+        let mut refine_info = has_edit_base.then(|| {
+            json!({
+                "auto_filled": true,
+                "skipped_llm_refine": true,
+                "reason": "图生图底图模板由程序自动补全保留人物/姿势/背景的安全约束，不调用看不到底图的文本模型改写，避免凭空编造服装、场景和文字",
+                "prompt_chars": prompt.chars().count(),
+            })
+        });
         if matches!(job.kind, JobKind::Image | JobKind::Video) {
             let explicit = job.input.get("ai_refine").and_then(Value::as_bool);
-            let has_edit_base = job
-                .input
-                .get("asset_id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .is_some_and(|value| !value.is_empty());
-            let wants_refine = explicit.unwrap_or(!has_edit_base);
+            // 图生图底图模板不跑纯文本 AI 改写：文本模型看不到底图，真实回归里
+            // 它会凭空编造未来感外套、霓虹街景和 ECHO-7 水印，导致原人物/姿势/背景被改掉。
+            let wants_refine = if has_edit_base {
+                false
+            } else {
+                explicit.unwrap_or(true)
+            };
             let prompt_chars = prompt.chars().count();
             if !wants_refine && prompt_chars <= PROMPT_MIN_CHARS_EXCLUSIVE {
                 return Err(ExecutorError::Failed(format!(
@@ -761,7 +788,7 @@ impl JobExecutor for ModelExecutor {
                         .filter(|text| !text.is_empty());
                     match self
                         .refiner
-                        .refine_for_target(
+                        .refine_for_target_with_instruction(
                             job.project_id,
                             &prompt,
                             context.as_deref(),
@@ -770,6 +797,7 @@ impl JobExecutor for ModelExecutor {
                             target,
                             session_id,
                             revision,
+                            has_edit_base.then_some(IMAGE_EDIT_REFINE_INSTRUCTION),
                         )
                         .await
                     {
@@ -810,6 +838,15 @@ impl JobExecutor for ModelExecutor {
                     }
                 }
             }
+        }
+        if has_edit_base {
+            if !prompt.contains(IMAGE_EDIT_PRESERVE_PROMPT) {
+                prompt = append_clause(&prompt, IMAGE_EDIT_PRESERVE_PROMPT);
+            }
+            if !prompt.contains(IMAGE_EDIT_PRESERVE_PROMPT_EXTRA) {
+                prompt = append_clause(&prompt, IMAGE_EDIT_PRESERVE_PROMPT_EXTRA);
+            }
+            compiled_negative = append_clause(&compiled_negative, IMAGE_EDIT_PRESERVE_NEGATIVE);
         }
         if matches!(job.kind, JobKind::Image | JobKind::Video)
             && prompt.chars().count() <= PROMPT_MIN_CHARS_EXCLUSIVE
@@ -920,7 +957,7 @@ impl ModelExecutor {
                 }))
             }
             JobKind::Image | JobKind::Video | JobKind::Audio => {
-                let media_input = media_input(&job.input, job.kind);
+                let mut media_input = media_input(&job.input, job.kind);
                 let mut options = self.media_options(&job.input)?;
                 // ComfyUI 工作流里可以用 `{{job_id}}` 命名输出，便于追作业。
                 if let Some(map) = options.as_object_mut() {
@@ -936,6 +973,10 @@ impl ModelExecutor {
                 } else {
                     None
                 };
+                if let Some(current) = edit.as_ref() {
+                    media_input.width = current.width;
+                    media_input.height = current.height;
+                }
                 if let Some(edit) = edit.as_mut() {
                     if let Some(map) = edit.options.as_object_mut() {
                         if !compiled_negative.trim().is_empty() {
@@ -949,10 +990,17 @@ impl ModelExecutor {
                 let require_confirmation = job.input.get("redraw_card").is_some();
                 let slot_id = job
                     .input
-                    .get("asset_id")
+                    .get(REVISION_ASSET_ID_KEY)
                     .and_then(Value::as_str)
                     .and_then(|raw| raw.parse::<sdw_domain::ids::AssetId>().ok())
                     .and_then(|asset_id| self.assets.slot_for_asset(asset_id))
+                    .or_else(|| {
+                        job.input
+                            .get("asset_id")
+                            .and_then(Value::as_str)
+                            .and_then(|raw| raw.parse::<sdw_domain::ids::AssetId>().ok())
+                            .and_then(|asset_id| self.assets.slot_for_asset(asset_id))
+                    })
                     .unwrap_or_default();
                 let batch = self
                     .run_media_calls(
@@ -1508,13 +1556,27 @@ impl ModelExecutor {
             }
             None => None,
         };
+        // 图生图按底图原始比例适配输出尺寸，避免把竖图强拉成方图/横图导致
+        // 人物构图被裁切或重排，破坏“保持原人物姿势和构图”。
+        let (mut width, mut height) = (media.width, media.height);
+        if let Ok(decoded) = image::load_from_memory(&base.bytes) {
+            let (base_w, base_h) = image::GenericImageView::dimensions(&decoded);
+            if base_w > 0 && base_h > 0 {
+                let scale =
+                    (media.width as f64 / base_w as f64).min(media.height as f64 / base_h as f64);
+                let fitted_w = (base_w as f64 * scale).round().max(1.0) as u32;
+                let fitted_h = (base_h as f64 * scale).round().max(1.0) as u32;
+                width = fitted_w.min(media.width).max(1);
+                height = fitted_h.min(media.height).max(1);
+            }
+        }
         Ok(Some(ImageEditRequest {
             bytes: base.bytes,
             mime: base.mime,
             mask,
             prompt: prompt.to_string(),
-            width: media.width,
-            height: media.height,
+            width,
+            height,
             options: input.clone(),
         }))
     }
@@ -1591,36 +1653,110 @@ impl ModelExecutor {
         )))
     }
 
-    /// 把 `first_frame_asset_id` 解析成 data URL，供 provider 直接使用。
+    /// 把 `first_frame_asset_id` / `last_frame_asset_id` 解析成 data URL。
+    ///
+    /// 支持图片素材和视频素材：
+    /// - 首帧引用视频时取该视频的**尾帧**（继续生成下一个视频）；
+    /// - 末帧引用视频时取该视频的**首帧**（向前补生成上一个视频）。
     fn media_options(&self, input: &Value) -> Result<Value, ExecutorError> {
+        const MAX_FRAME_BYTES: usize = 20 * 1024 * 1024;
+        const MAX_VIDEO_BYTES: usize = 1024 * 1024 * 1024;
         let mut options = input.clone();
-        let Some(raw) = input
-            .get("first_frame_asset_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        else {
-            return Ok(options);
-        };
-        let id: sdw_domain::ids::AssetId = raw
-            .parse()
-            .map_err(|_| ExecutorError::Failed(format!("首帧素材 id 不合法: {raw}")))?;
-        let file = self
-            .first_frames
-            .read(id)
-            .map_err(|error| ExecutorError::Failed(format!("读取首帧素材失败: {error}")))?;
-        if !file.mime.starts_with("image/") {
-            return Err(ExecutorError::Failed(format!(
-                "首帧必须是图片素材（当前 {}）",
-                file.mime
-            )));
+        // 统一参数别名归一化：Agent/不同界面可能传 negative_prompt，供应商网关统一读 negative。
+        if let Some(map) = options.as_object_mut() {
+            if !map
+                .get("negative")
+                .and_then(Value::as_str)
+                .is_some_and(|value| !value.trim().is_empty())
+            {
+                if let Some(negative) = map
+                    .get("negative_prompt")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string)
+                {
+                    map.insert("negative".into(), Value::String(negative));
+                }
+            }
         }
-        if file.bytes.len() > 20 * 1024 * 1024 {
-            return Err(ExecutorError::Failed("首帧图片不能超过 20MB".into()));
+        for (input_key, option_key, label, video_last_frame) in [
+            ("first_frame_asset_id", "first_frame_image", "首帧", true),
+            ("last_frame_asset_id", "last_frame_image", "末帧", false),
+        ] {
+            let Some(raw) = input
+                .get(input_key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            else {
+                continue;
+            };
+            let id: sdw_domain::ids::AssetId = raw
+                .parse()
+                .map_err(|_| ExecutorError::Failed(format!("{label}素材 id 不合法: {raw}")))?;
+            let file = self
+                .first_frames
+                .read(id)
+                .map_err(|error| ExecutorError::Failed(format!("读取{label}素材失败: {error}")))?;
+            let frame = if file.mime.starts_with("image/") {
+                if file.bytes.len() > MAX_FRAME_BYTES {
+                    return Err(ExecutorError::Failed(format!("{label}图片不能超过 20MB")));
+                }
+                file
+            } else if file.mime.starts_with("video/") {
+                if file.bytes.len() > MAX_VIDEO_BYTES {
+                    return Err(ExecutorError::Failed(format!(
+                        "{label}引用的视频不能超过 1GB"
+                    )));
+                }
+                let extension = video_extension_for_mime(&file.mime);
+                let bytes = if video_last_frame {
+                    self.frames.extract_last(&file.bytes, extension)
+                } else {
+                    self.frames.extract(&file.bytes, extension, 0.0)
+                }
+                .map_err(|error| {
+                    ExecutorError::Failed(format!("从视频抽取{label}失败: {error}"))
+                })?;
+                if bytes.bytes.len() > MAX_FRAME_BYTES {
+                    return Err(ExecutorError::Failed(format!(
+                        "抽取的{label}帧不能超过 20MB"
+                    )));
+                }
+                bytes
+            } else {
+                return Err(ExecutorError::Failed(format!(
+                    "{label}素材必须是图片或视频（当前 {}）",
+                    file.mime
+                )));
+            };
+            if !frame.mime.starts_with("image/") {
+                return Err(ExecutorError::Failed(format!(
+                    "{label}必须是图片（当前 {}）",
+                    frame.mime
+                )));
+            }
+            let encoded = base64::engine::general_purpose::STANDARD.encode(&frame.bytes);
+            options[option_key] = json!(format!("data:{};base64,{}", frame.mime, encoded));
         }
-        let encoded = base64::engine::general_purpose::STANDARD.encode(&file.bytes);
-        options["first_frame_image"] = json!(format!("data:{};base64,{}", file.mime, encoded));
         Ok(options)
+    }
+}
+
+fn video_extension_for_mime(mime: &str) -> &'static str {
+    let mime = mime
+        .split(';')
+        .next()
+        .unwrap_or(mime)
+        .trim()
+        .to_ascii_lowercase();
+    match mime.as_str() {
+        "video/webm" => "webm",
+        "video/quicktime" | "video/mov" => "mov",
+        "video/x-matroska" | "video/mkv" => "mkv",
+        "video/x-msvideo" | "video/avi" => "avi",
+        _ => "mp4",
     }
 }
 
@@ -1641,41 +1777,106 @@ fn model_requirement_for_job(
     projects: Option<&dyn ProjectRepo>,
     cards: Option<&ResourceCardService>,
 ) -> Result<ModelRouteRequirement, ExecutorError> {
-    let requirement = ModelRouteRequirement::for_kind(job.kind);
-    let requirement = match job.kind {
+    let mut requirement = ModelRouteRequirement::for_kind(job.kind);
+    requirement = match job.kind {
         JobKind::Image if has_non_empty_str(&job.input, "asset_id") => {
             requirement.with_image_input()
         }
-        JobKind::Video if has_non_empty_str(&job.input, "first_frame_asset_id") => {
+        JobKind::Video
+            if has_non_empty_str(&job.input, "first_frame_asset_id")
+                || has_non_empty_str(&job.input, "last_frame_asset_id") =>
+        {
             requirement.with_image_input()
         }
         _ => requirement,
     };
-    if !matches!(job.kind, JobKind::Image | JobKind::Video) {
-        return Ok(requirement);
+    if matches!(job.kind, JobKind::Image | JobKind::Video) {
+        if let Some(cards) = cards {
+            if let Some(style_id) = style_id_for_job(job, projects)? {
+                if let Some((mut card, _)) = cards
+                    .get_style(&style_id)
+                    .map_err(|error| ExecutorError::Failed(format!("读取风格卡失败: {error}")))?
+                {
+                    fill_style_model_orders(&mut card);
+                    let family = StyleFamily::from_card(&card);
+                    let model_order = if job.kind == JobKind::Image {
+                        card.image_model_order
+                    } else {
+                        card.video_model_order
+                    };
+                    requirement = requirement
+                        .with_style_family(Some(family))
+                        .with_model_order(model_order);
+                }
+            }
+        }
     }
-    let Some(cards) = cards else {
-        return Ok(requirement);
-    };
-    let Some(style_id) = style_id_for_job(job, projects)? else {
-        return Ok(requirement);
-    };
-    let Some((mut card, _)) = cards
-        .get_style(&style_id)
-        .map_err(|error| ExecutorError::Failed(format!("读取风格卡失败: {error}")))?
+    Ok(prefer_job_models(requirement, &job.input))
+}
+
+fn prefer_job_models(requirement: ModelRouteRequirement, input: &Value) -> ModelRouteRequirement {
+    let Some(model) = input
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
     else {
-        return Ok(requirement);
+        return requirement;
     };
-    fill_style_model_orders(&mut card);
-    let family = StyleFamily::from_card(&card);
-    let model_order = if job.kind == JobKind::Image {
-        card.image_model_order
+    let preferred = input
+        .get("provider")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|provider| !provider.is_empty())
+        .map(|provider| format!("{provider}:{model}"))
+        .unwrap_or_else(|| model.to_string());
+    let mut requirement = requirement;
+    let mut order = Vec::with_capacity(requirement.model_order.len() + 1);
+    order.push(preferred);
+    order.extend(std::mem::take(&mut requirement.model_order));
+    requirement.with_model_order(order)
+}
+
+fn prioritize_job_routes(routes: Vec<ModelRoute>, input: &Value) -> Vec<ModelRoute> {
+    let model = input
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|model| !model.is_empty());
+    let provider = input
+        .get("provider")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|provider| !provider.is_empty());
+    if model.is_none() && provider.is_none() {
+        return routes;
+    }
+    let matched = if let Some(model) = model {
+        let exact = provider.and_then(|provider| {
+            routes.iter().position(|route| {
+                route.provider.eq_ignore_ascii_case(provider)
+                    && route.model.eq_ignore_ascii_case(model)
+            })
+        });
+        exact.or_else(|| {
+            routes
+                .iter()
+                .position(|route| route.model.eq_ignore_ascii_case(model))
+        })
     } else {
-        card.video_model_order
+        provider.and_then(|provider| {
+            routes
+                .iter()
+                .position(|route| route.provider.eq_ignore_ascii_case(provider))
+        })
     };
-    Ok(requirement
-        .with_style_family(Some(family))
-        .with_model_order(model_order))
+    let Some(index) = matched else {
+        return routes;
+    };
+    let mut routes = routes;
+    let preferred = routes.remove(index);
+    routes.insert(0, preferred);
+    routes
 }
 
 fn style_id_for_job(
@@ -1763,6 +1964,47 @@ fn short_prompt(prompt: &str) -> String {
     out
 }
 
+fn parse_aspect_ratio(value: &str) -> Option<f64> {
+    let value = value.trim();
+    if value.is_empty()
+        || value.eq_ignore_ascii_case("auto")
+        || value.eq_ignore_ascii_case("adaptive")
+    {
+        return None;
+    }
+    let (left, right) = value.split_once(':').or_else(|| value.split_once('/'))?;
+    let width: f64 = left.trim().parse().ok()?;
+    let height: f64 = right.trim().parse().ok()?;
+    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    let ratio = width / height;
+    ((0.2..=5.0).contains(&ratio)).then_some(ratio)
+}
+
+/// 统一参数里只给了 `aspect_ratio`、没给宽高时，按任务类型的默认画布换算成
+/// 像素宽高；后续各供应商再各自把宽高转换成 size / ratio / resolution。
+fn aspect_ratio_dimensions(kind: JobKind, ratio: f64) -> (u32, u32) {
+    let round_to = |value: f64, step: f64| -> u32 {
+        ((value.max(step) / step).round() * step).max(step) as u32
+    };
+    if kind == JobKind::Video {
+        // 以短边 720 为默认档：16:9→1280x720，9:16→720x1280，1:1→720x720。
+        let (width, height) = if ratio >= 1.0 {
+            (720.0 * ratio, 720.0)
+        } else {
+            (720.0, 720.0 / ratio)
+        };
+        (round_to(width, 2.0), round_to(height, 2.0))
+    } else {
+        // 图片以约 1024×1024 面积保持画幅，例如 16:9→1360x768。
+        let area = 1024.0 * 1024.0;
+        let width = (area * ratio).sqrt();
+        let height = (area / ratio).sqrt();
+        (round_to(width, 16.0), round_to(height, 16.0))
+    }
+}
+
 fn media_input(input: &Value, kind: JobKind) -> MediaCostInput {
     let count = input
         .get("n")
@@ -1770,15 +2012,36 @@ fn media_input(input: &Value, kind: JobKind) -> MediaCostInput {
         .and_then(Value::as_u64)
         .unwrap_or(1)
         .max(1);
-    let width = input
-        .get("width")
-        .and_then(Value::as_u64)
-        .unwrap_or(if kind == JobKind::Video { 1280 } else { 1024 })
+    let explicit_width = input.get("width").and_then(Value::as_u64);
+    let explicit_height = input.get("height").and_then(Value::as_u64);
+    let ratio = input
+        .get("aspect_ratio")
+        .and_then(Value::as_str)
+        .and_then(parse_aspect_ratio);
+    let (default_width, default_height) = ratio
+        .map(|ratio| aspect_ratio_dimensions(kind, ratio))
+        .unwrap_or_else(|| {
+            if kind == JobKind::Video {
+                (1280, 720)
+            } else {
+                (1024, 1024)
+            }
+        });
+    let width = explicit_width
+        .or_else(|| {
+            explicit_height
+                .zip(ratio)
+                .map(|(height, ratio)| (height as f64 * ratio).round() as u64)
+        })
+        .unwrap_or(default_width as u64)
         .clamp(1, 8192) as u32;
-    let height = input
-        .get("height")
-        .and_then(Value::as_u64)
-        .unwrap_or(if kind == JobKind::Video { 720 } else { 1024 })
+    let height = explicit_height
+        .or_else(|| {
+            explicit_width
+                .zip(ratio)
+                .map(|(width, ratio)| (width as f64 / ratio).round() as u64)
+        })
+        .unwrap_or(default_height as u64)
         .clamp(1, 8192) as u32;
     let fps = input
         .get("fps")
@@ -2495,26 +2758,9 @@ fn media_execution_metadata(
     let first_seed = seeds.first().copied();
 
     let mut parameters = serde_json::Map::new();
-    for key in [
-        "steps",
-        "cfg",
-        "sampler",
-        "sampler_name",
-        "scheduler",
-        "shift",
-        "denoise",
-        "resolution",
-        "ratio",
-        "duration",
-        "generate_audio",
-        "output_format",
-    ] {
-        if let Some(value) = route
-            .options
-            .get(key)
-            .filter(|value| safe_execution_value(value))
-        {
-            parameters.insert(key.to_string(), value.clone());
+    for (key, value) in route.options.as_object().into_iter().flatten() {
+        if !execution_parameter_hidden(key) && safe_execution_value(value) {
+            parameters.insert(key.clone(), value.clone());
         }
     }
     if let Some(input) = job.input.as_object() {
@@ -2525,25 +2771,11 @@ fn media_execution_metadata(
             parameters.insert(key.clone(), value.clone());
         }
     }
-    for key in [
-        "steps",
-        "cfg",
-        "sampler",
-        "sampler_name",
-        "scheduler",
-        "shift",
-        "denoise",
-        "resolution",
-        "ratio",
-        "duration",
-        "generate_audio",
-        "negative",
-    ] {
-        if let Some(value) = first_options
-            .get(key)
-            .filter(|value| safe_execution_value(value))
-        {
-            parameters.insert(key.to_string(), value.clone());
+    if let Some(options) = first_options.as_object() {
+        for (key, value) in options {
+            if !execution_parameter_hidden(key) && safe_execution_value(value) {
+                parameters.insert(key.clone(), value.clone());
+            }
         }
     }
     let target = PromptTarget {
@@ -2589,6 +2821,11 @@ fn media_execution_metadata(
         .get("first_frame_asset_id")
         .and_then(Value::as_str)
         .filter(|value| !value.trim().is_empty());
+    let last_frame_asset_id = job
+        .input
+        .get("last_frame_asset_id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty());
     let edit_asset_id = job
         .input
         .get("asset_id")
@@ -2614,6 +2851,7 @@ fn media_execution_metadata(
         "parameters": Value::Object(parameters),
         "references": {
             "first_frame_asset_id": first_frame_asset_id,
+            "last_frame_asset_id": last_frame_asset_id,
             "base_asset_id": edit_asset_id,
             "mask_asset_id": mask_asset_id,
         },
@@ -2680,6 +2918,7 @@ fn generated_asset_labels(
 
     for (input_key, label_key) in [
         ("first_frame_asset_id", "reference_first_frame"),
+        ("last_frame_asset_id", "reference_last_frame"),
         ("asset_id", "reference_base"),
         ("mask_asset_id", "reference_mask"),
     ] {
@@ -2755,7 +2994,9 @@ fn execution_input_hidden(key: &str) -> bool {
         "prompt"
             | "description"
             | "prompt_session_id"
+            | "agent_session_id"
             | "revision_of"
+            | "revision_asset_id"
             | "revision_request"
             | "width"
             | "height"
@@ -2765,13 +3006,32 @@ fn execution_input_hidden(key: &str) -> bool {
             | "n"
             | "seed"
             | "first_frame_asset_id"
+            | "last_frame_asset_id"
             | "asset_id"
             | "mask_asset_id"
             | "first_frame_image"
+            | "last_frame_image"
             | "mask_image"
             | "redraw_card"
             | "workflow"
     )
+}
+
+fn execution_parameter_hidden(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    [
+        "api_key",
+        "apikey",
+        "secret",
+        "token",
+        "password",
+        "cookie",
+        "credential",
+        "authorization",
+        "private_key",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 fn safe_execution_value(value: &Value) -> bool {
@@ -3803,10 +4063,182 @@ mod tests {
         assert_eq!(sink.imports.lock().unwrap()[0].2, b"edited-png");
         let requests = gateway.requests.lock().unwrap();
         assert_eq!(requests[0].bytes, b"base-png");
-        assert_eq!(requests[0].prompt, prompt);
+        assert!(requests[0].prompt.starts_with(&prompt));
+        assert!(requests[0].prompt.contains("保持人物姿势"));
         assert_eq!(requests[0].width, 768);
         assert_eq!(requests[0].height, 512);
         assert_eq!(requests[0].mask.as_ref().unwrap().bytes, b"mask-png");
+    }
+
+    #[tokio::test]
+    async fn image_edit_preserves_subject_and_pose_without_text_refine() {
+        struct OneAsset(AssetId);
+        impl crate::ports::AssetFileSource for OneAsset {
+            fn read(
+                &self,
+                id: AssetId,
+            ) -> Result<crate::ports::AssetBytes, crate::error::AppError> {
+                assert_eq!(id, self.0);
+                Ok(crate::ports::AssetBytes {
+                    bytes: b"base-png".to_vec(),
+                    mime: "image/png".into(),
+                })
+            }
+        }
+        struct CaptureEdit {
+            requests: Mutex<Vec<crate::ports::ImageEditRequest>>,
+        }
+        #[async_trait]
+        impl crate::ports::ModelGateway for CaptureEdit {
+            async fn chat(
+                &self,
+                _route: &ModelRoute,
+                _prompt: &str,
+                _max_tokens: u64,
+            ) -> Result<String, GatewayError> {
+                panic!("图生图底图模板不应调用文本模型改写提示词");
+            }
+            async fn media(
+                &self,
+                _route: &ModelRoute,
+                _request: &crate::ports::MediaRequest,
+            ) -> Result<GeneratedMedia, GatewayError> {
+                panic!("图生图应走 edit_image");
+            }
+            async fn edit_image(
+                &self,
+                _route: &ModelRoute,
+                request: &crate::ports::ImageEditRequest,
+            ) -> Result<GeneratedMedia, GatewayError> {
+                self.requests.lock().unwrap().push(request.clone());
+                Ok(GeneratedMedia {
+                    bytes: b"anime-png".to_vec(),
+                    mime: "image/png".into(),
+                    usage: crate::ports::UsageStats::default(),
+                })
+            }
+        }
+
+        let base = AssetId::new();
+        let gateway = Arc::new(CaptureEdit {
+            requests: Mutex::new(Vec::new()),
+        });
+        let (costs, _gate, _ledger) = cost_service(0.0, CostDecision::Approve);
+        let ex = ModelExecutor::new(
+            Arc::new(Route {
+                route: Some(route("http://localhost:8080/v1")),
+            }),
+            gateway.clone(),
+            Arc::new(Sink::default()),
+            costs,
+        )
+        .with_asset_source(Arc::new(OneAsset(base)));
+        let out = ex
+            .execute(&job(
+                JobKind::Image,
+                json!({
+                    "prompt": "二次元化",
+                    "asset_id": base.to_string(),
+                    "ai_refine": true
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(out["edited"], true);
+        let requests = gateway.requests.lock().unwrap();
+        let prompt = &requests[0].prompt;
+        assert!(prompt.contains("二次元化"));
+        assert!(prompt.contains("保持人物姿势"));
+        assert!(prompt.contains("不改变人物长相和姿势"));
+        assert!(prompt.contains("禁止新增或改写服装、道具、背景"));
+        assert!(prompt.chars().count() > PROMPT_MIN_CHARS_EXCLUSIVE);
+        assert_eq!(out["ai_refine"]["skipped_llm_refine"], true);
+        assert_eq!(
+            requests[0].options["negative"]
+                .as_str()
+                .unwrap()
+                .contains("水印"),
+            true
+        );
+    }
+
+    #[tokio::test]
+    async fn image_edit_fits_requested_box_to_base_aspect_ratio() {
+        struct BigPngAsset(AssetId);
+        impl crate::ports::AssetFileSource for BigPngAsset {
+            fn read(
+                &self,
+                id: AssetId,
+            ) -> Result<crate::ports::AssetBytes, crate::error::AppError> {
+                assert_eq!(id, self.0);
+                Ok(crate::ports::AssetBytes {
+                    bytes: include_bytes!("../../../fixtures/v2/big.png").to_vec(),
+                    mime: "image/png".into(),
+                })
+            }
+        }
+        struct CaptureEdit {
+            requests: Mutex<Vec<crate::ports::ImageEditRequest>>,
+        }
+        #[async_trait]
+        impl crate::ports::ModelGateway for CaptureEdit {
+            async fn chat(
+                &self,
+                _route: &ModelRoute,
+                _prompt: &str,
+                _max_tokens: u64,
+            ) -> Result<String, GatewayError> {
+                panic!("图生图不应调用文本模型");
+            }
+            async fn media(
+                &self,
+                _route: &ModelRoute,
+                _request: &crate::ports::MediaRequest,
+            ) -> Result<GeneratedMedia, GatewayError> {
+                panic!("图生图应走 edit_image");
+            }
+            async fn edit_image(
+                &self,
+                _route: &ModelRoute,
+                request: &crate::ports::ImageEditRequest,
+            ) -> Result<GeneratedMedia, GatewayError> {
+                self.requests.lock().unwrap().push(request.clone());
+                Ok(GeneratedMedia {
+                    bytes: b"edited-png".to_vec(),
+                    mime: "image/png".into(),
+                    usage: crate::ports::UsageStats::default(),
+                })
+            }
+        }
+        let base = AssetId::new();
+        let gateway = Arc::new(CaptureEdit {
+            requests: Mutex::new(Vec::new()),
+        });
+        let (costs, _gate, _ledger) = cost_service(0.0, CostDecision::Approve);
+        let ex = ModelExecutor::new(
+            Arc::new(Route {
+                route: Some(route("http://localhost:8080/v1")),
+            }),
+            gateway.clone(),
+            Arc::new(Sink::default()),
+            costs,
+        )
+        .with_asset_source(Arc::new(BigPngAsset(base)));
+        ex.execute(&job(
+            JobKind::Image,
+            json!({
+                "prompt": "二次元化",
+                "asset_id": base.to_string(),
+                "width": 1024,
+                "height": 1024
+            }),
+        ))
+        .await
+        .unwrap();
+        let requests = gateway.requests.lock().unwrap();
+        // fixtures/v2/big.png 是 320x180（16:9），放进 1024x1024 应得到 1024x576。
+        assert_eq!(requests[0].width, 1024);
+        assert_eq!(requests[0].height, 576);
     }
 
     #[tokio::test]
@@ -4465,6 +4897,140 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn video_last_frame_is_encoded_into_media_options() {
+        let gateway = Arc::new(Gateway::media(b"mp4", "video/mp4"));
+        let sink = Arc::new(Sink::default());
+        let (costs, _gate, _ledger) = cost_service(0.0, CostDecision::Approve);
+        let frames = Arc::new(Frames {
+            bytes: b"last-png".to_vec(),
+            mime: "image/png",
+        });
+        let ex = executor_with_cost(
+            Some(route("http://127.0.0.1:8080/v1")),
+            gateway.clone(),
+            sink.clone(),
+            costs,
+        )
+        .with_asset_source(frames);
+        let out = ex
+            .execute(&job(
+                JobKind::Video,
+                json!({
+                    "prompt": media_prompt("定格"),
+                    "last_frame_asset_id": AssetId::new().to_string()
+                }),
+            ))
+            .await
+            .unwrap();
+        assert!(out["asset_id"].as_str().is_some());
+        let requests = gateway.media_requests.lock().unwrap();
+        let encoded = requests[0].options["last_frame_image"].as_str().unwrap();
+        let expected = base64::engine::general_purpose::STANDARD.encode(b"last-png");
+        assert_eq!(encoded, format!("data:image/png;base64,{expected}"));
+        assert!(out["execution"]["references"]["last_frame_asset_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn video_asset_reference_extracts_last_or_first_frame() {
+        struct VideoAssets(AssetId);
+        impl crate::ports::AssetFileSource for VideoAssets {
+            fn read(
+                &self,
+                id: AssetId,
+            ) -> Result<crate::ports::AssetBytes, crate::error::AppError> {
+                assert_eq!(id, self.0);
+                Ok(crate::ports::AssetBytes {
+                    bytes: b"video-bytes".to_vec(),
+                    mime: "video/mp4".into(),
+                })
+            }
+        }
+        #[derive(Default)]
+        struct VideoFrames {
+            calls: Mutex<Vec<String>>,
+        }
+        impl crate::ports::FrameExtractor for VideoFrames {
+            fn extract(
+                &self,
+                _bytes: &[u8],
+                extension: &str,
+                at_s: f64,
+            ) -> Result<crate::ports::AssetBytes, String> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push(format!("{extension}@{at_s}"));
+                Ok(crate::ports::AssetBytes {
+                    bytes: b"first-frame".to_vec(),
+                    mime: "image/jpeg".into(),
+                })
+            }
+            fn extract_last(
+                &self,
+                _bytes: &[u8],
+                extension: &str,
+            ) -> Result<crate::ports::AssetBytes, String> {
+                self.calls.lock().unwrap().push(format!("{extension}@last"));
+                Ok(crate::ports::AssetBytes {
+                    bytes: b"last-frame".to_vec(),
+                    mime: "image/jpeg".into(),
+                })
+            }
+        }
+
+        let asset_id = AssetId::new();
+        let frames = Arc::new(VideoFrames::default());
+        let gateway = Arc::new(Gateway::media(b"mp4", "video/mp4"));
+        let sink = Arc::new(Sink::default());
+        let (costs, _gate, _ledger) = cost_service(0.0, CostDecision::Approve);
+        let ex = executor_with_cost(
+            Some(route("http://127.0.0.1:8080/v1")),
+            gateway.clone(),
+            sink,
+            costs,
+        )
+        .with_asset_source(Arc::new(VideoAssets(asset_id)))
+        .with_video_tools(Arc::new(NoShotDetector), frames.clone());
+
+        ex.execute(&job(
+            JobKind::Video,
+            json!({
+                "prompt": media_prompt("下一个视频"),
+                "first_frame_asset_id": asset_id.to_string()
+            }),
+        ))
+        .await
+        .unwrap();
+        ex.execute(&job(
+            JobKind::Video,
+            json!({
+                "prompt": media_prompt("上一个视频"),
+                "last_frame_asset_id": asset_id.to_string()
+            }),
+        ))
+        .await
+        .unwrap();
+
+        assert_eq!(
+            *frames.calls.lock().unwrap(),
+            vec!["mp4@last".to_string(), "mp4@0".to_string()]
+        );
+        let requests = gateway.media_requests.lock().unwrap();
+        let expected_last = base64::engine::general_purpose::STANDARD.encode(b"last-frame");
+        let expected_first = base64::engine::general_purpose::STANDARD.encode(b"first-frame");
+        assert_eq!(
+            requests[0].options["first_frame_image"],
+            format!("data:image/jpeg;base64,{expected_last}")
+        );
+        assert_eq!(
+            requests[1].options["last_frame_image"],
+            format!("data:image/jpeg;base64,{expected_first}")
+        );
+    }
+
+    #[tokio::test]
     async fn cloud_job_goes_through_cost_gate_and_records_usage() {
         let gateway = Arc::new(Gateway::text("cloud-text"));
         let sink = Arc::new(Sink::default());
@@ -4634,11 +5200,76 @@ mod tests {
     }
 
     #[test]
+    fn rework_job_prioritizes_the_original_provider_and_model() {
+        let input = json!({
+            "provider": "ark",
+            "model": "original-image-model"
+        });
+        let requirement = prefer_job_models(
+            ModelRouteRequirement::for_kind(JobKind::Image)
+                .with_model_order(vec!["fallback".into()]),
+            &input,
+        );
+        assert_eq!(
+            requirement.model_order,
+            vec!["ark:original-image-model", "fallback"]
+        );
+
+        let mut fallback = route("https://api.example.com/v1");
+        fallback.provider = "ark".into();
+        fallback.model = "fallback".into();
+        let mut original = route("https://api.example.com/v1");
+        original.provider = "ark".into();
+        original.model = "original-image-model".into();
+        let ordered = prioritize_job_routes(vec![fallback.clone(), original], &input);
+        assert_eq!(ordered[0].model, "original-image-model");
+
+        // 只指定 provider 时优先该渠道；完全不指定时保持自动路由顺序。
+        let mut minimax = fallback.clone();
+        minimax.provider = "minimax".into();
+        minimax.model = "MiniMax-H3".into();
+        let ordered = prioritize_job_routes(
+            vec![fallback.clone(), minimax.clone()],
+            &json!({"provider": "minimax"}),
+        );
+        assert_eq!(ordered[0].provider, "minimax");
+        let ordered = prioritize_job_routes(vec![fallback, minimax], &json!({}));
+        assert_eq!(ordered[0].provider, "ark");
+    }
+
+    #[test]
     fn loopback_url_check() {
         assert!(is_loopback_url("http://127.0.0.1:8080/v1"));
         assert!(is_loopback_url("http://localhost:8080/v1"));
         assert!(is_loopback_url("http://[::1]:8080/v1"));
         assert!(!is_loopback_url("https://api.example.com/v1"));
         assert!(!is_loopback_url("not a url"));
+    }
+    #[test]
+    fn media_input_converts_canonical_aspect_ratio_to_dimensions() {
+        let video = media_input(&json!({"aspect_ratio": "9:16"}), JobKind::Video);
+        assert_eq!((video.width, video.height), (720, 1280));
+        let landscape = media_input(&json!({"aspect_ratio": "16:9"}), JobKind::Video);
+        assert_eq!((landscape.width, landscape.height), (1280, 720));
+        let square = media_input(&json!({"aspect_ratio": "1:1"}), JobKind::Video);
+        assert_eq!((square.width, square.height), (720, 720));
+
+        let image = media_input(&json!({"aspect_ratio": "16:9"}), JobKind::Image);
+        assert_eq!((image.width, image.height), (1360, 768));
+        let portrait = media_input(&json!({"aspect_ratio": "9:16"}), JobKind::Image);
+        assert_eq!((portrait.width, portrait.height), (768, 1360));
+
+        // 显式宽高优先；只给一边时按画幅推导另一边。
+        let explicit = media_input(
+            &json!({"width": 1024, "height": 1024, "aspect_ratio": "9:16"}),
+            JobKind::Image,
+        );
+        assert_eq!((explicit.width, explicit.height), (1024, 1024));
+        let derived = media_input(
+            &json!({"width": 1280, "aspect_ratio": "9:16"}),
+            JobKind::Video,
+        );
+        assert_eq!(derived.width, 1280);
+        assert_eq!(derived.height, 2276);
     }
 }

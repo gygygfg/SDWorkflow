@@ -97,28 +97,11 @@ function fieldPath(parts: PathPart[]): string {
 function internalKey(key: string): boolean {
 	return [
 		"prompt_session_id",
+		"agent_session_id",
 		"revision_of",
+		"revision_asset_id",
 		"revision_request",
 		"revision_index",
-	].includes(key);
-}
-
-function duplicateOutputRootKey(key: string): boolean {
-	return [
-		"provider",
-		"model",
-		"seed",
-		"seeds",
-		"width",
-		"height",
-		"fps",
-		"duration_s",
-		"count",
-		"invocations",
-		"ai_refine",
-		"fallback_from",
-		"fallback_used",
-		"fallback_index",
 	].includes(key);
 }
 
@@ -146,6 +129,7 @@ const LABELS: Record<string, string> = {
 	ai_refine: "AI 细化",
 	ai_refine_rounds: "细化轮数",
 	first_frame_asset_id: "首帧素材",
+	last_frame_asset_id: "末帧素材",
 	asset_id: "素材",
 	asset_ids: "生成素材列表",
 	mask_asset_id: "遮罩素材",
@@ -158,6 +142,8 @@ const LABELS: Record<string, string> = {
 	skill_source_kind: "skill 来源类型",
 	skill_source_url: "skill 来源链接",
 	session_id: "提示词子会话",
+	agent_session_id: "触发 Agent 会话",
+	revision_asset_id: "修改来源素材",
 	rounds: "细化轮数",
 	original_chars: "原始字符数",
 	final_chars: "最终字符数",
@@ -198,37 +184,19 @@ function collectJobFields(
 	parts: PathPart[],
 	out: JobField[],
 	mode: CollectMode,
-	rootHasExecution: boolean,
-	atRoot: boolean,
 ): void {
 	if (Array.isArray(value)) {
 		const leaf = pathLeaf(parts);
-		if (leaf === "seeds" && value.length <= 1) return;
+		if (mode === "retry" && leaf === "seeds" && value.length <= 1) return;
 		value.forEach((item, index) => {
-			collectJobFields(
-				item,
-				[...parts, index],
-				out,
-				mode,
-				rootHasExecution,
-				false,
-			);
+			collectJobFields(item, [...parts, index], out, mode);
 		});
 		return;
 	}
 	if (value && typeof value === "object") {
 		for (const [key, child] of Object.entries(value)) {
 			if (mode === "retry" && internalKey(key)) continue;
-			if (atRoot && mode === "detail" && rootHasExecution && duplicateOutputRootKey(key))
-				continue;
-			collectJobFields(
-				child,
-				[...parts, key],
-				out,
-				mode,
-				rootHasExecution,
-				false,
-			);
+			collectJobFields(child, [...parts, key], out, mode);
 		}
 		return;
 	}
@@ -292,6 +260,7 @@ function sortJobFields(fields: JobField[]): JobField[] {
 		ai_refine: 17,
 		ai_refine_rounds: 18,
 		first_frame_asset_id: 19,
+		last_frame_asset_id: 19,
 		asset_id: 20,
 		asset_ids: 20,
 		mask_asset_id: 21,
@@ -316,19 +285,14 @@ function sortJobFields(fields: JobField[]): JobField[] {
 }
 
 export function flattenJobFields(value: unknown): JobField[] {
-	const rootHasExecution =
-		!!value &&
-		typeof value === "object" &&
-		!(Array.isArray(value)) &&
-		typeof (value as { execution?: unknown }).execution === "object";
 	const fields: JobField[] = [];
-	collectJobFields(value, [], fields, "detail", rootHasExecution, true);
+	collectJobFields(value, [], fields, "detail");
 	return sortJobFields(fields);
 }
 
 export function retryJobFields(kind: string, input: unknown): JobField[] {
 	const fields: JobField[] = [];
-	collectJobFields(input, [], fields, "retry", false, true);
+	collectJobFields(input, [], fields, "retry");
 	const media = kind === "image" || kind === "video";
 	const known: [string, JobFieldKind, string][] = [
 		["prompt", "text", ""],
@@ -350,6 +314,7 @@ export function retryJobFields(kind: string, input: unknown): JobField[] {
 			["duration_s", "number", "6"],
 			["fps", "number", "24"],
 			["first_frame_asset_id", "text", ""],
+			["last_frame_asset_id", "text", ""],
 		);
 	}
 	if (kind === "image") {

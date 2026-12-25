@@ -230,7 +230,9 @@ build_native_libraries() {
       profile_dir="android-release"
     fi
     echo "编译 sdw-android ($abi / $target / $profile_dir)…"
-    cargo build -p sdw-android --lib --target "$target" "${profile_flag[@]}"
+    jobs_args=()
+    [ -n "${CARGO_BUILD_JOBS:-}" ] && jobs_args=(-j "$CARGO_BUILD_JOBS")
+    cargo build -p sdw-android --lib --target "$target" "${profile_flag[@]}" "${jobs_args[@]}"
 
     so="$ROOT/target/$target/$profile_dir/libsdw_android.so"
     [ -f "$so" ] || fail "Rust 构建结束但没找到 $so"
@@ -288,7 +290,7 @@ printf 'sdk.dir=%s\n' "$SDK" > android/local.properties
 
 cd android
 TASK="assembleRelease"
-GRADLE_ARGS=(--no-daemon "-Pkotlin.compiler.execution.strategy=in-process")
+GRADLE_ARGS=(--no-daemon --parallel "-Pkotlin.compiler.execution.strategy=in-process")
 if [ "$MODE" = "debug" ]; then
   TASK="assembleDebug"
   GRADLE_ARGS+=("-PsdwAndroidDebug=1")

@@ -4738,6 +4738,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "futures-util",
+ "image",
  "sdw-domain",
  "serde",
  "serde_json",

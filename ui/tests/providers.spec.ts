@@ -46,6 +46,8 @@ test("provider catalog auto-loads cached model types without search or manual co
 									capability_edges: ["text->text", "image->text"],
 									needs_review: false,
 									source: "remote",
+									available: true,
+									availability_checked_at: 1_760_000_000_100,
 								},
 								{
 									id: "text-embedding-v4",
@@ -72,6 +74,9 @@ test("provider catalog auto-loads cached model types without search or manual co
 									capability_edges: [],
 									needs_review: true,
 									source: "remote",
+									available: false,
+									availability_checked_at: 1_760_000_000_200,
+									availability_reason: "ModelNotOpen",
 								},
 							],
 							models_error: null,
@@ -216,6 +221,7 @@ test("provider catalog auto-loads cached model types without search or manual co
 	await expect(visionRow).toContainText("text → text / image → text");
 	await expect(visionRow).toContainText("93%");
 	await expect(visionRow).toContainText("在线");
+	await expect(visionRow).toContainText("实测可用");
 
 	const embeddingRow = page.getByTestId(
 		"provider-model-bailian-text-embedding-v4",
@@ -227,6 +233,7 @@ test("provider catalog auto-loads cached model types without search or manual co
 	const unknownRow = page.getByTestId("provider-model-bailian-mystery-model");
 	await expect(unknownRow).toContainText("unknown");
 	await expect(unknownRow).toContainText("需确认");
+	await expect(unknownRow).toContainText("运行时不可用");
 
 	await bailianModels.locator("summary").click();
 	await expect(bailianModels).not.toHaveAttribute("open", "");

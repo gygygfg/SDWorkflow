@@ -27,7 +27,7 @@ pub struct JobWorker {
     repo: Arc<dyn JobRepo>,
     executor: Arc<dyn JobExecutor>,
     events: SharedEventSink,
-    terminal_hook: Option<Arc<dyn JobTerminalHook>>,
+    terminal_hooks: Vec<Arc<dyn JobTerminalHook>>,
 }
 
 impl JobWorker {
@@ -40,12 +40,12 @@ impl JobWorker {
             repo,
             executor,
             events,
-            terminal_hook: None,
+            terminal_hooks: Vec::new(),
         }
     }
 
     pub fn with_terminal_hook(mut self, hook: Arc<dyn JobTerminalHook>) -> Self {
-        self.terminal_hook = Some(hook);
+        self.terminal_hooks.push(hook);
         self
     }
 
@@ -103,7 +103,7 @@ impl JobWorker {
     }
 
     fn after_terminal(&self, job: &Job) {
-        if let Some(hook) = &self.terminal_hook {
+        for hook in &self.terminal_hooks {
             hook.on_terminal(job);
         }
         self.publish(job);

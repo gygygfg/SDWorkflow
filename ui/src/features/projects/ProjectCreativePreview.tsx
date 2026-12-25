@@ -1,7 +1,10 @@
 import { useQuery } from "@tanstack/react-query";
 
-import { charactersApi } from "../../shared/api/characters";
-import { stylesApi } from "../../shared/api/styles";
+import {
+	charactersApi,
+	charactersQueryKey,
+} from "../../shared/api/characters";
+import { stylesApi, stylesQueryKey } from "../../shared/api/styles";
 import type { ProjectCreative } from "../../shared/api/types";
 import { CharacterThumb } from "../characters/CharacterPanel";
 import { StyleThumb } from "../styles/StyleThumb";
@@ -84,12 +87,12 @@ export function ProjectCreativePreview({
 	const styleId = creative.visual_style_id?.trim() ?? "";
 	const characterIds = creative.character_ids ?? [];
 	const styles = useQuery({
-		queryKey: ["styles", "creative", projectId],
+		queryKey: stylesQueryKey(projectId, "project"),
 		enabled: Boolean(styleId),
-		queryFn: () => stylesApi.list(projectId),
+		queryFn: () => stylesApi.list(projectId, "project"),
 	});
 	const characters = useQuery({
-		queryKey: ["characters", "creative", projectId],
+		queryKey: charactersQueryKey(projectId, "project"),
 		enabled: characterIds.length > 0,
 		queryFn: () =>
 			charactersApi.listLibrary({

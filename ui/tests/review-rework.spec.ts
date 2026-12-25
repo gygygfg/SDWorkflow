@@ -71,9 +71,10 @@ test("审阅：自动检查期间显示加载遮罩", async ({ page, request }) 
 	});
 });
 
-test("修改填写准确参数并写入审阅记录", async ({ page, request }) => {
+test("修改填写准确参数、写入审阅记录并自动排队", async ({ page, request }) => {
 	await page.goto("/ui/");
-	await createProject(page, `REWORK-${Date.now()}`, {
+	const projectName = `REWORK-${Date.now()}`;
+	await createProject(page, projectName, {
 		manualImportAutoApprove: false,
 	});
 	await page.getByLabel("导入素材").setInputFiles({
@@ -128,6 +129,15 @@ test("修改填写准确参数并写入审阅记录", async ({ page, request }) 
 	await expect(
 		page.locator('.review-detail input[data-field-path="denoise"]'),
 	).toHaveValue("0.55");
+
+	await page.getByTestId("queue-badge").click();
+	await expect(page.locator(".jobs-desk")).toBeVisible();
+	await expect(
+		page
+			.locator(".job-group")
+			.filter({ hasText: projectName })
+			.locator(".job-row .state.queued"),
+	).toHaveCount(1);
 });
 
 test("修改弹窗默认填充当前素材的生成参数", async ({ page }) => {
@@ -237,4 +247,29 @@ test("手动导入后按配置跳转审阅并选中，自动通过时不跳转",
 			data: { value: { auto_approve: false } },
 		});
 	}
+});
+
+test("图片拖入窗口后自动导入、跳到审阅并选中", async ({ page }) => {
+	await page.goto("/ui/");
+	await createProject(page, `DROP-TO-REVIEW-${Date.now()}`, {
+		manualImportAutoApprove: false,
+	});
+	const dataTransfer = await page.evaluateHandle((bytes) => {
+		const dt = new DataTransfer();
+		dt.items.add(
+			new File([new Uint8Array(bytes)], "drop-to-review.png", {
+				type: "image/png",
+			}),
+		);
+		return dt;
+	}, [...PNG]);
+
+	await page.dispatchEvent(".editor-content", "dragover", { dataTransfer });
+	await page.dispatchEvent(".editor-content", "drop", { dataTransfer });
+	await expect(page.locator(".review-desk")).toBeVisible();
+	await expect(page.locator(".review-detail")).toBeVisible();
+	await expect(page.locator(".review-card.picked")).toHaveCount(1);
+	await expect(page.locator(".review-card.picked")).toContainText(
+		"drop-to-review.png",
+	);
 });

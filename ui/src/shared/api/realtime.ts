@@ -72,6 +72,9 @@ function invalidateForTopic(
 		void queryClient.invalidateQueries({ queryKey: ["review-summary"] });
 		void queryClient.invalidateQueries({ queryKey: ["asset-labels"] });
 	}
+	if (topic === "jobs") {
+		void queryClient.invalidateQueries({ queryKey: ["jobs-summary"] });
+	}
 	if (topic === "projects") {
 		void queryClient.invalidateQueries({ queryKey: ["project"] });
 	}

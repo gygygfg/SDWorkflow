@@ -97,7 +97,9 @@ impl Asset {
         parameters: Option<Value>,
     ) -> Result<ReviewNote, DomainError> {
         let target = action.target_state();
-        if self.review_state == target {
+        // 修改可以重复提交：每次都会新建一个修订作业，不能因为素材已处于
+        // rework 状态就拒绝（例如上一次修改作业失败后再次提交）。
+        if self.review_state == target && action != ReviewAction::Rework {
             return Err(DomainError::conflict(format!(
                 "素材已经是 {} 状态",
                 target.as_str()
@@ -262,6 +264,25 @@ mod tests {
             assert_eq!(ReviewAction::parse(action.as_str()).unwrap(), action);
         }
         assert!(ReviewAction::parse("nope").is_err());
+    }
+
+    #[test]
+    fn rework_can_be_resubmitted_while_approve_same_state_is_conflict() {
+        let mut a = asset();
+        a.apply_review(ReviewAction::Rework, "第一次修改").unwrap();
+        let note = a
+            .apply_review_with_parameters(
+                ReviewAction::Rework,
+                "第二次修改",
+                Some(serde_json::json!({ "width": 1280 })),
+            )
+            .unwrap();
+        assert_eq!(a.review_state, ReviewState::Rework);
+        assert_eq!(note.note, "第二次修改");
+        assert_eq!(note.parameters.unwrap()["width"], 1280);
+
+        a.apply_review(ReviewAction::Approve, "").unwrap();
+        assert!(a.apply_review(ReviewAction::Approve, "").is_err());
     }
 
     #[test]

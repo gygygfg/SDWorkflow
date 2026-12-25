@@ -134,6 +134,8 @@ pub struct TimelineClip {
     pub label: String,
     #[serde(default)]
     pub text: Option<String>,
+    #[serde(default)]
+    pub effect: Option<serde_json::Value>,
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default = "default_one")]

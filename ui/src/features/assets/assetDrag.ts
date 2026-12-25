@@ -1,6 +1,29 @@
 import type React from "react";
 import { isExternalFileDrag } from "../../shared/dnd";
 
+export function setAssetDragData(
+	event: React.DragEvent<HTMLElement>,
+	asset: { id: string; kind: string; rel_path: string },
+	dragImage?: Element | null,
+) {
+	event.dataTransfer.setData("text/asset-id", asset.id);
+	event.dataTransfer.setData("text/asset-kind", asset.kind);
+	event.dataTransfer.setData(
+		"text/asset-name",
+		asset.rel_path.split(/[\\/]/).pop() || asset.id,
+	);
+	event.dataTransfer.setData("application/x-sdw-internal", "asset");
+	event.dataTransfer.effectAllowed = "copy";
+	if (dragImage instanceof HTMLElement) {
+		const rect = dragImage.getBoundingClientRect();
+		event.dataTransfer.setDragImage(
+			dragImage,
+			rect.width / 2,
+			rect.height / 2,
+		);
+	}
+}
+
 export function assetDragOver(
 	event: React.DragEvent<HTMLElement>,
 	setDragging: (value: boolean) => void,

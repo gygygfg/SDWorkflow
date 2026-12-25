@@ -43,6 +43,61 @@ pub enum TransitionKind {
     Dissolve,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub enum EffectKind {
+    Fade,
+    WhipPan,
+    FreezeZoom,
+    TitlePop,
+}
+
+impl EffectKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fade => "fade",
+            Self::WhipPan => "whip_pan",
+            Self::FreezeZoom => "freeze_zoom",
+            Self::TitlePop => "title_pop",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "fade" => Some(Self::Fade),
+            "whip_pan" => Some(Self::WhipPan),
+            "freeze_zoom" => Some(Self::FreezeZoom),
+            "title_pop" => Some(Self::TitlePop),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct ClipEffect {
+    pub kind: EffectKind,
+    pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_id: Option<String>,
+    #[serde(
+        default = "empty_json_object",
+        skip_serializing_if = "is_empty_json_object"
+    )]
+    #[cfg_attr(feature = "openapi", schema(value_type = Object))]
+    pub params: serde_json::Value,
+}
+
+fn is_empty_json_object(value: &serde_json::Value) -> bool {
+    value.as_object().is_some_and(serde_json::Map::is_empty)
+}
+
+fn empty_json_object() -> serde_json::Value {
+    serde_json::Value::Object(serde_json::Map::new())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct Transition {
@@ -119,6 +174,9 @@ pub struct TimelineClip {
     /// 叠加轨画面的位置/缩放/不透明度；主轨忽略。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transform: Option<ClipTransform>,
+    /// 程序化画面特效；只由内置 renderer 执行，不调用模型。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect: Option<ClipEffect>,
     /// 关闭后保留在时间轴上，但预览和导出会跳过。
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -241,6 +299,17 @@ impl TimelineDoc {
                 if let Some(transform) = &clip.transform {
                     transform.validate()?;
                 }
+                if let Some(effect) = &clip.effect {
+                    if effect.duration_ms == 0 || effect.duration_ms > clip.duration_ms {
+                        return Err(DomainError::validation(
+                            "特效时长必须大于 0 且不能超过片段时长",
+                        ));
+                    }
+                    if let Some(template_id) = &effect.template_id {
+                        validate_effect_template_id(template_id)?;
+                    }
+                    validate_effect_params(effect.kind.as_str(), &effect.params)?;
+                }
                 if !clip.speed.is_finite()
                     || !(MIN_CLIP_SPEED..=MAX_CLIP_SPEED).contains(&clip.speed)
                 {
@@ -330,6 +399,7 @@ impl TimelineDoc {
             transition: None,
             text: String::new(),
             transform: None,
+            effect: None,
             enabled: true,
             speed: 1.0,
             volume: 1.0,
@@ -352,6 +422,146 @@ impl TimelineDoc {
     }
 }
 
+pub fn validate_effect_template_id(template_id: &str) -> Result<(), DomainError> {
+    let id = template_id.trim();
+    if id.is_empty() || id.chars().count() > 80 {
+        return Err(DomainError::validation(
+            "特效模板 id 不能为空且不超过 80 字",
+        ));
+    }
+    if !id
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+    {
+        return Err(DomainError::validation(
+            "特效模板 id 只能包含字母数字、点、下划线和短横线",
+        ));
+    }
+    Ok(())
+}
+
+/// 校验程序特效模板和片段特效共用的参数对象。
+pub fn validate_effect_params(
+    renderer: &str,
+    params: &serde_json::Value,
+) -> Result<(), DomainError> {
+    if EffectKind::parse(renderer).is_none() {
+        return Err(DomainError::validation(
+            "特效 renderer 只支持 fade / whip_pan / freeze_zoom / title_pop",
+        ));
+    }
+    let Some(object) = params.as_object() else {
+        return Err(DomainError::validation("特效模板 params 必须是 JSON 对象"));
+    };
+    let encoded = serde_json::to_vec(params)
+        .map_err(|error| DomainError::validation(format!("特效参数无法编码: {error}")))?;
+    if encoded.len() > 32 * 1024 {
+        return Err(DomainError::validation("特效参数不能超过 32 KB"));
+    }
+    validate_effect_value(params, 0)?;
+    if let Some(duration) = object.get("duration_ms") {
+        let duration = duration
+            .as_u64()
+            .ok_or_else(|| DomainError::validation("特效参数 duration_ms 必须是整数"))?;
+        if duration == 0 || duration > MAX_TIMELINE_MS {
+            return Err(DomainError::validation(
+                "特效参数 duration_ms 必须在 1 到时间轴最大时长之间",
+            ));
+        }
+    }
+    match EffectKind::parse(renderer).expect("已校验 renderer") {
+        EffectKind::Fade => {
+            for key in ["in", "out"] {
+                if let Some(value) = object.get(key) {
+                    let valid = value.as_bool().is_some()
+                        || matches!(value.as_str(), Some("fade" | "none" | "cut"));
+                    if !valid {
+                        return Err(DomainError::validation(format!(
+                            "特效参数 {key} 只能是 true/false 或 fade/none"
+                        )));
+                    }
+                }
+            }
+        }
+        EffectKind::WhipPan => {
+            if let Some(value) = object.get("direction") {
+                if !matches!(value.as_str(), Some("left_to_right" | "right_to_left")) {
+                    return Err(DomainError::validation(
+                        "特效参数 direction 只能是 left_to_right 或 right_to_left",
+                    ));
+                }
+            }
+            validate_effect_number(object, "blur_px", 0.0, 128.0)?;
+        }
+        EffectKind::FreezeZoom => {
+            if let Some(value) = object.get("hold_ms") {
+                if value.as_u64().is_none() {
+                    return Err(DomainError::validation("特效参数 hold_ms 必须是非负整数"));
+                }
+            }
+            validate_effect_number(object, "zoom", 1.0, 4.0)?;
+        }
+        EffectKind::TitlePop => {
+            validate_effect_number(object, "from_scale", 0.1, 3.0)?;
+            validate_effect_number(object, "to_scale", 0.1, 3.0)?;
+            validate_effect_number(object, "bounce", 0.0, 1.0)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_effect_number(
+    object: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    min: f64,
+    max: f64,
+) -> Result<(), DomainError> {
+    let Some(value) = object.get(key) else {
+        return Ok(());
+    };
+    value
+        .as_f64()
+        .filter(|number| number.is_finite() && (min..=max).contains(number))
+        .ok_or_else(|| {
+            DomainError::validation(format!("特效参数 {key} 必须在 {min} 到 {max} 之间"))
+        })?;
+    Ok(())
+}
+
+fn validate_effect_value(value: &serde_json::Value, depth: usize) -> Result<(), DomainError> {
+    if depth > 8 {
+        return Err(DomainError::validation("特效参数嵌套层级不能超过 8"));
+    }
+    match value {
+        serde_json::Value::Number(number) => {
+            if number.as_f64().is_none_or(|value| !value.is_finite()) {
+                return Err(DomainError::validation("特效参数数字必须是有限值"));
+            }
+        }
+        serde_json::Value::String(text) if text.len() > 1024 => {
+            return Err(DomainError::validation("特效参数字符串不能超过 1024 字节"));
+        }
+        serde_json::Value::Array(items) => {
+            if items.len() > 128 {
+                return Err(DomainError::validation("特效参数数组不能超过 128 项"));
+            }
+            for item in items {
+                validate_effect_value(item, depth + 1)?;
+            }
+        }
+        serde_json::Value::Object(object) => {
+            if object.len() > 128 {
+                return Err(DomainError::validation("特效参数对象不能超过 128 项"));
+            }
+            for item in object.values() {
+                validate_effect_value(item, depth + 1)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -371,6 +581,7 @@ mod tests {
             transition: None,
             text: String::new(),
             transform: None,
+            effect: None,
             enabled: true,
             speed: 1.0,
             volume: 1.0,
@@ -559,5 +770,47 @@ mod tests {
         let mut bad = legacy;
         bad.tracks[0].clips[0].fade_out_ms = 2000;
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn clip_effect_params_are_finite_bounded_and_sized() {
+        validate_effect_params(
+            "whip_pan",
+            &serde_json::json!({
+                "direction": "right_to_left",
+                "blur_px": 24,
+                "duration_ms": 220
+            }),
+        )
+        .unwrap();
+        assert!(validate_effect_params("fade", &serde_json::json!([])).is_err());
+        assert!(validate_effect_params("fade", &serde_json::json!({"in": "bogus"})).is_err());
+        assert!(validate_effect_params("freeze_zoom", &serde_json::json!({"zoom": 9})).is_err());
+        assert!(validate_effect_params("title_pop", &serde_json::json!({"bounce": -1})).is_err());
+        let mut deep = serde_json::json!(1);
+        for _ in 0..10 {
+            deep = serde_json::json!({"next": deep});
+        }
+        assert!(validate_effect_params("fade", &serde_json::json!({"deep": deep})).is_err());
+        assert!(validate_effect_params(
+            "fade",
+            &serde_json::json!({"blob": "x".repeat(33 * 1024)})
+        )
+        .is_err());
+
+        let mut doc = TimelineDoc::empty();
+        let mut clip = test_clip("effect", 0, 1000);
+        clip.effect = Some(ClipEffect {
+            kind: EffectKind::TitlePop,
+            duration_ms: 500,
+            template_id: Some("title-pop".into()),
+            params: serde_json::json!({
+                "from_scale": 0.8,
+                "to_scale": 1.1,
+                "bounce": 0.08
+            }),
+        });
+        doc.tracks[0].clips.push(clip);
+        doc.validate().unwrap();
     }
 }

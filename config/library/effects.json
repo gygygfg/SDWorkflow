@@ -6,8 +6,7 @@
 			"name": "干净淡入淡出",
 			"category": "transition",
 			"summary": "黑场进入、黑场离开，适合章节开头和情绪停顿。",
-			"prompt": "画面从黑场缓慢淡入，结束时平滑淡出到黑场，节奏克制，不加额外粒子。",
-			"negative": "闪烁，白闪，故障抖动",
+			"renderer": "fade",
 			"tags": ["转场", "克制", "章节"],
 			"params": {
 				"in": "fade",
@@ -20,8 +19,7 @@
 			"name": "甩镜转场",
 			"category": "transition",
 			"summary": "快速横向甩镜连接相邻镜头，适合动作连续或地点切换。",
-			"prompt": "镜头快速横向甩动，运动模糊自然衔接下一个画面，落点清晰，不出现重影。",
-			"negative": "画面撕裂，过度模糊，静止硬切",
+			"renderer": "whip_pan",
 			"tags": ["转场", "动作", "快节奏"],
 			"params": {
 				"direction": "left_to_right",
@@ -34,8 +32,7 @@
 			"name": "定格推近",
 			"category": "emphasis",
 			"summary": "在关键表情处定格并缓慢推近，用于强调情绪或伏笔。",
-			"prompt": "画面在关键表情处短暂定格，随后缓慢推近主体面部，背景保持稳定，不改变人物外貌。",
-			"negative": "表情扭曲，五官漂移，背景剧烈晃动",
+			"renderer": "freeze_zoom",
 			"tags": ["强调", "情绪", "悬疑"],
 			"params": {
 				"hold_ms": 350,
@@ -48,8 +45,7 @@
 			"name": "标题弹入",
 			"category": "text",
 			"summary": "标题字从 92% 放大到 100% 并轻微回弹，适合短视频包装。",
-			"prompt": "标题文字从 92% 比例弹入到 100%，落点轻微回弹后稳定，字距利落，不遮挡主体。",
-			"negative": "文字重叠，错别字，长阴影，旋转飞出",
+			"renderer": "title_pop",
 			"tags": ["花字", "标题", "信息包装"],
 			"params": {
 				"from_scale": 0.92,

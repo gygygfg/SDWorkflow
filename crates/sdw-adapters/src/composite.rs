@@ -9,6 +9,7 @@ use sdw_domain::agent::{AgentMessage, ToolSpec};
 use sdw_domain::job::JobKind;
 
 use crate::ark::ArkGateway;
+use crate::bailian::BailianGateway;
 use crate::comfyui::ComfyUiGateway;
 use crate::minimax::MiniMaxGateway;
 use crate::openai::OpenAiGateway;
@@ -45,6 +46,7 @@ pub struct CompositeGateway {
     comfy: ComfyUiGateway,
     minimax: MiniMaxGateway,
     ark: ArkGateway,
+    bailian: BailianGateway,
 }
 
 impl Default for CompositeGateway {
@@ -60,6 +62,7 @@ impl CompositeGateway {
             comfy: ComfyUiGateway::new(),
             minimax: MiniMaxGateway::new(),
             ark: ArkGateway::new(),
+            bailian: BailianGateway::new(),
         }
     }
 }
@@ -172,7 +175,9 @@ impl ModelGateway for CompositeGateway {
         match request.kind {
             JobKind::Video => match mode {
                 Some("ark_video_tasks") => self.ark.media(route, request).await,
-                Some("minimax_video_v2") => self.minimax.media(route, request).await,
+                Some("minimax_video_v1" | "minimax_video_v2") => {
+                    self.minimax.media(route, request).await
+                }
                 Some("video_async" | "video_sync") => self.openai.media(route, request).await,
                 Some(other) => Err(GatewayError::Unavailable(format!(
                     "模型调用方式 {other} 不支持视频生成"
@@ -194,9 +199,9 @@ impl ModelGateway for CompositeGateway {
                 match route.provider.as_str() {
                     "comfyui" => self.comfy.media(route, request).await,
                     "ark" => self.ark.media(route, request).await,
-                    "openai_compatible" | "bailian" | "minimax" | "deepseek" => {
-                        self.openai.media(route, request).await
-                    }
+                    "bailian" => self.bailian.media(route, request).await,
+                    "minimax" => self.minimax.media(route, request).await,
+                    "openai_compatible" | "deepseek" => self.openai.media(route, request).await,
                     other => Err(GatewayError::Unavailable(format!(
                         "未知模型 provider: {other}"
                     ))),
@@ -232,9 +237,10 @@ impl ModelGateway for CompositeGateway {
         )?;
         match route.provider.as_str() {
             "comfyui" => self.comfy.edit_image(route, request).await,
-            "openai_compatible" | "bailian" | "ark" | "minimax" | "deepseek" => {
-                self.openai.edit_image(route, request).await
-            }
+            "ark" => self.ark.edit_image(route, request).await,
+            "bailian" => self.bailian.edit_image(route, request).await,
+            "minimax" => self.minimax.edit_image(route, request).await,
+            "openai_compatible" | "deepseek" => self.openai.edit_image(route, request).await,
             other => Err(GatewayError::Unavailable(format!(
                 "未知模型 provider: {other}"
             ))),
@@ -345,6 +351,39 @@ mod tests {
         assert!(
             matches!(error, GatewayError::Unavailable(ref message) if message.contains("火山方舟")),
             "unexpected: {error:?}"
+        );
+    }
+    /// MiniMax 图片生成/编辑必须走 MiniMaxGateway，不能落到 OpenAI-compatible 网关。
+    #[tokio::test]
+    async fn minimax_image_media_and_edit_are_routed_to_minimax_gateway() {
+        let gateway = CompositeGateway::new();
+        let mut route = route("minimax");
+        route.model = "MiniMax-H3".into();
+        route.api_key_env = Some("SDW_TEST_COMPOSITE_MINIMAX_KEY".into());
+        let error = gateway
+            .media(
+                &route,
+                &MediaRequest {
+                    kind: JobKind::Image,
+                    prompt: "测试".into(),
+                    count: 1,
+                    width: 512,
+                    height: 512,
+                    fps: 0,
+                    duration_s: 0.0,
+                    options: json!({}),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:?}").contains("MiniMax 图片模型"),
+            "{error:?}"
+        );
+        let error = gateway.edit_image(&route, &edit()).await.unwrap_err();
+        assert!(
+            format!("{error:?}").contains("MiniMax 图片模型"),
+            "{error:?}"
         );
     }
 }

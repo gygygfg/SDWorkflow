@@ -17,6 +17,7 @@ pub fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Com
 
 pub mod adobe;
 pub mod ark;
+pub mod bailian;
 pub mod blobs;
 pub mod budget;
 pub mod comfy_workflows;
@@ -29,6 +30,7 @@ pub mod ffmpeg;
 pub mod frames;
 pub mod media_probe;
 pub mod minimax;
+pub mod model_availability;
 pub mod model_download;
 mod model_route_guard;
 pub mod model_routes;
@@ -47,6 +49,7 @@ pub mod tool_approval;
 pub mod update;
 pub mod user_ask;
 
+pub use bailian::BailianGateway;
 pub use blobs::LocalBlobStore;
 pub use budget::load_budget;
 pub use comfyui::ComfyUiGateway;
@@ -58,6 +61,9 @@ pub use ffmpeg::FfmpegComposer;
 pub use frames::FfmpegFrameExtractor;
 pub use media_probe::FfmpegMediaProbe;
 pub use minimax::MiniMaxGateway;
+pub use model_availability::{
+    model_availability_path, ModelAvailabilitySnapshot, ModelAvailabilityStore,
+};
 pub use model_download::HttpModelFetcher;
 pub use model_routes::ConfigRouteResolver;
 pub use model_scheduler::ScheduledModelGateway;

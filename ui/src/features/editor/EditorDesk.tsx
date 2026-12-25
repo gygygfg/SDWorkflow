@@ -2,9 +2,13 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { ComponentScope } from "../../app/ComponentScope";
 import { adobeApi } from "../../shared/api/adobe";
+import { effectsApi, effectsQueryKey } from "../../shared/api/effects";
 import { projectsApi } from "../../shared/api/projects";
 import type { Asset } from "../../shared/api/types";
-import { workflowsApi } from "../../shared/api/workflows";
+import {
+	workflowsApi,
+	workflowsQueryKey,
+} from "../../shared/api/workflows";
 import { isExternalFileDrag } from "../../shared/dnd";
 import { must } from "../../shared/must";
 import { invalidateProjectAssets } from "../../shared/query";
@@ -177,8 +181,24 @@ export function EditorDesk({
 		enabled: !!projectId,
 		queryFn: () => projectsApi.assets(must(projectId), 200),
 	});
+	const effectsQuery = useQuery({
+		queryKey: effectsQueryKey(projectId, "project"),
+		enabled: !!projectId,
+		queryFn: () =>
+			effectsApi.list({
+				scope: "project",
+				project_id: must(projectId),
+			}),
+	});
 	const timeline = useTimeline(projectId);
-	const assets = assetsQuery.data?.data ?? [];
+	const assets = useMemo(
+		() =>
+			(assetsQuery.data?.data ?? []).filter(
+				(asset) => asset.review_state === "approved",
+			),
+		[assetsQuery.data],
+	);
+	const effects = effectsQuery.data?.data ?? [];
 	const videoTracks =
 		timeline.doc?.tracks.filter((track) => track.kind === "video") ?? [];
 
@@ -568,6 +588,7 @@ export function EditorDesk({
 						<TimelineEditor
 							doc={timeline.doc}
 							assets={assets}
+							effects={effects}
 							playheadMs={playheadMs}
 							setPlayhead={setPlayheadMs}
 							selectedClipId={selectedClipId}
@@ -643,8 +664,13 @@ function GenerateDialog({
 	const [message, setMessage] = useState<string | null>(null);
 
 	const workflows = useQuery({
-		queryKey: ["workflows", projectId],
-		queryFn: () => workflowsApi.list(projectId, 50),
+		queryKey: workflowsQueryKey(projectId, "project"),
+		queryFn: () =>
+			workflowsApi.listLibrary({
+				scope: "project",
+				project_id: projectId,
+				limit: 100,
+			}),
 	});
 	const rows = workflows.data?.data ?? [];
 	const active = rows.find((item) => item.id === selected) ?? rows[0] ?? null;

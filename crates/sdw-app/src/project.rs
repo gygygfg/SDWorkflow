@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use sdw_domain::branch::Branch;
@@ -31,6 +31,7 @@ pub struct ProjectService {
     episodes: Arc<dyn EpisodeRepo>,
     events: Arc<dyn crate::ports::EventSink>,
     default_root: Option<PathBuf>,
+    storage_root: Option<PathBuf>,
 }
 
 impl ProjectService {
@@ -46,12 +47,19 @@ impl ProjectService {
             episodes,
             events,
             default_root: None,
+            storage_root: None,
         }
     }
 
     /// 未显式填写工程目录时，落到桌面端应用数据目录。
     pub fn with_default_root(mut self, root: PathBuf) -> Self {
         self.default_root = Some(root);
+        self
+    }
+
+    /// 设置 `SDW_HOME`，删除工程时只清理该根目录下由系统拥有的工程目录。
+    pub fn with_storage_root(mut self, root: PathBuf) -> Self {
+        self.storage_root = Some(root);
         self
     }
 
@@ -157,10 +165,85 @@ impl ProjectService {
     }
 
     pub fn delete(&self, id: ProjectId) -> Result<(), AppError> {
+        let project = self.get(id)?;
         self.repo.delete(&id)?;
+        let cleanup = self.remove_project_files(&project);
         self.events
             .publish(EventTopic::Projects, Some(id.to_string()));
+        if let Some(error) = cleanup {
+            return Err(AppError::internal(format!(
+                "工程已删除，但清理工程文件失败：{error}"
+            )));
+        }
         Ok(())
+    }
+
+    fn remove_project_files(&self, project: &Project) -> Option<String> {
+        let storage = self.storage_root.as_deref()?;
+        let id = project.id.to_string();
+        let mut paths = vec![
+            storage.join("projects").join(&id),
+            storage.join("exports").join(&id),
+            storage.join("exports").join("jianying").join(&id),
+            storage.join("packs").join(&id),
+            storage.join("agent-workspaces").join(&id),
+            storage.join("state").join("agent-db-baselines").join(&id),
+        ];
+        paths.push(
+            storage
+                .join("exports")
+                .join("jianying")
+                .join(format!("{id}.zip")),
+        );
+        if let Some(root) = safe_project_root(
+            Path::new(project.root_path.trim()),
+            &id,
+            self.default_root.as_deref(),
+            storage,
+        ) {
+            paths.push(root);
+        }
+        paths.sort();
+        paths.dedup();
+        let mut errors = Vec::new();
+        for path in paths {
+            if let Err(error) = remove_path(&path) {
+                errors.push(format!("{}: {error}", path.display()));
+            }
+        }
+        (!errors.is_empty()).then(|| errors.join("；"))
+    }
+}
+
+fn safe_project_root(
+    root: &Path,
+    project_id: &str,
+    default_root: Option<&Path>,
+    storage_root: &Path,
+) -> Option<PathBuf> {
+    if root.as_os_str().is_empty()
+        || root == storage_root
+        || root
+            .components()
+            .any(|part| matches!(part, Component::ParentDir))
+    {
+        return None;
+    }
+    let owned_name = root.file_name().and_then(|name| name.to_str()) == Some(project_id);
+    let under_default = default_root.is_some_and(|base| root != base && root.starts_with(base));
+    (owned_name || under_default).then(|| root.to_path_buf())
+}
+
+fn remove_path(path: &Path) -> std::io::Result<()> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if metadata.file_type().is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
     }
 }
 
@@ -616,5 +699,59 @@ mod tests {
         svc.delete(p.id).unwrap();
         assert!(svc.get(p.id).is_err());
         assert_eq!(events.published.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn delete_removes_owned_project_files_without_touching_external_roots() {
+        let home = std::env::temp_dir().join(format!("sdw-project-delete-{}", ProjectId::new()));
+        let (svc, _, _, _) = service();
+        let svc = svc
+            .with_default_root(home.join("projects"))
+            .with_storage_root(home.clone());
+        let project = svc
+            .create(NewProject {
+                name: "待删除工程".into(),
+                root_path: String::new(),
+            })
+            .unwrap();
+        let id = project.id.to_string();
+        let owned = [
+            home.join("projects").join(&id).join("assets").join("a.bin"),
+            home.join("exports").join(&id).join("e.mp4"),
+            home.join("exports")
+                .join("jianying")
+                .join(&id)
+                .join("draft"),
+            home.join("packs").join(&id).join("p.zip"),
+            home.join("agent-workspaces").join(&id).join("notes.md"),
+            home.join("state")
+                .join("agent-db-baselines")
+                .join(&id)
+                .join("db.sqlite"),
+        ];
+        for path in &owned {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"owned").unwrap();
+        }
+        let external = home.join("external-root");
+        std::fs::create_dir_all(&external).unwrap();
+        std::fs::write(external.join("keep.txt"), b"keep").unwrap();
+        let other = svc
+            .create(NewProject {
+                name: "外部目录工程".into(),
+                root_path: external.to_string_lossy().into_owned(),
+            })
+            .unwrap();
+
+        svc.delete(project.id).unwrap();
+        for path in owned {
+            assert!(!path.exists(), "应清理 {}", path.display());
+        }
+        assert!(external.exists(), "不能删除不属于工程 ID 的外部目录");
+        assert!(external.join("keep.txt").exists());
+
+        svc.delete(other.id).unwrap();
+        assert!(external.join("keep.txt").exists());
+        let _ = std::fs::remove_dir_all(home);
     }
 }

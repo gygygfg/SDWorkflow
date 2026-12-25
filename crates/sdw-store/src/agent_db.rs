@@ -859,6 +859,14 @@ impl AgentDatabase for Db {
         .map_err(|error| format!("写入模型配置副本失败: {error}"))?;
         Ok(())
     }
+
+    fn remove_agent_model_config(&self, mirror_path: &Path, role: &str) -> Result<(), String> {
+        let conn = Connection::open(mirror_path)
+            .map_err(|error| format!("打开数据库副本失败: {error}"))?;
+        conn.execute("DELETE FROM model_config WHERE role = ?1", params![role])
+            .map_err(|error| format!("移除不可用模型配置失败: {error}"))?;
+        Ok(())
+    }
 }
 
 fn populate_mirror(

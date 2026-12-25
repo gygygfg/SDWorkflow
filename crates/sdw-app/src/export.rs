@@ -14,9 +14,9 @@ use crate::asset::AssetService;
 use crate::error::AppError;
 use crate::jianying::{self, JianYingSource, MAX_JIANYING_MEDIA_BYTES};
 use crate::ports::{
-    AssetRepo, BlobStore, BranchRepo, ComposeAudioClip, ComposeClip, ComposeOverlay, ComposeSpec,
-    ComposeSubtitle, ComposeTransition, ExportRecord, ExportRepo, FrameSequenceSpec, ProjectRepo,
-    SharedEventSink, TimelineRepo, VideoComposer,
+    AssetRepo, BlobStore, BranchRepo, ComposeAudioClip, ComposeClip, ComposeEffect, ComposeOverlay,
+    ComposeSpec, ComposeSubtitle, ComposeTransition, ExportRecord, ExportRepo, FrameSequenceSpec,
+    ProjectRepo, SharedEventSink, TimelineRepo, VideoComposer,
 };
 
 /// 白模运镜序列最多 240 帧（10 秒 @24fps），避免一次合成占满内存/磁盘。
@@ -560,6 +560,11 @@ impl ExportService {
                     };
                     (transition.duration_ms > 0).then_some((kind, transition.duration_ms))
                 }),
+                effect: clip.effect.as_ref().map(|effect| ComposeEffect {
+                    kind: effect.kind,
+                    duration_ms: effect.duration_ms,
+                    params: effect.params.clone(),
+                }),
                 source_in_ms: clip.source_in_ms,
                 speed: clip.speed,
                 volume: clip.volume,
@@ -604,6 +609,11 @@ impl ExportService {
                     kind: asset.kind,
                     start_ms: clip.start_ms,
                     duration_ms: clip.duration_ms,
+                    effect: clip.effect.as_ref().map(|effect| ComposeEffect {
+                        kind: effect.kind,
+                        duration_ms: effect.duration_ms,
+                        params: effect.params.clone(),
+                    }),
                     source_in_ms: clip.source_in_ms,
                     speed: clip.speed,
                     fade_in_ms: clip.fade_in_ms,

@@ -440,6 +440,13 @@ function ProviderCard({ provider }: { provider: ProviderCatalogItem }) {
 		(model) => model.source === "remote",
 	).length;
 	const presetCount = models.length - remoteCount;
+	const verifiedAvailable = models.filter(
+		(model) => model.available === true,
+	).length;
+	const verifiedUnavailable = models.filter(
+		(model) => model.available === false,
+	).length;
+	const pendingVerification = models.length - verifiedAvailable - verifiedUnavailable;
 	const fetchedAt = provider.models_fetched_at
 		? formatCacheTime(provider.models_fetched_at)
 		: null;
@@ -497,9 +504,16 @@ function ProviderCard({ provider }: { provider: ProviderCatalogItem }) {
 					data-testid={`provider-models-${provider.id}`}
 				>
 					<summary>
-						<b>可用模型</b>
+						<b>模型列表</b>
 						<span className="muted">
 							共 {models.length} 个
+							{verifiedAvailable > 0 ? ` · 实测可用 ${verifiedAvailable}` : ""}
+							{verifiedUnavailable > 0
+								? ` · 运行时不可用 ${verifiedUnavailable}`
+								: ""}
+							{pendingVerification > 0
+								? ` · 待验证 ${pendingVerification}`
+								: ""}
 							{remoteCount > 0 ? ` · 在线 ${remoteCount}` : ""}
 							{presetCount > 0 ? ` · 内置 ${presetCount}` : ""}
 							{fetchedAt ? ` · 更新于 ${fetchedAt}` : ""}
@@ -520,6 +534,27 @@ function ProviderCard({ provider }: { provider: ProviderCatalogItem }) {
 										className={`model-tag ${model.source === "remote" ? "ok" : "warn"}`}
 									>
 										{modelSourceLabel(model.source)}
+									</span>
+									<span
+										className={`model-tag ${
+											model.available === true
+												? "ok"
+												: model.available === false
+													? "warn"
+													: ""
+										}`}
+										title={
+											model.availability_reason ??
+											(model.available === true
+												? "生产运行期调用成功"
+												: "尚未发起真实调用")
+										}
+									>
+										{model.available === true
+											? "实测可用"
+											: model.available === false
+												? "运行时不可用"
+												: "待验证"}
 									</span>
 									{model.capabilities.length > 0 ? (
 										<span className="model-tag">

@@ -441,6 +441,7 @@ mod tests {
                     transition: None,
                     text: String::new(),
                     transform: None,
+                    effect: None,
                     enabled: true,
                     speed: 1.0,
                     volume: 1.0,

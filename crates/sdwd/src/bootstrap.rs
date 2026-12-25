@@ -7,7 +7,7 @@ use sdw_adapters::{
     EventBus, FfmpegComposer, HttpModelFetcher, LocalBlobStore, LocalPackWriter, PricingEstimator,
     ScheduledModelGateway, ThumbnailCache, ToolApprovalHub, UserAskHub, ZipPackReader,
 };
-use sdw_app::agent::AgentService;
+use sdw_app::agent::{AgentJobNotifier, AgentService};
 use sdw_app::analysis::AnalysisService;
 use sdw_app::asr::AsrService;
 use sdw_app::asset::AssetService;
@@ -91,16 +91,19 @@ pub fn build_state(args: BuildStateArgs<'_>) -> Result<Arc<AppState>, StoreError
     ));
     let projects = Arc::new(
         ProjectService::new(db.clone(), db.clone(), db.clone(), events.clone())
-            .with_default_root(home.join("projects")),
+            .with_default_root(home.join("projects"))
+            .with_storage_root(home.to_path_buf()),
     );
     let review_check_tracker = Arc::new(ReviewAutoCheckTracker::new(
         db.clone(),
         db.clone(),
         events.clone(),
     ));
+    let agent_job_notifier = Arc::new(AgentJobNotifier::new(db.clone(), events.clone()));
     let jobs = Arc::new(
         JobService::new(db.clone(), events.clone())
-            .with_terminal_hook(review_check_tracker.clone()),
+            .with_terminal_hook(review_check_tracker.clone())
+            .with_terminal_hook(agent_job_notifier.clone()),
     );
     let episodes = Arc::new(EpisodeService::new(db.clone(), db.clone(), events.clone()));
     let model_mirror = std::env::var("SDW_MODEL_MIRROR")
@@ -150,7 +153,6 @@ pub fn build_state(args: BuildStateArgs<'_>) -> Result<Arc<AppState>, StoreError
         events.clone(),
     ));
     let asr = Arc::new(AsrService::new(db.clone(), timeline.clone()));
-    let reviews = Arc::new(ReviewService::new(db.clone(), db.clone(), events.clone()));
     let packs = Arc::new(PackService::new(
         db.clone(),
         db.clone(),
@@ -187,20 +189,29 @@ pub fn build_state(args: BuildStateArgs<'_>) -> Result<Arc<AppState>, StoreError
             .with_builtins(builtins.clone()),
     );
     let prompts = Arc::new(PromptService::new());
-    let routes = Arc::new(ConfigRouteResolver::new(config.clone()).with_home(home));
-    let gateway = Arc::new(ScheduledModelGateway::new(
-        Arc::new(CompositeGateway::new()),
-    ));
+    let model_availability = sdw_adapters::ModelAvailabilityStore::new(home);
+    let routes = Arc::new(
+        ConfigRouteResolver::new(config.clone())
+            .with_home(home)
+            .with_availability(model_availability.clone()),
+    );
+    let gateway = Arc::new(
+        ScheduledModelGateway::new(Arc::new(CompositeGateway::new()))
+            .with_availability(model_availability.clone()),
+    );
     let model_gateway: Arc<dyn ModelGateway> = gateway.clone();
     let agent_model: Arc<dyn AgentModel> = gateway;
-    let tools = Arc::new(ToolRegistry::new(
-        projects.clone(),
-        jobs.clone(),
-        prompts.clone(),
-        config.clone(),
-        db.clone(),
-        home,
-    ));
+    let tools = Arc::new(
+        ToolRegistry::new(
+            projects.clone(),
+            jobs.clone(),
+            prompts.clone(),
+            config.clone(),
+            db.clone(),
+            home,
+        )
+        .with_model_availability(model_availability.clone()),
+    );
     let source_catalog = load_source_catalog();
     let source_search = Arc::new(SourceSearchService::new(
         source_catalog.clone(),
@@ -247,6 +258,11 @@ pub fn build_state(args: BuildStateArgs<'_>) -> Result<Arc<AppState>, StoreError
         model_gateway.clone(),
         costs.clone(),
     ));
+    let reviews = Arc::new(
+        ReviewService::new(db.clone(), db.clone(), events.clone())
+            .with_rework_parameters(db.clone(), prompt_refiner.clone())
+            .with_job_service(jobs.clone()),
+    );
     let agent = Arc::new(
         AgentService::new(
             db.clone(),
@@ -279,7 +295,8 @@ pub fn build_state(args: BuildStateArgs<'_>) -> Result<Arc<AppState>, StoreError
     );
     let worker = Arc::new(
         JobWorker::new(db.clone(), model_executor.clone(), events.clone())
-            .with_terminal_hook(review_check_tracker),
+            .with_terminal_hook(review_check_tracker)
+            .with_terminal_hook(agent_job_notifier),
     );
     let workflow_executor: Arc<dyn JobExecutor> = model_executor.clone();
     let workflows = Arc::new(
@@ -340,6 +357,7 @@ pub fn build_state(args: BuildStateArgs<'_>) -> Result<Arc<AppState>, StoreError
         test_root: None,
         db,
         home: home.to_path_buf(),
+        model_availability,
         require_device_auth_remote,
         model_downloads: Arc::new(std::sync::Mutex::new(std::collections::HashMap::<
             String,
@@ -404,9 +422,17 @@ pub fn test_state_with_device(
         require_device_auth_remote: false,
     })
     .expect("test state");
-    Arc::get_mut(&mut state)
-        .expect("new test state is uniquely owned")
-        .test_root = Some(TestTempRoot::new(root));
+    let state_mut = Arc::get_mut(&mut state).expect("new test state is uniquely owned");
+    // 集成测试不使用外部文本模型；生产状态仍在 build_state 中装配审阅返工 AI。
+    state_mut.reviews = Arc::new(
+        ReviewService::new(
+            state_mut.db.clone(),
+            state_mut.db.clone(),
+            state_mut.events.clone(),
+        )
+        .with_job_service(state_mut.jobs.clone()),
+    );
+    state_mut.test_root = Some(TestTempRoot::new(root));
     state
 }
 

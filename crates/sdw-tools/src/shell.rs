@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
+use crate::process::hidden_command;
+
 const MAX_COMMAND_BYTES: usize = 32 * 1024;
 const MAX_OUTPUT_BYTES: usize = 32 * 1024;
 
@@ -116,13 +118,13 @@ fn shell_command(command: &str) -> Command {
     #[cfg(windows)]
     {
         let mut process =
-            Command::new(std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string()));
+            hidden_command(std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string()));
         process.arg("/C").arg(command);
         process
     }
     #[cfg(not(windows))]
     {
-        let mut process = Command::new("/bin/sh");
+        let mut process = hidden_command("/bin/sh");
         process.arg("-c").arg(command);
         process
     }

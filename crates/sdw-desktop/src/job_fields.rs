@@ -56,17 +56,8 @@ impl JobField {
 
 /// 任务详情展示字段：递归展开标量并保留内部会话字段，内嵌 data URL 只显示占位说明。
 pub fn display_fields(value: &Value) -> Vec<JobField> {
-    let root_has_execution = value
-        .as_object()
-        .is_some_and(|object| object.get("execution").is_some_and(Value::is_object));
     let mut fields = Vec::new();
-    collect_fields(
-        value,
-        &[],
-        &mut fields,
-        DisplayMode::Detail { root_has_execution },
-        true,
-    );
+    collect_fields(value, &[], &mut fields, DisplayMode::Detail);
     sort_fields(&mut fields);
     fields
 }
@@ -74,7 +65,7 @@ pub fn display_fields(value: &Value) -> Vec<JobField> {
 /// 失败任务重做字段：隐藏内部会话标识，补齐图片/视频常用可调参数。
 pub fn retry_fields(kind: &str, input: &Value) -> Vec<JobField> {
     let mut fields = Vec::new();
-    collect_fields(input, &[], &mut fields, DisplayMode::Retry, false);
+    collect_fields(input, &[], &mut fields, DisplayMode::Retry);
     add_missing_retry_fields(kind, &mut fields);
     sort_fields(&mut fields);
     fields
@@ -166,6 +157,7 @@ fn generation_field_keys(path: &str) -> &'static [&'static str] {
         "duration_s" => &["duration_s", "seconds"],
         "sampler" => &["sampler", "sampler_name"],
         "first_frame_asset_id" => &["first_frame_asset_id", "reference_first_frame"],
+        "last_frame_asset_id" => &["last_frame_asset_id", "reference_last_frame"],
         "asset_id" => &["asset_id", "reference_base"],
         "mask_asset_id" => &["mask_asset_id", "reference_mask"],
         "prompt" => &["prompt"],
@@ -234,6 +226,8 @@ fn generation_known_key(key: &str) -> bool {
             | "aspect_ratio"
             | "first_frame_asset_id"
             | "reference_first_frame"
+            | "last_frame_asset_id"
+            | "reference_last_frame"
             | "asset_id"
             | "reference_base"
             | "mask_asset_id"
@@ -257,10 +251,13 @@ fn generation_metadata_key(key: &str) -> bool {
             | "created_at"
             | "updated_at"
             | "prompt_session_id"
+            | "agent_session_id"
             | "revision_of"
+            | "revision_asset_id"
             | "revision_request"
             | "revision_index"
             | "first_frame_image"
+            | "last_frame_image"
             | "reference_base_image"
             | "reference_mask_image"
     )
@@ -297,47 +294,33 @@ pub fn restore_optional_fields(original: &Value, fields: &[JobField]) -> Result<
 
 #[derive(Clone, Copy)]
 enum DisplayMode {
-    Detail { root_has_execution: bool },
+    Detail,
     Retry,
 }
 
-fn collect_fields(
-    value: &Value,
-    parts: &[PathPart],
-    out: &mut Vec<JobField>,
-    mode: DisplayMode,
-    at_root: bool,
-) {
+fn collect_fields(value: &Value, parts: &[PathPart], out: &mut Vec<JobField>, mode: DisplayMode) {
     match value {
         Value::Object(object) => {
             for (key, child) in object {
                 if matches!(mode, DisplayMode::Retry) && internal_key(key) {
                     continue;
                 }
-                if at_root
-                    && matches!(
-                        mode,
-                        DisplayMode::Detail {
-                            root_has_execution: true
-                        }
-                    )
-                    && duplicate_output_root_key(key)
-                {
-                    continue;
-                }
                 let mut child_parts = parts.to_vec();
                 child_parts.push(PathPart::Key(key.clone()));
-                collect_fields(child, &child_parts, out, mode, false);
+                collect_fields(child, &child_parts, out, mode);
             }
         }
         Value::Array(items) => {
-            if path_leaf(parts) == Some("seeds") && items.len() <= 1 {
+            if matches!(mode, DisplayMode::Retry)
+                && path_leaf(parts) == Some("seeds")
+                && items.len() <= 1
+            {
                 return;
             }
             for (index, child) in items.iter().enumerate() {
                 let mut child_parts = parts.to_vec();
                 child_parts.push(PathPart::Index(index));
-                collect_fields(child, &child_parts, out, mode, false);
+                collect_fields(child, &child_parts, out, mode);
             }
         }
         Value::String(text) if text.trim_start().starts_with("data:") => {
@@ -429,6 +412,7 @@ fn add_missing_retry_fields(kind: &str, fields: &mut Vec<JobField>) {
         known.push(("duration_s", FieldKind::Number, "6".into()));
         known.push(("fps", FieldKind::Number, "24".into()));
         known.push(("first_frame_asset_id", FieldKind::Text, String::new()));
+        known.push(("last_frame_asset_id", FieldKind::Text, String::new()));
     }
     if kind == "image" {
         known.push(("asset_id", FieldKind::Text, String::new()));
@@ -530,27 +514,12 @@ fn parse_bool(raw: &str) -> Option<bool> {
 fn internal_key(key: &str) -> bool {
     matches!(
         key,
-        "prompt_session_id" | "revision_of" | "revision_request" | "revision_index"
-    )
-}
-
-fn duplicate_output_root_key(key: &str) -> bool {
-    matches!(
-        key,
-        "provider"
-            | "model"
-            | "seed"
-            | "seeds"
-            | "width"
-            | "height"
-            | "fps"
-            | "duration_s"
-            | "count"
-            | "invocations"
-            | "ai_refine"
-            | "fallback_from"
-            | "fallback_used"
-            | "fallback_index"
+        "prompt_session_id"
+            | "agent_session_id"
+            | "revision_of"
+            | "revision_asset_id"
+            | "revision_request"
+            | "revision_index"
     )
 }
 
@@ -594,6 +563,7 @@ fn field_label(path: &str) -> String {
         "ai_refine" => "AI 细化",
         "ai_refine_rounds" => "细化轮数",
         "first_frame_asset_id" => "首帧素材",
+        "last_frame_asset_id" => "末帧素材",
         "asset_id" => "素材",
         "asset_ids" => "生成素材列表",
         "mask_asset_id" => "遮罩素材",
@@ -606,6 +576,8 @@ fn field_label(path: &str) -> String {
         "skill_source_kind" => "skill 来源类型",
         "skill_source_url" => "skill 来源链接",
         "session_id" => "提示词子会话",
+        "agent_session_id" => "触发 Agent 会话",
+        "revision_asset_id" => "修改来源素材",
         "rounds" => "细化轮数",
         "original_chars" => "原始字符数",
         "final_chars" => "最终字符数",
@@ -686,6 +658,7 @@ fn field_priority(path: &str) -> u16 {
         "ai_refine" => 17,
         "ai_refine_rounds" => 18,
         "first_frame_asset_id" => 19,
+        "last_frame_asset_id" => 19,
         "asset_id" | "asset_ids" => 20,
         "mask_asset_id" => 21,
         "final_prompt" => 22,
@@ -728,6 +701,7 @@ mod tests {
     fn display_flattens_nested_values_and_hides_binary_payloads() {
         let value = json!({
             "model": "seedream",
+            "seed": 42,
             "width": 1024,
             "first_frame_image": "data:image/png;base64,AAAA",
             "execution": {
@@ -746,7 +720,8 @@ mod tests {
             .unwrap();
         assert!(embedded.value.contains("内嵌媒体数据"));
         assert!(!embedded.value.contains("AAAA"));
-        assert!(fields.iter().all(|field| field.path != "model"));
+        assert!(fields.iter().any(|field| field.path == "model"));
+        assert!(fields.iter().any(|field| field.path == "seed"));
     }
 
     #[test]

@@ -75,6 +75,142 @@ function mediaTimeSec(clip: TimelineClip, playheadMs: number) {
 	return Math.max(0, (sourceIn + (playheadMs - clip.start_ms) * speed) / 1000);
 }
 
+function effectValue(
+	params: unknown,
+	key: string,
+): unknown {
+	if (!params || typeof params !== "object" || Array.isArray(params)) {
+		return undefined;
+	}
+	return (params as Record<string, unknown>)[key];
+}
+
+function effectNumber(
+	params: unknown,
+	key: string,
+	fallback: number,
+	min: number,
+	max: number,
+): number {
+	const raw = effectValue(params, key);
+	const number = typeof raw === "number" && Number.isFinite(raw) ? raw : fallback;
+	return Math.max(min, Math.min(max, number));
+}
+
+function effectDirectionEnabled(params: unknown, key: "in" | "out"): boolean {
+	const raw = effectValue(params, key);
+	if (raw === undefined) return true;
+	if (typeof raw === "boolean") return raw;
+	if (typeof raw === "string") {
+		return !["none", "cut", "off"].includes(raw.trim().toLowerCase());
+	}
+	return true;
+}
+
+function clipEffectStyle(
+	clip: TimelineClip,
+	playheadMs: number,
+	baseOpacity: number,
+): React.CSSProperties {
+	const effect = clip.effect;
+	if (!effect) return { opacity: baseOpacity };
+	const duration = Math.max(1, Math.min(clip.duration_ms, effect.duration_ms));
+	const local = Math.max(0, playheadMs - clip.start_ms);
+	const progress = Math.max(0, Math.min(1, local / duration));
+	const remaining = Math.max(
+		0,
+		clip.start_ms + clip.duration_ms - playheadMs,
+	);
+	let opacity = baseOpacity;
+	let scale = 1;
+	let translateX = 0;
+	let filter: string | undefined;
+	switch (effect.kind) {
+		case "fade": {
+			let factor = 1;
+			if (effectDirectionEnabled(effect.params, "in")) {
+				factor = Math.min(factor, local / duration);
+			}
+			if (effectDirectionEnabled(effect.params, "out")) {
+				factor = Math.min(factor, remaining / duration);
+			}
+			opacity *= Math.max(0, factor);
+			break;
+		}
+		case "whip_pan": {
+			const direction =
+				effectValue(effect.params, "direction") === "right_to_left"
+					? 1
+					: -1;
+			const blurPx = effectNumber(
+				effect.params,
+				"blur_px",
+				24,
+				0,
+				128,
+			);
+			translateX = direction * 12 * (1 - progress);
+			filter =
+				blurPx > 0
+					? `blur(${(blurPx * (1 - progress)).toFixed(2)}px)`
+					: undefined;
+			break;
+		}
+		case "freeze_zoom": {
+			const hold = effectNumber(
+				effect.params,
+				"hold_ms",
+				350,
+				0,
+				duration,
+			);
+			const activeDuration = Math.max(1, duration - hold);
+			const activeProgress = Math.max(
+				0,
+				Math.min(1, (local - hold) / activeDuration),
+			);
+			const zoom = effectNumber(effect.params, "zoom", 1.12, 1, 4);
+			scale = 1 + (zoom - 1) * Math.sin(Math.PI * activeProgress);
+			break;
+		}
+		case "title_pop": {
+			const fromScale = effectNumber(
+				effect.params,
+				"from_scale",
+				0.92,
+				0.1,
+				3,
+			);
+			const toScale = effectNumber(
+				effect.params,
+				"to_scale",
+				1,
+				0.1,
+				3,
+			);
+			const bounce = effectNumber(
+				effect.params,
+				"bounce",
+				0.04,
+				0,
+				1,
+			);
+			const eased = 1 - (1 - progress) ** 3;
+			scale =
+				fromScale +
+				(toScale - fromScale) * eased +
+				bounce * Math.sin(Math.PI * progress);
+			break;
+		}
+	}
+	return {
+		opacity: Math.max(0, Math.min(1, opacity)),
+		transform: `translateX(${translateX.toFixed(2)}%) scale(${scale.toFixed(4)})`,
+		transformOrigin: "center",
+		filter,
+	};
+}
+
 function layerTransform(clip: TimelineClip) {
 	const transform = clip.transform;
 	const scale = transform?.scale ?? 1;
@@ -395,14 +531,20 @@ export function PreviewStage({
 									mainLayers.map(({ track, clip: item, asset: layerAsset }) => {
 										if (!layerAsset) return null;
 										const opacity = clipOpacity(item, playheadMs);
+										const effectStyle = clipEffectStyle(
+											item,
+											playheadMs,
+											opacity,
+										);
 										if (layerAsset.kind === "image") {
 											return (
 												<img
 													key={item.id}
 													className="preview-layer main"
+													data-effect={item.effect?.kind}
 													src={mediaUrl(layerAsset)}
 													alt={item.label || layerAsset.rel_path}
-													style={{ opacity }}
+													style={effectStyle}
 												/>
 											);
 										}
@@ -416,7 +558,7 @@ export function PreviewStage({
 												muted={track.muted ?? false}
 												volume={(item.volume ?? 1) * opacity}
 												className="preview-layer main"
-												style={{ opacity }}
+												style={effectStyle}
 											/>
 										);
 									})
@@ -428,12 +570,16 @@ export function PreviewStage({
 										const opacity =
 											clipOpacity(item, playheadMs) *
 											(item.transform?.opacity ?? 1);
-										const style = { ...transform, opacity };
+										const style = {
+											...transform,
+											...clipEffectStyle(item, playheadMs, opacity),
+										};
 										if (layerAsset.kind === "image") {
 											return (
 												<img
 													key={item.id}
 													className="preview-layer overlay"
+													data-effect={item.effect?.kind}
 													src={mediaUrl(layerAsset)}
 													alt={item.label || layerAsset.rel_path}
 													style={style}
@@ -459,7 +605,12 @@ export function PreviewStage({
 									<div
 										key={item.id}
 										className="preview-layer subtitle"
-										style={{ opacity: clipOpacity(item, playheadMs) }}
+										data-effect={item.effect?.kind}
+										style={clipEffectStyle(
+											item,
+											playheadMs,
+											clipOpacity(item, playheadMs),
+										)}
 									>
 										{item.text || item.label}
 									</div>

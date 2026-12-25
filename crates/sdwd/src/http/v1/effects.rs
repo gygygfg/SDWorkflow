@@ -128,8 +128,7 @@ fn effect_from_input(input: EffectTemplateInput, forced_id: Option<String>) -> E
         name: input.name,
         category: input.category,
         summary: input.summary,
-        prompt: input.prompt,
-        negative: input.negative,
+        renderer: input.renderer,
         tags: input.tags,
         params: if input.params.is_null() {
             serde_json::json!({})

@@ -12,9 +12,10 @@ use sha2::{Digest, Sha256};
 use crate::hidden_command;
 
 use sdw_app::ports::{
-    ComposeClip, ComposeSpec, ComposeTransition, FrameSequenceSpec, VideoComposer,
+    ComposeClip, ComposeEffect, ComposeSpec, ComposeTransition, FrameSequenceSpec, VideoComposer,
 };
 use sdw_domain::asset::AssetKind;
+use sdw_domain::timeline::EffectKind;
 
 pub struct FfmpegComposer {
     root: PathBuf,
@@ -547,29 +548,39 @@ fn build_args_with_encoder(
     for (index, clip) in spec.clips.iter().enumerate() {
         let speed = sanitize(clip.speed, 0.1, 8.0);
         let plain_speed = clip.kind == AssetKind::Image || (speed - 1.0).abs() < 0.0005;
-        if plain_speed {
-            filters.push(format!(
+        let mut chain = if plain_speed {
+            format!(
                 "[{index}:v]scale={w}:{h}:force_original_aspect_ratio=decrease,\
                  pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,settb=AVTB,format=yuv420p,\
-                 trim=duration={sec},setpts=PTS-STARTPTS,fps={fps}[v{index}]",
+                 trim=duration={sec},setpts=PTS-STARTPTS,fps={fps}",
                 w = spec.width,
                 h = spec.height,
                 fps = spec.fps,
                 sec = ms_to_secs(clip.duration_ms),
-            ));
+            )
         } else {
             let source_sec = ms_to_secs(source_duration_ms(clip.kind, clip.duration_ms, speed));
             let timeline_sec = ms_to_secs(clip.duration_ms);
-            filters.push(format!(
+            format!(
                 "[{index}:v]scale={w}:{h}:force_original_aspect_ratio=decrease,\
                  pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,settb=AVTB,format=yuv420p,\
                  trim=duration={source_sec},setpts=(PTS-STARTPTS)/{speed},fps={fps},\
-                 trim=duration={timeline_sec}[v{index}]",
+                 trim=duration={timeline_sec}",
                 w = spec.width,
                 h = spec.height,
                 fps = spec.fps,
-            ));
-        }
+            )
+        };
+        append_effect_chain(
+            &mut chain,
+            clip.effect.as_ref(),
+            clip.duration_ms,
+            spec.width,
+            spec.height,
+            spec.fps,
+        );
+        chain.push_str(&format!("[v{index}]"));
+        filters.push(chain);
     }
 
     let video_label = build_video_chain(spec, &map, &mut filters)?;
@@ -697,6 +708,104 @@ fn build_args_with_encoder(
         target.to_string_lossy().to_string(),
     ]);
     Ok((args, temp_files))
+}
+
+fn append_effect_chain(
+    chain: &mut String,
+    effect: Option<&ComposeEffect>,
+    clip_duration_ms: u64,
+    width: u32,
+    height: u32,
+    fps: u32,
+) {
+    let Some(effect) = effect else {
+        return;
+    };
+    let duration_ms = effect.duration_ms.clamp(1, clip_duration_ms.max(1));
+    let duration_sec = duration_ms as f64 / 1000.0;
+    let duration_s = ms_to_secs(duration_ms);
+    match effect.kind {
+        EffectKind::Fade => {
+            if effect_direction_enabled(effect.params.get("in")) {
+                chain.push_str(&format!(",fade=t=in:st=0:d={duration_s}"));
+            }
+            if effect_direction_enabled(effect.params.get("out")) {
+                let fade_out_start = clip_duration_ms.saturating_sub(duration_ms);
+                chain.push_str(&format!(
+                    ",fade=t=out:st={}:d={duration_s}",
+                    ms_to_secs(fade_out_start)
+                ));
+            }
+        }
+        EffectKind::WhipPan => {
+            let blur = effect_param_f64(effect.params.get("blur_px"), 24.0, 0.0, 128.0);
+            let max_x = match effect
+                .params
+                .get("direction")
+                .and_then(serde_json::Value::as_str)
+            {
+                Some("right_to_left") => {
+                    format!("(iw-ow)*max(0,1-min(t/{duration_sec:.4},1))")
+                }
+                _ => format!("(iw-ow)*min(t/{duration_sec:.4},1)"),
+            };
+            chain.push_str(&format!(
+                ",gblur=sigma={blur:.3}:enable='lte(t,{duration_s})',\
+                 crop=w=trunc(iw*0.82):h=ih:x='{max_x}':y=0,scale={width}:{height}"
+            ));
+        }
+        EffectKind::FreezeZoom => {
+            let frames = ((duration_ms as f64 / 1000.0) * fps as f64).max(1.0);
+            let hold_frames =
+                (effect_param_f64(effect.params.get("hold_ms"), 350.0, 0.0, duration_ms as f64)
+                    / 1000.0
+                    * fps as f64)
+                    .min(frames);
+            let zoom = effect_param_f64(effect.params.get("zoom"), 1.12, 1.0, 4.0);
+            let active_frames = (frames - hold_frames).max(1.0);
+            let progress = format!("min(max(on-{hold_frames:.3},0)/{active_frames:.3},1)");
+            chain.push_str(&format!(
+                ",zoompan=z='1+{:.4}*sin(PI*{progress})':\
+                 x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':\
+                 d=1:s={width}x{height}:fps={fps}",
+                zoom - 1.0,
+            ));
+        }
+        EffectKind::TitlePop => {
+            let frames = ((duration_ms as f64 / 1000.0) * fps as f64).max(1.0);
+            let from = effect_param_f64(effect.params.get("from_scale"), 0.92, 0.1, 3.0);
+            let to = effect_param_f64(effect.params.get("to_scale"), 1.0, 0.1, 3.0);
+            let bounce = effect_param_f64(effect.params.get("bounce"), 0.04, 0.0, 1.0);
+            let progress = format!("min(on/{frames:.3},1)");
+            chain.push_str(&format!(
+                ",zoompan=z='{from:.4}+{delta:.4}*(1-pow(1-{progress},3))+\
+                 {bounce:.4}*sin(PI*{progress})':\
+                 x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':\
+                 d=1:s={width}x{height}:fps={fps}",
+                delta = to - from,
+            ));
+        }
+    }
+}
+
+fn effect_direction_enabled(value: Option<&serde_json::Value>) -> bool {
+    match value {
+        None => true,
+        Some(serde_json::Value::Bool(enabled)) => *enabled,
+        Some(serde_json::Value::String(value)) => !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "none" | "cut" | "off"
+        ),
+        Some(_) => true,
+    }
+}
+
+fn effect_param_f64(value: Option<&serde_json::Value>, fallback: f64, min: f64, max: f64) -> f64 {
+    value
+        .and_then(serde_json::Value::as_f64)
+        .filter(|value| value.is_finite())
+        .unwrap_or(fallback)
+        .clamp(min, max)
 }
 
 /// 保留主轨空隙（黑场），无转场边界用 concat，连续转场用 xfade；返回最终视频标签。
@@ -835,7 +944,7 @@ fn build_overlay_chain(
         let mut chain = if plain_speed {
             format!(
                 "[{input}:v]scale={width}:{height}:force_original_aspect_ratio=decrease,setsar=1,\
-                 trim=duration={seconds},setpts=PTS-STARTPTS+{start_s}/TB,fps={fps},format=rgba",
+                 trim=duration={seconds},setpts=PTS-STARTPTS+{start_s}/TB,fps={fps}",
                 input = input_base + index,
                 fps = spec.fps,
             )
@@ -845,11 +954,20 @@ fn build_overlay_chain(
             format!(
                 "[{input}:v]scale={width}:{height}:force_original_aspect_ratio=decrease,setsar=1,\
                  trim=duration={source_sec},setpts=(PTS-STARTPTS)/{speed}+{start_s}/TB,\
-                 fps={fps},format=rgba",
+                 fps={fps}",
                 input = input_base + index,
                 fps = spec.fps,
             )
         };
+        append_effect_chain(
+            &mut chain,
+            overlay.effect.as_ref(),
+            overlay.duration_ms,
+            width,
+            height,
+            spec.fps,
+        );
+        chain.push_str(",format=rgba");
         let fade_in = overlay.fade_in_ms.min(overlay.duration_ms);
         let fade_out = overlay.fade_out_ms.min(overlay.duration_ms);
         if fade_in > 0 {
@@ -1000,6 +1118,7 @@ mod tests {
             start_ms,
             duration_ms,
             transition: None,
+            effect: None,
             source_in_ms: 0,
             speed: 1.0,
             volume: 1.0,
@@ -1182,6 +1301,7 @@ mod tests {
             kind: AssetKind::Image,
             start_ms: 100,
             duration_ms: 300,
+            effect: None,
             source_in_ms: 0,
             speed: 1.0,
             fade_in_ms: 0,
@@ -1221,6 +1341,7 @@ mod tests {
             kind: AssetKind::Image,
             start_ms: 100,
             duration_ms: 500,
+            effect: None,
             source_in_ms: 0,
             speed: 1.0,
             fade_in_ms: 0,
@@ -1441,5 +1562,98 @@ mod tests {
         let root = std::env::temp_dir();
         let composer = FfmpegComposer::new(&root);
         assert!(composer.read("../etc/passwd").is_err());
+    }
+
+    #[test]
+    fn programmatic_effects_use_template_parameters() {
+        let effect = ComposeEffect {
+            kind: EffectKind::WhipPan,
+            duration_ms: 500,
+            params: serde_json::json!({
+                "direction": "right_to_left",
+                "blur_px": 37
+            }),
+        };
+        let mut chain = String::new();
+        append_effect_chain(&mut chain, Some(&effect), 3000, 1920, 1080, 30);
+        assert!(chain.contains("gblur=sigma=37.000"));
+        assert!(chain.contains("max(0,1-min(t/0.5000,1))"));
+
+        let effect = ComposeEffect {
+            kind: EffectKind::FreezeZoom,
+            duration_ms: 1000,
+            params: serde_json::json!({"hold_ms": 400, "zoom": 1.5}),
+        };
+        chain.clear();
+        append_effect_chain(&mut chain, Some(&effect), 3000, 1920, 1080, 30);
+        assert!(chain.contains("max(on-12.000,0)"));
+        assert!(chain.contains("1+0.5000*sin"));
+
+        let effect = ComposeEffect {
+            kind: EffectKind::TitlePop,
+            duration_ms: 1000,
+            params: serde_json::json!({
+                "from_scale": 0.7,
+                "to_scale": 1.2,
+                "bounce": 0.09
+            }),
+        };
+        chain.clear();
+        append_effect_chain(&mut chain, Some(&effect), 3000, 1920, 1080, 30);
+        assert!(chain.contains("0.7000+0.5000"));
+        assert!(chain.contains("0.0900*sin"));
+
+        let effect = ComposeEffect {
+            kind: EffectKind::Fade,
+            duration_ms: 400,
+            params: serde_json::json!({"in": "fade", "out": false}),
+        };
+        chain.clear();
+        append_effect_chain(&mut chain, Some(&effect), 3000, 1920, 1080, 30);
+        assert!(chain.contains("fade=t=in"));
+        assert!(!chain.contains("fade=t=out"));
+    }
+
+    #[test]
+    fn ffmpeg_renders_every_programmatic_effect_when_available() {
+        if hidden_command("ffmpeg").arg("-version").output().is_err() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("sdw-effects-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.png"), png(16, 16)).unwrap();
+        let cases = [
+            (
+                EffectKind::Fade,
+                serde_json::json!({"in": true, "out": true}),
+            ),
+            (
+                EffectKind::WhipPan,
+                serde_json::json!({"direction": "left_to_right", "blur_px": 16}),
+            ),
+            (
+                EffectKind::FreezeZoom,
+                serde_json::json!({"hold_ms": 100, "zoom": 1.2}),
+            ),
+            (
+                EffectKind::TitlePop,
+                serde_json::json!({"from_scale": 0.8, "to_scale": 1.0, "bounce": 0.03}),
+            ),
+        ];
+        for (kind, params) in cases {
+            let mut spec = spec(&root);
+            spec.clips[0].duration_ms = 600;
+            spec.clips[0].effect = Some(ComposeEffect {
+                kind,
+                duration_ms: 300,
+                params,
+            });
+            let composer = FfmpegComposer::new(&root);
+            let (_, size, _) = composer
+                .compose(&spec)
+                .unwrap_or_else(|error| panic!("{kind:?} 应能真实渲染，实际失败: {error}"));
+            assert!(size > 0, "{kind:?} 生成了空文件");
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

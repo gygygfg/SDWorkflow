@@ -3,6 +3,7 @@
 use std::sync::{Arc, OnceLock};
 
 use serde::Deserialize;
+use serde_json::Value;
 
 use sdw_domain::agent::{AgentMessage, AgentSession, PROMPT_REFINER_IDENTITY};
 use sdw_domain::ids::{AgentSessionId, ProjectId};
@@ -11,12 +12,15 @@ use sdw_domain::prompt::{compile, render_project_context, PromptPlan, PromptRequ
 
 use crate::cost::CostService;
 use crate::error::AppError;
-use crate::ports::{AgentRepo, GatewayError, ModelGateway, ModelRouteResolver, UsageStats};
+use crate::ports::{
+    AgentRepo, ModelGateway, ModelRouteRequirement, ModelRouteResolver, UsageStats,
+};
 
 pub const DEFAULT_PROMPT_REFINE_ROUNDS: u32 = 2;
 pub const MAX_PROMPT_REFINE_ROUNDS: u32 = 3;
 pub const PROMPT_REFINE_OUTPUT_TOKENS: u64 = 1_600;
 pub const MAX_REFINED_PROMPT_CHARS: usize = 6_000;
+const REWORK_PARAMETER_OUTPUT_TOKENS: u64 = 1_600;
 /// 媒体模型提示词的硬约束：最终提交给模型的提示词必须**大于**该长度。
 pub const PROMPT_MIN_CHARS_EXCLUSIVE: usize = 200;
 const PROMPT_HARD_MAX_ROUNDS: u32 = 8;
@@ -196,6 +200,72 @@ impl PromptRefiner {
         .await
     }
 
+    /// 在首版参数与用户修改合并结果上，让文本模型按修改要求重设整套参数。
+    ///
+    /// 没有可用的 `models/text` 时保留确定性合并结果；一旦存在模型路由，就必须经过
+    /// `CostService` 门禁和真实网关，不能静默跳过。
+    pub async fn reset_rework_parameters(
+        &self,
+        project_id: ProjectId,
+        asset_kind: &str,
+        original: &Value,
+        candidate: &Value,
+        request: &str,
+        subject: &str,
+    ) -> Result<Value, AppError> {
+        let routes = self
+            .routes
+            .resolve_candidates_for(project_id, &ModelRouteRequirement::for_kind(JobKind::Text))
+            .map_err(AppError::internal)?;
+        if routes.is_empty() {
+            return Ok(candidate.clone());
+        }
+        let prompt = build_rework_parameters_prompt(asset_kind, original, candidate, request);
+        let mut failures = Vec::new();
+        for route in routes {
+            let ticket = self
+                .costs
+                .authorize_text(
+                    &route,
+                    "审阅修改参数重设",
+                    prompt.chars().count(),
+                    REWORK_PARAMETER_OUTPUT_TOKENS,
+                    format!("review-rework:{subject}"),
+                    Some(project_id),
+                )
+                .await?;
+            let (raw, usage) = match self
+                .gateway
+                .chat_with_usage(&route, &prompt, REWORK_PARAMETER_OUTPUT_TOKENS)
+                .await
+            {
+                Ok(value) => value,
+                Err(error) => {
+                    self.costs.release(&ticket);
+                    failures.push(format!("{}: {error}", route.model));
+                    continue;
+                }
+            };
+            self.costs.settle(&ticket, usage)?;
+            let generated = parse_parameter_object(&raw)?;
+            let merged = crate::review::merge_generation_parameters(candidate, Some(&generated));
+            let merged = crate::review::merge_generation_parameters(original, Some(&merged));
+            return sdw_domain::review::validate_rework_parameters(
+                sdw_domain::review::ReviewAction::Rework,
+                Some(merged),
+            )?
+            .ok_or_else(|| {
+                AppError::Domain(sdw_domain::DomainError::validation(
+                    "AI 未返回可用的修改参数对象",
+                ))
+            });
+        }
+        Err(AppError::unavailable(format!(
+            "文本模型候选均不可用，未重设修改参数：{}",
+            failures.join("；")
+        )))
+    }
+
     /// 任务级提示词细化：
     /// - 绑定任务专属 `prompt_session_id`，多轮改版沿用同一上下文；
     /// - 子会话没有工具，只做提示词编辑；
@@ -211,6 +281,35 @@ impl PromptRefiner {
         target: Option<PromptTarget>,
         session_id: Option<AgentSessionId>,
         revision_request: Option<&str>,
+    ) -> Result<PromptRefineOutcome, AppError> {
+        self.refine_for_target_with_instruction(
+            project_id,
+            base_prompt,
+            context,
+            rounds,
+            subject,
+            target,
+            session_id,
+            revision_request,
+            None,
+        )
+        .await
+    }
+
+    /// 与 `refine_for_target` 相同，但可附加不可违反的画面约束（例如图生图必须
+    /// 保留底图人物身份和姿势，只允许模型补全风格、材质、光影与细节）。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn refine_for_target_with_instruction(
+        &self,
+        project_id: ProjectId,
+        base_prompt: &str,
+        context: Option<&str>,
+        rounds: u32,
+        subject: &str,
+        target: Option<PromptTarget>,
+        session_id: Option<AgentSessionId>,
+        revision_request: Option<&str>,
+        extra_instruction: Option<&str>,
     ) -> Result<PromptRefineOutcome, AppError> {
         let base = base_prompt.trim().to_string();
         if base.is_empty() {
@@ -237,11 +336,15 @@ impl PromptRefiner {
                 min_chars: minimum_chars,
             });
         }
-        let route = self
+        let routes = self
             .routes
-            .resolve(project_id, JobKind::Text)
-            .map_err(AppError::internal)?
-            .ok_or_else(|| AppError::unavailable("未配置 models/text，无法让 AI 循环细化提示词"))?;
+            .resolve_candidates_for(project_id, &ModelRouteRequirement::for_kind(JobKind::Text))
+            .map_err(AppError::internal)?;
+        if routes.is_empty() {
+            return Err(AppError::unavailable(
+                "未配置 models/text，无法让 AI 循环细化提示词",
+            ));
+        }
 
         let mut current = base.clone();
         let mut history = Vec::new();
@@ -269,6 +372,7 @@ impl PromptRefiner {
         }
 
         let mut round = 0u32;
+        let mut used_model = routes[0].model.clone();
         loop {
             round += 1;
             let needs_hard_constraint = current.chars().count() <= minimum_chars;
@@ -289,30 +393,45 @@ impl PromptRefiner {
                 skill,
                 minimum_chars,
                 &transcript,
+                extra_instruction,
             );
-            let ticket = self
-                .costs
-                .authorize_text(
-                    &route,
-                    format!("提示词细化（第 {round}/{requested_rounds} 轮）"),
-                    prompt.chars().count(),
-                    PROMPT_REFINE_OUTPUT_TOKENS,
-                    subject.to_string(),
-                    Some(project_id),
-                )
-                .await?;
-            let (raw, usage) = match self
-                .gateway
-                .chat_with_usage(&route, &prompt, PROMPT_REFINE_OUTPUT_TOKENS)
-                .await
-            {
-                Ok(value) => value,
-                Err(error) => {
-                    self.costs.release(&ticket);
-                    return Err(gateway_error(error));
+            let mut failures = Vec::new();
+            let mut succeeded = None;
+            for route in &routes {
+                let ticket = self
+                    .costs
+                    .authorize_text(
+                        route,
+                        format!("提示词细化（第 {round}/{requested_rounds} 轮）"),
+                        prompt.chars().count(),
+                        PROMPT_REFINE_OUTPUT_TOKENS,
+                        subject.to_string(),
+                        Some(project_id),
+                    )
+                    .await?;
+                match self
+                    .gateway
+                    .chat_with_usage(route, &prompt, PROMPT_REFINE_OUTPUT_TOKENS)
+                    .await
+                {
+                    Ok((raw, usage)) => {
+                        self.costs.settle(&ticket, usage)?;
+                        succeeded = Some((route.model.clone(), raw, usage));
+                        break;
+                    }
+                    Err(error) => {
+                        self.costs.release(&ticket);
+                        failures.push(format!("{}: {error}", route.model));
+                    }
                 }
+            }
+            let Some((model, raw, usage)) = succeeded else {
+                return Err(AppError::unavailable(format!(
+                    "文本模型候选均不可用，提示词细化失败：{}",
+                    failures.join("；")
+                )));
             };
-            self.costs.settle(&ticket, usage)?;
+            used_model = model;
             total_usage.prompt_tokens += usage.prompt_tokens;
             total_usage.completion_tokens += usage.completion_tokens;
             total_usage.media_seconds += usage.media_seconds;
@@ -350,7 +469,7 @@ impl PromptRefiner {
         Ok(PromptRefineOutcome {
             prompt: current,
             rounds: history,
-            model: route.model,
+            model: used_model,
             usage: total_usage,
             skill_id: skill_fields.0,
             skill_title: skill_fields.1,
@@ -415,6 +534,62 @@ impl PromptRefiner {
     }
 }
 
+fn build_rework_parameters_prompt(
+    asset_kind: &str,
+    original: &Value,
+    candidate: &Value,
+    request: &str,
+) -> String {
+    let original = serde_json::to_string_pretty(original).unwrap_or_else(|_| "{}".to_string());
+    let candidate = serde_json::to_string_pretty(candidate).unwrap_or_else(|_| "{}".to_string());
+    let request = if request.trim().is_empty() {
+        "在保持原画面意图的前提下，合理优化生成参数"
+    } else {
+        request.trim()
+    };
+    format!(
+        "你是 SDWorkflow 的生成参数编辑器。请根据用户的修改要求，在“用户合并参数”的基础上\
+         重新设置一套完整、可直接执行且彼此一致的生成参数。\n\
+         要求：\n\
+         1. 只输出一个 JSON 对象，不要 Markdown 代码块、解释或额外文字。\n\
+         2. 保留首版已确认的主体、风格、分辨率、时长和镜头参数，只按修改要求调整；\
+            provider 与 model 必须原样保留，绝不能切换生图或视频模型。\n\
+         3. 不要输出 api_key、token、secret、password、project_id、scope、job_id 等敏感或系统字段。\n\
+         4. width/height 为 1-8192，fps 为 1-120，steps 为 1-10000，duration_s 为 0.1-3600，\
+            cfg 为大于 0 且不超过 100，seed 为非负整数，count/n 为 1-64。\n\
+         5. 用户已改动的值应作为意图保留；若与修改要求冲突，再做最小必要调整。\n\n\
+         素材类型：{asset_kind}\n\
+         用户修改要求：{request}\n\n\
+         首版生成参数：\n{original}\n\n\
+         用户合并参数：\n{candidate}\n"
+    )
+}
+
+fn parse_parameter_object(raw: &str) -> Result<Value, AppError> {
+    let mut text = raw.trim();
+    if let Some(rest) = text.strip_prefix("```") {
+        text = rest
+            .split_once('\n')
+            .map(|(_, body)| body)
+            .unwrap_or(rest)
+            .trim();
+        if let Some(body) = text.strip_suffix("```") {
+            text = body.trim();
+        }
+    }
+    let value: Value = serde_json::from_str(text).map_err(|error| {
+        AppError::Domain(sdw_domain::DomainError::validation(format!(
+            "AI 返回的修改参数不是合法 JSON: {error}"
+        )))
+    })?;
+    if !value.is_object() {
+        return Err(AppError::Domain(sdw_domain::DomainError::validation(
+            "AI 返回的修改参数必须是 JSON 对象",
+        )));
+    }
+    Ok(value)
+}
+
 fn refine_focus(round: u32, rounds: u32) -> String {
     if rounds == 1 {
         return "补全主体动作、环境层次、道具、服装、光线、色彩、材质、情绪与镜头构图，并严格保持项目设定一致；最终正文必须超过 200 个字符。".into();
@@ -440,6 +615,7 @@ fn build_refine_prompt(
     skill: Option<&PromptSkill>,
     minimum_chars: usize,
     transcript: &[AgentMessage],
+    extra_instruction: Option<&str>,
 ) -> String {
     let context = context.map(str::trim).filter(|text| !text.is_empty());
     let mut prompt = String::new();
@@ -452,6 +628,16 @@ fn build_refine_prompt(
     prompt.push_str(
         "硬约束：最终提示词必须大于 200 个字符；保留人物、场景、画风、时代、镜头与限制条件；优先补充可见细节而不是形容词堆砌；不要靠重复字词凑长度；只输出最终提示词正文，不要标题、编号、Markdown、JSON 或引号。\n",
     );
+    if let Some(instruction) = extra_instruction
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    {
+        prompt.push_str("\n【本次任务不可违反的画面约束】\n");
+        prompt.push_str(instruction);
+        prompt.push_str(
+            "\n本轮目标如果与本约束冲突，必须以本约束为准；只允许在约束范围内补全细节。\n",
+        );
+    }
     if let Some(target) = target {
         prompt.push_str(&format!(
             "\n【目标模型】\n类型：{}\n渠道：{}\n模型：{}\n",
@@ -569,20 +755,13 @@ pub fn project_context_for_refine(creative: &sdw_domain::project::ProjectCreativ
     render_project_context(creative)
 }
 
-fn gateway_error(error: GatewayError) -> AppError {
-    match error {
-        GatewayError::Unavailable(message) | GatewayError::Failed(message) => {
-            AppError::unavailable(format!("提示词细化模型调用失败: {message}"))
-        }
-    }
-}
-
 #[cfg(test)]
 mod refine_tests {
     use std::collections::{HashMap, VecDeque};
     use std::sync::Mutex;
 
     use super::*;
+    use crate::ports::GatewayError;
     use crate::ports::ModelRoute;
     use crate::ports::RepoResult;
 
@@ -1080,6 +1259,267 @@ mod refine_tests {
             1
         );
         assert_eq!(history.last().unwrap().content, revised.prompt);
+    }
+
+    #[tokio::test]
+    async fn prompt_refine_falls_back_text_models_and_keeps_extra_instruction() {
+        struct FallbackRoutes;
+        impl ModelRouteResolver for FallbackRoutes {
+            fn resolve(
+                &self,
+                _project_id: ProjectId,
+                _kind: JobKind,
+            ) -> Result<Option<ModelRoute>, String> {
+                Ok(Some(ModelRoute {
+                    provider: "deepseek".into(),
+                    base_url: "http://127.0.0.1:8080/v1".into(),
+                    model: "first-unavailable".into(),
+                    api_key_env: None,
+                    timeout_secs: 30,
+                    options: serde_json::json!({}),
+                }))
+            }
+            fn resolve_candidates_for(
+                &self,
+                project_id: ProjectId,
+                requirement: &ModelRouteRequirement,
+            ) -> Result<Vec<ModelRoute>, String> {
+                let first = self.resolve(project_id, requirement.kind)?.unwrap();
+                Ok(vec![
+                    first,
+                    ModelRoute {
+                        provider: "deepseek".into(),
+                        base_url: "http://127.0.0.1:8080/v1".into(),
+                        model: "second-available".into(),
+                        api_key_env: None,
+                        timeout_secs: 30,
+                        options: serde_json::json!({}),
+                    },
+                ])
+            }
+        }
+        struct FallbackGateway {
+            prompts: Mutex<Vec<String>>,
+        }
+        #[async_trait::async_trait]
+        impl ModelGateway for FallbackGateway {
+            async fn chat(
+                &self,
+                route: &ModelRoute,
+                prompt: &str,
+                _max_tokens: u64,
+            ) -> Result<String, GatewayError> {
+                self.prompts.lock().unwrap().push(prompt.to_string());
+                if route.model == "first-unavailable" {
+                    Err(GatewayError::Unavailable("模型未开通".into()))
+                } else {
+                    Ok("二次元赛璐璐风格，保留原人物身份与姿势，线条干净，平涂色块与柔和阴影，背景材质清晰，光线明亮通透，画面完整无水印。".repeat(5))
+                }
+            }
+            async fn media(
+                &self,
+                _route: &ModelRoute,
+                _request: &crate::ports::MediaRequest,
+            ) -> Result<crate::ports::GeneratedMedia, GatewayError> {
+                Err(GatewayError::Failed("测试只调用文本模型".into()))
+            }
+        }
+        let gateway = Arc::new(FallbackGateway {
+            prompts: Mutex::new(Vec::new()),
+        });
+        let refiner = PromptRefiner::new(Arc::new(FallbackRoutes), gateway.clone(), test_costs());
+        let outcome = refiner
+            .refine_for_target_with_instruction(
+                ProjectId::new(),
+                "二次元化",
+                None,
+                1,
+                "job:image-edit-fallback",
+                Some(prompt_skill_target(JobKind::Image, "comfyui", "sd15-fp16")),
+                None,
+                None,
+                Some("保持底图人物身份、姿势和构图不变，只补全画风与细节"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.model, "second-available");
+        assert!(outcome.prompt.chars().count() > PROMPT_MIN_CHARS_EXCLUSIVE);
+        let prompts = gateway.prompts.lock().unwrap();
+        assert!(prompts
+            .iter()
+            .all(|prompt| prompt.contains("保持底图人物身份、姿势和构图不变，只补全画风与细节")));
+    }
+
+    #[tokio::test]
+    async fn rework_parameters_refine_the_merged_user_seed() {
+        let gateway = Arc::new(SequenceGateway::new([r#"
+```json
+{"prompt":"雨夜天台，修好角色手部，保持原场景","provider":"minimax","model":"wrong-model","width":1920,"height":1080,"fps":24,"duration_s":7.5,"steps":36,"seed":444}
+```
+"#
+        .to_string()]));
+        let refiner = PromptRefiner::new(Arc::new(TextRoute), gateway.clone(), test_costs());
+        let original = serde_json::json!({
+            "prompt": "雨夜天台",
+            "provider": "ark",
+            "model": "doubao-seedream-5-0-pro-260628",
+            "width": 1280,
+            "height": 720,
+            "seed": 111,
+            "steps": 30
+        });
+        let candidate = serde_json::json!({
+            "prompt": "雨夜天台",
+            "width": 1920,
+            "height": 720,
+            "seed": 333,
+            "steps": 30
+        });
+        let result = refiner
+            .reset_rework_parameters(
+                ProjectId::new(),
+                "image",
+                &original,
+                &candidate,
+                "修好角色手部并改成横屏",
+                "asset-1",
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["prompt"], "雨夜天台，修好角色手部，保持原场景");
+        assert_eq!(result["width"], 1920);
+        assert_eq!(result["height"], 1080);
+        assert_eq!(result["fps"], 24);
+        assert_eq!(result["duration_s"], 7.5);
+        assert_eq!(result["steps"], 36);
+        assert_eq!(result["seed"], 444);
+        assert_eq!(result["provider"], "ark");
+        assert_eq!(result["model"], "doubao-seedream-5-0-pro-260628");
+        let prompt = gateway.prompts.lock().unwrap();
+        assert!(prompt[0].contains("修好角色手部并改成横屏"));
+        assert!(prompt[0].contains("\"seed\": 333"));
+        assert!(prompt[0].contains("\"seed\": 111"));
+    }
+
+    #[tokio::test]
+    async fn rework_parameters_reject_invalid_ai_json_and_bounds() {
+        let invalid_json = Arc::new(SequenceGateway::new(["不是 JSON".to_string()]));
+        let refiner = PromptRefiner::new(Arc::new(TextRoute), invalid_json, test_costs());
+        let error = refiner
+            .reset_rework_parameters(
+                ProjectId::new(),
+                "image",
+                &serde_json::json!({"prompt": "原画面"}),
+                &serde_json::json!({"prompt": "原画面", "width": 1280}),
+                "放大主体",
+                "asset-2",
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("合法 JSON"), "{error}");
+
+        let out_of_range = Arc::new(SequenceGateway::new([
+            r#"{"prompt":"错误参数","width":0}"#.to_string()
+        ]));
+        let refiner = PromptRefiner::new(Arc::new(TextRoute), out_of_range, test_costs());
+        let error = refiner
+            .reset_rework_parameters(
+                ProjectId::new(),
+                "image",
+                &serde_json::json!({"prompt": "原画面"}),
+                &serde_json::json!({"prompt": "原画面", "width": 1280}),
+                "放大主体",
+                "asset-3",
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("width"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn rework_parameters_automatically_try_the_next_available_text_model() {
+        struct FallbackRoutes;
+        impl ModelRouteResolver for FallbackRoutes {
+            fn resolve(
+                &self,
+                _project_id: ProjectId,
+                _kind: JobKind,
+            ) -> Result<Option<ModelRoute>, String> {
+                Ok(Some(ModelRoute {
+                    provider: "deepseek".into(),
+                    base_url: "http://127.0.0.1:8080/v1".into(),
+                    model: "first-unavailable".into(),
+                    api_key_env: None,
+                    timeout_secs: 30,
+                    options: serde_json::json!({}),
+                }))
+            }
+
+            fn resolve_candidates_for(
+                &self,
+                project_id: ProjectId,
+                requirement: &ModelRouteRequirement,
+            ) -> Result<Vec<ModelRoute>, String> {
+                let first = self.resolve(project_id, requirement.kind)?.unwrap();
+                Ok(vec![
+                    first,
+                    ModelRoute {
+                        provider: "deepseek".into(),
+                        base_url: "http://127.0.0.1:8080/v1".into(),
+                        model: "second-available".into(),
+                        api_key_env: None,
+                        timeout_secs: 30,
+                        options: serde_json::json!({}),
+                    },
+                ])
+            }
+        }
+        struct FallbackGateway {
+            calls: Mutex<Vec<String>>,
+        }
+        #[async_trait::async_trait]
+        impl ModelGateway for FallbackGateway {
+            async fn chat(
+                &self,
+                route: &ModelRoute,
+                _prompt: &str,
+                _max_tokens: u64,
+            ) -> Result<String, GatewayError> {
+                self.calls.lock().unwrap().push(route.model.clone());
+                if route.model == "first-unavailable" {
+                    Err(GatewayError::Unavailable("模型未开通".into()))
+                } else {
+                    Ok(r#"{"prompt":"可用模型输出","width":1024}"#.into())
+                }
+            }
+            async fn media(
+                &self,
+                _route: &ModelRoute,
+                _request: &crate::ports::MediaRequest,
+            ) -> Result<crate::ports::GeneratedMedia, GatewayError> {
+                Err(GatewayError::Failed("测试只调用文本模型".into()))
+            }
+        }
+        let gateway = Arc::new(FallbackGateway {
+            calls: Mutex::new(Vec::new()),
+        });
+        let refiner = PromptRefiner::new(Arc::new(FallbackRoutes), gateway.clone(), test_costs());
+        let result = refiner
+            .reset_rework_parameters(
+                ProjectId::new(),
+                "image",
+                &serde_json::json!({"prompt": "原画面"}),
+                &serde_json::json!({"prompt": "原画面", "width": 1280}),
+                "修改",
+                "asset-fallback",
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["prompt"], "可用模型输出");
+        assert_eq!(
+            *gateway.calls.lock().unwrap(),
+            vec!["first-unavailable", "second-available"]
+        );
     }
 
     #[tokio::test]

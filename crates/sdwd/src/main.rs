@@ -102,19 +102,18 @@ fn run_style_assets_generate(
 ) -> anyhow::Result<()> {
     use futures_util::stream::{self, StreamExt};
     use sdw_adapters::ark::ArkGateway;
-    use sdw_adapters::provider_catalog::find_provider;
+    use sdw_adapters::provider_catalog::{find_provider, normalize_provider_alias};
     use sdw_app::ports::ModelRoute;
 
     let ark = find_provider("ark").ok_or_else(|| anyhow::anyhow!("缺少火山方舟供应商定义"))?;
-    let default_model = ark
-        .default_models
-        .iter()
-        .find(|item| item.model_type == "image")
-        .map(|item| item.id)
-        .ok_or_else(|| anyhow::anyhow!("火山方舟没有默认图片模型"))?;
-    let mut model = std::env::var("SDW_STYLE_IMAGE_MODEL")
+    let preferred_model = std::env::var("SDW_STYLE_IMAGE_MODEL")
         .or_else(|_| std::env::var("ARK_IMAGE_MODEL"))
-        .unwrap_or_else(|_| default_model.to_string());
+        .or_else(|_| std::env::var("SDW_GEN_IMAGE_MODEL"))
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "doubao-seedream-5-0-pro-260628".to_string());
+    let mut explicit_model: Option<String> = None;
     let mut size: Option<String> = None;
     let mut parallel = 3usize;
     let mut force = false;
@@ -123,10 +122,13 @@ fn run_style_assets_generate(
     while index < args.len() {
         match args[index].as_str() {
             "--model" => {
-                model = args
-                    .get(index + 1)
-                    .cloned()
-                    .ok_or_else(|| anyhow::anyhow!("--model 缺参数"))?;
+                explicit_model = Some(
+                    args.get(index + 1)
+                        .cloned()
+                        .ok_or_else(|| anyhow::anyhow!("--model 缺参数"))?
+                        .trim()
+                        .to_string(),
+                );
                 index += 2;
             }
             "--size" => {
@@ -199,8 +201,14 @@ fn run_style_assets_generate(
     }
 
     println!(
-        "调用火山方舟生成 {} 张风格参考图：模型 {model}，并发 {parallel}",
-        pending.len()
+        "调用火山方舟生成 {} 张风格参考图：{}，并发 {parallel}",
+        pending.len(),
+        explicit_model
+            .as_ref()
+            .map(|model| format!("指定模型 {model}"))
+            .unwrap_or_else(|| {
+                format!("优先使用原模型 {preferred_model}，不可用时自动回退")
+            })
     );
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -211,17 +219,16 @@ fn run_style_assets_generate(
             let gateway = gateway.clone();
             let base_url = base_url.clone();
             let key_env = key_env.clone();
-            let model = model.clone();
+            let explicit_model = explicit_model.clone();
+            let preferred_model = preferred_model.clone();
             let size = size.clone();
             async move {
-                let route = ModelRoute {
-                    provider: "ark".into(),
-                    base_url,
-                    model,
-                    api_key_env: Some(key_env),
-                    timeout_secs: 240,
-                    options: serde_json::json!({}),
-                };
+                let candidates = style_image_model_candidates(
+                    &card.image_model_order,
+                    explicit_model.as_deref(),
+                    &preferred_model,
+                    normalize_provider_alias,
+                );
                 let requested_size = size
                     .as_deref()
                     .unwrap_or_else(|| sdw_app::style_assets::frame_size(&card));
@@ -240,26 +247,42 @@ fn run_style_assets_generate(
                     duration_s: 0.0,
                     options: serde_json::json!({}),
                 };
-                let result = gateway
-                    .generate_image(&route, &request)
-                    .await
-                    .map_err(|error| error.to_string())
-                    .and_then(|media| {
-                        sdw_app::style_assets::save_generated_frame(
-                            home,
-                            &card.id,
-                            &media.mime,
-                            &media.bytes,
-                        )
-                    });
-                (card.id, result)
+                let mut failures = Vec::new();
+                for model in candidates {
+                    let route = ModelRoute {
+                        provider: "ark".into(),
+                        base_url: base_url.clone(),
+                        model: model.clone(),
+                        api_key_env: Some(key_env.clone()),
+                        timeout_secs: 240,
+                        options: serde_json::json!({}),
+                    };
+                    match gateway.generate_image(&route, &request).await {
+                        Ok(media) => {
+                            let result = sdw_app::style_assets::save_generated_frame(
+                                home,
+                                &card.id,
+                                &media.mime,
+                                &media.bytes,
+                            );
+                            return (card.id, result.map(|path| (model, path)));
+                        }
+                        Err(error) => {
+                            failures.push(format!("{model}: {error}"));
+                        }
+                    }
+                }
+                (
+                    card.id,
+                    Err(format!("模型顺序内没有可用项（{}）", failures.join("；"))),
+                )
             }
         }))
         .buffer_unordered(parallel);
         let mut failed = 0usize;
         while let Some((id, result)) = stream.next().await {
             match result {
-                Ok(path) => println!("  {id}: {}", path.display()),
+                Ok((model, path)) => println!("  {id}: {model} -> {}", path.display()),
                 Err(error) => {
                     failed += 1;
                     eprintln!("  {id}: 失败 - {error}");
@@ -272,6 +295,54 @@ fn run_style_assets_generate(
         anyhow::bail!("{failed} 张风格参考图生成失败");
     }
     Ok(())
+}
+
+fn style_image_model_candidates(
+    image_model_order: &[String],
+    explicit_model: Option<&str>,
+    preferred_model: &str,
+    normalize_provider: impl Fn(&str) -> Option<&'static str>,
+) -> Vec<String> {
+    if let Some(model) = explicit_model {
+        return vec![ark_image_model_id(model).unwrap_or(model).to_string()];
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut models = Vec::new();
+    let preferred = ark_image_model_id(preferred_model).unwrap_or(preferred_model);
+    if !preferred.trim().is_empty() && seen.insert(preferred.to_ascii_lowercase()) {
+        models.push(preferred.to_string());
+    }
+    for raw in image_model_order {
+        let raw = raw.trim();
+        let model = if let Some((provider, model)) = raw.split_once(':') {
+            if normalize_provider(provider) != Some("ark") {
+                continue;
+            }
+            model.trim()
+        } else {
+            raw
+        };
+        if !model.is_empty() && seen.insert(model.to_ascii_lowercase()) {
+            models.push(model.to_string());
+        }
+    }
+    if models.is_empty() {
+        vec![preferred_model.to_string()]
+    } else {
+        models
+    }
+}
+
+fn ark_image_model_id(raw: &str) -> Option<&str> {
+    let raw = raw.trim();
+    if let Some((provider, model)) = raw.split_once(':') {
+        let provider = provider.trim();
+        if provider.eq_ignore_ascii_case("ark") || provider.eq_ignore_ascii_case("doubao") {
+            return Some(model.trim());
+        }
+        return None;
+    }
+    (!raw.is_empty()).then_some(raw)
 }
 
 /// `sdwd sources list` / `sdwd sources bench [--query 词] [--samples N]`。
@@ -475,6 +546,7 @@ fn human_bytes(bytes: u64) -> String {
 }
 
 fn main() -> anyhow::Result<()> {
+    let process_started_at_ms = sdw_domain::time::now_ms();
     // 敏感配置（API key、域名、证书路径、内部地址）只从 .env / 环境变量读取。
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -557,7 +629,7 @@ fn main() -> anyhow::Result<()> {
         return run_update(&args);
     }
     if args.get(1).map(String::as_str) == Some("logs") {
-        return run_logs(&args);
+        return run_logs(&args, process_started_at_ms);
     }
     if args.get(1).map(String::as_str) == Some("sources") {
         return run_sources(&args);
@@ -868,7 +940,7 @@ async fn shutdown_signal() {
 }
 
 /// `sdwd logs upload [--note 说明]`：把本机日志 + 诊断信息发到分发机。
-fn run_logs(args: &[String]) -> anyhow::Result<()> {
+fn run_logs(args: &[String], started_at_ms: i64) -> anyhow::Result<()> {
     match args.get(2).map(String::as_str).unwrap_or("upload") {
         "upload" => {
             let note = args
@@ -889,7 +961,12 @@ fn run_logs(args: &[String]) -> anyhow::Result<()> {
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?;
-            match runtime.block_on(sdwd::log_upload::upload(&home, &note, Some(diagnostics))) {
+            match runtime.block_on(sdwd::log_upload::upload(
+                &home,
+                started_at_ms,
+                &note,
+                Some(diagnostics),
+            )) {
                 Ok(result) => {
                     println!("{}", serde_json::to_string_pretty(&result)?);
                     Ok(())
@@ -1260,6 +1337,40 @@ mod tests {
         assert!(ensure_tls_exposure_allowed(&external, "0.0.0.0:8443", true, false).is_ok());
         assert!(ensure_tls_exposure_allowed(&external, "0.0.0.0:8443", false, true).is_ok());
         assert!(ensure_tls_exposure_allowed(&external, "0.0.0.0:8443", false, false).is_err());
+    }
+
+    #[test]
+    fn style_image_model_candidates_use_card_order_and_auto_fallback() {
+        let order = vec![
+            "ark:doubao-seedream-5-0-flash-260915".to_string(),
+            "minimax:not-an-ark-image-model".to_string(),
+            "doubao:doubao-seedream-5-0-pro-260628".to_string(),
+            "ark:doubao-seedream-5-0-flash-260915".to_string(),
+        ];
+        let normalize = |provider: &str| match provider.to_ascii_lowercase().as_str() {
+            "ark" | "doubao" => Some("ark"),
+            _ => None,
+        };
+        assert_eq!(
+            style_image_model_candidates(&order, None, "doubao-seedream-5-0-pro-260628", normalize),
+            vec![
+                "doubao-seedream-5-0-pro-260628",
+                "doubao-seedream-5-0-flash-260915",
+            ]
+        );
+        assert_eq!(
+            style_image_model_candidates(
+                &order,
+                Some("doubao-seedream-4-0-20260415"),
+                "doubao-seedream-5-0-pro-260628",
+                normalize
+            ),
+            vec!["doubao-seedream-4-0-20260415"]
+        );
+        assert_eq!(
+            style_image_model_candidates(&[], None, "preferred", normalize),
+            vec!["preferred"]
+        );
     }
 
     #[test]

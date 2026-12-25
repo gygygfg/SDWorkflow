@@ -13,7 +13,8 @@ use base64::Engine as _;
 use serde_json::{json, Value};
 
 use sdw_app::ports::{
-    GatewayError, GeneratedMedia, MediaRequest, ModelGateway, ModelRoute, UsageStats,
+    GatewayError, GeneratedMedia, ImageEditRequest, MediaRequest, ModelGateway, ModelRoute,
+    UsageStats,
 };
 use sdw_domain::job::JobKind;
 
@@ -74,25 +75,30 @@ impl ArkGateway {
         }
         let resolution = option_string(route, request, "resolution")
             .unwrap_or_else(|| resolution_for(request.height).to_string());
-        let ratio = option_string(route, request, "ratio").unwrap_or_else(|| {
-            if option_string(route, request, "first_frame_image").is_some() {
-                "adaptive".to_string()
-            } else {
-                ratio_for(request.width, request.height).to_string()
-            }
-        });
+        let has_frame = option_string(route, request, "first_frame_image").is_some()
+            || option_string(route, request, "last_frame_image").is_some();
+        let ratio = if let Some(ratio) = option_string(route, request, "ratio") {
+            ratio
+        } else if has_frame {
+            "adaptive".to_string()
+        } else {
+            option_string(route, request, "aspect_ratio")
+                .unwrap_or_else(|| ratio_for(request.width, request.height).to_string())
+        };
         let duration = route
             .options
             .get("duration")
             .and_then(Value::as_u64)
             .unwrap_or_else(|| request.duration_s.round().max(1.0) as u64)
             .clamp(1, 15);
+        let watermark = option_bool(route, request, "watermark").unwrap_or(false);
         let mut body = json!({
             "model": route.model,
             "content": content,
             "resolution": resolution,
             "ratio": ratio,
-            "duration": duration
+            "duration": duration,
+            "watermark": watermark
         });
         if let Some(generate_audio) = request
             .options
@@ -114,24 +120,72 @@ impl ArkGateway {
         route: &ModelRoute,
         request: &MediaRequest,
     ) -> Result<GeneratedMedia, GatewayError> {
-        let key = Self::key(route)?;
-        let base = route.base_url.trim_end_matches('/');
         let mut body = json!({
             "model": route.model,
             "prompt": request.prompt,
             "size": request.size(),
             "response_format": "url",
-            "watermark": false
+            "watermark": option_bool(route, request, "watermark").unwrap_or(false)
         });
         if let Some(seed) = request.options.get("seed").and_then(Value::as_u64) {
             body["seed"] = json!(seed);
         }
+        self.request_image(route, &body).await
+    }
+
+    /// Seedream 图生图 / 参考图编辑：仍走 `images/generations`，通过 `image`
+    /// 传底图（data URL 或公网地址）。人物/姿势约束已经由执行器写进 prompt。
+    pub async fn edit_image(
+        &self,
+        route: &ModelRoute,
+        request: &ImageEditRequest,
+    ) -> Result<GeneratedMedia, GatewayError> {
+        if !request.mime.starts_with("image/") {
+            return Err(GatewayError::Failed(format!(
+                "局部重绘底图必须是图片（当前 {}）",
+                request.mime
+            )));
+        }
+        if request.mask.is_some() {
+            return Err(GatewayError::Failed(
+                "方舟 Seedream 图生图暂不支持遮罩参数，请去掉遮罩或改用支持局部重绘的模型".into(),
+            ));
+        }
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&request.bytes);
+        let image_url = format!("data:{};base64,{encoded}", request.mime);
+        let watermark = request
+            .options
+            .get("watermark")
+            .and_then(Value::as_bool)
+            .or_else(|| route.options.get("watermark").and_then(Value::as_bool))
+            .unwrap_or(false);
+        let mut body = json!({
+            "model": route.model,
+            "prompt": request.prompt,
+            "image": image_url,
+            "size": format!("{}x{}", request.width, request.height),
+            "response_format": "url",
+            "watermark": watermark
+        });
+        if let Some(seed) = request.options.get("seed").and_then(Value::as_u64) {
+            body["seed"] = json!(seed);
+        }
+        self.request_image(route, &body).await
+    }
+
+    async fn request_image(
+        &self,
+        route: &ModelRoute,
+        body: &Value,
+    ) -> Result<GeneratedMedia, GatewayError> {
+        let key = Self::key(route)?;
+        let base = route.base_url.trim_end_matches('/');
         let response = self
             .http
             .post(format!("{base}/images/generations"))
             .timeout(Duration::from_secs(route.timeout_secs.max(1)))
             .bearer_auth(&key)
-            .json(&body)
+            .json(body)
             .send()
             .await
             .map_err(|e| GatewayError::Unavailable(format!("方舟图片请求失败: {e}")))?;
@@ -291,6 +345,14 @@ fn option_string(route: &ModelRoute, request: &MediaRequest, key: &str) -> Optio
         .filter(|value| !value.is_empty())
 }
 
+fn option_bool(route: &ModelRoute, request: &MediaRequest, key: &str) -> Option<bool> {
+    request
+        .options
+        .get(key)
+        .and_then(Value::as_bool)
+        .or_else(|| route.options.get(key).and_then(Value::as_bool))
+}
+
 fn resolution_for(height: u32) -> &'static str {
     if height >= 1080 {
         "1080p"
@@ -384,6 +446,14 @@ fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
 
 #[async_trait]
 impl ModelGateway for ArkGateway {
+    async fn edit_image(
+        &self,
+        route: &ModelRoute,
+        request: &ImageEditRequest,
+    ) -> Result<GeneratedMedia, GatewayError> {
+        self.edit_image(route, request).await
+    }
+
     async fn chat(
         &self,
         _route: &ModelRoute,
@@ -650,7 +720,41 @@ mod tests {
         assert_eq!(body["resolution"], "720p");
         assert_eq!(body["ratio"], "16:9");
         assert_eq!(body["duration"], 5);
+        assert_eq!(body["watermark"], false);
         assert_eq!(body["content"][0]["text"], "海浪拍打礁石");
+    }
+
+    #[tokio::test]
+    async fn video_with_first_frame_sends_image_role_and_adaptive_ratio() {
+        std::env::set_var("SDW_TEST_ARK_KEY_I2V", "ark-test");
+        let (base, mock) = server().await;
+        let request = MediaRequest {
+            kind: JobKind::Video,
+            prompt: "人物缓缓转头".into(),
+            count: 1,
+            width: 1280,
+            height: 720,
+            fps: 24,
+            duration_s: 4.0,
+            options: json!({
+                "first_frame_image": "data:image/jpeg;base64,ZnJhbWU=",
+                "generate_audio": false
+            }),
+        };
+        ArkGateway::new()
+            .media(&route(&base, "SDW_TEST_ARK_KEY_I2V"), &request)
+            .await
+            .unwrap();
+        let submitted = mock.submitted.lock().unwrap();
+        let body = &submitted[0];
+        assert_eq!(body["ratio"], "adaptive");
+        assert_eq!(body["duration"], 4);
+        assert_eq!(body["content"][1]["type"], "image_url");
+        assert_eq!(body["content"][1]["role"], "first_frame");
+        assert_eq!(
+            body["content"][1]["image_url"]["url"],
+            "data:image/jpeg;base64,ZnJhbWU="
+        );
     }
 
     #[tokio::test]
@@ -688,5 +792,74 @@ mod tests {
         assert_eq!(body["size"], "1152x2048");
         assert_eq!(body["response_format"], "url");
         assert_eq!(body["watermark"], false);
+    }
+
+    #[tokio::test]
+    async fn edit_image_sends_reference_image_as_data_url() {
+        std::env::set_var("SDW_TEST_ARK_EDIT_KEY", "ark-test");
+        let (base, mock) = image_server().await;
+        let route = ModelRoute {
+            provider: "ark".into(),
+            base_url: base,
+            model: "doubao-seedream-5-0-flash-260915".into(),
+            api_key_env: Some("SDW_TEST_ARK_EDIT_KEY".into()),
+            timeout_secs: 30,
+            options: json!({}),
+        };
+        let request = ImageEditRequest {
+            bytes: vec![0xff, 0xd8, 0xff, b'i', b'm', b'g'],
+            mime: "image/jpeg".into(),
+            mask: None,
+            prompt: "二次元化，保持人物姿势".into(),
+            width: 768,
+            height: 1024,
+            options: json!({"seed": 7}),
+        };
+        let image = ArkGateway::new()
+            .edit_image(&route, &request)
+            .await
+            .unwrap();
+        assert_eq!(image.mime, "image/jpeg");
+        assert_eq!(image.bytes, vec![0xff, 0xd8, 0xff, b'a', b'r', b'k']);
+        let submitted = mock.submitted.lock().unwrap();
+        let body = &submitted[0];
+        assert_eq!(body["model"], "doubao-seedream-5-0-flash-260915");
+        assert_eq!(body["prompt"], "二次元化，保持人物姿势");
+        assert_eq!(body["size"], "768x1024");
+        assert_eq!(body["seed"], 7);
+        assert!(body["image"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/jpeg;base64,"));
+    }
+    #[tokio::test]
+    async fn canonical_aspect_ratio_watermark_and_audio_are_converted() {
+        std::env::set_var("SDW_TEST_ARK_KEY_CANON", "ark-test");
+        let (base, mock) = server().await;
+        let request = MediaRequest {
+            kind: JobKind::Video,
+            prompt: "海面日落".into(),
+            count: 1,
+            width: 1280,
+            height: 720,
+            fps: 24,
+            duration_s: 6.0,
+            options: json!({
+                "aspect_ratio": "9:16",
+                "watermark": true,
+                "generate_audio": false,
+                "seed": 9
+            }),
+        };
+        ArkGateway::new()
+            .media(&route(&base, "SDW_TEST_ARK_KEY_CANON"), &request)
+            .await
+            .unwrap();
+        let submitted = mock.submitted.lock().unwrap();
+        let body = &submitted[0];
+        assert_eq!(body["ratio"], "9:16");
+        assert_eq!(body["watermark"], true);
+        assert_eq!(body["generate_audio"], false);
+        assert_eq!(body["seed"], 9);
     }
 }

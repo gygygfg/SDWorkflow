@@ -37,6 +37,7 @@ function cloneClip(clip: TimelineClip): TimelineClip {
 		...clip,
 		...(clip.transition ? { transition: { ...clip.transition } } : {}),
 		...(clip.transform ? { transform: { ...clip.transform } } : {}),
+		...(clip.effect ? { effect: { ...clip.effect } } : {}),
 	};
 }
 
@@ -77,6 +78,12 @@ function clampClipFields(clip: TimelineClip) {
 	);
 	if (clip.transition && clip.transition.duration_ms > clip.duration_ms) {
 		clip.transition.duration_ms = clip.duration_ms;
+	}
+	if (clip.effect) {
+		clip.effect.duration_ms = Math.min(
+			clip.duration_ms,
+			Math.max(1, clip.effect.duration_ms),
+		);
 	}
 }
 

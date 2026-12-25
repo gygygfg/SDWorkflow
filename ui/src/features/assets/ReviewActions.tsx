@@ -43,6 +43,10 @@ export function ReviewActions({
 				queryKey: ["asset-reviews", targetId],
 			});
 			void queryClient.invalidateQueries({ queryKey: ["export-check"] });
+			if (input.action === "rework") {
+				void queryClient.invalidateQueries({ queryKey: ["jobs"] });
+				void queryClient.invalidateQueries({ queryKey: ["jobs-summary"] });
+			}
 		},
 	});
 

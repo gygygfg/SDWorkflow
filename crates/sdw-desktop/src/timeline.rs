@@ -86,6 +86,22 @@ pub fn clip_duration(clip: &Value) -> i64 {
         .max(0)
 }
 
+fn clamp_clip_timing(clip: &mut Value) {
+    let duration = clip_duration(clip).max(1);
+    for key in ["fade_in_ms", "fade_out_ms"] {
+        if clip.get(key).and_then(Value::as_i64).unwrap_or(0) > duration {
+            clip[key] = json!(duration);
+        }
+    }
+    for field in ["transition", "effect"] {
+        if let Some(item) = clip.get_mut(field).and_then(Value::as_object_mut)
+            && item.get("duration_ms").and_then(Value::as_i64).unwrap_or(0) > duration
+        {
+            item.insert("duration_ms".into(), json!(duration));
+        }
+    }
+}
+
 pub fn clip_enabled(clip: &Value) -> bool {
     clip.get("enabled").and_then(Value::as_bool).unwrap_or(true)
 }
@@ -181,6 +197,125 @@ pub fn visual_clip_for_id(doc: &Value, clip_id: &str, at_ms: i64) -> Option<Time
     }
     let clip = clip_value(doc, clip_id)?;
     visual_from_clip(&clip, at_ms)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VisualEffect {
+    pub opacity: f32,
+    pub scale: f32,
+    pub translate_x: f32,
+}
+
+impl Default for VisualEffect {
+    fn default() -> Self {
+        Self {
+            opacity: 1.0,
+            scale: 1.0,
+            translate_x: 0.0,
+        }
+    }
+}
+
+/// 根据时间指针计算程序特效的当前帧参数，供原生预览和 Web 预览保持一致。
+pub fn clip_effect_at(doc: &Value, clip_id: &str, at_ms: i64) -> VisualEffect {
+    let Some(clip) = clip_value(doc, clip_id) else {
+        return VisualEffect::default();
+    };
+    let Some(effect) = clip.get("effect") else {
+        return VisualEffect::default();
+    };
+    let Some(kind) = effect.get("kind").and_then(Value::as_str) else {
+        return VisualEffect::default();
+    };
+    let clip_duration = clip_duration(&clip).max(1);
+    let duration = effect
+        .get("duration_ms")
+        .and_then(Value::as_i64)
+        .unwrap_or(400)
+        .clamp(1, clip_duration);
+    let params = effect.get("params");
+    let local = (at_ms - clip_start(&clip)).clamp(0, clip_duration);
+    let progress = (local as f64 / duration as f64).clamp(0.0, 1.0);
+    let remaining = (clip_duration - local).clamp(0, clip_duration);
+    let mut out = VisualEffect::default();
+    match kind {
+        "fade" => {
+            let mut opacity: f64 = 1.0;
+            if effect_direction_enabled(params.and_then(|value| value.get("in"))) {
+                opacity = opacity.min(local as f64 / duration as f64);
+            }
+            if effect_direction_enabled(params.and_then(|value| value.get("out"))) {
+                opacity = opacity.min(remaining as f64 / duration as f64);
+            }
+            out.opacity = opacity.clamp(0.0, 1.0) as f32;
+        }
+        "whip_pan" => {
+            let direction = params
+                .and_then(|value| value.get("direction"))
+                .and_then(Value::as_str)
+                .unwrap_or("left_to_right");
+            out.translate_x = if direction == "right_to_left" {
+                (96.0 * (1.0 - progress)) as f32
+            } else {
+                (-96.0 * (1.0 - progress)) as f32
+            };
+        }
+        "freeze_zoom" => {
+            let hold = effect_param_f64(
+                params.and_then(|value| value.get("hold_ms")),
+                350.0,
+                0.0,
+                duration as f64,
+            );
+            let active = (duration as f64 - hold).max(1.0);
+            let active_progress = ((local as f64 - hold).max(0.0) / active).clamp(0.0, 1.0);
+            let zoom = effect_param_f64(params.and_then(|value| value.get("zoom")), 1.12, 1.0, 4.0);
+            out.scale =
+                (1.0 + (zoom - 1.0) * (std::f64::consts::PI * active_progress).sin()) as f32;
+        }
+        "title_pop" => {
+            let from = effect_param_f64(
+                params.and_then(|value| value.get("from_scale")),
+                0.92,
+                0.1,
+                3.0,
+            );
+            let to = effect_param_f64(
+                params.and_then(|value| value.get("to_scale")),
+                1.0,
+                0.1,
+                3.0,
+            );
+            let bounce =
+                effect_param_f64(params.and_then(|value| value.get("bounce")), 0.04, 0.0, 1.0);
+            let eased = 1.0 - (1.0 - progress).powi(3);
+            out.scale = (from
+                + (to - from) * eased
+                + bounce * (std::f64::consts::PI * progress).sin()) as f32;
+        }
+        _ => {}
+    }
+    out
+}
+
+fn effect_direction_enabled(value: Option<&Value>) -> bool {
+    match value {
+        None => true,
+        Some(Value::Bool(enabled)) => *enabled,
+        Some(Value::String(value)) => !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "none" | "cut" | "off"
+        ),
+        Some(_) => true,
+    }
+}
+
+fn effect_param_f64(value: Option<&Value>, fallback: f64, min: f64, max: f64) -> f64 {
+    value
+        .and_then(Value::as_f64)
+        .filter(|value| value.is_finite())
+        .unwrap_or(fallback)
+        .clamp(min, max)
 }
 
 pub fn find_clip(doc: &Value, clip_id: &str) -> Option<(usize, usize)> {
@@ -605,17 +740,7 @@ pub fn trim_left(doc: &mut Value, clip_id: &str, desired_start: i64) -> bool {
         c["duration_ms"] = json!(new_duration);
         let new_in = (source_in as f64 + (target - start) as f64 * speed).round() as i64;
         c["source_in_ms"] = json!(new_in.max(0));
-        for key in ["fade_in_ms", "fade_out_ms"] {
-            if c.get(key).and_then(Value::as_i64).unwrap_or(0) > new_duration {
-                c[key] = json!(new_duration);
-            }
-        }
-        // 转场时长不超过片段时长
-        if let Some(tr) = c.get_mut("transition").and_then(Value::as_object_mut)
-            && tr.get("duration_ms").and_then(Value::as_i64).unwrap_or(0) > new_duration
-        {
-            tr.insert("duration_ms".into(), json!(new_duration));
-        }
+        clamp_clip_timing(c);
         true
     } else {
         false
@@ -644,16 +769,7 @@ pub fn trim_right(doc: &mut Value, clip_id: &str, desired_duration: i64) -> bool
     }
     if let Some(c) = find_clip_mut(doc, clip_id) {
         c["duration_ms"] = json!(target);
-        for key in ["fade_in_ms", "fade_out_ms"] {
-            if c.get(key).and_then(Value::as_i64).unwrap_or(0) > target {
-                c[key] = json!(target);
-            }
-        }
-        if let Some(tr) = c.get_mut("transition").and_then(Value::as_object_mut)
-            && tr.get("duration_ms").and_then(Value::as_i64).unwrap_or(0) > target
-        {
-            tr.insert("duration_ms".into(), json!(target));
-        }
+        clamp_clip_timing(c);
         true
     } else {
         false
@@ -682,9 +798,7 @@ pub fn split_clip(doc: &mut Value, clip_id: &str, at_ms: i64) -> Option<String> 
     let left_duration = at_ms - start;
     let right_duration = end - at_ms;
     left["duration_ms"] = json!(left_duration);
-    if left.get("fade_out_ms").and_then(Value::as_i64).unwrap_or(0) > left_duration {
-        left["fade_out_ms"] = json!(left_duration);
-    }
+    clamp_clip_timing(&mut left);
     let mut right = clip;
     right["id"] = json!(right_id);
     right["start_ms"] = json!(at_ms);
@@ -692,16 +806,10 @@ pub fn split_clip(doc: &mut Value, clip_id: &str, at_ms: i64) -> Option<String> 
     let right_in = (source_in as f64 + left_duration as f64 * speed).round() as i64;
     right["source_in_ms"] = json!(right_in.max(0));
     right["fade_in_ms"] = json!(0);
-    if right
-        .get("fade_out_ms")
-        .and_then(Value::as_i64)
-        .unwrap_or(0)
-        > right_duration
-    {
-        right["fade_out_ms"] = json!(right_duration);
-    }
+    clamp_clip_timing(&mut right);
     if let Some(obj) = right.as_object_mut() {
         obj.remove("transition");
+        obj.remove("effect");
     }
     if let Some(clips) = doc["tracks"][ti]["clips"].as_array_mut() {
         clips[ci] = left;
@@ -768,6 +876,75 @@ pub fn cycle_transition(doc: &mut Value, clip_id: &str) -> Option<String> {
         _ => "cut",
     };
     set_transition(doc, clip_id, next).then(|| next.to_string())
+}
+
+pub fn set_effect(doc: &mut Value, clip_id: &str, kind: &str) -> bool {
+    set_effect_with_template(doc, clip_id, kind, None, &json!({}))
+}
+
+pub fn set_effect_with_template(
+    doc: &mut Value,
+    clip_id: &str,
+    kind: &str,
+    template_id: Option<&str>,
+    params: &Value,
+) -> bool {
+    if clip_locked(doc, clip_id) {
+        return false;
+    }
+    let Some(clip) = find_clip_mut(doc, clip_id) else {
+        return false;
+    };
+    let duration = clip_duration(clip);
+    match kind {
+        "none" => {
+            if let Some(object) = clip.as_object_mut() {
+                object.remove("effect");
+            }
+        }
+        "fade" | "whip_pan" | "freeze_zoom" | "title_pop" => {
+            let effect_ms = params
+                .get("duration_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(match kind {
+                    "whip_pan" => 220,
+                    "freeze_zoom" => 900,
+                    "title_pop" => 260,
+                    _ => 400,
+                })
+                .clamp(1, duration.max(1) as u64);
+            let mut effect = json!({
+                "kind": kind,
+                "duration_ms": effect_ms,
+            });
+            if let Some(template_id) = template_id.map(str::trim).filter(|id| !id.is_empty()) {
+                effect["template_id"] = json!(template_id);
+            }
+            if params.as_object().is_some_and(|object| !object.is_empty()) {
+                effect["params"] = params.clone();
+            }
+            clip["effect"] = effect;
+        }
+        _ => return false,
+    }
+    true
+}
+
+pub fn cycle_effect(doc: &mut Value, clip_id: &str) -> Option<String> {
+    let current = clip_value(doc, clip_id)?
+        .get("effect")
+        .and_then(|effect| effect.get("kind"))
+        .and_then(Value::as_str)
+        .unwrap_or("none")
+        .to_string();
+    let next = match current.as_str() {
+        "none" => "fade",
+        "fade" => "whip_pan",
+        "whip_pan" => "freeze_zoom",
+        "freeze_zoom" => "title_pop",
+        _ => "none",
+    };
+    set_effect(doc, clip_id, next).then(|| next.to_string())
 }
 
 /// 复制片段到剪贴板（带轨道类型，粘贴时只放进同类轨道）。
@@ -1187,5 +1364,54 @@ mod tests {
         set_track_flag(&mut doc, "v2", "hidden", false);
         set_clip_enabled(&mut doc, "overlay", false);
         assert_eq!(visual_clip_at(&doc, 1250).unwrap().clip_id, "c1");
+    }
+
+    #[test]
+    fn programmatic_effect_frames_follow_the_playhead() {
+        let mut doc = sample_doc();
+        doc["tracks"][0]["clips"][0]["effect"] = json!({
+            "kind": "title_pop",
+            "duration_ms": 1000
+        });
+        let start = clip_effect_at(&doc, "c1", 0);
+        let middle = clip_effect_at(&doc, "c1", 500);
+        let end = clip_effect_at(&doc, "c1", 1000);
+        assert!(start.scale < 1.0);
+        assert!(middle.scale > 1.0);
+        assert!((end.scale - 1.0).abs() < 0.001);
+
+        doc["tracks"][0]["clips"][0]["effect"] = json!({
+            "kind": "fade",
+            "duration_ms": 500
+        });
+        assert!(clip_effect_at(&doc, "c1", 0).opacity < 0.01);
+        assert_eq!(clip_effect_at(&doc, "c1", 750).opacity, 1.0);
+        assert!(clip_effect_at(&doc, "c1", 2900).opacity < 0.25);
+
+        doc["tracks"][0]["clips"][0]["effect"] = json!({
+            "kind": "fade",
+            "duration_ms": 500,
+            "params": {"in": "fade", "out": "none"}
+        });
+        assert!(clip_effect_at(&doc, "c1", 0).opacity < 0.01);
+        assert_eq!(clip_effect_at(&doc, "c1", 2900).opacity, 1.0);
+
+        let params = json!({
+            "direction": "right_to_left",
+            "blur_px": 24,
+            "duration_ms": 300
+        });
+        assert!(set_effect_with_template(
+            &mut doc,
+            "c1",
+            "whip_pan",
+            Some("whip-pan"),
+            &params
+        ));
+        let clip = clip_value(&doc, "c1").unwrap();
+        assert_eq!(clip["effect"]["template_id"], "whip-pan");
+        assert_eq!(clip["effect"]["duration_ms"], 300);
+        assert_eq!(clip["effect"]["params"]["blur_px"], 24);
+        assert!(clip_effect_at(&doc, "c1", 0).translate_x > 0.0);
     }
 }

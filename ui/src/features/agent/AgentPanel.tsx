@@ -721,7 +721,7 @@ export function AgentPanel({
 		}
 	};
 
-	const insertAssetReference = (event: DragEvent<HTMLTextAreaElement>) => {
+	const insertAssetReference = (event: DragEvent<HTMLElement>) => {
 		const types = Array.from(event.dataTransfer.types ?? []);
 		if (!types.includes("text/asset-id")) return;
 		event.preventDefault();
@@ -852,27 +852,29 @@ export function AgentPanel({
 
 	const composer = (
 		<>
-			<div className="agent-composer">
+			<div
+				className="agent-composer"
+				onDragOver={(event) => {
+					const types = Array.from(event.dataTransfer.types ?? []);
+					if (!types.includes("text/asset-id")) return;
+					event.preventDefault();
+					event.dataTransfer.dropEffect = "copy";
+					setAssetDragOver(true);
+				}}
+				onDragLeave={(event) => {
+					const next = event.relatedTarget as Node | null;
+					if (!next || !event.currentTarget.contains(next)) {
+						setAssetDragOver(false);
+					}
+				}}
+				onDrop={insertAssetReference}
+			>
 				<textarea
 					ref={textareaRef}
 					className={assetDragOver ? "asset-drop-target" : undefined}
 					data-guide-id="agent-input"
 					value={draft}
 					onChange={(event) => setDraft(event.target.value)}
-					onDragOver={(event) => {
-						const types = Array.from(event.dataTransfer.types ?? []);
-						if (!types.includes("text/asset-id")) return;
-						event.preventDefault();
-						event.dataTransfer.dropEffect = "copy";
-						setAssetDragOver(true);
-					}}
-					onDragLeave={(event) => {
-						const next = event.relatedTarget as Node | null;
-						if (!next || !event.currentTarget.contains(next)) {
-							setAssetDragOver(false);
-						}
-					}}
-					onDrop={insertAssetReference}
 					onKeyDown={(event) => {
 						const primaryModifier = event.ctrlKey || event.metaKey;
 						const shouldSend =

@@ -729,6 +729,42 @@ test("dragging an asset into the agent composer inserts a reference", async ({
 	);
 });
 
+test("dragging a review asset into the agent composer inserts a reference", async ({
+	page,
+}) => {
+	await page.goto("/ui/");
+	await createProject(page, `REVIEW-AGENT-DRAG-${Date.now()}`, {
+		manualImportAutoApprove: false,
+	});
+	await page.getByLabel("导入素材").setInputFiles({
+		name: "review-to-agent.png",
+		mimeType: "image/png",
+		buffer: PNG_1X1,
+	});
+	await expect(page.locator(".review-desk")).toBeVisible();
+
+	const dock = page.getByRole("complementary", { name: "Agent 聊天栏" });
+	await dock.getByRole("button", { name: "新对话" }).click();
+	const target = page.locator("aside.agent-dock textarea");
+	await expect(target).toBeEnabled();
+
+	const source = page.locator(".review-card").first();
+	await expect(source).toBeVisible();
+	const assetName = (await source.locator(".asset-path").textContent())?.trim();
+	expect(assetName).toBeTruthy();
+
+	const dataTransfer = await page.evaluateHandle(() => new DataTransfer());
+	await source.dispatchEvent("dragstart", { dataTransfer });
+	await target.dispatchEvent("dragover", { dataTransfer });
+	await target.dispatchEvent("drop", { dataTransfer });
+
+	await expect(target).toHaveValue(
+		new RegExp(
+			`\\[素材: ${(assetName ?? "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\([^)]+\\)\\]`,
+		),
+	);
+});
+
 test("agent messages auto-scroll to the latest message", async ({
 	page,
 	request,

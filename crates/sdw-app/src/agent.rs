@@ -18,16 +18,19 @@ use sdw_domain::agent::{
 };
 use sdw_domain::events::EventTopic;
 use sdw_domain::ids::{AgentSessionId, ProjectId};
+use sdw_domain::job::{Job, JobState};
 use sdw_domain::project::ProjectCreative;
 
 use crate::cost::{text_estimate_chars, CostService};
 use crate::error::AppError;
+use crate::job::AGENT_SESSION_ID_KEY;
 use crate::page::{clamp_limit, finish, Page};
 use crate::ports::{
     AgentModel, AgentRepo, AgentRouteResolver, GatewayError, ProjectRepo, SharedEventSink,
     StyleChoiceProvider, ToolApprovalGate, ToolApprovalPolicy, ToolAsk, ToolExecutor, UserAsk,
     UserAskAnswer, UserAskGate, UserAskOption,
 };
+use crate::worker::JobTerminalHook;
 
 /// 回灌给模型的历史消息上限。超过后只保留最近的消息，避免上下文无限增长。
 const HISTORY_LIMIT: usize = 200;
@@ -52,7 +55,7 @@ const SHARED_RULES: &str = "\
 1. 你只处理当前工作空间内的分支、素材、作业、时间轴、工作流、配置和角色/风格资源；工具会自动绑定当前工作空间，不要索要、猜测或输出内部 ID，也不要编造结果。\n\
 2. 数据读取和配置操作统一用 workspace：action=query 按表名、列和过滤条件读取，action=config_resolve 读取生效配置，action=model_config_set 修改模型路由；不要直接访问主数据库。\n\
 3. workspace action=shell 和 python_run 都会先拿到本次数据库副本，环境变量 SDW_DATABASE 指向该副本。你可以用 SQLite 读取或修改副本；命令成功后系统会检查表、字段和作用域，并原子合并。校验不通过时会返回明确原因并整批回滚。\n\
-4. 作业统一用 job：action=compile 编译提示词，action=create 创建并排队，action=update 修改已有作业并自动重新请求。job 的排队状态不代表已生成完成，可继续查询 job 表确认。\n\
+4. 作业统一用 job：action=compile 编译提示词，action=create 创建并排队，action=update 修改已有作业并自动重新请求。创建/更新图片或视频时使用统一参数（width/height/duration_s/fps/count/seed/negative/aspect_ratio/首尾帧素材/asset_id 等）；可选指定 provider/model，不指定时系统自动路由，并统一转换成各供应商自己的参数。排队状态不代表已生成完成；系统会在作业成功或失败后把结果消息自动发回本会话，不要反复轮询 job 表。\n\
 5. 工具返回错误时，如实说明并给出下一步建议，不要把失败说成成功。\n\
 6. 你不能替用户确认审阅或花费；这些只能由用户在界面操作。\n\
 7. 图片/视频作业会自动引用当前设定并做多轮提示词细化。尚未绑定风格卡且未填写画风时，系统会弹出 ask_user 让用户点选，用户选择后自动继续创建作业。\n\
@@ -541,14 +544,6 @@ impl AgentService {
         }
         self.sessions.update_session(&session)?;
 
-        let route = self
-            .routes
-            .resolve_text(session.project_id)
-            .map_err(AppError::internal)?
-            .ok_or_else(|| {
-                AppError::unavailable("未配置 models/text，请先在配置页启用本地对话模型")
-            })?;
-
         let mut tools = self.tools.specs();
         tools.push(ask_user_spec()?);
         if depth == 0 {
@@ -566,6 +561,15 @@ impl AgentService {
             if cancel.is_cancelled() {
                 return Err(agent_cancelled_error());
             }
+            let routes = self
+                .routes
+                .resolve_text_candidates(session.project_id)
+                .map_err(AppError::internal)?;
+            if routes.is_empty() {
+                return Err(AppError::unavailable(
+                    "未配置 models/text，请先在配置页启用可用的对话模型",
+                ));
+            }
             round += 1;
             if let Some(keep_from) = trim_plan(&history) {
                 let dropped: Vec<AgentMessage> = history.drain(0..keep_from).collect();
@@ -574,7 +578,7 @@ impl AgentService {
                 if !compact_attempted {
                     compact_attempted = true;
                     if let Ok(Some(text)) = self
-                        .summarize_history(&session, &route, &dropped, &cancel)
+                        .summarize_history(&session, &routes[0], &dropped, &cancel)
                         .await
                     {
                         compacted = Some(text);
@@ -608,33 +612,61 @@ impl AgentService {
             }
             prompt.extend(history.iter().cloned());
 
-            let summary = format!("Agent 对话「{}」第 {} 轮模型调用", session.title, round);
-            let ticket = race_cancel(
-                &cancel,
-                self.costs.authorize_text(
-                    &route,
-                    summary,
-                    text_estimate_chars(&prompt),
-                    MAX_OUTPUT_TOKENS,
-                    format!("agent:{session_id}"),
-                    session.project_id,
-                ),
-            )
-            .await??;
+            let mut reply = None;
+            let mut last_model_error = None;
+            for route in &routes {
+                let summary = format!("Agent 对话「{}」第 {} 轮模型调用", session.title, round);
+                let ticket = race_cancel(
+                    &cancel,
+                    self.costs.authorize_text(
+                        route,
+                        summary,
+                        text_estimate_chars(&prompt),
+                        MAX_OUTPUT_TOKENS,
+                        format!("agent:{session_id}"),
+                        session.project_id,
+                    ),
+                )
+                .await??;
 
-            step += 1;
-            self.publish_progress(
-                &session,
-                "thinking",
-                json!({ "step": step, "round": round }),
-            );
-            let reply = race_cancel(
-                &cancel,
-                self.model.chat(&route, &prompt, &tools, MAX_OUTPUT_TOKENS),
-            )
-            .await?
-            .map_err(gateway_error)?;
-            self.costs.settle(&ticket, reply.usage)?;
+                step += 1;
+                self.publish_progress(
+                    &session,
+                    "thinking",
+                    json!({
+                        "step": step,
+                        "round": round,
+                        "provider": route.provider,
+                        "model": route.model,
+                    }),
+                );
+                let attempt = race_cancel(
+                    &cancel,
+                    self.model.chat(route, &prompt, &tools, MAX_OUTPUT_TOKENS),
+                )
+                .await;
+                match attempt {
+                    Ok(Ok(value)) => {
+                        self.costs.settle(&ticket, value.usage)?;
+                        reply = Some(value);
+                        break;
+                    }
+                    Ok(Err(error)) => {
+                        self.costs.release(&ticket);
+                        last_model_error = Some(error);
+                    }
+                    Err(error) => {
+                        self.costs.release(&ticket);
+                        return Err(error);
+                    }
+                }
+            }
+            let reply =
+                reply.ok_or_else(|| {
+                    gateway_error(last_model_error.unwrap_or_else(|| {
+                        GatewayError::Unavailable("文本模型候选均不可用".into())
+                    }))
+                })?;
             if cancel.is_cancelled() {
                 return Err(agent_cancelled_error());
             }
@@ -850,7 +882,7 @@ impl AgentService {
                 return json!({ "error": "该会话未绑定工作空间，无法执行工具" });
             };
             self.tools
-                .execute(&project_id, &call.name, &call.arguments)
+                .execute_for_agent_session(&project_id, session.id, &call.name, &call.arguments)
                 .unwrap_or_else(|error| json!({ "error": error }))
         }
     }
@@ -1213,6 +1245,82 @@ impl AgentService {
                 "guide": guide,
             }),
         );
+    }
+}
+
+/// 把 Agent 创建的异步作业终态追加回原会话，供界面展示和后续对话读取。
+pub struct AgentJobNotifier {
+    sessions: Arc<dyn AgentRepo>,
+    events: SharedEventSink,
+}
+
+impl AgentJobNotifier {
+    pub fn new(sessions: Arc<dyn AgentRepo>, events: SharedEventSink) -> Self {
+        Self { sessions, events }
+    }
+}
+
+impl JobTerminalHook for AgentJobNotifier {
+    fn on_terminal(&self, job: &Job) {
+        let Some(message) = job_terminal_message(job) else {
+            return;
+        };
+        let Some(session_id) = job
+            .input
+            .get(AGENT_SESSION_ID_KEY)
+            .and_then(serde_json::Value::as_str)
+            .and_then(|raw| raw.parse::<AgentSessionId>().ok())
+        else {
+            return;
+        };
+        let Ok(Some(mut session)) = self.sessions.get_session(&session_id) else {
+            return;
+        };
+        let already_logged = self
+            .sessions
+            .messages(&session_id, 200)
+            .map(|messages| {
+                messages.iter().any(|item| {
+                    item.role == sdw_domain::agent::AgentRole::Assistant && item.content == message
+                })
+            })
+            .unwrap_or(false);
+        if !already_logged {
+            if let Ok(message) = AgentMessage::assistant(session_id, message, Vec::new()) {
+                let _ = self.sessions.append_message(&message);
+            }
+        }
+        session.touch();
+        let _ = self.sessions.update_session(&session);
+        self.events.publish(
+            EventTopic::Agent,
+            session.project_id.map(|id| id.to_string()),
+        );
+    }
+}
+
+fn job_terminal_message(job: &Job) -> Option<String> {
+    match job.state {
+        JobState::Succeeded => {
+            let output = job
+                .output
+                .as_ref()
+                .and_then(|value| serde_json::to_string_pretty(value).ok())
+                .unwrap_or_else(|| "null".to_string());
+            let output = output.chars().take(4_000).collect::<String>();
+            Some(format!(
+                "后台作业 {}（{}）已成功完成。\n结果：{output}",
+                job.id,
+                job.kind.as_str()
+            ))
+        }
+        JobState::Failed => Some(format!(
+            "后台作业 {}（{}）执行失败。\n错误：{}",
+            job.id,
+            job.kind.as_str(),
+            job.error.as_deref().unwrap_or("未提供错误信息")
+        )),
+        _ => None,
     }
 }
 
@@ -1824,6 +1932,48 @@ mod tests {
         }
     }
 
+    struct CandidateRoutes {
+        routes: Vec<ModelRoute>,
+    }
+
+    impl AgentRouteResolver for CandidateRoutes {
+        fn resolve_text(
+            &self,
+            _project_id: Option<ProjectId>,
+        ) -> Result<Option<ModelRoute>, String> {
+            Ok(self.routes.first().cloned())
+        }
+
+        fn resolve_text_candidates(
+            &self,
+            _project_id: Option<ProjectId>,
+        ) -> Result<Vec<ModelRoute>, String> {
+            Ok(self.routes.clone())
+        }
+    }
+
+    struct FailFirstModel {
+        calls: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl AgentModel for FailFirstModel {
+        async fn chat(
+            &self,
+            route: &ModelRoute,
+            _messages: &[AgentMessage],
+            _tools: &[ToolSpec],
+            _max_output_tokens: u64,
+        ) -> Result<AgentReply, GatewayError> {
+            self.calls.lock().unwrap().push(route.model.clone());
+            if route.model == "primary" {
+                Err(GatewayError::Unavailable("ModelNotOpen".into()))
+            } else {
+                Ok(reply(Some("已切换到可用模型"), vec![]))
+            }
+        }
+    }
+
     struct Tools {
         calls: Mutex<Vec<(String, Value)>>,
         result: Result<Value, String>,
@@ -2144,6 +2294,62 @@ mod tests {
         // 历史消息只追加，不改写。
         let stored = f.sessions.messages.lock().unwrap();
         assert_eq!(stored.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn runtime_model_failure_falls_back_within_the_same_turn() {
+        let sessions = Arc::new(Sessions::default());
+        let projects = Arc::new(Projects::default());
+        let project =
+            Project::new(ProjectId::new(), "模型判活", "/tmp/model-availability").unwrap();
+        ProjectRepo::insert(projects.as_ref(), &project).unwrap();
+        let primary = ModelRoute {
+            model: "primary".into(),
+            ..route()
+        };
+        let backup = ModelRoute {
+            model: "backup".into(),
+            ..route()
+        };
+        let model = Arc::new(FailFirstModel {
+            calls: Mutex::new(Vec::new()),
+        });
+        let gate = Arc::new(Gate {
+            decision: Mutex::new(CostDecision::Approve),
+            asks: Mutex::new(Vec::new()),
+        });
+        let costs = Arc::new(CostService::new(
+            Arc::new(FixedEstimator {
+                total: 0.0,
+                threshold: 1.0,
+            }),
+            gate,
+            empty_ledger(),
+            BudgetPolicy::default(),
+        ));
+        let svc = AgentService::new(
+            sessions,
+            projects,
+            Arc::new(CandidateRoutes {
+                routes: vec![primary, backup],
+            }),
+            model.clone(),
+            Arc::new(Tools::ok(json!({}))),
+            costs,
+            Arc::new(Events::default()),
+        );
+        let session = svc
+            .create_session(NewAgentSession {
+                project_id: Some(project.id),
+                title: None,
+            })
+            .unwrap();
+        let outcome = svc.chat(session.id, "你好").await.unwrap();
+        assert_eq!(outcome.messages.last().unwrap().content, "已切换到可用模型");
+        assert_eq!(
+            *model.calls.lock().unwrap(),
+            vec!["primary".to_string(), "backup".to_string()]
+        );
     }
 
     #[tokio::test]

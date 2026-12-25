@@ -493,7 +493,7 @@ test("search and filter assets by name, kind and review state", async ({
 }) => {
 	await page.goto("/ui/");
 	const name = `SEARCH-${Date.now()}`;
-	await createProject(page, name, { manualImportAutoApprove: false });
+	await createProject(page, name);
 
 	const png = Buffer.from(
 		"iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAFElEQVR4nGP8z8Dwn4GBgYGJAQoAHxcCAk+Uzr4AAAAASUVORK5CYII=",
@@ -524,6 +524,8 @@ test("search and filter assets by name, kind and review state", async ({
 
 	await page.getByLabel("素材类型").selectOption("all");
 	await page.getByLabel("审阅状态").selectOption("approved");
+	await expect(page.locator(".asset-list li")).toHaveCount(2);
+	await page.getByLabel("审阅状态").selectOption("rejected");
 	await expect(page.getByText("没有匹配的素材")).toBeVisible();
 
 	await page.getByRole("button", { name: "清除筛选" }).click();
@@ -601,24 +603,32 @@ test("batch review selected assets and show the summary", async ({ page }) => {
 			buffer: Buffer.from("剪贴板字幕"),
 		},
 	]);
-	await page.getByTestId("tab-editor").click();
-	await expect(page.locator(".asset-list li")).toHaveCount(2);
-	await expect(page.locator(".review-summary")).toContainText("待审 2");
+	await expect(page.locator(".review-desk")).toBeVisible();
+	await expect(page.locator(".review-card")).toHaveCount(2);
+	await expect(
+		page.getByTestId("review-filter-pending").locator("b"),
+	).toHaveText("2");
 
-	const selects = page.locator(".asset-select");
-	await selects.nth(0).check();
-	await selects.nth(1).check();
-	await page.getByRole("button", { name: "批量通过" }).click();
-	await expect(page.getByText("已更新 2 · 失败 0")).toBeVisible();
-	await expect(page.locator(".review-summary")).toContainText("通过 2");
-	await expect(page.locator(".review-summary")).toContainText("待审 0");
+	await page.getByRole("button", { name: "全选", exact: true }).click();
+	await expect(page.locator('.review-card input[type="checkbox"]:checked')).toHaveCount(2);
+	await page.getByRole("button", { name: "批量通过", exact: true }).click();
+	await expect(
+		page.getByTestId("review-filter-approved").locator("b"),
+	).toHaveText("2");
+	await expect(
+		page.getByTestId("review-filter-pending").locator("b"),
+	).toHaveText("0");
 
-	await selects.nth(0).check();
-	await selects.nth(1).check();
-	await page.getByRole("button", { name: "批量打回" }).click();
-	await expect(page.getByText("已更新 2 · 失败 0")).toBeVisible();
-	await expect(page.locator(".review-summary")).toContainText("打回 2");
-	await expect(page.getByText("rejected").first()).toBeVisible();
+	await page.getByTestId("review-filter-approved").click();
+	await expect(page.locator(".review-card")).toHaveCount(2);
+	await page.getByRole("button", { name: "全选", exact: true }).click();
+	await expect(page.locator('.review-card input[type="checkbox"]:checked')).toHaveCount(2);
+	await page.getByRole("button", { name: "批量打回", exact: true }).click();
+	await expect(
+		page.getByTestId("review-filter-rejected").locator("b"),
+	).toHaveText("2");
+	await page.getByTestId("review-filter-rejected").click();
+	await expect(page.locator(".review-state.rejected")).toHaveCount(2);
 });
 
 test("drag and drop files onto the assets panel", async ({ page }) => {
@@ -691,16 +701,25 @@ test("review approve and reject updates state and label", async ({ page }) => {
 		mimeType: "image/png",
 		buffer: png,
 	});
-	await page.getByTestId("tab-editor").click();
-	await expect(page.locator(".asset-list li")).toHaveCount(1);
-	await page.locator(".asset-list .asset").first().click();
-
-	await page.getByRole("button", { name: "通过", exact: true }).click();
-	await expect(page.locator(".asset-main").getByText("approved")).toBeVisible();
+	await expect(page.locator(".review-desk")).toBeVisible();
+	await expect(page.locator(".review-card")).toHaveCount(1);
+	await page.locator(".review-detail").getByRole("button", { name: "通过", exact: true }).click();
+	await expect(
+		page.getByTestId("review-filter-approved").locator("b"),
+	).toHaveText("1");
+	await page.getByTestId("review-filter-approved").click();
+	await expect(page.locator(".review-state.approved")).toHaveText("approved");
 	await expect(page.getByText("review=approved")).toBeVisible();
 
-	await page.getByRole("button", { name: "打回", exact: true }).click();
-	await expect(page.locator(".asset-main").getByText("rejected")).toBeVisible();
+	await page
+		.locator(".review-card")
+		.getByRole("button", { name: "打回", exact: true })
+		.click();
+	await expect(
+		page.getByTestId("review-filter-rejected").locator("b"),
+	).toHaveText("1");
+	await page.getByTestId("review-filter-rejected").click();
+	await expect(page.locator(".review-state.rejected")).toHaveText("rejected");
 	await expect(page.getByText("review=rejected")).toBeVisible();
 });
 
@@ -1106,7 +1125,8 @@ test("compile prompt preview", async ({ page, request }) => {
 	const data = (await compiled.json()).data;
 	expect(data.positive).toContain("主体：雨夜女剑客");
 	expect(data.positive).toContain("动作：拔剑转身");
-	expect(data.negative).toContain("负面");
+	expect(data.negative).toContain("低质量");
+	expect(data.negative).toContain("水印");
 });
 
 test("create, save and run a workflow", async ({ page }) => {

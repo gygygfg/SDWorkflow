@@ -100,6 +100,9 @@ Function .onInit
   ${GetOptions} $R0 "/SDWAUTOSTART" $R1
   ${IfNot} ${Errors}
     StrCpy $AutoStart "1"
+    ; 给旧 sdwd 留时间把 /api/v1/update/apply 的成功响应写回桌面端；
+    ; 过早 CloseRunningApp 会让桌面端把已经启动的更新误报成连接失败。
+    Sleep 2000
   ${EndIf}
 FunctionEnd
 

@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
 	Asset,
+	EffectKind,
+	EffectTemplate,
 	TimelineClip,
 	TimelineDoc,
 	TimelineTrack,
@@ -11,6 +13,7 @@ import { TransitionOptions } from "../timeline/timelineShared";
 type Props = {
 	doc: TimelineDoc | null;
 	assets: Asset[];
+	effects: EffectTemplate[];
 	playheadMs: number;
 	setPlayhead: (ms: number) => void;
 	selectedClipId: string | null;
@@ -50,6 +53,20 @@ const TRANSITION_LABEL: Record<string, string> = {
 	cut: "硬切",
 	fade: "淡入淡出",
 	dissolve: "叠化",
+};
+
+const EFFECT_LABEL: Record<string, string> = {
+	fade: "淡入淡出",
+	whip_pan: "甩镜",
+	freeze_zoom: "定格推近",
+	title_pop: "标题弹入",
+};
+
+const EFFECT_DEFAULT_MS: Record<string, number> = {
+	fade: 400,
+	whip_pan: 220,
+	freeze_zoom: 900,
+	title_pop: 260,
 };
 
 type Drag = {
@@ -189,6 +206,7 @@ function handleTimelineKey(
 export function TimelineEditor({
 	doc,
 	assets,
+	effects,
 	playheadMs,
 	setPlayhead,
 	selectedClipId,
@@ -933,6 +951,7 @@ export function TimelineEditor({
 				<ClipInspector
 					doc={doc}
 					clipId={selectedClipId}
+					effects={effects}
 					updateClip={updateClip}
 					removeClip={removeClip}
 					rippleDelete={rippleDelete}
@@ -955,6 +974,7 @@ type ClipSelectHandler = (id: string | null) => void;
 function ClipInspector({
 	doc,
 	clipId,
+	effects,
 	updateClip,
 	removeClip,
 	rippleDelete,
@@ -969,6 +989,7 @@ function ClipInspector({
 }: {
 	doc: TimelineDoc | null;
 	clipId: string;
+	effects: EffectTemplate[];
 	updateClip: (
 		clipId: string,
 		patch: Partial<TimelineClip>,
@@ -994,6 +1015,70 @@ function ClipInspector({
 	const fadeIn = clip.fade_in_ms ?? 0;
 	const fadeOut = clip.fade_out_ms ?? 0;
 	const sourceIn = clip.source_in_ms ?? 0;
+	const effect = clip.effect;
+	const effectTemplates = effects.filter((template) =>
+		["fade", "whip_pan", "freeze_zoom", "title_pop"].includes(
+			template.renderer,
+		),
+	);
+	const activeTemplate = effect?.template_id
+		? effectTemplates.find((template) => template.id === effect.template_id)
+		: undefined;
+	const effectSelectValue = !effect
+		? "none"
+		: activeTemplate
+			? `template:${activeTemplate.id}`
+			: `renderer:${effect.kind}`;
+	const applyEffectTemplate = (value: string) => {
+		if (value === "none") {
+			updateClip(clip.id, { effect: undefined });
+			return;
+		}
+		if (value.startsWith("template:")) {
+			const templateId = value.slice("template:".length);
+			const template = effectTemplates.find(
+				(item) => item.id === templateId,
+			);
+			if (!template) return;
+			const kind = template.renderer as EffectKind;
+			const params =
+				template.params &&
+				typeof template.params === "object" &&
+				!Array.isArray(template.params)
+					? { ...(template.params as Record<string, unknown>) }
+					: {};
+			const configured =
+				typeof params.duration_ms === "number" &&
+				Number.isFinite(params.duration_ms)
+					? params.duration_ms
+					: (EFFECT_DEFAULT_MS[kind] ?? 400);
+			updateClip(clip.id, {
+				effect: {
+					kind,
+					duration_ms: Math.min(
+						clip.duration_ms,
+						Math.max(1, Math.round(configured)),
+					),
+					template_id: template.id,
+					params,
+				},
+			});
+			return;
+		}
+		if (value.startsWith("renderer:")) {
+			const kind = value.slice("renderer:".length) as EffectKind;
+			updateClip(clip.id, {
+				effect: {
+					kind,
+					duration_ms: Math.min(
+						clip.duration_ms,
+						EFFECT_DEFAULT_MS[kind] ?? 400,
+					),
+					params: effect?.params ?? {},
+				},
+			});
+		}
+	};
 	const numeric = (
 		event: React.ChangeEvent<HTMLInputElement>,
 		fallback: number,
@@ -1227,6 +1312,7 @@ function ClipInspector({
 					<label>
 						转场
 						<select
+							aria-label="转场"
 							disabled={locked}
 							value={clip.transition?.kind ?? "cut"}
 							onChange={(event) => {
@@ -1268,6 +1354,65 @@ function ClipInspector({
 					) : null}
 				</>
 			)}
+			{track.kind !== "audio" ? (
+				<>
+					<label>
+						程序特效
+						<select
+							aria-label="程序特效"
+							disabled={locked}
+							data-testid="clip-effect-template"
+							value={effectSelectValue}
+							onChange={(event) =>
+								applyEffectTemplate(event.target.value)
+							}
+						>
+							<option value="none">无</option>
+							{effectTemplates.map((template) => (
+								<option
+									key={`${template.scope}:${template.id}`}
+									value={`template:${template.id}`}
+								>
+									{template.name}
+								</option>
+							))}
+							{effect && !activeTemplate ? (
+								<option value={`renderer:${effect.kind}`}>
+									自定义 ·{" "}
+									{EFFECT_LABEL[effect.kind] ?? effect.kind}
+								</option>
+							) : null}
+						</select>
+					</label>
+					{effect ? (
+						<label>
+							特效时长
+							<input
+								type="number"
+								min={0.1}
+								max={clip.duration_ms / 1000}
+								step={0.1}
+								disabled={locked}
+								value={(effect.duration_ms / 1000).toFixed(1)}
+								onChange={(event) =>
+									updateClip(clip.id, {
+										effect: {
+											...effect,
+											duration_ms: Math.min(
+												clip.duration_ms,
+												Math.max(
+													1,
+													Math.round(numeric(event, 0.4) * 1000),
+												),
+											),
+										},
+									})
+								}
+							/>
+						</label>
+					) : null}
+				</>
+			) : null}
 			<button
 				type="button"
 				className="ghost small"
