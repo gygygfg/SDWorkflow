@@ -22,6 +22,8 @@ use sdw_app::ports::{
 };
 use sdw_domain::job::JobKind;
 
+use crate::reference_images;
+
 const MAX_IMAGE_BYTES: usize = 48 * 1024 * 1024;
 
 pub struct BailianGateway {
@@ -67,6 +69,16 @@ impl BailianGateway {
             .or_else(|| base.strip_suffix("/api/v3"))
             .unwrap_or(base);
         format!("{root}/api/v1/services/aigc/multimodal-generation/generation")
+    }
+
+    /// 千问图像编辑的多图上限：qwen-image-2.1 系列支持 1-10 张，其他系列 1-3 张。
+    fn reference_limit(route: &ModelRoute) -> usize {
+        let model = route.model.to_ascii_lowercase();
+        if model.contains("qwen-image-2.1") || model.contains("qwen_image_2.1") {
+            10
+        } else {
+            3
+        }
     }
 
     /// Qwen-Image 的输出尺寸限制：总像素必须在 512*512 ~ 2048*2048 之间；
@@ -277,12 +289,20 @@ impl ModelGateway for BailianGateway {
             ));
         }
         ensure_supported_image_model(route)?;
+        let mut content = Vec::new();
+        for reference in reference_images(&request.options)
+            .into_iter()
+            .take(Self::reference_limit(route))
+        {
+            content.push(json!({"image": reference.image_url}));
+        }
+        content.push(json!({"text": request.prompt}));
         let body = json!({
             "model": route.model,
             "input": {
                 "messages": [{
                     "role": "user",
-                    "content": [{"text": request.prompt}]
+                    "content": content
                 }]
             },
             "parameters": Self::parameters(route, request.width, request.height, &request.options, false)
@@ -309,16 +329,26 @@ impl ModelGateway for BailianGateway {
             ));
         }
         let encoded = base64::engine::general_purpose::STANDARD.encode(&request.bytes);
-        let image_url = format!("data:{};base64,{encoded}", request.mime);
+        let base_image_url = format!("data:{};base64,{encoded}", request.mime);
+        let mut image_urls: Vec<String> = reference_images(&request.options)
+            .into_iter()
+            .take(Self::reference_limit(route))
+            .map(|reference| reference.image_url)
+            .collect();
+        if image_urls.is_empty() {
+            image_urls.push(base_image_url);
+        }
+        let mut content: Vec<Value> = image_urls
+            .into_iter()
+            .map(|image_url| json!({"image": image_url}))
+            .collect();
+        content.push(json!({"text": request.prompt}));
         let body = json!({
             "model": route.model,
             "input": {
                 "messages": [{
                     "role": "user",
-                    "content": [
-                        {"image": image_url},
-                        {"text": request.prompt}
-                    ]
+                    "content": content
                 }]
             },
             "parameters": Self::parameters(route, request.width, request.height, &request.options, true)
@@ -593,5 +623,36 @@ mod tests {
         let marked =
             BailianGateway::parameters(&route, 1024, 1024, &json!({"watermark": true}), false);
         assert_eq!(marked["watermark"], true);
+    }
+    #[tokio::test]
+    async fn edit_image_sends_multiple_reference_images_in_order() {
+        std::env::set_var("SDW_TEST_BAILIAN_MULTI_KEY", "test-key");
+        let (base, mock) = server().await;
+        let request = ImageEditRequest {
+            bytes: b"base".to_vec(),
+            mime: "image/png".into(),
+            mask: None,
+            prompt: "图1角色换到图2场景".into(),
+            width: 1024,
+            height: 1024,
+            options: json!({
+                "reference_images": [
+                    {"label": "图1", "role": "base", "image_url": "data:image/png;base64,YmFzZQ=="},
+                    {"label": "图2", "role": "scene", "image_url": "data:image/png;base64,c2NlbmU="}
+                ]
+            }),
+        };
+        BailianGateway::new()
+            .edit_image(&route(&base, "SDW_TEST_BAILIAN_MULTI_KEY"), &request)
+            .await
+            .unwrap();
+        let submitted = mock.submitted.lock().unwrap();
+        let content = submitted[0]["input"]["messages"][0]["content"]
+            .as_array()
+            .unwrap();
+        assert_eq!(content.len(), 3);
+        assert_eq!(content[0]["image"], "data:image/png;base64,YmFzZQ==");
+        assert_eq!(content[1]["image"], "data:image/png;base64,c2NlbmU=");
+        assert_eq!(content[2]["text"], "图1角色换到图2场景");
     }
 }

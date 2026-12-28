@@ -812,6 +812,110 @@ textarea:focus {
   gap: 4px;
 }
 
+.asset-shots {
+  margin: 6px 0 0 58px;
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+  font-size: 11px;
+}
+
+.asset-shots-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+}
+
+.asset-shots-head strong {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.asset-shots-warning {
+  color: var(--amber);
+  font-weight: 600;
+}
+
+.asset-shot-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+}
+
+.asset-shot-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  min-width: 0;
+  padding: 2px 6px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: rgba(18, 20, 26, 0.45);
+}
+
+.asset-shot-item::before {
+  content: "";
+  flex: 0 0 auto;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+
+.asset-shot-item.frozen {
+  border-color: rgba(122, 162, 247, 0.32);
+}
+
+.asset-shot-item.frozen::before {
+  background: var(--accent);
+}
+
+.asset-shot-item.global_shift {
+  border-color: rgba(224, 175, 104, 0.34);
+}
+
+.asset-shot-item.global_shift::before {
+  background: var(--amber);
+}
+
+.asset-shot-item.moving {
+  border-color: rgba(123, 216, 143, 0.3);
+}
+
+.asset-shot-item.moving::before {
+  background: var(--green);
+}
+
+.asset-shot-range {
+  flex: 0 0 auto;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.asset-shot-metric {
+  min-width: 0;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.asset-shot-more {
+  align-self: center;
+  color: var(--muted);
+}
+
+.asset-shots-detail {
+  margin: 0;
+  color: var(--amber);
+  font-size: 10px;
+  overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
 .review-actions {
   display: inline-flex;
   gap: 4px;
@@ -5834,6 +5938,26 @@ button.ghost.danger {
   margin-top: 8px;
   padding-top: 6px;
   border-top: 1px solid var(--line);
+  display: grid;
+  gap: 6px;
+}
+
+.asset-label-box > .review-actions {
+  margin-left: 0;
+}
+
+.asset-label-box > .asset-labels {
+  margin: 0;
+}
+
+.asset-label-box .asset-shots {
+  margin: 0;
+}
+
+.asset-video-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
 }
 
 .asset-sidebar .asset-meta {

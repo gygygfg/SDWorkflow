@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { useMemo } from "react";
 
+import { configApi } from "../../shared/api/config";
 import { jobsApi } from "../../shared/api/jobs";
 import { projectsApi } from "../../shared/api/projects";
 import type { Job } from "../../shared/api/types";
@@ -126,10 +127,35 @@ const LABELS: Record<string, string> = {
 	scheduler: "调度器",
 	cfg: "CFG",
 	negative: "负面词",
-	ai_refine: "AI 细化",
-	ai_refine_rounds: "细化轮数",
+	ai_refine: "AI 自动优化",
+	ai_refine_rounds: "优化轮数",
+	lora_name: "LoRA 模型",
+	lora_strength: "LoRA 强度",
+	include_project_settings: "引用工程设定",
+	include_style_card: "引用风格卡",
+	include_character_cards: "引用角色卡",
 	first_frame_asset_id: "首帧素材",
 	last_frame_asset_id: "末帧素材",
+	reference_asset_ids: "参考图素材列表",
+	reference_assets: "参考图（带职责）",
+	reference_images: "实际发送参考图",
+	post_tts: "台词后配音",
+	shot_id: "镜号",
+	episode: "集数",
+	scene_id: "场次",
+	shot_size: "景别",
+	camera_move: "运镜",
+	emotion: "情绪",
+	transition: "转场",
+	shot_context: "镜头约束",
+	action: "动作",
+	camera: "镜头语言",
+	lighting: "光线",
+	mood: "氛围",
+	location: "环境",
+	style: "风格",
+	applied_to_prompt: "skill 已用于改写",
+	assembly: "拼装方式",
 	asset_id: "素材",
 	asset_ids: "生成素材列表",
 	mask_asset_id: "遮罩素材",
@@ -259,6 +285,8 @@ function sortJobFields(fields: JobField[]): JobField[] {
 		negative: 16,
 		ai_refine: 17,
 		ai_refine_rounds: 18,
+		lora_name: 36,
+		lora_strength: 37,
 		first_frame_asset_id: 19,
 		last_frame_asset_id: 19,
 		asset_id: 20,
@@ -305,8 +333,13 @@ export function retryJobFields(kind: string, input: unknown): JobField[] {
 			["n", "number", "1"],
 			["ai_refine", "boolean", "true"],
 			["ai_refine_rounds", "number", "2"],
+			["include_project_settings", "boolean", "true"],
+			["include_style_card", "boolean", "true"],
+			["include_character_cards", "boolean", "true"],
 			["seed", "number", ""],
 			["negative", "text", ""],
+			["lora_name", "text", ""],
+			["lora_strength", "number", ""],
 		);
 	}
 	if (kind === "video") {
@@ -315,6 +348,11 @@ export function retryJobFields(kind: string, input: unknown): JobField[] {
 			["fps", "number", "24"],
 			["first_frame_asset_id", "text", ""],
 			["last_frame_asset_id", "text", ""],
+			["post_tts", "boolean", "false"],
+			["shot_id", "text", ""],
+			["scene_id", "text", ""],
+			["shot_size", "text", ""],
+			["camera_move", "text", ""],
 		);
 	}
 	if (kind === "image") {
@@ -472,39 +510,179 @@ export function StructuredJobFields({
 export function EditableJobFields({
 	fields,
 	onChange,
+	kind,
 }: {
 	fields: JobField[];
 	onChange: (fields: JobField[]) => void;
+	kind?: string;
 }) {
+	const providerCatalog = useQuery({
+		queryKey: ["provider-catalog"],
+		queryFn: async () => (await configApi.providerCatalog()).data,
+		staleTime: 5 * 60_000,
+	});
+	const providerChoices = useMemo(
+		() =>
+			(providerCatalog.data?.providers ?? []).map((provider) => ({
+				id: provider.id,
+				name: provider.name,
+			})),
+		[providerCatalog.data],
+	);
+	const modelChoices = useMemo(() => {
+		const modelType = kind === "video" ? "video" : kind === "image" ? "image" : null;
+		if (!modelType) return [];
+		const seen = new Set<string>();
+		const choices: Array<{ provider: string; model: string; label: string; detail: string }> = [];
+		for (const provider of providerCatalog.data?.providers ?? []) {
+			for (const model of provider.models) {
+				if (
+					model.model_type !== modelType ||
+					model.needs_review ||
+					model.available === false
+				) {
+					continue;
+				}
+				const key = `${provider.id}:${model.id}`;
+				if (seen.has(key)) continue;
+				seen.add(key);
+				const note =
+					provider.default_models.find((item) => item.id === model.id)?.note ??
+					model.reason;
+				const detail = `${model.available === true ? "实测可用" : ""}${model.available === true && note ? " · " : ""}${note ?? ""}`;
+				choices.push({
+					provider: provider.id,
+					model: model.id,
+					label: `${provider.name} · ${model.id}${detail ? ` · ${detail}` : ""}`,
+					detail,
+				});
+			}
+		}
+		return choices;
+	}, [kind, providerCatalog.data]);
+	const setFieldValue = (target: JobField, value: string, extra?: Record<string, string>) => {
+		onChange(
+			fields.map((field) => {
+				if (field.path === target.path) return { ...field, value };
+				if (extra && field.path in extra) return { ...field, value: extra[field.path] };
+				return field;
+			}),
+		);
+	};
+	const fieldValue = (path: string) =>
+		fields.find((field) => field.path === path)?.value.trim() ?? "";
 	return (
 		<div className="job-fields">
-			{fields.map((field, index) => (
-				<label className="job-field" key={field.path}>
-					<span className="job-field-label">{field.label}</span>
-					{field.multiline ? (
-						<textarea
-							data-field-path={field.path}
-							rows={Math.min(8, Math.max(3, Math.ceil(field.value.length / 42)))}
-							value={field.value}
-							onChange={(event) => {
-								const next = [...fields];
-								next[index] = { ...field, value: event.target.value };
-								onChange(next);
-							}}
-						/>
-					) : (
-						<input
-							data-field-path={field.path}
-							value={field.value}
-							onChange={(event) => {
-								const next = [...fields];
-								next[index] = { ...field, value: event.target.value };
-								onChange(next);
-							}}
-						/>
-					)}
-				</label>
-			))}
+			{fields.map((field) => {
+				const selectedProvider = fieldValue("provider");
+				const visibleModels = selectedProvider
+					? modelChoices.filter((choice) => choice.provider === selectedProvider)
+					: modelChoices;
+				if (field.path === "provider") {
+					return (
+						<label className="job-field" key={field.path}>
+							<span className="job-field-label">{field.label}</span>
+							<select
+								data-field-path={field.path}
+								value={field.value}
+								onChange={(event) => {
+									const nextProvider = event.target.value;
+									if (!nextProvider) {
+										setFieldValue(field, "");
+										return;
+									}
+									const currentModel = fieldValue("model");
+									const options = modelChoices.filter(
+										(choice) => choice.provider === nextProvider,
+									);
+									const compatible =
+										currentModel &&
+										options.some((choice) => choice.model === currentModel);
+									setFieldValue(field, nextProvider, {
+										model: compatible
+											? currentModel
+											: (options[0]?.model ?? ""),
+									});
+								}}
+							>
+								<option value="">自动路由</option>
+								{providerChoices.map((provider) => (
+									<option key={provider.id} value={provider.id}>
+										{provider.name}（{provider.id}）
+									</option>
+								))}
+								{field.value && !providerChoices.some((item) => item.id === field.value) ? (
+									<option value={field.value}>{field.value}</option>
+								) : null}
+							</select>
+						</label>
+					);
+				}
+				if (field.path === "model") {
+					const currentModel = field.value.trim();
+					return (
+						<label className="job-field" key={field.path}>
+							<span className="job-field-label">{field.label}</span>
+							<select
+								data-field-path={field.path}
+								value={field.value}
+								onChange={(event) => {
+									const nextModel = event.target.value;
+									if (!nextModel) {
+										setFieldValue(field, "");
+										return;
+									}
+									const choice =
+										visibleModels.find((item) => item.model === nextModel) ??
+										modelChoices.find((item) => item.model === nextModel);
+									setFieldValue(
+										field,
+										nextModel,
+										choice && !selectedProvider
+											? { provider: choice.provider }
+											: undefined,
+									);
+								}}
+							>
+								<option value="">自动路由</option>
+								{visibleModels.map((choice) => (
+									<option
+										key={`${choice.provider}:${choice.model}`}
+										value={choice.model}
+									>
+										{selectedProvider
+											? `${choice.model}${choice.detail ? ` · ${choice.detail}` : ""}`
+											: choice.label}
+									</option>
+								))}
+								{currentModel &&
+								!visibleModels.some((choice) => choice.model === currentModel) ? (
+									<option value={currentModel}>{currentModel}</option>
+								) : null}
+							</select>
+						</label>
+					);
+				}
+				return (
+					<label className="job-field" key={field.path}>
+						<span className="job-field-label">{field.label}</span>
+						{field.multiline ? (
+							<textarea
+								data-field-path={field.path}
+								rows={Math.min(8, Math.max(3, Math.ceil(field.value.length / 42)))}
+								value={field.value}
+								onChange={(event) => setFieldValue(field, event.target.value)}
+							/>
+						) : (
+							<input
+								data-field-path={field.path}
+								value={field.value}
+								onChange={(event) => setFieldValue(field, event.target.value)}
+							/>
+						)}
+					</label>
+				);
+			})}
 		</div>
 	);
 }

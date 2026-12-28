@@ -5,21 +5,33 @@
 		"steps": 8,
 		"cfg": 7,
 		"sampler": "euler",
-		"denoise": 0.6
+		"denoise": 1.0
 	},
 	"3": {
 		"class_type": "KSampler",
 		"inputs": {
-			"seed": 1,
-			"steps": 8,
-			"cfg": 7,
-			"sampler_name": "euler",
-			"scheduler": "normal",
-			"denoise": 0.6,
-			"model": ["4", 0],
-			"positive": ["8", 0],
-			"negative": ["9", 0],
-			"latent_image": ["7", 0]
+			"seed": "{{seed}}",
+			"steps": "{{steps}}",
+			"cfg": "{{cfg}}",
+			"sampler_name": "{{sampler}}",
+			"scheduler": "{{scheduler}}",
+			"denoise": "{{denoise}}",
+			"model": [
+				"12",
+				0
+			],
+			"positive": [
+				"8",
+				0
+			],
+			"negative": [
+				"9",
+				0
+			],
+			"latent_image": [
+				"7",
+				0
+			]
 		}
 	},
 	"4": {
@@ -35,17 +47,27 @@
 		}
 	},
 	"6": {
-		"class_type": "LoadImage",
+		"class_type": "LoadImageMask",
 		"inputs": {
-			"image": "{{mask}}"
+			"image": "{{mask}}",
+			"channel": "red"
 		}
 	},
 	"7": {
 		"class_type": "VAEEncodeForInpaint",
 		"inputs": {
-			"pixels": ["5", 0],
-			"vae": ["4", 2],
-			"mask": ["6", 1],
+			"pixels": [
+				"5",
+				0
+			],
+			"vae": [
+				"4",
+				2
+			],
+			"mask": [
+				"6",
+				0
+			],
 			"grow_mask_by": 6
 		}
 	},
@@ -53,28 +75,107 @@
 		"class_type": "CLIPTextEncode",
 		"inputs": {
 			"text": "{{prompt}}",
-			"clip": ["4", 1]
+			"clip": [
+				"4",
+				1
+			]
 		}
 	},
 	"9": {
 		"class_type": "CLIPTextEncode",
 		"inputs": {
 			"text": "{{negative}}",
-			"clip": ["4", 1]
+			"clip": [
+				"4",
+				1
+			]
 		}
 	},
 	"10": {
 		"class_type": "VAEDecode",
 		"inputs": {
-			"samples": ["3", 0],
-			"vae": ["4", 2]
+			"samples": [
+				"3",
+				0
+			],
+			"vae": [
+				"4",
+				2
+			]
 		}
 	},
 	"11": {
 		"class_type": "SaveImage",
 		"inputs": {
-			"images": ["10", 0],
-			"filename_prefix": "sdw/inpaint"
+			"images": [
+				"23",
+				0
+			],
+			"filename_prefix": "sdw/{{job_id}}"
+		}
+	},
+	"12": {
+		"class_type": "LoraLoaderModelOnly",
+		"inputs": {
+			"model": [
+				"4",
+				0
+			],
+			"lora_name": "{{lora_name}}",
+			"strength_model": "{{lora_strength}}"
+		}
+	},
+	"20": {
+		"class_type": "LoadMediaPipeFaceLandmarker",
+		"inputs": {
+			"model_name": "{{face_model}}"
+		}
+	},
+	"21": {
+		"class_type": "MediaPipeFaceLandmarker",
+		"inputs": {
+			"face_detection_model": [
+				"20",
+				0
+			],
+			"image": [
+				"5",
+				0
+			],
+			"detector_variant": "both",
+			"num_faces": 4,
+			"min_confidence": 0.5,
+			"missing_frame_fallback": "empty"
+		}
+	},
+	"22": {
+		"class_type": "MediaPipeFaceMask",
+		"inputs": {
+			"face_landmarks": [
+				"21",
+				0
+			],
+			"regions": "all"
+		}
+	},
+	"23": {
+		"class_type": "ImageCompositeMasked",
+		"inputs": {
+			"destination": [
+				"10",
+				0
+			],
+			"source": [
+				"5",
+				0
+			],
+			"x": 0,
+			"y": 0,
+			"resize_source": false,
+			"mask": [
+				"22",
+				0
+			]
 		}
 	}
 }

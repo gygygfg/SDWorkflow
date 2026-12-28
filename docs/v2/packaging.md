@@ -139,6 +139,12 @@ Windows 打包对 `sdw-desktop` 使用 `--no-default-features`，关闭仅供本
 NSIS 安装器使用 solid LZMA 和 64 MB 字典压缩完整安装载荷，`scripts/check-packaging.sh`
 会检查该配置，避免交付包退回默认压缩率。
 
+`scripts/build-installers.sh` 每次启动会先获取打包锁串行执行，避免并发打包互相清理仍在使用的
+临时目录；随后清理上轮异常中断留下的 `dist/.installers-build.*` /
+`dist/.installers-prev.*` / `dist/windows/.stage.*` / `dist/windows/.setup.*` 临时目录。
+构建成功后 `dist/windows` 和 `dist/android` 只保留本轮版本化产物，`dist/installers` 仍通过
+隐藏临时目录整目录原子替换，不会在构建期间暴露空目录。
+
 `scripts/build-installers.sh` 在 Windows 安装包构建完成后默认调用
 `scripts/update/publish.sh` 自动发布。需要 `.env` 配置更新地址
 （`SDW_UPDATE_URL_BASE`，或可推导出站点根地址的 `SDW_UPDATE_URL`）、代码签名证书
@@ -211,6 +217,46 @@ hf-mirror 在这台机器上多次 `error sending request`，重试后才成功�
 
 H3 需要的权重（`Comfy-Org/MiniMax-H3`）：`minimax_h3_fl2va_pruned_w6a8`（16GB）已在机器上，
 还缺 `qwen3vl_32b_minimax_h3_*` 文本编码器（15.7–27GB），且 8GB 显存 + 16GB 内存跑不动。
+
+### 图生图本地模型实测（Linux CPU，2026-12-25）
+
+- 下载：`SDW_HOME=<临时目录> sdwd models install --id sd15-emaonly` 从 ModelScope 下载
+  `checkpoints/v1-5-pruned-emaonly.safetensors`，4,265,146,304 字节，耗时 3 分 08 秒；
+  `models verify` 通过，实测 SHA-256 `6ce0161689b3853acaa03779ec93eafe75a02f4ced659bee03f50797806fa2fa`。
+- 调用：ComfyUI 0.46 用 `--cpu --models-directory <下载目录>` 启动，`sdwd` 加载默认
+  `models/image_edit`（`comfyui` + `sd15_i2i`）；作业输入只给 `asset_id` 底图，自动走
+  `edit_image` → `/upload/image` → `/prompt` → `/history` → `/view`。512×512、4 步在
+  16 核 CPU 上约 38–44 秒，结果为真实 PNG 并入库；作业 `provider=comfyui`、
+  `model=sd15-emaonly`、`execution.parameters.workflow_ref=sd15_i2i`，未回退云端。
+- 结论：本地模型下载与调用链路通路正常；SD1.5 的复杂语义编辑能力弱于云端编辑模型，
+  默认路由在本地不可用时仍会回退云端候选。ComfyUI 加载权重失败/未启动时不会伪造结果。
+- 人脸锁定：`sdwd models install --id face-mediapipe` 下载 5,423,900 字节的
+  `detection/mediapipe_face_fp32.safetensors`（SHA-256
+  `a98c4806081d40eba35102a0f6dc0000c2e1388b72cf24e691703d0605bd888a`）；本地
+  SD 改图默认用 ComfyUI 内置 MediaPipe 检测并把底图人脸贴回生成结果，缺模型或 ComfyUI
+  不支持时自动退回普通工作流。LoRA 通过 `lora_name`/`lora_strength` 传入，未指定时可选
+  `LoraLoaderModelOnly` 节点会被短路。
+- 模型独立提示词模板/参数实测：同一次真实链路中，AI 返回结构化 JSON
+  `{"prompt": "...", "parameters": {...}}`；本地 `sd15_i2i` 命中
+  `profile_id=comfyui-sd15-i2i`，`execution.prompt.skill.profile_template` 记录
+  SD1.5 图生图模板；`execution.prompt.refine.applied_parameters` 记录 AI 推荐并通过校验的
+  `steps/cfg/sampler/scheduler/denoise`，实际值写入 `execution.parameters`；用户显式传入的
+  `cfg` 等键保持用户值不被 AI 覆盖，越界或未声明的参数会被丢弃。
+- 提示词方言实测（同机 CPU，8 步）：文本模型设为百炼 `qwen-flash`，作业给中文
+  “把整张图改成油画风格，保留人物姿势和构图”，`ai_refine=true`、2 轮。AI 实际输出
+  纯英文目标风格提示词 `oil painting, thick impasto brushstrokes, visible canvas texture,
+  rich color layering, dynamic brushwork, textured surface, natural pigment depth`，
+  `skill_id=comfyui-sdxl`、`dialect=diffusion_tags`，未混入中文编辑指令；负向词为英文
+  `low quality, ...`。作业未显式传 `denoise`，执行器自动用保守去噪保住底图人物姿势、
+  猫和天台构图，64 秒完成且未回退云端。
+- 原图参考实测（2026-12-25，1664×928 底图，桌面默认提交 1024×1024）：
+  1. 风格编辑“把整张图改成油画风格，保留人物姿势和构图”：执行器把底图按 512 框等比
+     缩到 512×280、`denoise=0.35`；35.1 秒生成，人物/猫/天台构图保留，画面呈油画笔触。
+  2. 内容编辑“把背景换成雪山日落”：输出 512×280、`denoise=0.5`；33.1 秒生成，
+     人物姿势与猫仍在原位置，背景整体换成雪山日落；未回退云端。
+  对比图与结果保存在 `/tmp/opencode/sdw-local-preserve/`。
+- 局部重绘：带 `mask_asset_id` 时自动从 `sd15_i2i` 切换到 `sd15_inpaint`，遮罩由
+  `LoadImageMask(channel=red)` 读取，`seed/steps/cfg/denoise` 走作业参数，遮罩外沿用底图。
 
 硬规则：设置 `SDW_REHEARSAL` / `SDW_STUB_RENDER` 时脚本以退出码 3 拒绝打包；
 安装内容里出现演练开关也会拒绝。生产包必须使用 `config/models.yaml` 的真实模型。
@@ -482,8 +528,8 @@ artifacts/.../page@*.webm               # noVNC 录制
 5. 切到 `video`，用刚生成的图片作为首帧，再次通过任务页提交并确认花费；
 6. 下载视频，用安装包自带的 `ffprobe.exe` / `ffmpeg.exe` 校验视频流、尺寸、时长和
    完整解码；
-7. 核对任务输出里的真实 `provider`、`model`、`seed`、尺寸、时长、最终提示词字符数
-   （必须大于 200）、提示词 skill 与任务专属子会话 id，并确认图片/视频使用不同会话；
+7. 核对任务输出里的真实 `provider`、`model`、`seed`、尺寸、时长、最终提示词、
+   提示词 skill 与任务专属子会话 id，并确认图片/视频使用不同会话；
 8. 在 Rune 任务详情中确认参数被拆成多个字段输入框展示，而不是直接渲染 JSON 原文。
 
 运行前需要：可用的 Windows golden、`dist/installers/` 中最新安装包、Docker、
@@ -587,8 +633,16 @@ v2 手机端是原生 Rune 客户端，连接阶段保留独立的配对/地址�
   `RuneMediaPlayer`，不再依赖 `ffmpeg` 命令；剪映草稿与文件管理器操作明确提示到电脑端完成；
 - 不加载 WebView，也不需要 `/ui/` 静态资源；
 - 支持验收/调试用 intent extra：`adb shell am start -n com.sdworkflow.app/.MainActivity -e server_url http://10.0.2.2:18765`；
+- 任务通知：Android 13+ 首次进入任务界面时请求通知权限；前台轮询与后台 `TaskWatchService`
+  （前台服务 + 低优先级常驻通知）共用同一套作业状态判定，任务创建/完成/失败/自动检查通过
+  rune-notify 发系统通知，点击通知会打开对应工程、审阅素材或任务详情并清理 Intent extras；
+  后台服务在应用回到前台时停止；通知通道（`rune.notifications.default` / `.silent` /
+  `.urgent` / `.urgent.silent` 与后台监听通道）均注册为中文名称（任务通知、任务通知（静默）、
+  紧急任务通知、紧急任务通知（静默）、后台任务提醒）；
 - 日志标记：`connect <url>` / `connect_error invalid_url` / `rune_ready base=<url>` /
-  `Rune: ui_ready text=<n>`；
+  `Rune: ui_ready text=<n>`；通知相关有 `notification_permission_request` /
+  `notification_permission granted=<bool>` / `notification_intent handled=<bool>` /
+  `task_watch_start` / `task_watch_foreground` / `task_watch_stop`；
 - 支持配对码换 iroh P2P ticket，失败回落中转地址；连接健康检查失败会自动用设备 token
   请求新 ticket 并重新打洞；设备 token 保存在本机；
 - 设置页提供「扫码配对」入口，扫描桌面端二维码后提取一次性配对码并走 P2P 优先连接；

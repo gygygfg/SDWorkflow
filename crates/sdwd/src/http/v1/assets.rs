@@ -6,10 +6,11 @@ use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::Response;
 use axum::Json;
 
-use sdw_app::ports::AssetFilter;
+use sdw_app::ports::{AssetFilter, ShotMotionEvidence, ShotMotionHint};
 use sdw_contract::dto::{
     AssetLabelResponse, AssetResponse, PurgeAssetRequest, SearchAssetsQuery, ThumbQuery,
-    UploadAssetQuery, VideoShotResponse, VideoShotsResponse,
+    UploadAssetQuery, VideoMotionHintResponse, VideoShotEvidenceResponse, VideoShotResponse,
+    VideoShotsResponse,
 };
 use sdw_contract::envelope::{Data, List};
 use sdw_contract::pagination::PageQuery;
@@ -109,6 +110,7 @@ pub async fn shots(
     req: ReqId,
 ) -> Result<Json<Data<VideoShotsResponse>>, HttpError> {
     let result = state.analysis.shots(id).map_err(|e| from_app(e, &req.0))?;
+    let evidence_error = result.evidence_error;
     Ok(Json(Data::with_request_id(
         VideoShotsResponse {
             asset_id: result.asset_id,
@@ -119,11 +121,32 @@ pub async fn shots(
                 .map(|shot| VideoShotResponse {
                     start_s: shot.start_s,
                     end_s: shot.end_s,
+                    evidence: shot.evidence.map(video_shot_evidence_response),
                 })
                 .collect(),
+            evidence_error,
         },
         req.0,
     )))
+}
+
+fn video_shot_evidence_response(evidence: ShotMotionEvidence) -> VideoShotEvidenceResponse {
+    VideoShotEvidenceResponse {
+        sampled_frames: evidence.sampled_frames,
+        sample_interval_s: evidence.sample_interval_s,
+        mean_luma: evidence.mean_luma,
+        mean_frame_diff: evidence.mean_frame_diff,
+        changed_pixel_ratio: evidence.changed_pixel_ratio,
+        freeze_ratio: evidence.freeze_ratio,
+        global_shift_x_pct_per_s: evidence.global_shift_x_pct_per_s,
+        global_shift_y_pct_per_s: evidence.global_shift_y_pct_per_s,
+        motion_hint: match evidence.motion_hint {
+            ShotMotionHint::InsufficientSamples => VideoMotionHintResponse::InsufficientSamples,
+            ShotMotionHint::Frozen => VideoMotionHintResponse::Frozen,
+            ShotMotionHint::GlobalShift => VideoMotionHintResponse::GlobalShift,
+            ShotMotionHint::Moving => VideoMotionHintResponse::Moving,
+        },
+    }
 }
 
 pub async fn file(

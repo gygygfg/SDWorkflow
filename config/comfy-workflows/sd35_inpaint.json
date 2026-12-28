@@ -19,7 +19,10 @@
 		"class_type": "ModelSamplingSD3",
 		"inputs": {
 			"shift": "{{shift}}",
-			"model": ["1", 0]
+			"model": [
+				"12",
+				0
+			]
 		}
 	},
 	"3": {
@@ -29,37 +32,56 @@
 		}
 	},
 	"4": {
-		"class_type": "LoadImage",
+		"class_type": "LoadImageMask",
 		"inputs": {
-			"image": "{{mask}}"
+			"image": "{{mask}}",
+			"channel": "red"
 		}
 	},
 	"5": {
 		"class_type": "VAEEncode",
 		"inputs": {
-			"pixels": ["3", 0],
-			"vae": ["1", 2]
+			"pixels": [
+				"3",
+				0
+			],
+			"vae": [
+				"1",
+				2
+			]
 		}
 	},
 	"11": {
 		"class_type": "SetLatentNoiseMask",
 		"inputs": {
-			"samples": ["5", 0],
-			"mask": ["4", 1]
+			"samples": [
+				"5",
+				0
+			],
+			"mask": [
+				"4",
+				0
+			]
 		}
 	},
 	"6": {
 		"class_type": "CLIPTextEncode",
 		"inputs": {
 			"text": "{{prompt}}",
-			"clip": ["1", 1]
+			"clip": [
+				"1",
+				1
+			]
 		}
 	},
 	"7": {
 		"class_type": "CLIPTextEncode",
 		"inputs": {
 			"text": "{{negative}}",
-			"clip": ["1", 1]
+			"clip": [
+				"1",
+				1
+			]
 		}
 	},
 	"8": {
@@ -71,24 +93,109 @@
 			"sampler_name": "{{sampler}}",
 			"scheduler": "{{scheduler}}",
 			"denoise": "{{denoise}}",
-			"model": ["2", 0],
-			"positive": ["6", 0],
-			"negative": ["7", 0],
-			"latent_image": ["11", 0]
+			"model": [
+				"2",
+				0
+			],
+			"positive": [
+				"6",
+				0
+			],
+			"negative": [
+				"7",
+				0
+			],
+			"latent_image": [
+				"11",
+				0
+			]
 		}
 	},
 	"9": {
 		"class_type": "VAEDecode",
 		"inputs": {
-			"samples": ["8", 0],
-			"vae": ["1", 2]
+			"samples": [
+				"8",
+				0
+			],
+			"vae": [
+				"1",
+				2
+			]
 		}
 	},
 	"10": {
 		"class_type": "SaveImage",
 		"inputs": {
 			"filename_prefix": "sdw/inpaint",
-			"images": ["9", 0]
+			"images": [
+				"23",
+				0
+			]
+		}
+	},
+	"12": {
+		"class_type": "LoraLoaderModelOnly",
+		"inputs": {
+			"model": [
+				"1",
+				0
+			],
+			"lora_name": "{{lora_name}}",
+			"strength_model": "{{lora_strength}}"
+		}
+	},
+	"20": {
+		"class_type": "LoadMediaPipeFaceLandmarker",
+		"inputs": {
+			"model_name": "{{face_model}}"
+		}
+	},
+	"21": {
+		"class_type": "MediaPipeFaceLandmarker",
+		"inputs": {
+			"face_detection_model": [
+				"20",
+				0
+			],
+			"image": [
+				"3",
+				0
+			],
+			"detector_variant": "both",
+			"num_faces": 4,
+			"min_confidence": 0.5,
+			"missing_frame_fallback": "empty"
+		}
+	},
+	"22": {
+		"class_type": "MediaPipeFaceMask",
+		"inputs": {
+			"face_landmarks": [
+				"21",
+				0
+			],
+			"regions": "all"
+		}
+	},
+	"23": {
+		"class_type": "ImageCompositeMasked",
+		"inputs": {
+			"destination": [
+				"9",
+				0
+			],
+			"source": [
+				"3",
+				0
+			],
+			"x": 0,
+			"y": 0,
+			"resize_source": false,
+			"mask": [
+				"22",
+				0
+			]
 		}
 	}
 }

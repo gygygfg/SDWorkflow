@@ -27,7 +27,15 @@ use crate::http::extractors::{ApiJson, ReqId};
 use crate::state::AppState;
 
 /// 模型角色（和 `models/<role>` 配置一一对应）。
-const ROLES: [&str; 6] = ["text", "image", "video", "vision", "asr", "audio"];
+const ROLES: [&str; 7] = [
+    "text",
+    "image",
+    "image_edit",
+    "video",
+    "vision",
+    "asr",
+    "audio",
+];
 
 pub async fn status(
     State(state): State<Arc<AppState>>,
@@ -44,7 +52,12 @@ pub async fn status(
             .map(|resolved| resolved.value)
             .unwrap_or(Value::Null);
         let config: ProviderConfig = serde_json::from_value(resolved).unwrap_or_default();
-        let preview = routes.preview(kind_for_role(role)).ok().flatten();
+        let requirement = if role == "image_edit" {
+            sdw_app::ports::ModelRouteRequirement::for_kind(JobKind::Image).with_image_input()
+        } else {
+            sdw_app::ports::ModelRouteRequirement::for_kind(kind_for_role(role))
+        };
+        let preview = routes.preview_requirement(&requirement).ok().flatten();
         let enabled = preview.is_some();
         let (provider, base_url, model, key_env, timeout_secs) = match preview {
             Some(route) => (
@@ -485,7 +498,7 @@ fn is_loopback(base_url: &str) -> bool {
 fn kind_for_role(role: &str) -> JobKind {
     match role {
         "text" => JobKind::Text,
-        "image" => JobKind::Image,
+        "image" | "image_edit" => JobKind::Image,
         "video" => JobKind::Video,
         "vision" => JobKind::Vision,
         "asr" => JobKind::Asr,

@@ -1,0 +1,508 @@
+version: 1
+# 每个模型/工作流单独一份提示词模板 + AI 可自动设置的细节参数。
+#
+# 运行时会按实际路由的 provider / model / workflow_ref / kind 选中一条 profile：
+# - AI 自动优化提示词时，必须按该 profile 的 template 槽位逐项填充；
+# - AI 同时只允许为该 profile 列出的 parameters 推荐值（按 min/max/options 校验）；
+# - 用户作业输入里显式写的参数优先级最高，会覆盖 AI 推荐值；
+# - 任何模型/工作流都至少落到 generic-image / generic-video，避免没有模板。
+profiles:
+  # ---------------------------------------------------------------- 本地 SD1.5
+  - id: comfyui-sd15-i2i
+    title: 本地 SD1.5 图生图
+    providers: [comfyui, comfy_local]
+    models: [sd15, sd1.5, emaonly, v1-5]
+    workflows: [sd15_i2i]
+    kinds: [image]
+    template: |
+      [主体人脸与身份锚点（脸型/发型/年龄阶段与年龄感/标志性服装配饰，与底图一致）]，[修改后的目标主体或风格]，[本次改动后的可见目标状态]，[媒介/笔触/材质/色彩渲染]，[必要画质细节]
+    parameters:
+      - key: steps
+        kind: integer
+        min: 4
+        max: 30
+        default: 8
+        description: 本地图生图采样步数，8–16 步适合 CPU/快速预览，20–30 步更细但更慢
+      - key: cfg
+        kind: number
+        min: 3
+        max: 12
+        default: 7
+        description: 提示词贴合度；换风格 6–7，内容修改 7–8，过高会僵硬
+      - key: sampler
+        kind: string
+        options: [euler, euler_ancestral, dpmpp_2m, dpmpp_2m_sde, ddim, heun]
+        default: euler
+        description: 采样器；通常 euler 稳定，细节可 dpmpp_2m
+      - key: scheduler
+        kind: string
+        options: [normal, karras, exponential, sgm_uniform, simple]
+        default: normal
+        description: 调度器；通常 normal，重绘细节可 karras
+      - key: denoise
+        kind: number
+        min: 0.2
+        max: 0.6
+        default: 0.35
+        description: 图生图重绘幅度；只换风格建议 0.30–0.40 保住构图，换背景/换装/增删物体建议 0.45–0.55
+  - id: comfyui-sd15-inpaint
+    title: 本地 SD1.5 局部重绘
+    providers: [comfyui, comfy_local]
+    models: [sd15, sd1.5, emaonly, v1-5]
+    workflows: [sd15_inpaint]
+    kinds: [image]
+    template: |
+      [主体/角色人脸与身份锚点（如涉及人物，含年龄阶段与年龄感，与底图一致）]，[遮罩内要生成的目标内容]，[主体/媒介/材质/风格细节]，[与周围环境的光线与色彩衔接]
+    parameters:
+      - key: steps
+        kind: integer
+        min: 4
+        max: 30
+        default: 12
+        description: 局部重绘步数；局部细节可用 12–20 步
+      - key: cfg
+        kind: number
+        min: 3
+        max: 12
+        default: 7
+        description: 提示词贴合度
+      - key: sampler
+        kind: string
+        options: [euler, euler_ancestral, dpmpp_2m, dpmpp_2m_sde, ddim, heun]
+        default: euler
+        description: 采样器
+      - key: scheduler
+        kind: string
+        options: [normal, karras, exponential, sgm_uniform, simple]
+        default: normal
+        description: 调度器
+      - key: denoise
+        kind: number
+        min: 0.5
+        max: 1.0
+        default: 1.0
+        description: 局部重绘强度；遮罩内需要完整替换通常 0.85–1.0，轻微修补可 0.6–0.8
+  - id: comfyui-sd15-t2i
+    title: 本地 SD1.5 文生图
+    providers: [comfyui, comfy_local]
+    models: [sd15, sd1.5, emaonly, v1-5]
+    workflows: [sd15_t2i, sd15_controlnet]
+    kinds: [image]
+    template: |
+      [主体人脸与身份锚点（脸型五官/年龄阶段与年龄感/发型肤色/标志性服装配饰；有参考图/角色卡时与图N一致）]，[关键动作或状态]，[媒介或画风]，[环境与光线]，[构图与镜头]，[材质与画质细节]
+    parameters:
+      - key: steps
+        kind: integer
+        min: 4
+        max: 30
+        default: 8
+        description: 采样步数
+      - key: cfg
+        kind: number
+        min: 3
+        max: 12
+        default: 7
+        description: 提示词贴合度
+      - key: sampler
+        kind: string
+        options: [euler, euler_ancestral, dpmpp_2m, dpmpp_2m_sde, ddim, heun]
+        default: euler
+        description: 采样器
+      - key: scheduler
+        kind: string
+        options: [normal, karras, exponential, sgm_uniform, simple]
+        default: normal
+        description: 调度器
+
+  # ---------------------------------------------------------------- 本地 SD3.5
+  - id: comfyui-sd35-i2i
+    title: 本地 SD3.5 图生图
+    providers: [comfyui, comfy_local]
+    models: [sd35, sd3.5, sd3]
+    workflows: [sd35_i2i]
+    kinds: [image]
+    template: |
+      [主体人脸与身份锚点（脸型/发型/年龄阶段与年龄感/标志性服装配饰，与底图一致）]，[修改后的目标主体或风格]，[本次改动后的可见目标状态]，[媒介/质感/色彩]，[自然语言英文画面细节]
+    parameters:
+      - key: steps
+        kind: integer
+        min: 8
+        max: 40
+        default: 14
+        description: SD3.5 采样步数；预览 10–16，质量 20–30
+      - key: cfg
+        kind: number
+        min: 2
+        max: 10
+        default: 4.5
+        description: SD3.5 建议较低 CFG，通常 4–5
+      - key: shift
+        kind: number
+        min: 1
+        max: 6
+        default: 3
+        description: SD3 sampling shift，默认 3
+      - key: sampler
+        kind: string
+        options: [euler, euler_ancestral, dpmpp_2m, dpmpp_2m_sde, ddim, heun]
+        default: euler
+        description: 采样器
+      - key: scheduler
+        kind: string
+        options: [normal, karras, exponential, sgm_uniform, simple]
+        default: normal
+        description: 调度器
+      - key: denoise
+        kind: number
+        min: 0.2
+        max: 0.6
+        default: 0.35
+        description: 图生图重绘幅度；只换风格建议 0.30–0.40，修改内容建议 0.45–0.55
+  - id: comfyui-sd35-inpaint
+    title: 本地 SD3.5 局部重绘
+    providers: [comfyui, comfy_local]
+    models: [sd35, sd3.5, sd3]
+    workflows: [sd35_inpaint]
+    kinds: [image]
+    template: |
+      [主体/角色人脸与身份锚点（如涉及人物，含年龄阶段与年龄感，与底图一致）]，[遮罩内要生成的目标内容]，[主体/媒介/材质/细节]，[与周围环境的光线与色彩衔接]
+    parameters:
+      - key: steps
+        kind: integer
+        min: 8
+        max: 40
+        default: 20
+        description: 局部重绘步数
+      - key: cfg
+        kind: number
+        min: 2
+        max: 10
+        default: 4.5
+        description: CFG
+      - key: shift
+        kind: number
+        min: 1
+        max: 6
+        default: 3
+        description: SD3 sampling shift
+      - key: sampler
+        kind: string
+        options: [euler, euler_ancestral, dpmpp_2m, dpmpp_2m_sde, ddim, heun]
+        default: euler
+        description: 采样器
+      - key: scheduler
+        kind: string
+        options: [normal, karras, exponential, sgm_uniform, simple]
+        default: normal
+        description: 调度器
+      - key: denoise
+        kind: number
+        min: 0.5
+        max: 1.0
+        default: 1.0
+        description: 局部重绘强度
+  - id: comfyui-sd35-t2i
+    title: 本地 SD3.5 文生图
+    providers: [comfyui, comfy_local]
+    models: [sd35, sd3.5, sd3]
+    workflows: [sd35_t2i]
+    kinds: [image]
+    template: |
+      [主体人脸与身份锚点（脸型五官/年龄阶段与年龄感/发型肤色/标志性服装配饰；有参考图/角色卡时与图N一致）]，[关键动作或状态]，[媒介或画风]，[环境与光线]，[构图与镜头]，[材质与细节]
+    parameters:
+      - key: steps
+        kind: integer
+        min: 8
+        max: 40
+        default: 20
+        description: 采样步数
+      - key: cfg
+        kind: number
+        min: 2
+        max: 10
+        default: 4.5
+        description: CFG
+      - key: shift
+        kind: number
+        min: 1
+        max: 6
+        default: 3
+        description: SD3 sampling shift
+      - key: sampler
+        kind: string
+        options: [euler, euler_ancestral, dpmpp_2m, dpmpp_2m_sde, ddim, heun]
+        default: euler
+        description: 采样器
+      - key: scheduler
+        kind: string
+        options: [normal, karras, exponential, sgm_uniform, simple]
+        default: normal
+        description: 调度器
+
+  # ---------------------------------------------------------------- 本地 SDXL
+  - id: comfyui-sdxl-t2i
+    title: 本地 SDXL 文生图
+    providers: [comfyui, comfy_local]
+    models: [sdxl, sd_xl, stable-diffusion-xl]
+    workflows: [sdxl_t2i]
+    kinds: [image]
+    template: |
+      [主体人脸与身份锚点（脸型五官/年龄阶段与年龄感/发型肤色/标志性服装配饰；有参考图/角色卡时与图N一致）]，[关键动作或状态]，[媒介或画风]，[环境与光线]，[构图与镜头]，[材质与画质细节]
+    parameters:
+      - key: steps
+        kind: integer
+        min: 10
+        max: 40
+        default: 25
+        description: SDXL 采样步数
+      - key: cfg
+        kind: number
+        min: 3
+        max: 12
+        default: 7
+        description: CFG
+      - key: sampler
+        kind: string
+        options: [euler, euler_ancestral, dpmpp_2m, dpmpp_2m_sde, ddim, heun]
+        default: dpmpp_2m
+        description: 采样器
+      - key: scheduler
+        kind: string
+        options: [normal, karras, exponential, sgm_uniform, simple]
+        default: normal
+        description: 调度器
+
+  # ---------------------------------------------------------------- 本地 H3 图片/视频
+  - id: comfyui-h3-image
+    title: 本地 MiniMax H3 Image
+    providers: [comfyui, comfy_local, h3_local, minimax, bailian]
+    models: [h3-image, h3_image, minimax-h3-image]
+    workflows: [h3_image]
+    kinds: [image]
+    template: |
+      [主体人脸与身份锚点（脸型五官/年龄阶段与年龄感/发型肤色/标志性服装配饰；有参考图/角色卡时与图N一致）]；[动作/表情]；[场景空间]；[景别、机位与构图]；[光线、色彩与材质]；[风格]；[参考图编号与修改/保留规则]；[画面文字与限制条件]
+    parameters:
+      - key: steps
+        kind: integer
+        min: 4
+        max: 30
+        default: 6
+        description: H3 Image 采样步数
+      - key: cfg
+        kind: number
+        min: 1
+        max: 8
+        default: 1
+        description: H3 Image 推荐低 CFG（默认 1）
+      - key: sampler
+        kind: string
+        options: [euler, euler_ancestral, dpmpp_2m, ddim]
+        default: euler
+        description: 采样器
+      - key: watermark
+        kind: boolean
+        default: false
+        description: 是否加 AIGC/平台水印，默认关闭
+  - id: comfyui-h3-video
+    title: 本地 MiniMax H3 视频
+    providers: [comfyui, comfy_local, h3_local, minimax, bailian]
+    models: [minimax-h3, h3]
+    workflows: [h3_]
+    kinds: [video]
+    template: |
+      [时长、画幅与整体质感]；[主体/角色人脸与身份锚点（含年龄阶段与年龄感）及参考素材角色对应（图N/视频N）]；[按时间顺序的动作和情绪变化]；[景别、机位、运动与剪辑节奏]；[环境、光线、材质和连续性]；[对白、环境声、音效与音乐]；[结束状态与保留/禁止项]
+    parameters:
+      - key: steps
+        kind: integer
+        min: 4
+        max: 30
+        default: 8
+        description: H3 视频扩散步数；CPU/预览 4–8，质量 12–20
+      - key: watermark
+        kind: boolean
+        default: false
+        description: 云端 H3 水印开关，本地工作流忽略
+
+  # ---------------------------------------------------------------- 本地 FLUX
+  - id: flux-local
+    title: 本地 FLUX / FLUX Klein
+    providers: [comfyui, comfy_local, openai_compatible]
+    models: [flux, klein]
+    kinds: [image]
+    template: |
+      [最重要主体、人脸与身份锚点（脸型五官/年龄阶段与年龄感/发型肤色/标志性服装配饰）]，[关键动作/状态]，[画面风格与媒介]，[场景、年代、时间、天气与氛围]，[镜头、构图、光线与精确颜色]，[次要细节和画面内文字（如有）]
+    parameters:
+      - key: steps
+        kind: integer
+        min: 4
+        max: 40
+        default: 20
+        description: FLUX 采样步数
+      - key: cfg
+        kind: number
+        min: 1
+        max: 10
+        default: 3.5
+        description: FLUX 常用较低 CFG
+      - key: sampler
+        kind: string
+        options: [euler, euler_ancestral, dpmpp_2m, ddim]
+        default: euler
+        description: 采样器
+      - key: scheduler
+        kind: string
+        options: [normal, simple, karras, exponential, sgm_uniform]
+        default: simple
+        description: 调度器
+
+  # ---------------------------------------------------------------- 云端图片：火山方舟 Seedream
+  - id: doubao-seedream-5
+    title: 火山方舟 Seedream 5.x
+    providers: [ark]
+    models: [seedream-5]
+    kinds: [image]
+    template: |
+      [主体人脸与身份锚点（脸型五官/年龄阶段与年龄感/发型肤色/标志性服装配饰；有参考图/角色卡时与图N一致）]；[行为/表情]；[场景与空间层次]；[风格、色彩、光影和材质]；[景别、机位与构图]；[参考图编号与保留/替换规则]；[画面文字或限制条件]
+    parameters:
+      - key: watermark
+        kind: boolean
+        default: false
+        description: 是否加平台水印，默认关闭
+  - id: doubao-seedream
+    title: 火山方舟 Seedream 4.x
+    providers: [ark]
+    models: [seedream]
+    kinds: [image]
+    template: |
+      [主体人脸与身份锚点（脸型五官/年龄阶段与年龄感/发型肤色/标志性服装配饰；有参考图/角色卡时与图N一致）]；[行为/表情]；[场景与空间层次]；[风格、色彩、光影和材质]；[景别、机位与构图]；[参考图编号与保留/替换规则]；[画面文字或限制条件]
+    parameters:
+      - key: watermark
+        kind: boolean
+        default: false
+        description: 是否加平台水印，默认关闭
+
+  # ---------------------------------------------------------------- 云端视频：火山方舟 Seedance
+  - id: doubao-seedance
+    title: 火山方舟 Seedance 2.x
+    providers: [ark]
+    models: [seedance]
+    kinds: [video]
+    template: |
+      [画幅、时长与风格]；[图片/视频/音频编号与主体人脸身份定义（含年龄阶段与年龄感）]；[镜头1：运镜 + 主体动作与表情 + 空间位置 + 声音]；[镜头2：...]；[连续性、光线色彩与限制条件]
+    parameters:
+      - key: watermark
+        kind: boolean
+        default: false
+        description: 是否加平台水印，默认关闭
+
+  # ---------------------------------------------------------------- 云端图片/视频：MiniMax
+  - id: minimax-h3-video
+    title: MiniMax H3 云端视频
+    providers: [minimax, bailian]
+    models: [minimax-h3, h3]
+    kinds: [video]
+    template: |
+      [时长、画幅与整体质感]；[主体/角色人脸与身份锚点（含年龄阶段与年龄感）及参考素材角色对应（图N/视频N）]；[按时间顺序的动作和情绪变化]；[景别、机位、运动与剪辑节奏]；[环境、光线、材质和连续性]；[对白、环境声、音效与音乐]；[结束状态与保留/禁止项]
+    parameters:
+      - key: watermark
+        kind: boolean
+        default: false
+        description: 是否加 AIGC 水印，默认关闭
+  - id: minimax-h3-image
+    title: MiniMax H3 Image 云端图片
+    providers: [minimax, bailian, openai_compatible]
+    models: [h3-image, h3_image, minimax-h3-image]
+    kinds: [image]
+    template: |
+      [主体人脸与身份锚点（脸型五官/年龄阶段与年龄感/发型肤色/标志性服装配饰；有参考图/角色卡时与图N一致）]；[动作/表情]；[场景空间]；[景别、机位与构图]；[光线、色彩与材质]；[风格]；[参考图编号与修改/保留规则]；[画面文字与限制条件]
+    parameters:
+      - key: watermark
+        kind: boolean
+        default: false
+        description: 是否加 AIGC 水印，默认关闭
+  - id: minimax-hailuo
+    title: MiniMax Hailuo 2.x 视频
+    providers: [minimax, bailian]
+    models: [hailuo]
+    kinds: [video]
+    template: |
+      [画幅与时长]；[首帧主体人脸身份锚点（含年龄阶段与年龄感）与场景（与首帧一致）]；[动作过程与表情变化]；[标准运镜指令与镜头节奏]；[光线、色彩和环境变化]；[声音设计]；[结束状态与禁止项]
+    parameters:
+      - key: watermark
+        kind: boolean
+        default: false
+        description: 是否加 AIGC 水印，默认关闭
+
+  # ---------------------------------------------------------------- 云端图片：百炼 Qwen-Image
+  - id: qwen-image-pro
+    title: 百炼 Qwen-Image Pro / 2.1 / 3.0
+    providers: [bailian, openai_compatible, comfyui, comfy_local]
+    models: [qwen-image-2.0-pro, qwen-image-2.1, qwen-image-3.0, qwen_image_pro]
+    kinds: [image]
+    template: |
+      [参考图编号与用途]；[主体人脸与身份一致性锚点（脸型五官/发型/年龄阶段与年龄感/服装配饰）]；[动作/表情/姿态]；[服装、道具与场景]；[要修改/保留/新增的内容]；[光线、色彩、镜头与构图]；[画内文字与限制条件]
+    parameters:
+      - key: watermark
+        kind: boolean
+        default: false
+        description: 是否加平台水印，默认关闭
+  - id: qwen-image-2.0
+    title: 百炼 Qwen-Image 2.0（非 Pro）
+    providers: [bailian, openai_compatible, comfyui, comfy_local]
+    models: [qwen-image-2.0, qwen-image, qwen_image]
+    kinds: [image]
+    template: |
+      [图1底图用途]；[主体人脸与身份锚点（含年龄阶段与年龄感，与图1一致）]；[要修改的对象/区域/属性]；[未提及部分保持底图一致]；[画内文字与限制条件]
+    parameters:
+      - key: watermark
+        kind: boolean
+        default: false
+        description: 是否加平台水印，默认关闭
+
+  # ---------------------------------------------------------------- 云端图片/视频：百炼万相
+  - id: bailian-wan-image
+    title: 百炼万相图片
+    providers: [bailian, openai_compatible, comfyui, comfy_local]
+    models: [wan2.2-t2i, wan2.1-t2i, wan2.7-image, wan2.6-t2i, wan2.5-t2i, wanx, wan-image]
+    kinds: [image]
+    template: |
+      [主体人脸与身份锚点（脸型五官/年龄阶段与年龄感/发型肤色/标志性服装配饰；有参考图/角色卡时与图N一致）]；[动作/状态]；[场景与环境层次]；[风格]；[景别/视角/镜头]；[光线/色彩/氛围]；[细节修饰与限制条件]
+    parameters:
+      - key: watermark
+        kind: boolean
+        default: false
+        description: 是否加平台水印，默认关闭
+  - id: bailian-wan-video
+    title: 百炼万相视频
+    providers: [bailian, openai_compatible, comfyui, comfy_local, h3_local]
+    models: [wan2.2-t2v, wan2.2-i2v, wan2.2-kf2v, wan2.2-ti2v, wan2.1-t2v, wan2.1-ti2v, wanx2.1-t2v, wan3, wan2.7, wan2.6, wan2.5]
+    kinds: [video]
+    template: |
+      [画幅、时长与整体风格]；[主体/参考素材编号与人脸身份锚点（含年龄阶段与年龄感；图N/视频N与角色一致）]；[按时间顺序的运动与表情]；[景别、机位、运镜与节奏]；[场景、光线、色彩与连续性]；[人声/音效/背景音乐]；[结束状态与限制条件]
+    parameters:
+      - key: watermark
+        kind: boolean
+        default: false
+        description: 是否加平台水印，默认关闭
+
+  # ---------------------------------------------------------------- 兜底（未匹配到具体模型）
+  - id: generic-image
+    title: 通用图片提示词
+    kinds: [image]
+    template: |
+      [主体人脸与身份锚点（含年龄阶段与年龄感）]；[关键动作]；[场景与空间层次]；[景别、机位与构图]；[光线、色彩、材质与风格]；[参考图分工与画内文字（如有）]
+    parameters:
+      - key: watermark
+        kind: boolean
+        default: false
+        description: 是否加平台水印，默认关闭
+  - id: generic-video
+    title: 通用视频提示词
+    kinds: [video]
+    template: |
+      [画幅、时长与风格]；[主体/参考素材编号与人脸身份锚点（含年龄阶段与年龄感；图N/视频N与角色一致）]；[按时间顺序的运动与表情]；[景别、机位、运镜与节奏]；[场景、光线与色彩]；[声音设计]；[结束状态与限制条件]
+    parameters:
+      - key: watermark
+        kind: boolean
+        default: false
+        description: 是否加平台水印，默认关闭

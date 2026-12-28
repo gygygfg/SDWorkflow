@@ -17,6 +17,8 @@ use sdw_app::ports::{
 use sdw_domain::agent::{AgentMessage, AgentRole, ToolCall, ToolSpec};
 use sdw_domain::job::JobKind;
 
+use crate::{decode_data_url, reference_images};
+
 use crate::model_route_guard::{validate_model_endpoint, validate_model_url};
 
 pub struct OpenAiGateway {
@@ -325,6 +327,34 @@ impl OpenAiGateway {
         route: &ModelRoute,
         request: &MediaRequest,
     ) -> Result<GeneratedMedia, GatewayError> {
+        let refs = reference_images(&request.options);
+        if !refs.is_empty() {
+            let mut images = Vec::new();
+            for reference in refs.into_iter().take(10) {
+                let Some((bytes, mime)) = decode_data_url(&reference.image_url) else {
+                    return Err(GatewayError::Failed(
+                        "OpenAI 兼容参考图必须是 data URL".into(),
+                    ));
+                };
+                if !mime.starts_with("image/") {
+                    return Err(GatewayError::Failed(format!(
+                        "参考图必须是图片（当前 {mime}）"
+                    )));
+                }
+                images.push((bytes, mime));
+            }
+            return self
+                .post_images_edit(
+                    route,
+                    &request.prompt,
+                    request.width,
+                    request.height,
+                    &request.options,
+                    images,
+                    None,
+                )
+                .await;
+        }
         let mut body = json!({
             "model": route.model,
             "prompt": request.prompt,
@@ -365,22 +395,72 @@ impl OpenAiGateway {
                 request.mime
             )));
         }
+        let refs = reference_images(&request.options);
+        let mut images = Vec::new();
+        if refs.is_empty() {
+            images.push((request.bytes.clone(), request.mime.clone()));
+        } else {
+            for reference in refs.into_iter().take(10) {
+                let Some((bytes, mime)) = decode_data_url(&reference.image_url) else {
+                    return Err(GatewayError::Failed(
+                        "OpenAI 兼容参考图必须是 data URL".into(),
+                    ));
+                };
+                if !mime.starts_with("image/") {
+                    return Err(GatewayError::Failed(format!(
+                        "参考图必须是图片（当前 {mime}）"
+                    )));
+                }
+                images.push((bytes, mime));
+            }
+        }
+        self.post_images_edit(
+            route,
+            &request.prompt,
+            request.width,
+            request.height,
+            &request.options,
+            images,
+            request.mask.as_ref(),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn post_images_edit(
+        &self,
+        route: &ModelRoute,
+        prompt: &str,
+        width: u32,
+        height: u32,
+        options: &Value,
+        images: Vec<(Vec<u8>, String)>,
+        mask: Option<&sdw_app::ports::AssetBytes>,
+    ) -> Result<GeneratedMedia, GatewayError> {
+        validate_model_endpoint(&route.base_url).await?;
         let base = route.base_url.trim_end_matches('/');
-        let image_part = reqwest::multipart::Part::bytes(request.bytes.clone())
-            .file_name(format!("image.{}", image_extension(&request.mime)))
-            .mime_str(&request.mime)
-            .map_err(|e| GatewayError::Failed(format!("底图 MIME 不合法: {e}")))?;
+        let multiple = images.len() > 1;
         let mut form = reqwest::multipart::Form::new()
             .text("model", route.model.clone())
-            .text("prompt", request.prompt.clone())
+            .text("prompt", prompt.to_string())
             .text("n", "1")
-            .text("size", format!("{}x{}", request.width, request.height))
-            .text("response_format", "b64_json")
-            .part("image", image_part);
-        if let Some(seed) = request.options.get("seed").and_then(Value::as_u64) {
+            .text("size", format!("{width}x{height}"))
+            .text("response_format", "b64_json");
+        for (bytes, mime) in images {
+            let part = reqwest::multipart::Part::bytes(bytes)
+                .file_name(format!("image.{}", image_extension(&mime)))
+                .mime_str(&mime)
+                .map_err(|e| GatewayError::Failed(format!("底图 MIME 不合法: {e}")))?;
+            form = if multiple {
+                form.part("image[]", part)
+            } else {
+                form.part("image", part)
+            };
+        }
+        if let Some(seed) = options.get("seed").and_then(Value::as_u64) {
             form = form.text("seed", seed.to_string());
         }
-        if let Some(mask) = &request.mask {
+        if let Some(mask) = mask {
             if !mask.mime.starts_with("image/") {
                 return Err(GatewayError::Failed(format!(
                     "遮罩必须是图片（当前 {}）",
@@ -408,20 +488,20 @@ impl OpenAiGateway {
         let response = http_request
             .send()
             .await
-            .map_err(|e| GatewayError::Unavailable(format!("局部重绘请求失败: {e}")))?;
+            .map_err(|e| GatewayError::Unavailable(format!("图片编辑请求失败: {e}")))?;
         let status = response.status().as_u16();
         let text = response
             .text()
             .await
-            .map_err(|e| GatewayError::Unavailable(format!("读取局部重绘响应失败: {e}")))?;
+            .map_err(|e| GatewayError::Unavailable(format!("读取图片编辑响应失败: {e}")))?;
         if !(200..300).contains(&status) {
             return Err(GatewayError::Failed(format!(
-                "局部重绘 HTTP {status}: {}",
+                "图片编辑 HTTP {status}: {}",
                 brief(&text)
             )));
         }
         let value: Value = serde_json::from_str(&text)
-            .map_err(|e| GatewayError::Failed(format!("局部重绘响应不是 JSON: {e}")))?;
+            .map_err(|e| GatewayError::Failed(format!("图片编辑响应不是 JSON: {e}")))?;
         let bytes = decode_first_media(&value, route, "图片").await?;
         Ok(GeneratedMedia {
             bytes,

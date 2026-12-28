@@ -415,6 +415,25 @@ mod tests {
             "桌面端不应展示移动端版本状态"
         );
         rt.click("update-apply");
+        rt.update(|state, _| {
+            state.update_installing_targets.insert("desktop".into());
+        });
+        rt.frame(0.0);
+        let button_texts: Vec<String> = rt
+            .elements()
+            .into_iter()
+            .filter_map(|element| element.text)
+            .collect();
+        assert!(
+            button_texts.iter().any(|text| text.contains("安装中…")),
+            "安装器启动后按钮应显示安装中：{button_texts:?}"
+        );
+        assert!(
+            !button_texts
+                .iter()
+                .any(|text| text.contains("更新桌面端 v2.1.0")),
+            "安装中按钮不能退回更新/下载文本：{button_texts:?}"
+        );
 
         let mut up_to_date = fixture();
         up_to_date.tab = Tab::Config;
@@ -460,10 +479,73 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find("update-apply").is_some(), "手机端应能更新桌面端");
         assert!(rt.find("update-mobile").is_some(), "手机端应能更新自己");
+        assert!(
+            rt.find("update-all").is_some(),
+            "两端都有更新时手机端应有一键更新所有"
+        );
         assert!(rt.find("update-mobile-badge").is_some());
+        let button = |rt: &Runtime<State>, key: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|element| element.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing {key}"))
+        };
+
+        // 一个在下载时另一个仍可点击：桌面端下载中不能锁住移动端更新按钮。
+        rt.update(|state, _| {
+            state.update_applying_targets.insert("desktop".into());
+        });
+        rt.frame(0.0);
+        assert!(button(&rt, "update-apply").disabled);
+        assert!(!button(&rt, "update-mobile").disabled);
+        rt.click("update-mobile");
+        assert!(
+            rt.state
+                .toast
+                .as_deref()
+                .is_some_and(|toast| toast.contains("测试状态")),
+            "桌面端下载中点击移动端更新不应被禁用"
+        );
+
+        // 桌面端安装器已启动、移动端下载中也同样互不影响。
+        rt.update(|state, _| {
+            state.update_applying_targets.clear();
+            state.update_applying_targets.insert("mobile".into());
+            state.update_installing_targets.insert("desktop".into());
+        });
+        rt.frame(0.0);
+        assert!(button(&rt, "update-apply").disabled);
+        assert!(button(&rt, "update-mobile").disabled);
+        assert!(
+            button(&rt, "update-all").disabled,
+            "两端都在忙时一键更新全部按钮应禁用"
+        );
+        rt.update(|state, _| {
+            state.update_installing_targets.insert("mobile".into());
+            state.update_applying_targets.clear();
+        });
+        rt.frame(0.0);
+        let labels: Vec<String> = rt
+            .elements()
+            .into_iter()
+            .filter_map(|element| element.text)
+            .collect();
+        assert!(
+            labels.iter().any(|text| text.contains("安装中…")),
+            "移动端安装器启动后按钮应显示安装中：{labels:?}"
+        );
+        assert!(
+            !labels.iter().any(|text| text.contains("更新移动端 v2.2.0")),
+            "移动端安装中按钮不能退回更新/下载文本：{labels:?}"
+        );
         rt.settle_all();
         rt.frame(1.0 / 60.0);
-        for key in ["update-check", "update-apply", "update-mobile"] {
+        for key in [
+            "update-check",
+            "update-apply",
+            "update-mobile",
+            "update-all",
+        ] {
             let rect = rect_of(&rt, key);
             assert!(
                 rect[0] >= 0.0 && rect[0] + rect[2] <= 391.0,
@@ -1746,6 +1828,358 @@ mod tests {
         );
     }
 
+    const PHONE_VIEWPORT: (f32, f32) = (390.0, 844.0);
+    const PHONE_SAFE: [f32; 4] = [32.0, 0.0, 24.0, 0.0];
+    const PHONE_KEYBOARD: f32 = 280.0;
+
+    fn check_phone_dialog(
+        build: impl FnOnce() -> State,
+        box_key: &str,
+        keys: &[&str],
+        inspect: impl FnOnce(&Runtime<State>, [f32; 4]),
+    ) {
+        let mut rt = Runtime::new(
+            build(),
+            crate::ui::view,
+            PHONE_VIEWPORT,
+            Env::new(true, 1.0),
+        );
+        rt.set_safe_area(PHONE_SAFE);
+        rt.set_keyboard_inset(PHONE_KEYBOARD);
+        rt.frame(0.0);
+        let box_rect = rect_of(&rt, box_key);
+        let left_limit = 7.0;
+        let top_limit = PHONE_SAFE[0] + 7.0;
+        let right_limit = PHONE_VIEWPORT.0 - 7.0;
+        let bottom_limit = PHONE_VIEWPORT.1 - PHONE_KEYBOARD.max(PHONE_SAFE[2]) - 7.0;
+        assert!(
+            box_rect[0] >= left_limit
+                && box_rect[1] >= top_limit
+                && box_rect[0] + box_rect[2] <= right_limit
+                && box_rect[1] + box_rect[3] <= bottom_limit,
+            "{box_key} 应动态限制在安全区与键盘上方: box={box_rect:?}"
+        );
+        for key in keys {
+            let rect = rect_of(&rt, key);
+            assert!(
+                rect[0] >= box_rect[0] - 0.6
+                    && rect[0] + rect[2] <= box_rect[0] + box_rect[2] + 0.6,
+                "{box_key}/{key} 横向超出弹窗: item={rect:?}, box={box_rect:?}"
+            );
+        }
+        inspect(&rt, box_rect);
+    }
+
+    fn ignore_phone_dialog(_: &Runtime<State>, _: [f32; 4]) {}
+
+    #[test]
+    fn mobile_dialogs_fit_viewport_safe_area_and_keyboard_without_horizontal_overflow() {
+        use crate::model::{AgentUserAsk, AgentUserAskOption, CostAsk, CostItem};
+
+        check_phone_dialog(
+            || {
+                let mut s = fixture();
+                s.tab = Tab::Config;
+                s.config_cat = ConfigCat::Characters;
+                s.character_selected = Some("a1".into());
+                s.character_editor_open = true;
+                s
+            },
+            "character-dialog-box",
+            &[
+                "character-name",
+                "character-wardrobe",
+                "character-appearance",
+                "character-consistency",
+                "character-negative",
+                "character-turnaround-0",
+                "character-turnaround-1",
+                "character-turnaround-2",
+                "character-save-global",
+                "character-close",
+            ],
+            ignore_phone_dialog,
+        );
+
+        check_phone_dialog(
+            || {
+                let mut s = fixture();
+                s.tab = Tab::Config;
+                s.config_cat = ConfigCat::Styles;
+                s.style_selected = Some("style1".into());
+                s.style_editor_open = true;
+                s
+            },
+            "style-dialog-box",
+            &[
+                "style-name",
+                "style-en",
+                "style-family-graphic",
+                "style-summary",
+                "style-image-model-default",
+                "style-video-model-default",
+                "style-close",
+            ],
+            ignore_phone_dialog,
+        );
+
+        check_phone_dialog(
+            || {
+                let mut s = fixture();
+                s.effects = vec![serde_json::json!({
+                    "id": "eff1",
+                    "name": "淡入淡出",
+                    "family": "transition",
+                    "category": "transition",
+                    "renderer": "fade",
+                    "summary": "用于转场",
+                    "tags": ["转场"]
+                })];
+                s.effect_selected = Some("eff1".into());
+                s.effect_editor_open = true;
+                s
+            },
+            "effect-dialog-box",
+            &[
+                "effect-name",
+                "effect-category",
+                "effect-tags",
+                "effect-summary",
+                "effect-renderer",
+                "effect-params",
+                "effect-save-global",
+                "effect-close",
+            ],
+            ignore_phone_dialog,
+        );
+
+        check_phone_dialog(
+            || {
+                let mut s = fixture();
+                s.tab = Tab::Config;
+                s.config_cat = ConfigCat::Workflows;
+                s.workflow_editor_open = true;
+                s.workflow_selected_node = Some("n1".into());
+                s
+            },
+            "workflow-dialog-box",
+            &[
+                "workflow-name",
+                "workflow-save-global",
+                "workflow-node-prompt",
+                "workflow-node-label",
+                "workflow-node-when",
+                "workflow-run",
+                "workflow-close",
+            ],
+            ignore_phone_dialog,
+        );
+
+        check_phone_dialog(
+            || {
+                let mut s = fixture();
+                s.episode_editor_open = true;
+                s
+            },
+            "episode-dialog-box",
+            &[
+                "episode-number",
+                "episode-title",
+                "episode-status",
+                "episode-summary",
+                "episode-save",
+                "episode-close",
+            ],
+            ignore_phone_dialog,
+        );
+
+        check_phone_dialog(
+            || {
+                let mut s = fixture();
+                s.tab = Tab::Jobs;
+                s.job_selected = Some("j1".into());
+                s.job_retry_open = true;
+                s
+            },
+            "job-retry-dialog-box",
+            &[
+                "job-retry-prompt",
+                "job-retry-width",
+                "job-retry-height",
+                "job-retry-provider",
+                "job-retry-model",
+                "job-retry-submit",
+                "job-retry-close",
+            ],
+            ignore_phone_dialog,
+        );
+
+        check_phone_dialog(
+            || {
+                let mut s = fixture();
+                s.cost_pending = Some(CostAsk {
+                    id: "cost1".into(),
+                    summary: "生成 20 张分镜图".into(),
+                    total: 1.25,
+                    currency: "CNY".into(),
+                    confidence: "fallback".into(),
+                    source: "保守默认价".into(),
+                    note: Some("价格说明较长时也应换行".into()),
+                    items: (0..20)
+                        .map(|index| CostItem {
+                            label: format!("分镜图 {index}"),
+                            quantity: 1.0,
+                            unit: "张".into(),
+                            unit_price: 0.0625,
+                            subtotal: 0.0625,
+                        })
+                        .collect(),
+                    local_available: true,
+                    local_reason: "本地 ComfyUI 可用".into(),
+                    created_at: 1,
+                });
+                s
+            },
+            "cost-dialog-box",
+            &[
+                "cost-dialog-body",
+                "cost-approve",
+                "cost-use-local",
+                "cost-cancel",
+            ],
+            |rt, _| {
+                let body = rect_of(rt, "cost-dialog-body");
+                let approve = rect_of(rt, "cost-approve");
+                assert!(
+                    body[3] > 0.0 && body[1] + body[3] <= approve[1] + 0.6,
+                    "花费明细应限制在弹窗内滚动: body={body:?}, approve={approve:?}"
+                );
+            },
+        );
+
+        check_phone_dialog(
+            || {
+                let mut s = fixture();
+                s.agent_user_ask = Some(AgentUserAsk {
+                    id: "ask1".into(),
+                    session_id: "s1".into(),
+                    project_id: Some("p1".into()),
+                    kind: "choice".into(),
+                    question: "请选择画面方案".into(),
+                    detail: "选项较多时在弹窗内部滚动".into(),
+                    options: (0..10)
+                        .map(|index| AgentUserAskOption {
+                            value: format!("v{index}"),
+                            label: format!("方案 {index}"),
+                            description: "较长说明文字".into(),
+                            group: Some("分组".into()),
+                            preview_url: None,
+                        })
+                        .collect(),
+                    multiple: true,
+                    allow_cancel: true,
+                    created_at: 1,
+                });
+                s
+            },
+            "agent-user-ask-box",
+            &[
+                "agent-user-ask-question",
+                "agent-user-ask-option-0",
+                "agent-user-ask-option-9",
+                "agent-user-ask-confirm",
+                "agent-user-ask-cancel",
+            ],
+            ignore_phone_dialog,
+        );
+
+        check_phone_dialog(
+            || {
+                let mut s = fixture();
+                s.review_preview_id = Some("a1".into());
+                s
+            },
+            "review-preview-box",
+            &["review-preview-close"],
+            ignore_phone_dialog,
+        );
+
+        check_phone_dialog(
+            || {
+                let mut s = fixture();
+                s.review_rework_ids = vec!["a1".into()];
+                s
+            },
+            "review-rework-box",
+            &[
+                "review-rework-close",
+                "review-rework-note",
+                "review-rework-param-prompt",
+                "review-rework-param-width",
+                "review-rework-param-height",
+                "review-rework-extra",
+                "review-rework-submit",
+            ],
+            ignore_phone_dialog,
+        );
+
+        check_phone_dialog(
+            || {
+                let mut s = fixture();
+                s.open_resource_picker(ResourcePickerTarget::CharacterThumbnail);
+                s
+            },
+            "resource-picker-box",
+            &[
+                "resource-picker-search",
+                "resource-picker-item-a1",
+                "resource-picker-clear",
+                "resource-picker-cancel",
+                "resource-picker-confirm",
+                "resource-picker-close",
+            ],
+            ignore_phone_dialog,
+        );
+
+        check_phone_dialog(
+            || {
+                let mut s = fixture();
+                s.tab = Tab::Config;
+                s.config_cat = ConfigCat::Creative;
+                s.creative_editor_open = true;
+                s
+            },
+            "creative-dialog-box",
+            &[
+                "creative-field-genre",
+                "creative-field-logline",
+                "creative-scenes",
+                "creative-keywords",
+                "creative-style-select",
+                "creative-save",
+                "creative-close",
+            ],
+            ignore_phone_dialog,
+        );
+
+        check_phone_dialog(
+            || {
+                let mut s = fixture();
+                s.adobe_dialog_open = true;
+                s
+            },
+            "adobe-dialog-box",
+            &[
+                "adobe-head",
+                "adobe-path",
+                "adobe-open-submit",
+                "adobe-cancel",
+                "adobe-close",
+            ],
+            ignore_phone_dialog,
+        );
+    }
+
     #[test]
     fn agent_input_asset_reference_respects_character_limit() {
         use crate::app::{AGENT_INPUT_MAX_CHARS, AssetDragPayload};
@@ -2152,6 +2586,62 @@ mod tests {
     }
 
     #[test]
+    fn agent_send_button_is_highlighted_when_input_has_content() {
+        let find_send = |rt: &Runtime<State>| {
+            rt.elements()
+                .into_iter()
+                .find(|element| element.key.as_deref() == Some("agent-send"))
+                .expect("agent-send button")
+        };
+
+        let mut empty_s = fixture();
+        empty_s.mobile_agent_open = true;
+        let mut empty = Runtime::new(
+            empty_s,
+            crate::ui::view,
+            PHONE_VIEWPORT,
+            Env::new(true, 1.0),
+        );
+        empty.frame(0.0);
+        let empty_button = find_send(&empty);
+        assert!(empty_button.disabled);
+        assert_eq!(empty_button.fill, crate::theme::palette().button_ghost);
+
+        let mut s = fixture();
+        s.mobile_agent_open = true;
+        s.agent_input = rune::TextEdit::new("写一句测试消息");
+        let mut typed = Runtime::new(s, crate::ui::view, PHONE_VIEWPORT, Env::new(true, 1.0));
+        typed.frame(0.0);
+        let typed_button = find_send(&typed);
+        assert!(!typed_button.disabled);
+        assert_eq!(typed_button.fill, crate::theme::palette().button_primary);
+        assert_ne!(typed_button.fill, empty_button.fill);
+    }
+
+    #[test]
+    fn mobile_agent_collapse_returns_to_workspace_instead_of_showing_desktop_rail() {
+        let mut s = fixture();
+        s.tab = Tab::Review;
+        s.mobile_agent_open = true;
+        s.agent_collapsed = true;
+        let mut rt = Runtime::new(s, crate::ui::view, PHONE_VIEWPORT, Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("agent-input").is_some());
+        assert!(
+            rt.find("agent-rail").is_none(),
+            "手机端打开 Agent 时不应沿用桌面端收起状态显示窄条"
+        );
+
+        rt.update(|state, _| state.agent_collapsed = false);
+        rt.click("agent-collapse");
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.mobile_agent_open);
+        assert!(!rt.state.agent_collapsed);
+        assert!(rt.find("agent-rail").is_none());
+        assert!(rt.find("review-grid").is_some());
+    }
+
+    #[test]
     fn mobile_agent_markdown_wraps_inside_the_message_card() {
         let mut s = fixture();
         s.mobile_agent_open = true;
@@ -2341,6 +2831,40 @@ mod tests {
     }
 
     #[test]
+    fn diagnostics_page_shows_loading_retry_and_logs_error_states() {
+        let mut s = fixture();
+        s.diagnostics = None;
+        s.diagnostics_logs = None;
+        s.tab = Tab::Config;
+        s.config_cat = ConfigCat::Diagnostics;
+        let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("config-diagnostics").is_some());
+        assert!(rt.find("diagnostics-retry").is_some());
+
+        rt.update(|state, _| {
+            state.diagnostics_loading = true;
+            state.diagnostics_error = None;
+        });
+        rt.frame(0.0);
+        assert!(rt.find("config-diagnostics").is_some());
+
+        rt.update(|state, _| {
+            state.diagnostics_loading = false;
+            state.diagnostics_error = Some("无法连接服务".into());
+        });
+        rt.frame(0.0);
+        assert!(rt.find("diagnostics-retry").is_some());
+
+        rt.update(|state, _| {
+            state.diagnostics = Some(crate::model::Diagnostics::default());
+            state.diagnostics_logs_error = Some("日志加载失败".into());
+        });
+        rt.frame(0.0);
+        assert!(rt.find("diagnostics-log-refresh").is_some());
+    }
+
+    #[test]
     fn review_rework_opens_edit_dialog_for_single_and_batch_actions() {
         let mut s = fixture();
         s.tab = Tab::Review;
@@ -2389,6 +2913,95 @@ mod tests {
         assert!(rt.state.review_rework_ids.is_empty());
         assert!(rt.state.review_picked.is_empty());
         assert!(rt.find("review-rework-dialog").is_none());
+    }
+
+    #[test]
+    fn review_rework_requires_note_or_prompt_and_blocks_reopen_while_pending() {
+        let mut s = fixture();
+        s.tab = Tab::Review;
+        s.review_filter = 0;
+        let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.click("review-rework-a1");
+        rt.frame(0.0);
+        rt.click("review-rework-submit");
+        rt.frame(0.0);
+        assert!(!rt.state.review_rework_ids.is_empty());
+        assert!(
+            rt.state
+                .action_error
+                .as_deref()
+                .is_some_and(|error| error.contains("修改要求或提示词"))
+        );
+        assert!(rt.find("review-rework-dialog").is_some());
+
+        rt.update(|state, _| {
+            state.review_rework_note = rune::TextEdit::new("把背景换成海边");
+        });
+        rt.frame(0.0);
+        rt.click("review-rework-submit");
+        rt.frame(0.0);
+        assert!(rt.state.review_rework_ids.is_empty());
+        assert!(rt.find("review-rework-dialog").is_none());
+
+        rt.update(|state, _| {
+            state.action_pending = true;
+        });
+        rt.frame(0.0);
+        rt.click("review-rework-a1");
+        rt.frame(0.0);
+        assert!(
+            rt.state.review_rework_ids.is_empty(),
+            "提交请求进行中不应再次弹出修改界面"
+        );
+        assert!(rt.find("review-rework-dialog").is_none());
+    }
+
+    #[test]
+    fn review_rework_model_picker_uses_provider_catalog() {
+        let mut s = fixture();
+        s.tab = Tab::Review;
+        s.review_filter = 0;
+        s.provider_catalog = Some(
+            serde_json::from_value(serde_json::json!({
+                "providers": [
+                    {
+                        "id": "ark",
+                        "name": "火山方舟",
+                        "models": [{"id": "seedream-5-0", "model_type": "image"}]
+                    },
+                    {
+                        "id": "bailian",
+                        "name": "阿里百炼",
+                        "models": [{"id": "qwen-image-2.0", "model_type": "image"}]
+                    }
+                ]
+            }))
+            .unwrap(),
+        );
+        let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.click("review-rework-a1");
+        rt.frame(0.0);
+        rt.click("review-rework-param-provider");
+        rt.frame(0.0);
+        assert!(rt.find("review-rework-option-provider-bailian").is_some());
+        rt.click("review-rework-option-provider-bailian");
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.review_rework_fields.get("provider").unwrap().text,
+            "bailian"
+        );
+        assert_eq!(
+            rt.state.review_rework_fields.get("model").unwrap().text,
+            "qwen-image-2.0"
+        );
+        rt.click("review-rework-param-model");
+        rt.frame(0.0);
+        assert!(
+            rt.find("review-rework-option-model-bailian-qwen-image-2.0")
+                .is_some()
+        );
     }
 
     #[test]
@@ -3179,6 +3792,126 @@ mod tests {
                 .as_deref()
                 .is_some_and(|toast| toast.contains("测试状态")),
             "双击打包记录应触发定位文件动作"
+        );
+    }
+
+    #[test]
+    fn review_hides_approve_for_approved_assets_and_reject_for_rejected_assets() {
+        let mut s = fixture();
+        s.tab = Tab::Review;
+        s.review_filter = 0;
+        let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        assert!(rt.find("review-approve-a1").is_some());
+        assert!(rt.find("review-reject-a1").is_some());
+        assert!(
+            rt.find("review-approve-a2").is_none(),
+            "已通过的素材不应再显示通过按钮"
+        );
+        assert!(rt.find("review-reject-a2").is_some());
+        assert!(rt.find("review-approve-a4").is_some());
+        assert!(
+            rt.find("review-reject-a4").is_none(),
+            "已打回的素材不应再显示打回按钮"
+        );
+
+        rt.click("review-detail-a2");
+        rt.frame(0.0);
+        assert!(rt.find("detail-approve").is_none());
+        assert!(rt.find("detail-reject").is_some());
+        rt.click("review-detail-close");
+        rt.click("review-detail-a4");
+        rt.frame(0.0);
+        assert!(rt.find("detail-approve").is_some());
+        assert!(rt.find("detail-reject").is_none());
+    }
+
+    #[test]
+    fn mobile_review_detail_replaces_list_and_fills_viewport_without_clipping() {
+        let mut s = fixture();
+        s.tab = Tab::Review;
+        s.review_filter = 0;
+        s.review_detail_id = Some("a1".into());
+        let mut rt = Runtime::new(s, crate::ui::view, PHONE_VIEWPORT, Env::new(true, 1.0));
+        rt.set_safe_area(PHONE_SAFE);
+        rt.frame(0.0);
+
+        assert!(rt.find("review-detail-pane").is_some());
+        assert!(
+            rt.find("review-grid").is_none(),
+            "手机端打开详情时应隐藏素材列表，改为整页详情"
+        );
+        let pane = rect_of(&rt, "review-detail-pane");
+        let available_left = PHONE_SAFE[3] + 7.0;
+        let available_right = PHONE_VIEWPORT.0 - PHONE_SAFE[1] - 7.0;
+        assert!(
+            pane[0] >= available_left
+                && pane[0] + pane[2] <= available_right + 0.6
+                && pane[2] >= (available_right - available_left) * 0.75,
+            "详情页应接近铺满手机可用宽度: pane={pane:?}"
+        );
+        for key in [
+            "review-detail-close",
+            "review-detail-thumb-a1",
+            "detail-approve",
+            "detail-rework",
+            "detail-reject",
+            "detail-download",
+        ] {
+            let rect = rect_of(&rt, key);
+            assert!(
+                rect[0] >= pane[0] - 0.6 && rect[0] + rect[2] <= pane[0] + pane[2] + 0.6,
+                "{key} 不应横向超出详情页: item={rect:?}, pane={pane:?}"
+            );
+        }
+
+        rt.click("detail-download");
+        assert!(
+            rt.state
+                .toast
+                .as_deref()
+                .is_some_and(|toast| toast.contains("测试状态")),
+            "点击下载素材应触发下载动作"
+        );
+
+        rt.click("review-detail-close");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.review_detail_id.is_none());
+        assert!(rt.find("review-detail-pane").is_none());
+        assert!(rt.find("review-grid").is_some());
+    }
+
+    #[test]
+    fn mobile_export_panel_shows_download_buttons_without_horizontal_clipping() {
+        let mut s = fixture();
+        s.tab = Tab::Exports;
+        s.export_message = Some("已生成剪映草稿「演示」\n/tmp/demo.zip".into());
+        s.export_check.as_mut().unwrap().export_total_bytes = 6 * 1024 * 1024 * 1024;
+        let mut rt = Runtime::new(s, crate::ui::view, PHONE_VIEWPORT, Env::new(true, 1.0));
+        rt.set_safe_area(PHONE_SAFE);
+        rt.frame(0.0);
+
+        assert!(rt.find("create-export").is_some());
+        assert!(rt.find("create-jianying-export").is_some());
+        assert!(rt.find("export-download-e1").is_some());
+        let record = rect_of(&rt, "export-record-e1");
+        let download = rect_of(&rt, "export-download-e1");
+        let right_limit = PHONE_VIEWPORT.0 - PHONE_SAFE[1] - 7.0;
+        assert!(
+            record[0] >= PHONE_SAFE[3] + 7.0
+                && record[0] + record[2] <= right_limit
+                && download[0] + download[2] <= record[0] + record[2] + 0.6,
+            "手机端导出记录卡片与下载按钮不应横向溢出: record={record:?}, download={download:?}"
+        );
+
+        rt.click("export-download-e1");
+        assert!(
+            rt.state
+                .toast
+                .as_deref()
+                .is_some_and(|toast| toast.contains("测试状态")),
+            "点击导出记录下载按钮应触发下载动作"
         );
     }
 }

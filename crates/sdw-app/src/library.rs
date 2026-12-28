@@ -106,6 +106,7 @@ impl BuiltinLibrary {
 
     pub fn load() -> Result<Self, String> {
         let now = now_ms();
+        let production = crate::playbooks::parse_embedded_catalog()?;
         let workflow_file: WorkflowFile = serde_json::from_str(EMBEDDED_WORKFLOWS)
             .map_err(|error| format!("内置工作流库解析失败: {error}"))?;
         if workflow_file.version != 1 {
@@ -120,6 +121,20 @@ impl BuiltinLibrary {
                 Workflow::new_scoped(item.id, ResourceScope::Global, None, item.name, item.doc)
                     .map_err(|error| format!("内置工作流无效: {error}"))?,
             );
+        }
+        for playbook in &production.playbooks {
+            let Some(workflow_id) = &playbook.workflow_id else {
+                continue;
+            };
+            let workflow_id = workflow_id
+                .parse::<WorkflowId>()
+                .map_err(|error| format!("生产配方 {} 的工作流 id 无效: {error}", playbook.id))?;
+            if !workflows.iter().any(|workflow| workflow.id == workflow_id) {
+                return Err(format!(
+                    "生产配方 {} 绑定了不存在的内置工作流 {workflow_id}",
+                    playbook.id
+                ));
+            }
         }
 
         let character_file: CharacterFile = serde_json::from_str(EMBEDDED_CHARACTERS)
@@ -746,7 +761,7 @@ mod tests {
     #[test]
     fn builtin_library_loads_real_resources() {
         let library = BuiltinLibrary::load().unwrap();
-        assert_eq!(library.workflows().len(), 3);
+        assert_eq!(library.workflows().len(), 8);
         assert_eq!(library.characters().len(), 3);
         assert_eq!(library.effects().len(), 4);
         assert!(library
@@ -757,6 +772,23 @@ mod tests {
             sdw_domain::timeline::EffectKind::parse(&effect.renderer).is_some()
                 && effect.params.is_object()
         }));
+        let production = crate::playbooks::production_catalog();
+        let mut bound_workflows = std::collections::BTreeSet::new();
+        for playbook in &production.playbooks {
+            let Some(workflow_id) = &playbook.workflow_id else {
+                continue;
+            };
+            let workflow_id = workflow_id.parse::<WorkflowId>().unwrap();
+            assert!(
+                bound_workflows.insert(workflow_id),
+                "生产配方的工作流绑定不能重复"
+            );
+            assert!(
+                library.find_workflow(workflow_id).is_some(),
+                "配方 {} 的内置工作流必须存在",
+                playbook.id
+            );
+        }
     }
 
     #[test]

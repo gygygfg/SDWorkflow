@@ -3,7 +3,7 @@
 //! 该包只生成 `libsdw_android.so`，由 `dev.rune.RuneView` 通过 JNI 加载。界面与桌面端
 //! 共用同一份 Rust 源码，避免 WebView、桌面端和测试证据出现三套控件样式。
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,6 +37,9 @@ pub mod video_preview;
 #[path = "../../sdw-desktop/src/workflow.rs"]
 pub mod workflow;
 
+#[cfg(target_os = "android")]
+mod notifications;
+
 static UI_READY_LOGGED: AtomicBool = AtomicBool::new(false);
 
 fn poll(state: &mut app::State, now: f64, tx: &mut rune::Tx) -> bool {
@@ -63,6 +66,8 @@ pub fn run() {
     spec.poll = Some(poll);
     let app = rune::App::new(spec).keep_running();
     let handle = app.handle();
+    #[cfg(target_os = "android")]
+    notifications::configure(&handle);
     let state = app::State::new().with_service_waker(Arc::new(move || handle.wake()));
     app.with_state(state).run();
 }

@@ -232,6 +232,23 @@ fn generation_known_key(key: &str) -> bool {
             | "reference_base"
             | "mask_asset_id"
             | "reference_mask"
+            | "reference_asset_ids"
+            | "reference_assets"
+            | "post_tts"
+            | "shot_id"
+            | "episode"
+            | "scene_id"
+            | "shot_size"
+            | "camera_move"
+            | "emotion"
+            | "transition"
+            | "shot_context"
+            | "action"
+            | "camera"
+            | "lighting"
+            | "mood"
+            | "location"
+            | "style"
     )
 }
 
@@ -397,12 +414,17 @@ fn add_missing_retry_fields(kind: &str, fields: &mut Vec<JobField>) {
         known.push(("n", FieldKind::Number, "1".into()));
         known.push(("ai_refine", FieldKind::Bool, "true".into()));
         known.push(("ai_refine_rounds", FieldKind::Number, "2".into()));
+        known.push(("include_project_settings", FieldKind::Bool, "true".into()));
+        known.push(("include_style_card", FieldKind::Bool, "true".into()));
+        known.push(("include_character_cards", FieldKind::Bool, "true".into()));
         known.push(("seed", FieldKind::Number, String::new()));
         known.push(("negative", FieldKind::Text, String::new()));
         known.push(("steps", FieldKind::Number, String::new()));
         known.push(("sampler", FieldKind::Text, String::new()));
         known.push(("scheduler", FieldKind::Text, String::new()));
         known.push(("cfg", FieldKind::Number, String::new()));
+        known.push(("lora_name", FieldKind::Text, String::new()));
+        known.push(("lora_strength", FieldKind::Number, String::new()));
         known.push(("provider", FieldKind::Text, String::new()));
         known.push(("model", FieldKind::Text, String::new()));
         known.push(("style_id", FieldKind::Text, String::new()));
@@ -413,6 +435,11 @@ fn add_missing_retry_fields(kind: &str, fields: &mut Vec<JobField>) {
         known.push(("fps", FieldKind::Number, "24".into()));
         known.push(("first_frame_asset_id", FieldKind::Text, String::new()));
         known.push(("last_frame_asset_id", FieldKind::Text, String::new()));
+        known.push(("post_tts", FieldKind::Bool, "false".into()));
+        known.push(("shot_id", FieldKind::Text, String::new()));
+        known.push(("scene_id", FieldKind::Text, String::new()));
+        known.push(("shot_size", FieldKind::Text, String::new()));
+        known.push(("camera_move", FieldKind::Text, String::new()));
     }
     if kind == "image" {
         known.push(("asset_id", FieldKind::Text, String::new()));
@@ -560,10 +587,35 @@ fn field_label(path: &str) -> String {
         "scheduler" => "调度器",
         "cfg" => "CFG",
         "negative" => "负面词",
-        "ai_refine" => "AI 细化",
-        "ai_refine_rounds" => "细化轮数",
+        "lora_name" => "LoRA 模型",
+        "lora_strength" => "LoRA 强度",
+        "ai_refine" => "AI 自动优化",
+        "ai_refine_rounds" => "优化轮数",
+        "include_project_settings" => "引用工程设定",
+        "include_style_card" => "引用风格卡",
+        "include_character_cards" => "引用角色卡",
         "first_frame_asset_id" => "首帧素材",
         "last_frame_asset_id" => "末帧素材",
+        "reference_asset_ids" => "参考图素材列表",
+        "reference_assets" => "参考图（带职责）",
+        "reference_images" => "实际发送参考图",
+        "post_tts" => "台词后配音",
+        "shot_id" => "镜号",
+        "episode" => "集数",
+        "scene_id" => "场次",
+        "shot_size" => "景别",
+        "camera_move" => "运镜",
+        "emotion" => "情绪",
+        "transition" => "转场",
+        "shot_context" => "镜头约束",
+        "action" => "动作",
+        "camera" => "镜头语言",
+        "lighting" => "光线",
+        "mood" => "氛围",
+        "location" => "环境",
+        "style" => "风格",
+        "applied_to_prompt" => "skill 已用于改写",
+        "assembly" => "拼装方式",
         "asset_id" => "素材",
         "asset_ids" => "生成素材列表",
         "mask_asset_id" => "遮罩素材",
@@ -655,6 +707,8 @@ fn field_priority(path: &str) -> u16 {
         "scheduler" => 14,
         "cfg" => 15,
         "negative" => 16,
+        "lora_name" => 36,
+        "lora_strength" => 37,
         "ai_refine" => 17,
         "ai_refine_rounds" => 18,
         "first_frame_asset_id" => 19,

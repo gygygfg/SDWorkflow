@@ -391,6 +391,24 @@ models:
   # ---------------------------------------------------------------- 人脸 / 人手修复（检测 + 局部重绘）
   # ADetailer 的 YOLOv8 检测权重：先框出人脸/手，再裁切放大、用 SD1.5 局部重绘、贴回原图。
   # 只做检测，重绘复用 sd15-emaonly，不再单独下一份 inpainting 模型。
+  # 本地改图人脸锁定：用 ComfyUI 内置 MediaPipe 检测人脸，再把底图人脸贴回生成结果，
+  # 未安装时自动退回普通工作流；不阻塞本地改图。
+  - id: face-mediapipe
+    title: 人脸锁定检测（MediaPipe Face Landmarker）
+    target: detection/mediapipe_face_fp32.safetensors
+    size_bytes: 5423900
+    sha256: "a98c4806081d40eba35102a0f6dc0000c2e1388b72cf24e691703d0605bd888a"
+    presets: [fix, all]
+    license: Apache-2.0
+    modelscope:
+      repo: Comfy-Org/mediapipe
+      path: detection/mediapipe_face_fp32.safetensors
+      revision: master
+    huggingface:
+      repo: Comfy-Org/mediapipe
+      path: detection/mediapipe_face_fp32.safetensors
+      revision: main
+
   - id: face-yolov8s
     title: 人脸检测（ADetailer YOLOv8s）
     target: detailer/face_yolov8s.pt

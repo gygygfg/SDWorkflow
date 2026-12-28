@@ -18,6 +18,7 @@ import {
 	ReviewFilterSelect,
 } from "../assets/AssetFilterSelects";
 import { AssetLabels } from "../assets/AssetLabels";
+import { AssetShotEvidence } from "../assets/AssetShotEvidence";
 import {
 	assetDragLeave,
 	assetDragOver,
@@ -26,6 +27,7 @@ import {
 import { ReviewActions } from "../assets/ReviewActions";
 import { ReviewReworkDialog } from "../assets/ReviewReworkDialog";
 import { promptReviewNote } from "../assets/reviewAction";
+import { useVideoAnalysis } from "../assets/useVideoAnalysis";
 
 type Props = {
 	projectId: string;
@@ -62,6 +64,7 @@ export function AssetSidebar({
 	const [selectedIds, setSelectedIds] = useState<string[]>([]);
 	const [message, setMessage] = useState<string | null>(null);
 	const [batchReworkOpen, setBatchReworkOpen] = useState(false);
+	const { shots, describe, analyze } = useVideoAnalysis(projectId);
 
 	const filtering =
 		query.trim() !== "" ||
@@ -497,6 +500,46 @@ export function AssetSidebar({
 
 				{selectedAsset && !showTrash ? (
 					<div className="asset-label-box">
+						{selectedAsset.kind === "video" ? (
+							<div className="asset-video-actions">
+								<button
+									type="button"
+									className="ghost small"
+									onClick={() => analyze.mutate(selectedAsset.id)}
+									disabled={analyze.isPending}
+								>
+									{analyze.isPending ? "分析中…" : "场景分析"}
+								</button>
+								<button
+									type="button"
+									className="ghost small"
+									onClick={() => describe.mutate(selectedAsset.id)}
+									disabled={describe.isPending}
+								>
+									{describe.isPending ? "创建中…" : "逐镜头描述"}
+								</button>
+							</div>
+						) : null}
+						{selectedAsset.kind === "video" &&
+						analyze.error instanceof Error &&
+						analyze.variables === selectedAsset.id ? (
+							<p className="form-error">{analyze.error.message}</p>
+						) : null}
+						{selectedAsset.kind === "video" &&
+						describe.error instanceof Error &&
+						describe.variables === selectedAsset.id ? (
+							<p className="form-error">{describe.error.message}</p>
+						) : null}
+						{selectedAsset.kind === "video" &&
+						describe.isSuccess &&
+						describe.variables === selectedAsset.id ? (
+							<p className="muted asset-message">
+								已创建逐镜头分析作业，去任务页查看结果。
+							</p>
+						) : null}
+						{shots[selectedAsset.id] ? (
+							<AssetShotEvidence data={shots[selectedAsset.id]} />
+						) : null}
 						<ReviewActions asset={selectedAsset} />
 						<AssetLabels assetId={selectedAsset.id} />
 					</div>

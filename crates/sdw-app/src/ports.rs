@@ -1211,6 +1211,55 @@ pub struct DetectedShots {
     pub shots: Vec<(f64, f64)>,
 }
 
+/// 单个镜头的本地运动取证结果。数值来自低分辨率灰度帧，只描述画面变化，
+/// 不直接证明素材是实拍、AI 生成还是静图运动。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShotMotionEvidence {
+    pub start_s: f64,
+    pub end_s: f64,
+    pub sampled_frames: u32,
+    pub sample_interval_s: f64,
+    /// 抽样帧平均亮度，范围 0–255。
+    pub mean_luma: f64,
+    /// 相邻抽样帧的平均绝对亮度差，范围 0–255。
+    pub mean_frame_diff: f64,
+    /// 相邻抽样帧中，亮度变化超过阈值的像素比例，范围 0–1。
+    pub changed_pixel_ratio: f64,
+    /// 相邻抽样帧几乎不变的帧对比例，范围 0–1。
+    pub freeze_ratio: f64,
+    /// 全局平移提示，按画面宽度/高度的百分比每秒计；符号表示方向。
+    pub global_shift_x_pct_per_s: f64,
+    pub global_shift_y_pct_per_s: f64,
+    pub motion_hint: ShotMotionHint,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShotMotionHint {
+    InsufficientSamples,
+    Frozen,
+    GlobalShift,
+    Moving,
+}
+
+impl ShotMotionHint {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::InsufficientSamples => "insufficient_samples",
+            Self::Frozen => "frozen",
+            Self::GlobalShift => "global_shift",
+            Self::Moving => "moving",
+        }
+    }
+}
+
+/// 镜头切分与本地运动证据。运动取证失败时仍保留切镜结果，并明确记录失败原因。
+#[derive(Debug, Clone, PartialEq)]
+pub struct DetectedVideo {
+    pub shots: DetectedShots,
+    pub motion_evidence: Vec<ShotMotionEvidence>,
+    pub motion_error: Option<String>,
+}
+
 /// 一次素材源搜索命中的条目（还没下载入库）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct SourceHit {
@@ -1296,6 +1345,50 @@ pub trait SourceSearcher: Send + Sync {
 
 pub trait ShotDetector: Send + Sync {
     fn detect(&self, bytes: &[u8], extension: &str) -> Result<DetectedShots, String>;
+
+    /// 对已切好的镜头做低分辨率运动取证。默认实现不提供证据，保持旧适配器兼容。
+    fn analyze_motion(
+        &self,
+        _bytes: &[u8],
+        _extension: &str,
+        _shots: &[(f64, f64)],
+    ) -> Result<Vec<ShotMotionEvidence>, String> {
+        Ok(Vec::new())
+    }
+
+    /// 切镜并附带运动证据。未覆写时分别调用 `detect` 与 `analyze_motion`；
+    /// ffmpeg 适配器会覆写以复用同一份临时输入文件。
+    fn detect_with_motion(&self, bytes: &[u8], extension: &str) -> Result<DetectedVideo, String> {
+        let shots = self.detect(bytes, extension)?;
+        match self.analyze_motion(bytes, extension, &shots.shots) {
+            Ok(evidence) if evidence.is_empty() => Ok(DetectedVideo {
+                shots,
+                motion_evidence: evidence,
+                motion_error: None,
+            }),
+            Ok(evidence) if evidence.len() == shots.shots.len() => Ok(DetectedVideo {
+                shots,
+                motion_evidence: evidence,
+                motion_error: None,
+            }),
+            Ok(evidence) => {
+                let shot_count = shots.shots.len();
+                Ok(DetectedVideo {
+                    shots,
+                    motion_evidence: Vec::new(),
+                    motion_error: Some(format!(
+                        "运动证据数量与镜头数不一致：证据 {}，镜头 {shot_count}",
+                        evidence.len()
+                    )),
+                })
+            }
+            Err(error) => Ok(DetectedVideo {
+                shots,
+                motion_evidence: Vec::new(),
+                motion_error: Some(error),
+            }),
+        }
+    }
 }
 
 /// 从视频里抽一帧（镜头分析用，纯本地、不产生费用）。

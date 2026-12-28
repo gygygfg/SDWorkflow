@@ -18,7 +18,7 @@ use sdw_domain::agent::{
 };
 use sdw_domain::events::EventTopic;
 use sdw_domain::ids::{AgentSessionId, ProjectId};
-use sdw_domain::job::{Job, JobState};
+use sdw_domain::job::{Job, JobKind, JobState};
 use sdw_domain::project::ProjectCreative;
 
 use crate::cost::{text_estimate_chars, CostService};
@@ -30,6 +30,7 @@ use crate::ports::{
     StyleChoiceProvider, ToolApprovalGate, ToolApprovalPolicy, ToolAsk, ToolExecutor, UserAsk,
     UserAskAnswer, UserAskGate, UserAskOption,
 };
+use crate::prompt::{select_prompt_skill, PromptTarget};
 use crate::worker::JobTerminalHook;
 
 /// 回灌给模型的历史消息上限。超过后只保留最近的消息，避免上下文无限增长。
@@ -53,12 +54,12 @@ const SUMMARY_MIN_CHARS: usize = 500;
 const SHARED_RULES: &str = "\
 规则：\n\
 1. 你只处理当前工作空间内的分支、素材、作业、时间轴、工作流、配置和角色/风格资源；工具会自动绑定当前工作空间，不要索要、猜测或输出内部 ID，也不要编造结果。\n\
-2. 数据读取和配置操作统一用 workspace：action=query 按表名、列和过滤条件读取，action=config_resolve 读取生效配置，action=model_config_set 修改模型路由；不要直接访问主数据库。\n\
+2. 数据读取和配置操作统一用 workspace：action=query 按表名、列和过滤条件读取，action=config_resolve 读取生效配置，action=production_playbook 查询内置生产配方（不传 name 返回目录，传 name 返回完整方法、来源和验收门禁），action=model_config_set 修改模型路由；不要直接访问主数据库。复杂短剧、商业 UGC、动态漫、分镜时长审计或视频逆向复刻前，必须先查询对应生产配方，再结合当前工程和可用模型执行。\n\
 3. workspace action=shell 和 python_run 都会先拿到本次数据库副本，环境变量 SDW_DATABASE 指向该副本。你可以用 SQLite 读取或修改副本；命令成功后系统会检查表、字段和作用域，并原子合并。校验不通过时会返回明确原因并整批回滚。\n\
-4. 作业统一用 job：action=compile 编译提示词，action=create 创建并排队，action=update 修改已有作业并自动重新请求。创建/更新图片或视频时使用统一参数（width/height/duration_s/fps/count/seed/negative/aspect_ratio/首尾帧素材/asset_id 等）；可选指定 provider/model，不指定时系统自动路由，并统一转换成各供应商自己的参数。排队状态不代表已生成完成；系统会在作业成功或失败后把结果消息自动发回本会话，不要反复轮询 job 表。\n\
+4. 作业统一用 job：action=compile 编译提示词，action=create 创建并排队，action=update 修改已有作业并自动重新请求。创建/更新图片或视频时使用统一参数（width/height/duration_s/fps/count/seed/negative/aspect_ratio/首尾帧素材/asset_id 等）；多参考图用 reference_assets（带 role：character_turnaround / character_reference / scene / prop / style / base）或 reference_asset_ids，不能与首尾帧混用。分镜字段用 shot_id/episode/scene_id/shot_size/camera_move/emotion/transition/shot_context。台词后配音用 post_tts=true（H3 避免伪语音）。可选指定 provider/model，不指定时系统自动路由，并统一转换成各供应商自己的参数。排队状态不代表已生成完成；系统会在作业成功或失败后把结果消息自动发回本会话，不要反复轮询 job 表。\n\
 5. 工具返回错误时，如实说明并给出下一步建议，不要把失败说成成功。\n\
 6. 你不能替用户确认审阅或花费；这些只能由用户在界面操作。\n\
-7. 图片/视频作业会自动引用当前设定并做多轮提示词细化。尚未绑定风格卡且未填写画风时，系统会弹出 ask_user 让用户点选，用户选择后自动继续创建作业。\n\
+7. 图片/视频作业默认引用当前工程视觉设定、风格卡和角色卡，并默认由文本模型先判断用户意图与侧重点，再按用户最看重的方面把素材描述和提示词尽量详细地优化成具体、可直接生成的高质量提示词（逐点保留主体/数量/服装/颜色/动作/场景/构图/风格/文字/限制等要点，类似豆包提示词优化）；显式 ai_refine=false 才关闭并回到确定性四段拼装。创建图片/视频作业前你也必须先判断用户意图：若关键创作意图/侧重点不明确（例如要改什么、保留什么、画风/用途/人物设定缺失且无法从工程设定推断），先用 ask_user 给出 2–5 个具体选项向用户确认，再把用户选择与侧重点写进提示词；意图明确时不要多问。图生图/图片改写（带 asset_id）默认不注入工程设定/风格卡/角色卡，编辑要求放最前面，只改用户点名的内容、未点名部分保持与底图一致；配置了 models/vision 时系统会先让视觉模型查看底图/参考图并生成详细的可见内容简报再优化提示词，失败自动退回纯文本优化；Agent 自身看不到底图，不要编造底图内容。提示词里不要漏写用户明说的要点；尚未绑定风格卡且未填写画风时，系统会弹出 ask_user 让用户点选，用户选择后自动继续创建作业。\n\
 8. 需要手把手引导用户操作界面时调用 ui_guide 编写引导脚本：selector 可直接写 data-guide-id/data-testid 的值或 CSS 选择器，instruction 是高亮旁边的文字，wait_for 可用 click/input/change/dblclick/hover/manual；不会代用户点击，用户可随时退出。\n\
 9. 鼓励把可复用流程沉淀为 Python 脚本和工具，放到 scripts/、workflows/；工作流就是可重复执行的 Python 脚本，可直接读写 SDW_DATABASE 并管理脚本文件。\n\
 10. 回答使用中文，简洁、直接，必要时列步骤或表格。";
@@ -67,6 +68,18 @@ const WORKSPACE_RULE: &str = "\
     查看/修改文件用 workspace 的 list/read/write action，只传相对路径，禁止绝对路径、.. 和跨目录访问。\
     shell 只能使用工作区相对路径；不要试图读取或写入工作区外的文件。\
     平台登录脚本在 platforms/<平台>/login.js，可在确认内容后更新；Cookie 登录态仍需真实浏览器完成。";
+
+const DRAMA_GUIDE: &str = "\
+短剧制作规范（Agent 作为短剧导演/制片助手时遵守）：\n\
+1. 链路顺序：立项/一句话梗概 → 角色圣经 → 分镜表 → 资产图（定妆/三视图/场景/道具）→ 单镜图片/视频 → 审查与定点返修。复杂短剧、商业 UGC、动态漫、分镜时长审计或视频逆向拆解前，先用 workspace action=production_playbook 查配方；配方给出的是生产起点与验收门禁，当前模型能力、用户明确要求和程序估价优先。\n\
+2. 角色圣经至少锁定：脸型、发型、肤色、服装、配饰、体态；角色描述词从设定表原封不动带到每次生图和生视频，不要每镜改写外貌。\n\
+3. 分镜表用结构化字段/CSV 管理：shot_id,ep,scene_id,shot_size,camera_move,duration_sec,characters,action,dialogue,emotion,transition，不要只写一大段散文。\n\
+4. 单镜提示词按【风格】【角色】【镜头】【参数】四段写；一镜只保留一种主要运镜；动作写到具体部位与幅度、速度、承接；每镜重新写明开场站位和构图，禁止写“仍然/如前/同上”。\n\
+5. 相邻镜头尾首衔接用不同景别、同一摄影轴线，避免同机位同景别直接硬切造成闪烁；同一场次保持空间关系、道具、光线与服装连续。\n\
+6. 做视频先确认是否需要原生对白/口型：短剧常用台词后配音（post_tts=true）只保留画面与环境声，避免 H3 吐伪语音；明确写对白时用引号并归属角色。\n\
+7. 多参考图必须说明分工：图1=底图或角色三视图、图2=立绘/脸锁、图3=场景、图4=道具；提示词里的“图N”编号必须与实际 reference_assets 顺序一致。\n\
+8. 质检独立逐条判定：角色一致性、场景连贯、台词归属、节奏（镜数×时长）、合规；不通过时按原因定点修（角色参考/负向词/重设 seed/单镜重生成），不要整批盲换种子。只给结论和基准，不编造检查结果。\n\
+9. 调用 job 工具创建图片/视频时优先填结构化字段，不要把所有信息堆在一个 prompt 字符串里；compile 可用于先预览四段拼装结果。\n10. 系统会按实际路由模型自动注入项目视觉设定、风格卡、角色卡、参考图分工、模型调用约束和“文字/水印”负面守卫；不要在 prompt 里手工重复这些系统段落，也不要把 provider 参数写成正文。";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NewAgentSession {
@@ -593,28 +606,30 @@ impl AgentService {
             let workspace = session
                 .project_id
                 .and_then(|project_id| self.tools.workspace_context(&project_id));
-            let mut prompt = Vec::with_capacity(history.len() + 3);
-            prompt.push(AgentMessage::system(
-                session_id,
-                system_prompt(project.as_ref(), workspace.as_deref()),
-            ));
+            let mut conversation = Vec::with_capacity(history.len() + 2);
             if let Some(text) = &compacted {
-                prompt.push(AgentMessage::system(
+                conversation.push(AgentMessage::system(
                     session_id,
                     format!("更早对话的压缩摘要（供你理解上下文）：{text}"),
                 ));
             }
             if omitted > 0 {
-                prompt.push(AgentMessage::system(
+                conversation.push(AgentMessage::system(
                     session_id,
                     format!("更早的 {omitted} 条对话因上下文长度限制已省略。"),
                 ));
             }
-            prompt.extend(history.iter().cloned());
+            conversation.extend(history.iter().cloned());
 
             let mut reply = None;
             let mut last_model_error = None;
             for route in &routes {
+                let mut prompt = Vec::with_capacity(conversation.len() + 1);
+                prompt.push(AgentMessage::system(
+                    session_id,
+                    system_prompt(project.as_ref(), workspace.as_deref(), route),
+                ));
+                prompt.extend(conversation.iter().cloned());
                 let summary = format!("Agent 对话「{}」第 {} 轮模型调用", session.title, round);
                 let ticket = race_cancel(
                     &cancel,
@@ -1696,6 +1711,7 @@ fn project_environment_prompt(project: &sdw_domain::project::Project) -> String 
 fn system_prompt(
     project: Option<&sdw_domain::project::Project>,
     workspace: Option<&str>,
+    route: &crate::ports::ModelRoute,
 ) -> String {
     let profile = default_agent_identity();
     let environment = project
@@ -1704,11 +1720,35 @@ fn system_prompt(
     let workspace = workspace
         .map(|path| format!("\n当前 Agent 工作空间目录：{path}"))
         .unwrap_or_else(|| "\n当前会话未绑定工作空间，不能访问工作目录。".to_string());
+    let skill = agent_skill_prompt(route)
+        .map(|text| format!("\n\n{text}"))
+        .unwrap_or_default();
     format!(
-        "{}\n\n{SHARED_RULES}\n{WORKSPACE_RULE}\n\n{environment}{workspace}\n工具已自动限定在用户当前打开的工作空间内；\
-         环境变量只代表当前工作空间，不要索要、猜测或输出内部 ID。",
+        "{}\n\n{SHARED_RULES}\n{WORKSPACE_RULE}\n\n{DRAMA_GUIDE}\n\n{environment}{workspace}\n工具已自动限定在用户当前打开的工作空间内；\
+         环境变量只代表当前工作空间，不要索要、猜测或输出内部 ID。{skill}",
         profile.prompt
     )
+}
+
+/// 按实际调用的文本模型从 catalog 选择 Agent skill，并渲染到系统提示词。
+fn agent_skill_prompt(route: &crate::ports::ModelRoute) -> Option<String> {
+    let target = PromptTarget {
+        kind: JobKind::Text,
+        provider: route.provider.clone(),
+        model: route.model.clone(),
+        workflow_ref: None,
+    };
+    let skill = select_prompt_skill(Some(&target))?;
+    let mut out = format!("【当前模型 skill：{} / {}】", skill.id, skill.title);
+    if !skill.instructions.trim().is_empty() {
+        out.push('\n');
+        out.push_str(skill.instructions.trim());
+    }
+    if !skill.template.trim().is_empty() {
+        out.push_str("\n【推荐结构】\n");
+        out.push_str(skill.template.trim());
+    }
+    Some(out)
 }
 
 fn gateway_error(error: GatewayError) -> AppError {
@@ -1954,6 +1994,7 @@ mod tests {
 
     struct FailFirstModel {
         calls: Mutex<Vec<String>>,
+        systems: Mutex<Vec<String>>,
     }
 
     #[async_trait]
@@ -1961,12 +2002,18 @@ mod tests {
         async fn chat(
             &self,
             route: &ModelRoute,
-            _messages: &[AgentMessage],
+            messages: &[AgentMessage],
             _tools: &[ToolSpec],
             _max_output_tokens: u64,
         ) -> Result<AgentReply, GatewayError> {
             self.calls.lock().unwrap().push(route.model.clone());
-            if route.model == "primary" {
+            if let Some(system) = messages
+                .first()
+                .filter(|message| message.role == sdw_domain::agent::AgentRole::System)
+            {
+                self.systems.lock().unwrap().push(system.content.clone());
+            }
+            if route.model == "deepseek-chat" {
                 Err(GatewayError::Unavailable("ModelNotOpen".into()))
             } else {
                 Ok(reply(Some("已切换到可用模型"), vec![]))
@@ -2270,7 +2317,10 @@ mod tests {
         assert_eq!(seen.len(), 2);
         assert_eq!(seen[0][0].role.as_str(), "system");
         assert!(seen[0][0].content.contains("当前工作空间"));
-        assert!(!seen[0][0].content.contains("当前工程"));
+        assert!(seen[0][0]
+            .content
+            .contains("当前模型 skill：agent-openai-compatible"));
+        assert!(!seen[0][0].content.contains("当前工程："));
         assert!(!seen[0][0].content.contains("内部 ID:"));
         assert_eq!(
             f.tools.calls.lock().unwrap()[0],
@@ -2304,15 +2354,18 @@ mod tests {
             Project::new(ProjectId::new(), "模型判活", "/tmp/model-availability").unwrap();
         ProjectRepo::insert(projects.as_ref(), &project).unwrap();
         let primary = ModelRoute {
-            model: "primary".into(),
+            provider: "deepseek".into(),
+            model: "deepseek-chat".into(),
             ..route()
         };
         let backup = ModelRoute {
-            model: "backup".into(),
+            provider: "ark".into(),
+            model: "doubao-seed-2-0-lite-260428".into(),
             ..route()
         };
         let model = Arc::new(FailFirstModel {
             calls: Mutex::new(Vec::new()),
+            systems: Mutex::new(Vec::new()),
         });
         let gate = Arc::new(Gate {
             decision: Mutex::new(CostDecision::Approve),
@@ -2348,8 +2401,16 @@ mod tests {
         assert_eq!(outcome.messages.last().unwrap().content, "已切换到可用模型");
         assert_eq!(
             *model.calls.lock().unwrap(),
-            vec!["primary".to_string(), "backup".to_string()]
+            vec![
+                "deepseek-chat".to_string(),
+                "doubao-seed-2-0-lite-260428".to_string()
+            ]
         );
+        let systems = model.systems.lock().unwrap();
+        assert_eq!(systems.len(), 2);
+        assert!(systems[0].contains("当前模型 skill：agent-deepseek"));
+        assert!(systems[1].contains("当前模型 skill：agent-ark"));
+        assert!(!systems[1].contains("agent-deepseek"));
     }
 
     #[tokio::test]

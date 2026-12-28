@@ -130,6 +130,10 @@ impl ViewBridge {
             let open_url = get_method(c"openUrl", c"(Ljava/lang/String;)Ljava/lang/String;");
             let install_package =
                 get_method(c"installPackage", c"(Ljava/lang/String;)Ljava/lang/String;");
+            let save_download = get_method(
+                c"saveDownload",
+                c"(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+            );
             let get_clipboard = get_method(c"getClipboard", c"()Ldev/rune/RuneClipboard;");
             let get_credentials = get_method(c"getCredentials", c"()Ldev/rune/RuneCredentials;");
             let request_spell_check =
@@ -146,7 +150,7 @@ impl ViewBridge {
             let target_refresh_hz = get_method(c"targetRefreshHz", c"()F");
             if let Some(del) = (**env).DeleteLocalRef { del(env, cls); }
             if !open_url.is_null() {
-                bridge::set_link_target(env, view, open_url, install_package);
+                bridge::set_link_target(env, view, open_url, install_package, save_download);
             }
             if !get_clipboard.is_null() { bridge::init_clipboard(env, view, get_clipboard); }
             if !get_credentials.is_null() { super::credentials_jni::init_credentials(env, view, get_credentials); }

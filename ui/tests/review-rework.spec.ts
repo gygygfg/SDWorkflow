@@ -217,6 +217,110 @@ test("修改弹窗默认填充当前素材的生成参数", async ({ page }) => 
 	);
 });
 
+test("修改弹窗可以下拉选择渠道和模型并随参数提交", async ({ page }) => {
+	await page.route(/\/api\/v1\/providers\/catalog$/, async (route) => {
+		await route.fulfill({
+			status: 200,
+			contentType: "application/json",
+			body: JSON.stringify({
+				data: {
+					providers: [
+						{
+							id: "ark",
+							name: "火山方舟",
+							base_url: "https://ark.example/v1",
+							key_env: "ARK_API_KEY",
+							key_present: false,
+							docs_url: "",
+							summary: "",
+							default_models: [],
+							models: [
+								{
+									id: "doubao-seedream-5-0-pro-260628",
+									model_type: "image",
+									call_method: "openai",
+									confidence: 100,
+									reason: "",
+									capabilities: [],
+									needs_review: false,
+									source: "preset",
+									available: true,
+								},
+							],
+							models_from_cache: false,
+							configured_roles: [],
+						},
+						{
+							id: "bailian",
+							name: "阿里百炼",
+							base_url: "https://bailian.example/v1",
+							key_env: "DASHSCOPE_API_KEY",
+							key_present: false,
+							docs_url: "",
+							summary: "",
+							default_models: [],
+							models: [
+								{
+									id: "qwen-image-2.0",
+									model_type: "image",
+									call_method: "bailian",
+									confidence: 100,
+									reason: "",
+									capabilities: [],
+									needs_review: false,
+									source: "preset",
+									available: true,
+								},
+							],
+							models_from_cache: false,
+							configured_roles: [],
+						},
+					],
+				},
+				meta: { request_id: "req-catalog" },
+			}),
+		});
+	});
+
+	await page.goto("/ui/");
+	await createProject(page, `REWORK-MODEL-${Date.now()}`, {
+		manualImportAutoApprove: false,
+	});
+	await page.getByLabel("导入素材").setInputFiles({
+		name: "model-select.png",
+		mimeType: "image/png",
+		buffer: PNG,
+	});
+	await expect(page.locator(".review-detail")).toBeVisible();
+	await page
+		.locator(".review-detail")
+		.getByRole("button", { name: "修改", exact: true })
+		.click();
+	await expect(page.getByTestId("review-rework-dialog")).toBeVisible();
+
+	const provider = page.getByTestId("review-rework-provider");
+	const model = page.getByTestId("review-rework-model");
+	await expect(provider).toHaveValue("");
+	await provider.selectOption("bailian");
+	await expect(model).toHaveValue("qwen-image-2.0");
+	await provider.selectOption("ark");
+	await expect(model).toHaveValue("doubao-seedream-5-0-pro-260628");
+
+	const submitted = page.waitForRequest(
+		(request) =>
+			request.method() === "POST" &&
+			/\/api\/v1\/assets\/[^/]+\/review$/.test(request.url()),
+	);
+	await page.getByTestId("review-rework-submit").click();
+	const payload = (await submitted).postDataJSON() as {
+		parameters?: Record<string, unknown>;
+	};
+	expect(payload.parameters).toMatchObject({
+		provider: "ark",
+		model: "doubao-seedream-5-0-pro-260628",
+	});
+});
+
 test("手动导入后按配置跳转审阅并选中，自动通过时不跳转", async ({
 	page,
 	request,

@@ -43,6 +43,20 @@ models:
     model: local-image
     api_key_env: SDW_IMAGE_KEY
     timeout_secs: 120
+  # 图生图/图片编辑（带 asset_id）：默认走本地 ComfyUI 的 sd15_i2i 工作流，
+  # 权重用 `sdwd models install --id sd15-emaonly` 下载；本地不可用时会按自动候选回退云端。
+  # 要改回云端可在配置页覆盖 models/image_edit，显式 enabled:false 可关闭该路由。
+  image_edit:
+    provider: comfyui
+    base_url: http://127.0.0.1:8188
+    model: sd15-emaonly
+    timeout_secs: 900
+    workflow_ref: sd15_i2i
+    # 本地 SD 改图默认开启人脸锁定（自动用 MediaPipe 把底图人脸贴回；未安装
+    # face-mediapipe 模型时自动退回普通工作流）；用户明确要求改脸/表情/年龄时跳过。
+    # 可选：挂载角色/人脸 LoRA（文件放 ComfyUI 的 models/loras/），也可在作业输入里传：
+    # lora_name: face_identity.safetensors
+    # lora_strength: 0.8
   video:
     provider: comfyui
     base_url: http://127.0.0.1:8188

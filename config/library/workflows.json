@@ -107,6 +107,351 @@
 					}
 				]
 			}
+		},
+		{
+			"id": "01900000-0000-7000-8000-000000000104",
+			"name": "视频逆向拆解与复刻规划",
+			"doc": {
+				"nodes": [
+					{
+						"id": "shots",
+						"kind": "vision",
+						"label": "逐镜取证",
+						"prompt": "你是视频拉片取证员。输入由本地镜头切分、低分辨率灰度运动取证和每个剪辑镜头的中点帧组成；evidence 的 motion_hint、freeze_ratio、帧差和全局平移只证明画面变化，不证明实拍、AI 生成或静图来源。只根据当前图与本地证据做证据优先判断，不要猜测画外内容。输出紧凑结构化文本，必须包含：visible_facts（可见事实）、production_class（只能是 live_action / ai_video / avatar / cg_3d / code_render / screen_capture / still_motion / static_hold / anim_2d / stop_motion / film_footage 之一）、evidence、counter_evidence、confidence、caption、shot_size、camera、lighting、overlays、user_assets、needs_review。冻结画面不得判为视频生成；整帧刚体推拉优先考虑 still_motion，但运动提示本身不能替代来源证据；文字/UI 与底图分开；推测与事实分开。",
+						"options": {
+							"asset_id": "{{input.asset_id}}",
+							"shots": true,
+							"max_shots": 40
+						}
+					},
+					{
+						"id": "plan",
+						"kind": "text",
+						"label": "复刻计划",
+						"depends_on": [
+							"shots"
+						],
+						"prompt": "根据逐镜取证结果和用户目标「{{input.goal}}」，输出可直接执行的复刻计划：{{shots}}\n要求：1. 逐镜保留分类、证据、反证、置信度和待确认项，并保留 shots[].evidence 与 motion_evidence_error，不得把取证失败写成已测量；2. 把同一角色、同场景且总时长在目标模型上限内的连续镜头合并为生成单元，普通生成单元按 4–15 秒组织，动作驱动段优先约 10 秒、允许 3–15 秒，在动作停顿处切；3. 单次生成内连续硬切尽量不超过 8 秒，超过 10 秒必须拆分；4. 文字、UI、字幕和图形包装独立成代码层，静图推拉优先走本地合成；5. 列出每段首尾帧、参考图、真实用户素材、起止状态、衔接条件、提示词和可测量验收指标；6. 模型长度、参考数、原生音频和互斥输入以当前路由模型实时能力为准，不得写死未经验证的上限。"
+					}
+				]
+			}
+		},
+		{
+			"id": "01900000-0000-7000-8000-000000000105",
+			"name": "分镜表与时长预算审计",
+			"doc": {
+				"nodes": [
+					{
+						"id": "bible",
+						"kind": "text",
+						"label": "全局设定与保留项",
+						"prompt": "把下面的剧本或梗概拆成“全局设定与保留项”表。目标总时长严格按 {{input.target_duration}} 秒规划。\n剧本/梗概：\n{{input.script}}\n表中必须锁定画幅、目标时长、视觉风格/配色、角色与声音映射、场景、道具、声音策略，以及用户已指定的台词、模型、参考素材和结局；不得静默改写，发现冲突要单独列出。每个反复出现的角色至少给三项稳定视觉锚点。"
+					},
+					{
+						"id": "shots",
+						"kind": "text",
+						"label": "预算与逐镜生产表",
+						"depends_on": [
+							"bible"
+						],
+						"prompt": "依据下一份全局设定生成“节奏与时长预算表”和“逐镜生产表”：\n{{bible.text}}\n规则：主镜头单镜默认 3–6 秒；中文对白按 3.5–4.5 字/秒、英文对白按 2.2–2.8 词/秒估算并给停顿留时间；每镜重新写明开场站位、视线和道具归属，不写“同上”；每镜只保留一个主要运镜；A/B 对比分支不计入成片时长。逐镜列必须包含：镜号、段落、时长、景别/机位/焦段/运镜、角色/场景/道具依赖、首帧提示词、运动提示词、原文台词、音效/BGM、建议模型能力。"
+					},
+					{
+						"id": "audit",
+						"kind": "text",
+						"label": "数学校验与定稿",
+						"depends_on": [
+							"shots"
+						],
+						"prompt": "独立审计下面三张制作表，并直接输出修正后的定稿：{{shots.text}}\n硬校验：1. 重算每个段落和主镜头总时长，排除 A/B 对比分支；2. 与 {{input.target_duration}} 秒不一致时说明精确差额，差额超过 2 秒必须重排镜头后再输出；3. 逐条检查台词是否能在镜头时长内读完、每镜是否 3–6 秒、每镜是否只有一个主运镜、角色/场景/道具依赖是否完整。最后只列通过项、失败项和仍需用户确认项，不编造已检查结果。"
+					}
+				]
+			}
+		},
+		{
+			"id": "01900000-0000-7000-8000-000000000106",
+			"name": "9:16 短剧三秒钩子样片",
+			"doc": {
+				"nodes": [
+					{
+						"id": "script",
+						"kind": "text",
+						"label": "15 秒四镜脚本",
+						"prompt": "围绕「{{input.topic}}」写一条 15 秒、9:16 竖屏短剧首集样片，固定 4 镜：第 1 镜 0–3 秒为冷开场钩子，第 2、3 镜各 4 秒完成两次升级，第 4 镜 4 秒在揭示未完成时硬切收尾。第一镜台词不超过 14 个中文字或 9 个英文词，删除背景铺垫；每 5 秒左右必须有地位变化、新信息或情绪升级。逐镜输出：起止秒数、景别与焦段、单一主运镜、角色站位与动作、可见情绪、台词、环境声/SFX、构图与连续性锚点。"
+					},
+					{
+						"id": "character_sheet",
+						"kind": "image",
+						"label": "核心角色三视图",
+						"depends_on": [
+							"script"
+						],
+						"prompt": "根据下面的 15 秒脚本制作核心角色定妆三视图：{{script.text}}\n画面放在干净浅灰无缝摄影棚背景中，均匀柔光，无戏剧性偏色；同一位角色按正面、3/4 侧面、背面排列，并附一个中性表情头像。锁定脸型、年龄阶段、发型轮廓、主服装颜色与材质、专属配饰五项不变量。不要文字、标志、水印或多余人物。",
+						"options": {
+							"aspect_ratio": "16:9",
+							"ai_refine": false
+						}
+					},
+					{
+						"id": "hook_keyframe",
+						"kind": "image",
+						"label": "三秒钩子首帧",
+						"depends_on": [
+							"script",
+							"character_sheet"
+						],
+						"prompt": "按脚本生成第 1 镜的 9:16 首帧：{{script.text}}\n使用角色三视图作为角色参考，保持脸型、年龄阶段、发型、服装和配饰一致。主体脸与关键道具放在画面上方约 70%，底部 22% 留空给后期字幕，不把任何文字、字幕、UI 或水印生成进画面。首帧只锁定冷开场的起幅，给接下来的单一主动作留出运动空间。",
+						"options": {
+							"aspect_ratio": "9:16",
+							"ai_refine": false,
+							"reference_assets": [
+								{
+									"asset_id": "{{character_sheet.asset_id}}",
+									"role": "character_turnaround",
+									"description": "核心角色定妆三视图"
+								}
+							]
+						}
+					},
+					{
+						"id": "hook_motion",
+						"kind": "video",
+						"label": "三秒钩子镜头",
+						"depends_on": [
+							"hook_keyframe"
+						],
+						"prompt": "从首帧开始生成 3 秒竖屏冷开场镜头：{{script.text}}\n只做第 1 镜的单一主动作和最多一种克制运镜；保持角色脸型、年龄阶段、发型、服装、场景、光向和道具归属不变。主体始终留在上方三分之二，底部字幕安全区干净。不要生成字幕、贴字、标志或水印，不生成可辨识人声；对白留给后期 TTS 与口型流程。",
+						"options": {
+							"aspect_ratio": "9:16",
+							"duration_s": 3,
+							"first_frame_asset_id": "{{hook_keyframe.asset_id}}",
+							"post_tts": true,
+							"ai_refine": false
+						}
+					}
+				]
+			}
+		},
+		{
+			"id": "01900000-0000-7000-8000-000000000107",
+			"name": "15 秒竖屏商业 UGC 四拍",
+			"doc": {
+				"nodes": [
+					{
+						"id": "brief",
+						"kind": "text",
+						"label": "商品简报与四拍脚本",
+						"prompt": "围绕「{{input.topic}}」写一条 15 秒 9:16 商业 UGC 四拍脚本，时长严格为 3 + 4 + 5 + 3 秒：1. 3 秒痛点/视觉钩子；2. 4 秒真实商品英雄揭示；3. 5 秒人物口播见证；4. 3 秒 CTA 收束。只使用用户当前简报里能确认的卖点，不得编造折扣、医疗功效、认证、参数、销量或评价。逐拍输出：画面、单一主运镜、景别/焦段、人物动作、口播原文、SFX/BGM 落点、字幕文案和必须保持的商品特征。"
+					},
+					{
+						"id": "hook_keyframe",
+						"kind": "image",
+						"label": "3 秒痛点首帧",
+						"depends_on": [
+							"brief"
+						],
+						"prompt": "依据四拍脚本生成第 1 拍 3 秒痛点钩子的 9:16 首帧：{{brief.text}}\n只表达一个人人都能立刻看懂的痛点或视觉矛盾，不先解释背景。主体和动作在上方 70%，底部 22% 留空；不要画内文字、字幕、品牌标志或水印。",
+						"options": {
+							"aspect_ratio": "9:16",
+							"ai_refine": false
+						}
+					},
+					{
+						"id": "hook_motion",
+						"kind": "video",
+						"label": "3 秒痛点镜头",
+						"depends_on": [
+							"hook_keyframe"
+						],
+						"prompt": "从首帧生成 3 秒痛点钩子镜头。只做一个清晰动作和一种克制运镜，突出开场的矛盾瞬间；人物、环境和光向连续，底部字幕安全区保持干净。不要生成字幕、画内文字、标志、水印或可辨识人声。",
+						"options": {
+							"aspect_ratio": "9:16",
+							"duration_s": 3,
+							"first_frame_asset_id": "{{hook_keyframe.asset_id}}",
+							"post_tts": true,
+							"ai_refine": false
+						}
+					},
+					{
+						"id": "product_keyframe",
+						"kind": "image",
+						"label": "4 秒商品英雄帧",
+						"depends_on": [
+							"brief"
+						],
+						"prompt": "依据四拍脚本生成第 2 拍商品英雄揭示的 9:16 首帧：{{brief.text}}\n严格使用用户提供的真实商品图，保留商品外观、颜色、结构、比例和已有标志，不新增包装、标签、配件或任何文字。只设计一种清楚的主视角和主运镜起点；主体在上方 70%，底部 22% 留空。",
+						"options": {
+							"aspect_ratio": "9:16",
+							"ai_refine": false,
+							"reference_assets": [
+								{
+									"asset_id": "{{input.product_asset_id}}",
+									"role": "prop",
+									"description": "用户提供的真实商品图"
+								}
+							]
+						}
+					},
+					{
+						"id": "product_motion",
+						"kind": "video",
+						"label": "4 秒商品揭示",
+						"depends_on": [
+							"product_keyframe"
+						],
+						"prompt": "从首帧生成 4 秒商品英雄镜头。商品只做一个可信的主展示动作和一种主运镜，不夸张变形、不改变结构、比例、颜色和已有标志，不凭空生成优惠或参数文字。底部 22% 保持干净，供后期字幕与 CTA 使用。",
+						"options": {
+							"aspect_ratio": "9:16",
+							"duration_s": 4,
+							"first_frame_asset_id": "{{product_keyframe.asset_id}}",
+							"post_tts": true,
+							"ai_refine": false
+						}
+					},
+					{
+						"id": "presenter_keyframe",
+						"kind": "image",
+						"label": "5 秒口播首帧",
+						"depends_on": [
+							"brief"
+						],
+						"prompt": "依据四拍脚本生成第 3 拍 5 秒人物口播的 9:16 首帧：{{brief.text}}\n一位口播者面对镜头，胸像或半身构图，表情自然可信，主体脸放在上方约 70%，底部 22% 留空；环境干净且有生活感。不要画内文字、字幕、品牌标志或水印，不要生成额外人物。",
+						"options": {
+							"aspect_ratio": "9:16",
+							"ai_refine": false
+						}
+					},
+					{
+						"id": "presenter_motion",
+						"kind": "video",
+						"label": "5 秒口播镜头",
+						"depends_on": [
+							"presenter_keyframe"
+						],
+						"prompt": "从首帧生成 5 秒口播镜头。人物面向镜头，完成一次自然手势和轻微点头，镜头只做一次很轻的推近或保持固定；脸部和服装稳定，底部字幕安全区干净。不要生成字幕、文字、标志、水印或可辨识人声，口播音频与口型由后期专用流程处理。",
+						"options": {
+							"aspect_ratio": "9:16",
+							"duration_s": 5,
+							"first_frame_asset_id": "{{presenter_keyframe.asset_id}}",
+							"post_tts": true,
+							"ai_refine": false
+						}
+					},
+					{
+						"id": "cta_keyframe",
+						"kind": "image",
+						"label": "3 秒 CTA 底图",
+						"depends_on": [
+							"brief"
+						],
+						"prompt": "依据四拍脚本生成第 4 拍 3 秒 CTA 的 9:16 干净底图：{{brief.text}}\n保留真实商品图和统一场景，在画面中央和底部 22% 留出可叠加准确文字的干净区域；不要把优惠、按钮、价格或任何文字画进图里，最终 CTA 文案由后期代码层叠加。",
+						"options": {
+							"aspect_ratio": "9:16",
+							"ai_refine": false,
+							"reference_assets": [
+								{
+									"asset_id": "{{input.product_asset_id}}",
+									"role": "prop",
+									"description": "用户提供的真实商品图"
+								}
+							]
+						}
+					},
+					{
+						"id": "cta_motion",
+						"kind": "video",
+						"label": "3 秒 CTA 镜头",
+						"depends_on": [
+							"cta_keyframe"
+						],
+						"prompt": "从首帧生成 3 秒 CTA 收束镜头。商品和场景保持稳定，只做一次轻微推近或静止停留，为后期字幕、按钮与品牌落版留白；不要在画面里生成文字、价格、logo 或水印，不要生成人声。",
+						"options": {
+							"aspect_ratio": "9:16",
+							"duration_s": 3,
+							"first_frame_asset_id": "{{cta_keyframe.asset_id}}",
+							"post_tts": true,
+							"ai_refine": false
+						}
+					},
+					{
+						"id": "edit_sheet",
+						"kind": "text",
+						"label": "15 秒剪辑单",
+						"depends_on": [
+							"brief",
+							"hook_motion",
+							"product_motion",
+							"presenter_motion",
+							"cta_motion"
+						],
+						"prompt": "根据简报 {{brief.text}} 和四段生成结果元数据（痛点 {{hook_motion.asset_id}}，商品 {{product_motion.asset_id}}，口播 {{presenter_motion.asset_id}}，CTA {{cta_motion.asset_id}}），输出 15 秒成片剪辑单。时间轴严格为 0–3 / 3–7 / 7–12 / 12–15 秒；列出每段的画面、口播、字幕、SFX 与 BGM 落点、底部安全区和商品一致性检查。所有卖点必须能在简报中找到依据，无法确认的宣称明确删除。不要声称已检查实际画面或声音。"
+					}
+				]
+			}
+		},
+		{
+			"id": "01900000-0000-7000-8000-000000000108",
+			"name": "动态漫 2.5D 单镜样片",
+			"doc": {
+				"nodes": [
+					{
+						"id": "art_brief",
+						"kind": "text",
+						"label": "美术与画格简报",
+						"prompt": "围绕「{{input.topic}}」设计一个 5 秒动态漫镜头。先锁定一位角色、一个场景、一项关键道具、统一画风与配色，并给出角色三项视觉不变量。输出可直接生图的角色设定描述、画格构图、开场状态、一个主要 2.5D 运动和环境动态。明确保持清晰 2D 赛璐璐/漫画线稿与手绘阴影，禁止写实漂移。"
+					},
+					{
+						"id": "turnaround",
+						"kind": "image",
+						"label": "角色定妆三视图",
+						"depends_on": [
+							"art_brief"
+						],
+						"prompt": "根据以下动态漫美术简报生成角色定妆三视图：{{art_brief.text}}\n干净浅灰摄影棚背景、均匀柔光，正面、3/4 侧面、背面三视图加中性头像；清晰 2D 动画赛璐璐线稿、统一线宽、干净平涂与手绘阴影，锁定发色、瞳色、服装纹样和配饰。不要写实照片质感、3D 塑料感、文字、标志或水印。",
+						"options": {
+							"aspect_ratio": "16:9",
+							"ai_refine": false
+						}
+					},
+					{
+						"id": "panel",
+						"kind": "image",
+						"label": "9:16 漫画主画格",
+						"depends_on": [
+							"art_brief",
+							"turnaround"
+						],
+						"prompt": "依据美术简报生成一帧 9:16 竖屏动态漫主画格：{{art_brief.text}}\n使用角色三视图锁定人物；保持同一画风、线宽、赛璐璐阴影、配色和服装纹样。主体位于上方三分之二，下部留出字幕安全区；为头发、衣摆、粒子或天气预留运动空间。画面内不要文字、对白框、标志或水印。",
+						"options": {
+							"aspect_ratio": "9:16",
+							"ai_refine": false,
+							"reference_assets": [
+								{
+									"asset_id": "{{turnaround.asset_id}}",
+									"role": "character_turnaround",
+									"description": "角色定妆三视图"
+								}
+							]
+						}
+					},
+					{
+						"id": "motion",
+						"kind": "video",
+						"label": "2.5D 镜头运动",
+						"depends_on": [
+							"panel"
+						],
+						"prompt": "从漫画主画格生成 5 秒 2.5D 动效镜头。严格保持清晰的 2D 赛璐璐/漫画线稿、统一线宽、平涂色块和手绘阴影，不得写实化、照片化或变成 3D 塑料质感。只使用一种主运镜（慢推、侧移或轻微视差），动作集中在头发、衣摆、粒子、雨雪或表情上；不要重画人物结构，不生成文字、对白框、标志或水印。",
+						"options": {
+							"aspect_ratio": "9:16",
+							"duration_s": 5,
+							"first_frame_asset_id": "{{panel.asset_id}}",
+							"post_tts": true,
+							"ai_refine": false
+						}
+					}
+				]
+			}
 		}
 	]
 }

@@ -3,6 +3,7 @@
 //! 默认只保留少量受控动作：工作区读写/Shell、数据库副本、作业编排与 Python 脚本。
 //! 数据库写入先落在隔离副本，合并前逐表校验并强制绑定当前作用域。
 //! 归档/删除/审阅/花费确认不暴露给 Agent。
+#![recursion_limit = "256"]
 
 mod process;
 mod python;
@@ -203,6 +204,7 @@ impl ToolRegistry {
             "shell" => self.run_shell(project_id, args),
             "query" => self.query_database(project_id, args),
             "config_resolve" => self.resolve_config(project_id, args),
+            "production_playbook" => production_playbook(args),
             "model_config_set" => {
                 let mut cleaned = args
                     .as_object()
@@ -212,7 +214,7 @@ impl ToolRegistry {
                 self.set_model_config(project_id, &Value::Object(cleaned))
             }
             other => Err(ToolError::InvalidArgs(format!(
-                "workspace action 不支持: {other}；可选 list/read/write/shell/query/config_resolve/model_config_set"
+                "workspace action 不支持: {other}；可选 list/read/write/shell/query/config_resolve/production_playbook/model_config_set"
             ))),
         }
     }
@@ -771,7 +773,7 @@ fn static_specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: "workspace".into(),
-            description: "当前工作空间的统一入口。action=query 用 table/columns/filters/order_by 做结构化读取，不接受 SQL；action=read/write/list 读写工作区文件；action=shell 在工作区运行受控 Shell；action=config_resolve 读取生效配置；action=model_config_set 修改模型路由。Shell 和 Python 会拿到一份隔离数据库副本，只有通过系统校验的改动才会合并。作用域由系统自动绑定。".into(),
+            description: "当前工作空间的统一入口。action=query 用 table/columns/filters/order_by 做结构化读取，不接受 SQL；action=read/write/list 读写工作区文件；action=shell 在工作区运行受控 Shell；action=config_resolve 读取生效配置；action=production_playbook 查询内置生产配方及其来源；action=model_config_set 修改模型路由。Shell 和 Python 会拿到一份隔离数据库副本，只有通过系统校验的改动才会合并。作用域由系统自动绑定。".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -784,6 +786,7 @@ fn static_specs() -> Vec<ToolSpec> {
                             "shell",
                             "query",
                             "config_resolve",
+                            "production_playbook",
                             "model_config_set"
                         ]
                     },
@@ -819,8 +822,8 @@ fn static_specs() -> Vec<ToolSpec> {
                     "descending": { "type": "boolean", "default": false },
                     "max_rows": { "type": "integer", "minimum": 1, "maximum": 500, "default": 100 },
                     "kind": { "type": "string" },
-                    "name": { "type": "string" },
-                    "role": { "type": "string", "enum": ["text", "image", "video", "vision", "asr", "audio"] },
+                    "name": { "type": "string", "description": "config_resolve 的资源名，或 production_playbook 的配方 id；生产配方不传 name 时返回目录摘要" },
+                    "role": { "type": "string", "enum": ["text", "image", "image_edit", "video", "vision", "asr", "audio"] },
                     "provider": { "type": "string" },
                     "base_url": { "type": "string" },
                     "model": { "type": "string" },
@@ -836,17 +839,35 @@ fn static_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "job".into(),
-            description: "作业统一入口。action=compile 编译提示词；action=create 创建并排队作业；action=update 修改指定作业并自动重新排队（运行中的旧执行会被取消，结果不会覆盖新版本）。图片/视频创建前会自动引用当前设定并细化提示词。所有供应商共用同一套参数（width/height/duration_s/fps/count/seed/negative/aspect_ratio/首尾帧素材等），并可选指定 provider/model；不指定时系统自动路由。系统会把统一参数转换成各供应商协议参数。作用域由系统自动绑定。".into(),
+            description: "作业统一入口。action=compile 编译提示词；action=create 创建并排队作业；action=update 修改指定作业并自动重新排队（运行中的旧执行会被取消，结果不会覆盖新版本）。图片/视频默认引用当前工程设定/风格卡/角色卡，并默认由文本模型按用户原始要求自动优化提示词（豆包式扩写，逐点保留主体/动作/场景/颜色/构图/风格/文字等要点）；可用 include_* 分别关闭引用、用 ai_refine=false 关闭优化。所有供应商共用同一套参数（width/height/duration_s/fps/count/seed/negative/aspect_ratio/首尾帧素材等），并可选指定 provider/model；不指定时系统自动路由。系统会把统一参数转换成各供应商协议参数。作用域由系统自动绑定。".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["create", "compile", "update"] },
                     "kind": { "type": "string", "enum": ["text", "image", "video", "audio", "asr", "vision", "other"] },
                     "prompt": { "type": "string" },
+                    "action": { "type": "string", "description": "画面/镜头动作（实例：主角缓慢回头，手指收紧）" },
+                    "camera": { "type": "string", "description": "镜头语言（景别、机位、焦段、构图）" },
+                    "lighting": { "type": "string", "description": "光线与色彩氛围" },
+                    "mood": { "type": "string", "description": "情绪基调" },
+                    "location": { "type": "string", "description": "场景环境" },
+                    "style": { "type": "string", "description": "画面风格" },
+                    "shot_id": { "type": "string", "description": "分镜镜号，如 ep01_s03" },
+                    "episode": { "type": "integer", "minimum": 1, "maximum": 10000, "description": "集数" },
+                    "scene_id": { "type": "string", "description": "场次 id，同一场次共享空间关系" },
+                    "shot_size": { "type": "string", "description": "景别，如 特写 / 中近景 / 远景" },
+                    "camera_move": { "type": "string", "description": "单镜运镜，如 缓慢推镜 / 固定 / 跟随" },
+                    "emotion": { "type": "string", "description": "本镜情绪" },
+                    "transition": { "type": "string", "description": "与下一镜的转场，如 硬切 / 匹配剪辑" },
+                    "shot_context": { "type": "string", "description": "本镜站位、构图和衔接约束；每镜重新写清，不要写“如前/仍然”" },
+                    "post_tts": { "type": "boolean", "default": false, "description": "台词后配音：开启后不把对白写进视频提示词，并要求画面只保留环境声/音效、不生成口型，适合 H3 避免伪语音" },
                     "provider": { "type": "string", "description": "可选：指定调用渠道（如 ark/minimax/bailian）；不填则系统自动路由" },
                     "model": { "type": "string", "description": "可选：指定模型 ID；不填则系统自动路由，指定时优先使用该模型，失败仍可按系统后备顺序降级" },
-                    "ai_refine": { "type": "boolean", "description": "是否在生成前让文本模型循环细化提示词；默认开启（局部重绘默认关闭）" },
-                    "refine_rounds": { "type": "integer", "minimum": 1, "maximum": 3, "default": 2 },
+                    "ai_refine": { "type": "boolean", "default": true, "description": "是否在生成前让文本模型按用户原始要求自动优化提示词；默认开启，图生图只基于编辑要求改写、不猜测底图内容" },
+                    "refine_rounds": { "type": "integer", "minimum": 1, "maximum": 3, "default": 2, "description": "自动提示词优化轮数；第 1 轮扩写，第 2 轮逐点查漏并润色" },
+                    "include_project_settings": { "type": "boolean", "default": true, "description": "图片/视频是否引用工程创作设定；默认引用，传 false 关闭；带 asset_id 的图生图默认不引用，显式 true 才补充" },
+                    "include_style_card": { "type": "boolean", "default": true, "description": "图片/视频是否引用工程或任务指定的风格卡；默认引用，传 false 关闭；图生图默认不引用，显式 true 才补充" },
+                    "include_character_cards": { "type": "boolean", "default": true, "description": "图片/视频是否引用工程或任务指定的角色卡；默认引用，传 false 关闭；图生图默认不引用，显式 true 才补充" },
                     "width": { "type": "integer", "minimum": 1, "maximum": 8192, "description": "统一输出宽度；各供应商自动转换尺寸/画幅/分辨率" },
                     "height": { "type": "integer", "minimum": 1, "maximum": 8192, "description": "统一输出高度；各供应商自动转换尺寸/画幅/分辨率" },
                     "count": { "type": "integer", "minimum": 1, "maximum": 64, "description": "统一生成数量；系统按供应商调用方式拆分" },
@@ -854,11 +875,27 @@ fn static_specs() -> Vec<ToolSpec> {
                     "fps": { "type": "integer", "minimum": 1, "maximum": 120, "description": "统一帧率" },
                     "seed": { "type": "integer", "minimum": 0, "maximum": 2147483647, "description": "统一随机种子；不支持的供应商自动忽略" },
                     "negative": { "type": "string", "description": "统一负面提示词；不支持负向词的供应商自动忽略" },
+                    "lora_name": { "type": "string", "description": "可选：本地 ComfyUI SD 图片生成/编辑挂载的 LoRA 文件名（放在 models/loras/ 下，如角色或人脸一致性 LoRA）" },
+                    "lora_strength": { "type": "number", "description": "可选：LoRA 强度，默认 0.8" },
                     "aspect_ratio": { "type": "string", "description": "统一画幅，如 16:9 / 9:16 / 1:1；未填 width/height 时系统据此换算尺寸与比例" },
                     "first_frame_asset_id": { "type": "string", "description": "视频首帧素材 ID（可传图片或视频，系统自动抽帧/转换）" },
                     "last_frame_asset_id": { "type": "string", "description": "视频末帧素材 ID（可传图片或视频，系统自动抽帧/转换）" },
                     "asset_id": { "type": "string", "description": "参考底图/输入素材 ID（图片编辑、视觉/转写等）" },
                     "mask_asset_id": { "type": "string", "description": "局部重绘遮罩素材 ID（不支持的模型会明确报错）" },
+                    "reference_asset_ids": { "type": "array", "items": { "type": "string" }, "description": "多参考图素材 ID 列表；与首尾帧互斥。提示词会自动按“图1/图2”编号，按 provider 能力发送" },
+                    "reference_assets": {
+                        "type": "array",
+                        "description": "带职责的多参考图：例如脸锁/角色三视图/场景/道具/风格",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "asset_id": { "type": "string" },
+                                "role": { "type": "string", "description": "base / character_turnaround / character_reference / scene / prop / style / reference" },
+                                "description": { "type": "string", "description": "这张参考图的用途说明" }
+                            },
+                            "required": ["asset_id"]
+                        }
+                    },
                     "generate_audio": { "type": "boolean", "description": "统一视频是否生成音频；不支持的供应商自动忽略" },
                     "watermark": { "type": "boolean", "description": "统一水印开关，默认关闭；系统映射到各家水印字段" },
                     "prompt_extend": { "type": "boolean", "description": "统一提示词改写开关；不支持的供应商自动忽略" },
@@ -965,7 +1002,91 @@ fn apply_canonical_job_args(args: &Value, input: &mut Map<String, Value>) -> Res
             input.insert(key.into(), json!(value));
         }
     }
-    for key in ["generate_audio", "watermark", "prompt_extend"] {
+    if let Some(episode) = optional_u64_arg(args, "episode", 1, 10_000)? {
+        input.insert("episode".into(), json!(episode));
+    }
+    for key in [
+        "action",
+        "camera",
+        "lighting",
+        "mood",
+        "location",
+        "style",
+        "shot_id",
+        "scene_id",
+        "shot_size",
+        "camera_move",
+        "emotion",
+        "transition",
+        "shot_context",
+    ] {
+        if let Some(value) = optional_string_arg(args, key)? {
+            input.insert(key.into(), json!(value));
+        }
+    }
+    if let Some(value) = args.get("reference_asset_ids") {
+        match value {
+            Value::Null => {}
+            Value::Array(items) => {
+                let mut ids = Vec::new();
+                for item in items {
+                    let id = item
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                        .ok_or_else(|| {
+                            ToolError::InvalidArgs(
+                                "reference_asset_ids 必须是素材 ID 字符串数组".into(),
+                            )
+                        })?;
+                    ids.push(id.to_string());
+                }
+                input.insert("reference_asset_ids".into(), json!(ids));
+            }
+            Value::String(raw) if !raw.trim().is_empty() => {
+                input.insert("reference_asset_ids".into(), json!(raw.trim()));
+            }
+            _ => {
+                return Err(ToolError::InvalidArgs(
+                    "reference_asset_ids 必须是素材 ID 字符串数组".into(),
+                ))
+            }
+        }
+    }
+    if let Some(value) = args.get("reference_assets") {
+        match value {
+            Value::Null => {}
+            Value::Array(items) => {
+                for item in items {
+                    let valid = item
+                        .get("asset_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .is_some_and(|id| !id.is_empty());
+                    if !valid || !item.is_object() {
+                        return Err(ToolError::InvalidArgs(
+                            "reference_assets 每项必须是含 asset_id 的对象".into(),
+                        ));
+                    }
+                }
+                input.insert("reference_assets".into(), value.clone());
+            }
+            _ => {
+                return Err(ToolError::InvalidArgs(
+                    "reference_assets 必须是对象数组".into(),
+                ))
+            }
+        }
+    }
+    for key in [
+        "generate_audio",
+        "watermark",
+        "prompt_extend",
+        "post_tts",
+        "include_project_settings",
+        "include_style_card",
+        "include_character_cards",
+    ] {
         if let Some(value) = optional_bool_arg(args, key)? {
             input.insert(key.into(), json!(value));
         }
@@ -1076,6 +1197,10 @@ fn correct_call_example(tool: &str, action: Option<&str>) -> String {
             "kind": "models",
             "name": "text"
         }),
+        ("workspace", Some("production_playbook")) => json!({
+            "action": "production_playbook",
+            "name": "commerce-ugc-15s"
+        }),
         ("workspace", Some("model_config_set")) => json!({
             "action": "model_config_set",
             "role": "text",
@@ -1124,6 +1249,64 @@ fn correct_call_example(tool: &str, action: Option<&str>) -> String {
         _ => json!({"action": "list", "path": ""}),
     };
     example.to_string()
+}
+
+fn production_playbook(args: &Value) -> Result<Value, ToolError> {
+    let catalog = sdw_app::playbooks::production_catalog();
+    let name = match args.get("name") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_str()
+                .ok_or_else(|| ToolError::InvalidArgs("name 必须是字符串".into()))?
+                .trim(),
+        )
+        .filter(|name| !name.is_empty()),
+    };
+    if let Some(name) = name {
+        let playbook = catalog.find(name).ok_or_else(|| {
+            let available = catalog
+                .playbooks
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            ToolError::InvalidArgs(format!("未知生产配方: {name}；可选 {available}"))
+        })?;
+        let sources = catalog
+            .sources
+            .iter()
+            .filter(|source| playbook.source_ids.contains(&source.id))
+            .cloned()
+            .collect::<Vec<_>>();
+        return Ok(json!({
+            "playbook": playbook,
+            "sources": sources,
+        }));
+    }
+
+    let playbooks = catalog
+        .playbooks
+        .iter()
+        .map(|playbook| {
+            json!({
+                "id": playbook.id,
+                "title": playbook.title,
+                "category": playbook.category,
+                "source_ids": playbook.source_ids,
+                "summary": playbook.summary,
+                "target": playbook.target,
+                "workflow_id": playbook.workflow_id,
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(json!({
+        "version": catalog.version,
+        "sources": catalog.sources,
+        "camera_grammar": catalog.camera_grammar,
+        "pacing_defaults": catalog.pacing_defaults,
+        "playbooks": playbooks,
+    }))
 }
 
 fn row_model_config_value(columns: &[String], row: &[Value]) -> Option<Value> {
@@ -1227,7 +1410,9 @@ fn model_config_available_with(
     if let Some(availability) = availability {
         return availability.configured_available(&provider, &base_url, &model, key_env);
     }
-    if let Some(name) = key_env {
+    let local_workflow_provider =
+        matches!(provider.as_str(), "comfyui" | "comfy_local" | "h3_local");
+    if let Some(name) = key_env.filter(|_| !local_workflow_provider) {
         if !std::env::var(name)
             .map(|value| !value.trim().is_empty())
             .unwrap_or(false)
@@ -1383,7 +1568,15 @@ fn required_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, ToolError> {
         .ok_or_else(|| ToolError::InvalidArgs(format!("缺少 {key}")))
 }
 
-const MODEL_ROLES: &[&str] = &["text", "image", "video", "vision", "asr", "audio"];
+const MODEL_ROLES: &[&str] = &[
+    "text",
+    "image",
+    "image_edit",
+    "video",
+    "vision",
+    "asr",
+    "audio",
+];
 
 fn is_secret_model_field(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
@@ -1602,6 +1795,15 @@ mod tests {
                 .is_some_and(|properties| properties.contains_key("project_id"));
             assert!(!exposes_project_id, "{} 不应暴露 project_id", spec.name);
         }
+        let workspace = static_specs()
+            .into_iter()
+            .find(|spec| spec.name == "workspace")
+            .unwrap();
+        assert!(workspace.parameters["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|value| value == "production_playbook"));
     }
 
     #[test]
@@ -1642,6 +1844,29 @@ mod tests {
             &json!({"action": "create"}),
         );
         assert!(missing.to_string().contains("\"kind\":\"image\""));
+    }
+
+    #[test]
+    fn production_playbooks_are_queryable_without_spending() {
+        let summary = production_playbook(&json!({})).unwrap();
+        assert_eq!(summary["version"], 1);
+        assert_eq!(summary["playbooks"].as_array().unwrap().len(), 7);
+        assert!(summary["pacing_defaults"]["zh_chars_per_sec_min"].is_number());
+        assert!(summary["playbooks"][0].get("stages").is_none());
+
+        let detail = production_playbook(&json!({"name": "commerce-ugc-15s"})).unwrap();
+        assert_eq!(detail["playbook"]["target"]["exact_duration_s"], 15.0);
+        assert_eq!(detail["playbook"]["beats"].as_array().unwrap().len(), 4);
+        assert!(detail["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|source| source["license_scope"]
+                .as_str()
+                .is_some_and(|scope| !scope.trim().is_empty())));
+
+        assert!(production_playbook(&json!({"name": "missing"})).is_err());
+        assert!(production_playbook(&json!({"name": 42})).is_err());
     }
 
     #[test]
@@ -1915,5 +2140,45 @@ mod tests {
         assert!(apply_canonical_job_args(&json!({"aspect_ratio": "wide"}), &mut input).is_err());
         assert!(apply_canonical_job_args(&json!({"duration_s": 0.0}), &mut input).is_err());
         assert!(apply_canonical_job_args(&json!({"watermark": "yes"}), &mut input).is_err());
+    }
+    #[test]
+    fn canonical_job_args_accept_shot_fields_references_and_post_tts() {
+        let mut input = Map::new();
+        apply_canonical_job_args(
+            &json!({
+                "shot_id": "ep01_s03",
+                "episode": 1,
+                "scene_id": "rooftop",
+                "shot_size": "中近景",
+                "camera_move": "缓慢推镜",
+                "emotion": "紧张",
+                "transition": "硬切",
+                "shot_context": "女主在画面左侧，天台边缘在右后方",
+                "post_tts": true,
+                "reference_asset_ids": ["asset-a", "asset-b"],
+                "reference_assets": [{"asset_id": "asset-c", "role": "scene", "description": "雨夜天台"}]
+            }),
+            &mut input,
+        )
+        .unwrap();
+        let input = Value::Object(input);
+        assert_eq!(input["shot_id"], "ep01_s03");
+        assert_eq!(input["episode"], 1);
+        assert_eq!(input["shot_size"], "中近景");
+        assert_eq!(input["camera_move"], "缓慢推镜");
+        assert_eq!(input["post_tts"], true);
+        assert_eq!(input["reference_asset_ids"][1], "asset-b");
+        assert_eq!(input["reference_assets"][0]["role"], "scene");
+
+        let mut input = Map::new();
+        assert!(
+            apply_canonical_job_args(&json!({"reference_asset_ids": [123]}), &mut input).is_err()
+        );
+        let mut input = Map::new();
+        assert!(apply_canonical_job_args(
+            &json!({"reference_assets": [{"role": "scene"}]}),
+            &mut input
+        )
+        .is_err());
     }
 }

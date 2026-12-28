@@ -63,6 +63,12 @@ pub const PROVIDERS: [ProviderDefinition; 4] = [
                 note: "百炼轻量文本模型",
             },
             DefaultModel {
+                id: "qwen3-vl-plus",
+                model_type: "vision",
+                call_method: "chat_completions",
+                note: "百炼视觉理解模型（带图提示词优化/审阅检查）",
+            },
+            DefaultModel {
                 id: "qwen-image-2.0",
                 model_type: "image",
                 call_method: "images_generations",

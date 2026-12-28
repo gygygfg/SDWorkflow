@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 
+import { configApi } from "../../shared/api/config";
 import { assetsApi } from "../../shared/api/projects";
 import { jobsApi } from "../../shared/api/jobs";
 import type { Asset } from "../../shared/api/types";
@@ -101,13 +102,13 @@ const FIELDS: FieldDef[] = [
 	},
 	{
 		key: "ai_refine",
-		label: "AI 细化",
+		label: "AI 自动优化",
 		kind: "boolean",
 		media: "image",
 	},
 	{
 		key: "ai_refine_rounds",
-		label: "细化轮数",
+		label: "优化轮数",
 		kind: "number",
 		min: 1,
 		max: 10,
@@ -150,17 +151,15 @@ const FIELDS: FieldDef[] = [
 	},
 	{
 		key: "provider",
-		label: "调用渠道（沿用首次生成）",
+		label: "调用渠道（留空沿用首次生成）",
 		kind: "text",
-		placeholder: "沿用首次生成模型",
-		readOnly: true,
+		placeholder: "沿用首次生成",
 	},
 	{
 		key: "model",
-		label: "调用模型（沿用首次生成）",
+		label: "调用模型（留空沿用首次生成）",
 		kind: "text",
-		placeholder: "沿用首次生成模型",
-		readOnly: true,
+		placeholder: "沿用首次生成",
 	},
 	{
 		key: "style_id",
@@ -461,6 +460,61 @@ export function ReviewReworkDialog({
 		() => FIELDS.filter((field) => fieldVisible(field, kinds)),
 		[kinds],
 	);
+	const providerCatalog = useQuery({
+		queryKey: ["provider-catalog"],
+		queryFn: async () => (await configApi.providerCatalog()).data,
+		staleTime: 5 * 60_000,
+	});
+	const modelChoices = useMemo(() => {
+		const targetTypes = new Set<string>();
+		if (kinds.has("image")) targetTypes.add("image");
+		if (kinds.has("video")) targetTypes.add("video");
+		if (targetTypes.size === 0) return [];
+		const seen = new Set<string>();
+		const choices: Array<{
+			provider: string;
+			providerName: string;
+			model: string;
+			label: string;
+			detail: string;
+		}> = [];
+		for (const provider of providerCatalog.data?.providers ?? []) {
+			for (const model of provider.models) {
+				if (
+					!targetTypes.has(model.model_type) ||
+					model.needs_review ||
+					model.available === false
+				) {
+					continue;
+				}
+				const key = `${provider.id}:${model.id}`;
+				if (seen.has(key)) continue;
+				seen.add(key);
+				const note =
+					provider.default_models.find((item) => item.id === model.id)?.note ??
+					model.reason;
+				const detail = `${model.available === true ? "实测可用" : ""}${model.available === true && note ? " · " : ""}${note ?? ""}`;
+				choices.push({
+					provider: provider.id,
+					providerName: provider.name,
+					model: model.id,
+					label: `${provider.name} · ${model.id}${detail ? ` · ${detail}` : ""}`,
+					detail,
+				});
+			}
+		}
+		return choices;
+	}, [kinds, providerCatalog.data]);
+	const providerChoices = useMemo(() => {
+		const seen = new Map<string, string>();
+		for (const provider of providerCatalog.data?.providers ?? []) {
+			seen.set(provider.id, provider.name);
+		}
+		for (const choice of modelChoices) {
+			if (!seen.has(choice.provider)) seen.set(choice.provider, choice.providerName);
+		}
+		return [...seen.entries()].map(([id, name]) => ({ id, name }));
+	}, [modelChoices, providerCatalog.data]);
 	const labels = useQuery({
 		queryKey: ["asset-labels", activeAsset?.id],
 		enabled: !!activeAsset?.id,
@@ -575,6 +629,12 @@ export function ReviewReworkDialog({
 		}
 	};
 
+	const selectedProvider = (values.provider ?? "").trim();
+	const currentModel = (values.model ?? "").trim();
+	const visibleModelChoices = selectedProvider
+		? modelChoices.filter((choice) => choice.provider === selectedProvider)
+		: modelChoices;
+
 	const names = activeAssets
 		.slice(0, 3)
 		.map((asset) => asset.rel_path.split(/[\\/]/).pop() || asset.id)
@@ -671,7 +731,87 @@ export function ReviewReworkDialog({
 						{fields.map((field) => (
 							<label className="job-field" key={field.key}>
 								<span className="job-field-label">{field.label}</span>
-								{field.kind === "boolean" ? (
+								{field.key === "provider" ? (
+									<select
+										data-testid="review-rework-provider"
+										value={values.provider ?? ""}
+										onChange={(event) => {
+											const nextProvider = event.target.value;
+											setValues((current) => {
+												if (!nextProvider) {
+													return { ...current, provider: "" };
+												}
+												const model = (current.model ?? "").trim();
+												const options = modelChoices.filter(
+													(choice) => choice.provider === nextProvider,
+												);
+												const compatible =
+													model && options.some((choice) => choice.model === model);
+												return {
+													...current,
+													provider: nextProvider,
+													model: compatible
+														? model
+														: (options[0]?.model ?? ""),
+												};
+											});
+										}}
+									>
+										<option value="">沿用首次生成</option>
+										{providerChoices.map((provider) => (
+											<option key={provider.id} value={provider.id}>
+												{provider.name}（{provider.id}）
+											</option>
+										))}
+										{selectedProvider &&
+										!providerChoices.some((provider) => provider.id === selectedProvider) ? (
+											<option value={selectedProvider}>{selectedProvider}</option>
+										) : null}
+									</select>
+								) : field.key === "model" ? (
+									<select
+										data-testid="review-rework-model"
+										value={values.model ?? ""}
+										onChange={(event) => {
+											const nextModel = event.target.value;
+											setValues((current) => {
+												if (!nextModel) return { ...current, model: "" };
+												const provider = (current.provider ?? "").trim();
+												const choice =
+													modelChoices.find(
+														(item) =>
+															item.model === nextModel &&
+															(!provider || item.provider === provider),
+													) ?? modelChoices.find((item) => item.model === nextModel);
+												return {
+													...current,
+													model: nextModel,
+													...(choice && !provider
+														? { provider: choice.provider }
+														: {}),
+												};
+											});
+										}}
+									>
+										<option value="">沿用首次生成</option>
+										{visibleModelChoices.map((choice) => (
+											<option
+												key={`${choice.provider}:${choice.model}`}
+												value={choice.model}
+											>
+												{selectedProvider
+													? `${choice.model}${choice.detail ? ` · ${choice.detail}` : ""}`
+													: choice.label}
+											</option>
+										))}
+										{currentModel &&
+										!visibleModelChoices.some(
+											(choice) => choice.model === currentModel,
+										) ? (
+											<option value={currentModel}>{currentModel}</option>
+										) : null}
+									</select>
+								) : field.kind === "boolean" ? (
 									<select
 										data-testid={`review-rework-${field.key}`}
 										value={values[field.key] ?? ""}

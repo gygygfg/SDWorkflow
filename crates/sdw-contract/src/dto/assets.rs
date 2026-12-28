@@ -38,9 +38,38 @@ impl From<&sdw_domain::asset::AssetLabel> for AssetLabelResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct VideoShotEvidenceResponse {
+    /// 进入统计的灰度抽样帧数量。
+    pub sampled_frames: u32,
+    pub sample_interval_s: f64,
+    /// 抽样帧平均亮度，范围 0–255。
+    pub mean_luma: f64,
+    /// 相邻帧平均绝对亮度差，范围 0–255。
+    pub mean_frame_diff: f64,
+    /// 相邻帧中变化超过阈值的像素比例，范围 0–1。
+    pub changed_pixel_ratio: f64,
+    /// 相邻帧几乎不变的帧对比例，范围 0–1。
+    pub freeze_ratio: f64,
+    /// 全局平移速率，按画面宽度/高度的百分比每秒计；符号表示方向。
+    pub global_shift_x_pct_per_s: f64,
+    pub global_shift_y_pct_per_s: f64,
+    pub motion_hint: VideoMotionHintResponse,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoMotionHintResponse {
+    InsufficientSamples,
+    Frozen,
+    GlobalShift,
+    Moving,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct VideoShotResponse {
     pub start_s: f64,
     pub end_s: f64,
+    pub evidence: Option<VideoShotEvidenceResponse>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -48,6 +77,7 @@ pub struct VideoShotsResponse {
     pub asset_id: sdw_domain::ids::AssetId,
     pub duration_s: f64,
     pub shots: Vec<VideoShotResponse>,
+    pub evidence_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]

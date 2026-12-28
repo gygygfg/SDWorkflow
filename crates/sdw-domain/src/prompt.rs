@@ -74,8 +74,28 @@ pub struct PromptCharacter {
     pub wardrobe: String,
     #[serde(default)]
     pub consistency: String,
+    /// 角色专属禁止项，编译时并入负面词，避免不同角色串脸/串服装。
+    #[serde(default)]
+    pub negative: String,
+    /// 该角色绑定的参考图编号（如 `图2`、`图3`），与请求里实际发送的参考图顺序一致。
+    #[serde(default)]
+    pub reference_labels: Vec<String>,
     #[serde(default)]
     pub turnaround_asset_ids: Vec<AssetId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct PromptReference {
+    /// 画面提示词里的编号，如 `图1` / `图2`。
+    #[serde(default)]
+    pub label: String,
+    /// 参考素材承担的职责：base / character_turnaround / character_reference / scene / prop / style / reference。
+    #[serde(default)]
+    pub role: String,
+    /// 可选的简短说明（角色名、场景名等），帮助模型知道每张图的用途。
+    #[serde(default)]
+    pub description: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,6 +124,27 @@ pub struct PromptRequest {
     pub location: String,
     #[serde(default)]
     pub style: String,
+    /// 单镜结构化字段：与短剧分镜 CSV 对齐。
+    #[serde(default)]
+    pub shot_id: String,
+    #[serde(default, alias = "ep")]
+    pub episode: Option<u32>,
+    #[serde(default)]
+    pub scene_id: String,
+    #[serde(default)]
+    pub shot_size: String,
+    #[serde(default)]
+    pub camera_move: String,
+    #[serde(default)]
+    pub emotion: String,
+    #[serde(default)]
+    pub transition: String,
+    /// 本镜构图/站位/动作衔接约束（不要写“如前”，每镜重新说明站位）。
+    #[serde(default)]
+    pub shot_context: String,
+    /// 实际随请求发送的参考图编号与职责，用于让模型按“图1/图2”分工引用。
+    #[serde(default)]
+    pub references: Vec<PromptReference>,
     #[serde(default)]
     pub characters: Vec<PromptCharacter>,
     #[serde(default)]
@@ -114,9 +155,12 @@ pub struct PromptRequest {
     pub duration_ms: Option<u64>,
     #[serde(default)]
     pub aspect_ratio: String,
+    /// 台词后配音：开启后不把对白写进视频提示词，只保留画面与环境声/音效。
+    #[serde(default)]
+    pub post_tts: bool,
     #[serde(default)]
     pub max_chars: Option<usize>,
-    /// 工程创作脚手架；提供后编译结果会自动带上题材、世界、角色、场景、镜头等细节。
+    /// 工程创作脚手架；提供后编译结果只抽取视觉设定、角色、场景和镜头细节。
     #[serde(default)]
     pub project: Option<ProjectCreative>,
 }
@@ -128,6 +172,7 @@ pub enum PromptSectionKey {
     Subject,
     Action,
     Creative,
+    Shot,
     Location,
     Scene,
     Lighting,
@@ -135,9 +180,11 @@ pub enum PromptSectionKey {
     Mood,
     Style,
     Characters,
+    References,
     Dialogue,
     Audio,
     Constraints,
+    Parameters,
     Quality,
 }
 
@@ -194,13 +241,14 @@ pub fn compile(request: &PromptRequest) -> Result<PromptPlan, DomainError> {
     let zh = request.language.is_zh();
     let mut sections = Vec::new();
     push(&mut sections, PromptSectionKey::Subject, subject);
-    if let Some(creative) = project {
-        let text = render_creative(creative, zh);
-        push_optional(&mut sections, PromptSectionKey::Creative, &text);
-    }
+    push_optional(
+        &mut sections,
+        PromptSectionKey::Shot,
+        &render_shot(request, zh),
+    );
     push_optional(&mut sections, PromptSectionKey::Action, &request.action);
 
-    let location = request.location.trim().to_string();
+    let mut location = request.location.trim().to_string();
     let mut lighting = request.lighting.trim().to_string();
     let mut camera = request.camera.trim().to_string();
     let mut mood = request.mood.trim().to_string();
@@ -208,6 +256,14 @@ pub fn compile(request: &PromptRequest) -> Result<PromptPlan, DomainError> {
     let mut negative = request.negative.clone();
 
     if let Some(creative) = project {
+        location = join_parts(
+            [
+                location.as_str(),
+                creative.era.as_str(),
+                creative.region.as_str(),
+            ],
+            zh,
+        );
         let lighting_parts = join_parts(
             [
                 creative.lighting.as_str(),
@@ -221,20 +277,19 @@ pub fn compile(request: &PromptRequest) -> Result<PromptPlan, DomainError> {
             [
                 creative.camera_language.as_str(),
                 creative.composition.as_str(),
-                creative.aspect_ratio.as_str(),
             ],
             zh,
         );
         camera = join_parts([camera.as_str(), camera_parts.as_str()], zh);
-        mood = join_parts(
+        mood = join_parts([mood.as_str(), creative.tone.as_str()], zh);
+        style = join_parts(
             [
-                mood.as_str(),
-                creative.tone.as_str(),
-                creative.mood_curve.as_str(),
+                style.as_str(),
+                creative.visual_style.as_str(),
+                creative.keywords.join("、").as_str(),
             ],
             zh,
         );
-        style = join_parts([style.as_str(), creative.visual_style.as_str()], zh);
         if !creative.negative.trim().is_empty() {
             negative.push(creative.negative.clone());
         }
@@ -252,16 +307,35 @@ pub fn compile(request: &PromptRequest) -> Result<PromptPlan, DomainError> {
 
     let characters = render_characters(&request.characters, zh);
     push_optional(&mut sections, PromptSectionKey::Characters, &characters);
+    for character in &request.characters {
+        if !character.negative.trim().is_empty() {
+            negative.push(character.negative.clone());
+        }
+    }
 
-    let dialogue = render_dialogue(&request.dialogue, zh);
-    push_optional(&mut sections, PromptSectionKey::Dialogue, &dialogue);
+    push_optional(
+        &mut sections,
+        PromptSectionKey::References,
+        &render_references(&request.references, zh),
+    );
+
+    if !request.post_tts {
+        let dialogue = render_dialogue(&request.dialogue, zh);
+        push_optional(&mut sections, PromptSectionKey::Dialogue, &dialogue);
+    }
 
     if let Some(creative) = project {
-        let audio = render_audio(creative, zh);
+        let audio = render_audio(creative, zh, request.post_tts);
         push_optional(&mut sections, PromptSectionKey::Audio, &audio);
         let constraints = render_constraints(creative, zh);
         push_optional(&mut sections, PromptSectionKey::Constraints, &constraints);
     }
+
+    push_optional(
+        &mut sections,
+        PromptSectionKey::Parameters,
+        &render_parameters(request, project, zh),
+    );
 
     let quality = if zh {
         "高细节，材质清晰，构图稳定，主体一致"
@@ -310,75 +384,37 @@ fn join_parts<'a>(parts: impl IntoIterator<Item = &'a str>, zh: bool) -> String 
         .join(if zh { "；" } else { "; " })
 }
 
-fn render_creative(creative: &ProjectCreative, zh: bool) -> String {
+fn render_shot(request: &PromptRequest, zh: bool) -> String {
     let mut parts = Vec::new();
-    let labels = if zh {
-        [
-            ("题材", creative.genre.as_str()),
-            ("一句话故事", creative.logline.as_str()),
-            ("故事前提", creative.premise.as_str()),
-            ("主题", creative.theme.as_str()),
-            ("情绪基调", creative.tone.as_str()),
-            ("目标受众", creative.audience.as_str()),
-            ("时代", creative.era.as_str()),
-            ("地域/文化", creative.region.as_str()),
-            ("世界观规则", creative.world_rules.as_str()),
-            ("核心冲突", creative.conflict.as_str()),
-            ("叙事结构", creative.structure.as_str()),
-            ("情绪曲线", creative.mood_curve.as_str()),
-            ("叙事节奏", creative.pacing.as_str()),
-            ("目标时长", creative.target_duration.as_str()),
-            ("语言", creative.language.as_str()),
-            ("人物关系与弧光", creative.cast.as_str()),
-            ("参考作品", creative.references.as_str()),
-            ("补充说明", creative.notes.as_str()),
-        ]
-    } else {
-        [
-            ("genre", creative.genre.as_str()),
-            ("logline", creative.logline.as_str()),
-            ("premise", creative.premise.as_str()),
-            ("theme", creative.theme.as_str()),
-            ("tone", creative.tone.as_str()),
-            ("audience", creative.audience.as_str()),
-            ("era", creative.era.as_str()),
-            ("region/culture", creative.region.as_str()),
-            ("world rules", creative.world_rules.as_str()),
-            ("core conflict", creative.conflict.as_str()),
-            ("structure", creative.structure.as_str()),
-            ("mood curve", creative.mood_curve.as_str()),
-            ("pacing", creative.pacing.as_str()),
-            ("target duration", creative.target_duration.as_str()),
-            ("language", creative.language.as_str()),
-            ("relationships/arcs", creative.cast.as_str()),
-            ("references", creative.references.as_str()),
-            ("notes", creative.notes.as_str()),
-        ]
-    };
-    for (label, value) in labels {
-        if !value.trim().is_empty() {
-            parts.push(format!(
-                "{label}{}{}",
-                if zh { "：" } else { ": " },
-                value.trim()
-            ));
+    let mut push_labeled = |label: &str, value: &str| {
+        let value = value.trim();
+        if !value.is_empty() {
+            parts.push(format!("{label}{}{value}", if zh { "：" } else { ": " }));
         }
+    };
+    push_labeled(if zh { "镜号" } else { "shot" }, &request.shot_id);
+    if let Some(episode) = request.episode {
+        push_labeled(if zh { "集数" } else { "ep" }, &episode.to_string());
     }
-    if !creative.keywords.is_empty() {
-        let label = if zh { "关键词" } else { "keywords" };
-        parts.push(format!(
-            "{label}{}{}",
-            if zh { "：" } else { ": " },
-            creative.keywords.join(if zh { "、" } else { ", " })
-        ));
-    }
+    push_labeled(if zh { "场次" } else { "scene" }, &request.scene_id);
+    push_labeled(if zh { "景别" } else { "shot size" }, &request.shot_size);
+    push_labeled(
+        if zh { "运镜" } else { "camera move" },
+        &request.camera_move,
+    );
+    push_labeled(if zh { "情绪" } else { "emotion" }, &request.emotion);
+    push_labeled(if zh { "转场" } else { "transition" }, &request.transition);
+    push_labeled(
+        if zh { "镜头约束" } else { "shot context" },
+        &request.shot_context,
+    );
     parts.join(if zh { "；" } else { "; " })
 }
 
 fn render_scene(creative: &ProjectCreative, zh: bool) -> String {
     let mut parts = Vec::new();
     if !creative.scenes.is_empty() {
-        let label = if zh { "场景清单" } else { "scenes" };
+        let label = if zh { "场景" } else { "scenes" };
         parts.push(format!(
             "{label}{}{}",
             if zh { "：" } else { ": " },
@@ -402,7 +438,7 @@ fn render_scene(creative: &ProjectCreative, zh: bool) -> String {
     parts.join(if zh { "；" } else { "; " })
 }
 
-fn render_audio(creative: &ProjectCreative, zh: bool) -> String {
+fn render_audio(creative: &ProjectCreative, zh: bool, post_tts: bool) -> String {
     let mut parts = Vec::new();
     if !creative.sound.trim().is_empty() {
         parts.push(format!(
@@ -415,7 +451,7 @@ fn render_audio(creative: &ProjectCreative, zh: bool) -> String {
             creative.sound.trim()
         ));
     }
-    if !creative.dialogue_style.trim().is_empty() {
+    if !post_tts && !creative.dialogue_style.trim().is_empty() {
         parts.push(format!(
             "{}{}",
             if zh {
@@ -448,18 +484,56 @@ fn render_constraints(creative: &ProjectCreative, zh: bool) -> String {
     parts.join(if zh { "；" } else { "; " })
 }
 
-/// 供模型细化提示词时使用的中文创作设定摘要。
+/// 供模型细化提示词时使用的视觉设定摘要：只包含会改变画面的字段，
+/// 不把受众、叙事结构、人物弧光等非视觉信息带进生图/生视频提示词。
 pub fn render_project_context(creative: &ProjectCreative) -> String {
-    [
-        render_creative(creative, true),
-        render_scene(creative, true),
-        render_audio(creative, true),
-        render_constraints(creative, true),
-    ]
-    .into_iter()
-    .filter(|part| !part.trim().is_empty())
-    .collect::<Vec<_>>()
-    .join("\n")
+    let mut parts = Vec::new();
+    let mut push_labeled = |label: &str, value: &str| {
+        let value = value.trim();
+        if !value.is_empty() {
+            parts.push(format!("{label}：{value}"));
+        }
+    };
+    push_labeled("画风", &creative.visual_style);
+    push_labeled(
+        "光线与色彩",
+        &join_parts(
+            [
+                creative.lighting.as_str(),
+                creative.color_palette.as_str(),
+                creative.texture.as_str(),
+            ],
+            true,
+        ),
+    );
+    push_labeled(
+        "镜头语言",
+        &join_parts(
+            [
+                creative.camera_language.as_str(),
+                creative.composition.as_str(),
+            ],
+            true,
+        ),
+    );
+    push_labeled("气质", &creative.tone);
+    push_labeled(
+        "时代与地域",
+        &join_parts([creative.era.as_str(), creative.region.as_str()], true),
+    );
+    let visual = render_scene(creative, true);
+    if !visual.is_empty() {
+        parts.push(visual);
+    }
+    let audio = render_audio(creative, true, false);
+    if !audio.is_empty() {
+        parts.push(audio);
+    }
+    let constraints = render_constraints(creative, true);
+    if !constraints.is_empty() {
+        parts.push(constraints);
+    }
+    parts.join("\n")
 }
 
 fn render_characters(characters: &[PromptCharacter], zh: bool) -> String {
@@ -480,17 +554,14 @@ fn render_characters(characters: &[PromptCharacter], zh: bool) -> String {
                 details.push(part.to_string());
             }
         }
-        if !character.turnaround_asset_ids.is_empty() {
-            let ids = character
-                .turnaround_asset_ids
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ");
+        if !character.reference_labels.is_empty() {
             details.push(if zh {
-                format!("三视图素材：{ids}")
+                format!("参考图：{}", character.reference_labels.join("、"))
             } else {
-                format!("turnaround assets: {ids}")
+                format!(
+                    "reference images: {}",
+                    character.reference_labels.join(", ")
+                )
             });
         }
         if details.is_empty() {
@@ -533,6 +604,114 @@ fn render_dialogue(dialogue: &[PromptDialogue], zh: bool) -> String {
     out.join("\n")
 }
 
+fn render_references(references: &[PromptReference], zh: bool) -> String {
+    let mut out = Vec::new();
+    for (index, reference) in references.iter().enumerate() {
+        let label = reference.label.trim();
+        let label = if label.is_empty() {
+            if zh {
+                format!("图{}", index + 1)
+            } else {
+                format!("image {}", index + 1)
+            }
+        } else {
+            label.to_string()
+        };
+        let role = reference_role_label(&reference.role, zh);
+        let description = reference.description.trim();
+        let mut text = if role.is_empty() {
+            label
+        } else if zh {
+            format!("{label}={role}")
+        } else {
+            format!("{label}={role}")
+        };
+        if !description.is_empty() {
+            text.push_str(if zh { "（" } else { " (" });
+            text.push_str(description);
+            text.push_str(if zh { "）" } else { ")" });
+        }
+        out.push(text);
+    }
+    if out.is_empty() {
+        return String::new();
+    }
+    if zh {
+        format!("参考图分工：{}", out.join("；"))
+    } else {
+        format!("reference images: {}", out.join("; "))
+    }
+}
+
+fn reference_role_label(role: &str, zh: bool) -> String {
+    let key = role.trim().to_ascii_lowercase();
+    let zh_label = match key.as_str() {
+        "base" | "edit_base" => "底图",
+        "character_turnaround" | "turnaround" => "角色三视图",
+        "character_reference" | "character" | "face_lock" => "角色参考",
+        "scene" => "场景参考",
+        "prop" => "道具参考",
+        "style" => "风格参考",
+        _ => "参考图",
+    };
+    if zh {
+        return zh_label.to_string();
+    }
+    match key.as_str() {
+        "base" | "edit_base" => "base image".into(),
+        "character_turnaround" | "turnaround" => "character turnaround".into(),
+        "character_reference" | "character" | "face_lock" => "character reference".into(),
+        "scene" => "scene reference".into(),
+        "prop" => "prop reference".into(),
+        "style" => "style reference".into(),
+        _ => "reference image".into(),
+    }
+}
+
+fn render_parameters(
+    request: &PromptRequest,
+    project: Option<&ProjectCreative>,
+    zh: bool,
+) -> String {
+    let mut parts = Vec::new();
+    let aspect = if !request.aspect_ratio.trim().is_empty() {
+        request.aspect_ratio.trim()
+    } else {
+        project
+            .map(|creative| creative.aspect_ratio.trim())
+            .unwrap_or("")
+    };
+    if !aspect.is_empty() {
+        parts.push(if zh {
+            format!("画幅：{aspect}")
+        } else {
+            format!("aspect ratio: {aspect}")
+        });
+    }
+    if let Some(duration) = request.duration_ms {
+        let seconds = duration as f64 / 1000.0;
+        let formatted = if (seconds.fract()).abs() < 1e-6 {
+            format!("{seconds:.0}")
+        } else {
+            format!("{seconds:.1}")
+        };
+        parts.push(if zh {
+            format!("时长：{formatted} 秒")
+        } else {
+            format!("duration: {formatted}s")
+        });
+    }
+    if request.post_tts {
+        parts.push(if zh {
+            "台词后配音：画面只保留环境声与音效，人物不开口，不生成对白或口型".into()
+        } else {
+            "post TTS: ambient sound and SFX only; no spoken dialogue or lip movement on screen"
+                .into()
+        });
+    }
+    parts.join(if zh { "；" } else { "; " })
+}
+
 fn render_positive(provider: PromptProvider, zh: bool, sections: &[PromptSection]) -> String {
     match provider {
         PromptProvider::Comfy => sections
@@ -541,119 +720,57 @@ fn render_positive(provider: PromptProvider, zh: bool, sections: &[PromptSection
             .collect::<Vec<_>>()
             .join(", "),
         PromptProvider::H3Local | PromptProvider::Generic | PromptProvider::Seedance => {
+            let groups: [(&str, &[PromptSectionKey]); 4] = [
+                (
+                    if zh { "【风格】" } else { "[Style]" },
+                    &[
+                        PromptSectionKey::Style,
+                        PromptSectionKey::Lighting,
+                        PromptSectionKey::Mood,
+                    ],
+                ),
+                (
+                    if zh { "【角色】" } else { "[Characters]" },
+                    &[PromptSectionKey::Characters, PromptSectionKey::References],
+                ),
+                (
+                    if zh { "【镜头】" } else { "[Shot]" },
+                    &[
+                        PromptSectionKey::Subject,
+                        PromptSectionKey::Action,
+                        PromptSectionKey::Shot,
+                        PromptSectionKey::Location,
+                        PromptSectionKey::Scene,
+                        PromptSectionKey::Camera,
+                        PromptSectionKey::Dialogue,
+                        PromptSectionKey::Audio,
+                    ],
+                ),
+                (
+                    if zh { "【参数】" } else { "[Parameters]" },
+                    &[
+                        PromptSectionKey::Constraints,
+                        PromptSectionKey::Parameters,
+                        PromptSectionKey::Quality,
+                        PromptSectionKey::Creative,
+                    ],
+                ),
+            ];
+            let separator = if zh { "；" } else { "; " };
             let mut lines = Vec::new();
-            for section in sections {
-                let label = label_for(section.key, zh);
-                lines.push(if label.is_empty() {
-                    section.text.clone()
-                } else {
-                    format!("{label}{}{}", if zh { "：" } else { ": " }, section.text)
-                });
+            for (label, keys) in groups {
+                let texts: Vec<&str> = sections
+                    .iter()
+                    .filter(|section| keys.contains(&section.key))
+                    .map(|section| section.text.trim())
+                    .filter(|text| !text.is_empty())
+                    .collect();
+                if texts.is_empty() {
+                    continue;
+                }
+                lines.push(format!("{label} {}", texts.join(separator)));
             }
             lines.join("\n")
-        }
-    }
-}
-
-fn label_for(key: PromptSectionKey, zh: bool) -> &'static str {
-    match (zh, key) {
-        (_, PromptSectionKey::Subject) => {
-            if zh {
-                "主体"
-            } else {
-                "subject"
-            }
-        }
-        (_, PromptSectionKey::Action) => {
-            if zh {
-                "动作"
-            } else {
-                "action"
-            }
-        }
-        (_, PromptSectionKey::Creative) => {
-            if zh {
-                "项目设定"
-            } else {
-                "project bible"
-            }
-        }
-        (_, PromptSectionKey::Location) => {
-            if zh {
-                "环境"
-            } else {
-                "location"
-            }
-        }
-        (_, PromptSectionKey::Scene) => {
-            if zh {
-                "场景"
-            } else {
-                "scene"
-            }
-        }
-        (_, PromptSectionKey::Lighting) => {
-            if zh {
-                "光线"
-            } else {
-                "lighting"
-            }
-        }
-        (_, PromptSectionKey::Camera) => {
-            if zh {
-                "镜头"
-            } else {
-                "camera"
-            }
-        }
-        (_, PromptSectionKey::Mood) => {
-            if zh {
-                "氛围"
-            } else {
-                "mood"
-            }
-        }
-        (_, PromptSectionKey::Style) => {
-            if zh {
-                "风格"
-            } else {
-                "style"
-            }
-        }
-        (_, PromptSectionKey::Characters) => {
-            if zh {
-                "角色"
-            } else {
-                "characters"
-            }
-        }
-        (_, PromptSectionKey::Dialogue) => {
-            if zh {
-                "台词"
-            } else {
-                "dialogue"
-            }
-        }
-        (_, PromptSectionKey::Audio) => {
-            if zh {
-                "声音"
-            } else {
-                "audio"
-            }
-        }
-        (_, PromptSectionKey::Constraints) => {
-            if zh {
-                "约束"
-            } else {
-                "constraints"
-            }
-        }
-        (_, PromptSectionKey::Quality) => {
-            if zh {
-                "质量"
-            } else {
-                "quality"
-            }
         }
     }
 }
@@ -734,11 +851,26 @@ mod tests {
             mood: "紧张".into(),
             location: "旧城巷口".into(),
             style: "电影感".into(),
+            shot_id: "ep01_s03".into(),
+            episode: Some(1),
+            scene_id: "alley_night".into(),
+            shot_size: "中近景".into(),
+            camera_move: "低角度跟拍".into(),
+            emotion: "紧张".into(),
+            transition: "硬切".into(),
+            shot_context: "女主在画面左侧，巷口纵深在右后方，每镜重新写明站位".into(),
+            references: vec![PromptReference {
+                label: "图1".into(),
+                role: "character_turnaround".into(),
+                description: "阿青三视图".into(),
+            }],
             characters: vec![PromptCharacter {
                 name: "阿青".into(),
                 appearance: "短发，左眼有疤".into(),
                 wardrobe: "黑色斗篷".into(),
                 consistency: "保持同一张脸".into(),
+                negative: "换脸，短发变长发".into(),
+                reference_labels: vec!["图1".into()],
                 turnaround_asset_ids: Vec::new(),
             }],
             dialogue: vec![PromptDialogue {
@@ -749,24 +881,47 @@ mod tests {
             negative: vec!["多余手指".into(), "Watermark".into()],
             duration_ms: Some(5000),
             aspect_ratio: "16:9".into(),
+            post_tts: false,
             max_chars: None,
             project: None,
         }
     }
 
     #[test]
-    fn compiles_deterministic_labeled_prompt() {
+    fn compiles_deterministic_four_part_prompt() {
         let r = request();
         let a = compile(&r).unwrap();
         let b = compile(&r).unwrap();
         assert_eq!(a, b);
-        assert!(a.positive.contains("主体：雨夜里的女剑客"));
-        assert!(a.positive.contains("动作：拔剑转身"));
+        assert!(a.positive.starts_with("【风格】"));
+        assert!(a.positive.contains("【角色】"));
+        assert!(a.positive.contains("【镜头】"));
+        assert!(a.positive.contains("【参数】"));
+        assert!(a.positive.contains("雨夜里的女剑客"));
+        assert!(a.positive.contains("拔剑转身"));
         assert!(a
             .positive
-            .contains("角色：阿青（短发，左眼有疤；黑色斗篷；保持同一张脸）"));
-        assert!(a.positive.contains("台词：[1.5s] 阿青：别过来。"));
+            .contains("阿青（短发，左眼有疤；黑色斗篷；保持同一张脸；参考图：图1）"));
+        assert!(a.positive.contains("[1.5s] 阿青：别过来。"));
+        assert!(a
+            .positive
+            .contains("参考图分工：图1=角色三视图（阿青三视图）"));
+        assert!(a.positive.contains("景别：中近景"));
+        assert!(a.positive.contains("运镜：低角度跟拍"));
+        assert!(a.positive.contains("画幅：16:9；时长：5 秒"));
+        assert!(a.positive.contains("镜号：ep01_s03"));
+        assert!(a.negative.contains("换脸"));
         assert!(!a.truncated);
+    }
+
+    #[test]
+    fn post_tts_hides_dialogue_and_keeps_ambient_note() {
+        let mut r = request();
+        r.post_tts = true;
+        let plan = compile(&r).unwrap();
+        assert!(!plan.positive.contains("别过来"));
+        assert!(plan.positive.contains("台词后配音"));
+        assert!(plan.positive.contains("不生成对白或口型"));
     }
 
     #[test]
@@ -847,16 +1002,19 @@ mod tests {
             keywords: vec!["悬疑".into(), "雨夜".into()],
             ..Default::default()
         });
+        r.project.as_mut().unwrap().audience = "25-40岁女性".into();
+        r.project.as_mut().unwrap().structure = "三幕式".into();
         let plan = compile(&r).unwrap();
-        assert!(plan.positive.contains("主体：失忆侦探在雨夜追查自己的过去"));
-        assert!(plan.positive.contains("题材：赛博悬疑"));
-        assert!(plan.positive.contains("场景清单：雨夜天台 | 霓虹地下通道"));
-        assert!(plan
-            .positive
-            .contains("光线：侧逆光与霓虹反射；青蓝、琥珀、暗红"));
-        assert!(plan.positive.contains("声音与配乐：低频 synth 与雨声"));
+        assert!(plan.positive.contains("失忆侦探在雨夜追查自己的过去"));
+        assert!(plan.positive.contains("冷蓝霓虹与湿润反光"));
+        assert!(plan.positive.contains("雨夜天台 | 霓虹地下通道"));
+        assert!(plan.positive.contains("侧逆光与霓虹反射；青蓝、琥珀、暗红"));
+        assert!(plan.positive.contains("低频 synth 与雨声"));
         assert!(plan.positive.contains("必须遵守：保持主角左眉疤痕一致"));
         assert!(plan.negative.contains("卡通化"));
+        // 非视觉项目设定不能污染图片/视频提示词。
+        assert!(!plan.positive.contains("25-40岁女性"));
+        assert!(!plan.positive.contains("三幕式"));
     }
 
     #[test]

@@ -6,7 +6,7 @@ use sdw_domain::asset::AssetKind;
 use sdw_domain::ids::AssetId;
 
 use crate::error::AppError;
-use crate::ports::{AssetFileSource, AssetRepo, ShotDetector};
+use crate::ports::{AssetFileSource, AssetRepo, ShotDetector, ShotMotionEvidence};
 
 pub const MAX_SHOTS: usize = 300;
 
@@ -14,6 +14,7 @@ pub const MAX_SHOTS: usize = 300;
 pub struct VideoShot {
     pub start_s: f64,
     pub end_s: f64,
+    pub evidence: Option<ShotMotionEvidence>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -21,6 +22,7 @@ pub struct VideoShots {
     pub asset_id: AssetId,
     pub duration_s: f64,
     pub shots: Vec<VideoShot>,
+    pub evidence_error: Option<String>,
 }
 
 pub struct AnalysisService {
@@ -60,24 +62,31 @@ impl AnalysisService {
             .unwrap_or("mp4");
         let detected = self
             .detector
-            .detect(&file.bytes, extension)
+            .detect_with_motion(&file.bytes, extension)
             .map_err(AppError::internal)?;
-        if detected.duration_s <= 0.0 || detected.shots.is_empty() {
+        if detected.shots.duration_s <= 0.0 || detected.shots.shots.is_empty() {
             return Err(AppError::internal("视频分析没有返回有效时长/镜头"));
         }
-        if detected.shots.len() > MAX_SHOTS {
+        if detected.shots.shots.len() > MAX_SHOTS {
             return Err(AppError::Domain(sdw_domain::DomainError::validation(
                 format!("检测到超过 {MAX_SHOTS} 个镜头，请先粗剪后再分析"),
             )));
         }
+        let mut motion_evidence = detected.motion_evidence.into_iter();
         Ok(VideoShots {
             asset_id,
-            duration_s: detected.duration_s,
+            duration_s: detected.shots.duration_s,
             shots: detected
                 .shots
+                .shots
                 .into_iter()
-                .map(|(start_s, end_s)| VideoShot { start_s, end_s })
+                .map(|(start_s, end_s)| VideoShot {
+                    start_s,
+                    end_s,
+                    evidence: motion_evidence.next(),
+                })
                 .collect(),
+            evidence_error: detected.motion_error,
         })
     }
 }
@@ -90,7 +99,7 @@ mod tests {
     use sdw_domain::ids::ProjectId;
 
     use super::*;
-    use crate::ports::{AssetBytes, DetectedShots, RepoResult};
+    use crate::ports::{AssetBytes, DetectedShots, RepoResult, ShotMotionEvidence, ShotMotionHint};
 
     #[derive(Default)]
     struct Assets {
@@ -163,6 +172,7 @@ mod tests {
 
     struct Detector {
         shots: Vec<(f64, f64)>,
+        evidence: Vec<ShotMotionEvidence>,
         calls: Mutex<usize>,
     }
 
@@ -174,6 +184,15 @@ mod tests {
                 duration_s: 12.0,
                 shots: self.shots.clone(),
             })
+        }
+
+        fn analyze_motion(
+            &self,
+            _bytes: &[u8],
+            _extension: &str,
+            _shots: &[(f64, f64)],
+        ) -> Result<Vec<ShotMotionEvidence>, String> {
+            Ok(self.evidence.clone())
         }
     }
 
@@ -195,6 +214,7 @@ mod tests {
         assets.insert(&asset).unwrap();
         let detector = Arc::new(Detector {
             shots,
+            evidence: Vec::new(),
             calls: Mutex::new(0),
         });
         (
@@ -211,7 +231,38 @@ mod tests {
         assert_eq!(result.duration_s, 12.0);
         assert_eq!(result.shots.len(), 2);
         assert_eq!(result.shots[1].end_s, 12.0);
+        assert!(result.shots[0].evidence.is_none());
+        assert!(result.evidence_error.is_none());
         assert_eq!(*detector.calls.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn returns_motion_evidence_when_available() {
+        let asset = asset(AssetKind::Video, ProjectId::new());
+        let assets = Arc::new(Assets::default());
+        assets.insert(&asset).unwrap();
+        let detector = Arc::new(Detector {
+            shots: vec![(0.0, 4.0)],
+            evidence: vec![ShotMotionEvidence {
+                start_s: 0.0,
+                end_s: 4.0,
+                sampled_frames: 16,
+                sample_interval_s: 0.25,
+                mean_luma: 80.0,
+                mean_frame_diff: 0.2,
+                changed_pixel_ratio: 0.0,
+                freeze_ratio: 1.0,
+                global_shift_x_pct_per_s: 0.0,
+                global_shift_y_pct_per_s: 0.0,
+                motion_hint: ShotMotionHint::Frozen,
+            }],
+            calls: Mutex::new(0),
+        });
+        let service = AnalysisService::new(assets, Arc::new(Files), detector);
+        let result = service.shots(asset.id).unwrap();
+        let evidence = result.shots[0].evidence.as_ref().unwrap();
+        assert_eq!(evidence.motion_hint, ShotMotionHint::Frozen);
+        assert_eq!(evidence.freeze_ratio, 1.0);
     }
 
     #[test]

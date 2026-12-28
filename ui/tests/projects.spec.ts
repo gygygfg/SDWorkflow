@@ -6,6 +6,8 @@ import {
 	expandAgentProcess,
 	initializeProjectStorage,
 	openProjectWorkflow,
+	setManualImportAutoApprove,
+	setReviewAutoCheck,
 } from "./helpers";
 
 test("create a project and run a job through the UI", async ({ page }) => {
@@ -33,6 +35,104 @@ test("create a project and run a job through the UI", async ({ page }) => {
 	await expect(page.locator(".jobs-desk .desk-head .state")).toHaveText(
 		"succeeded",
 	);
+});
+
+test("video scene analysis shows motion evidence and degradation", async ({
+	page,
+}) => {
+	const projectResponse = await page.request.post("/api/v1/projects", {
+		data: { name: `SHOTS-${Date.now()}` },
+	});
+	expect(projectResponse.ok()).toBeTruthy();
+	const projectId = (await projectResponse.json()).data.id as string;
+	await setManualImportAutoApprove(page, true);
+	await setReviewAutoCheck(page, false);
+
+	const mp4 = Buffer.from(
+		"000000186674797069736f6d0000020069736f6d69736f32617663316d703431",
+		"hex",
+	);
+	const uploadResponse = await page.request.post(
+		`/api/v1/projects/${projectId}/assets?filename=shot.mp4`,
+		{
+			headers: { "content-type": "application/octet-stream" },
+			data: mp4,
+		},
+	);
+	expect(uploadResponse.ok()).toBeTruthy();
+	const assetId = (await uploadResponse.json()).data.id as string;
+
+	const evidence = {
+		sampled_frames: 9,
+		sample_interval_s: 0.25,
+		mean_luma: 84,
+		mean_frame_diff: 5.25,
+		changed_pixel_ratio: 0.2,
+		freeze_ratio: 0,
+		global_shift_x_pct_per_s: 6.3,
+		global_shift_y_pct_per_s: 0,
+		motion_hint: "global_shift",
+	};
+	let calls = 0;
+	await page.route(/\/api\/v1\/assets\/[^/]+\/shots$/, async (route) => {
+		calls += 1;
+		const degraded = calls > 1;
+		await route.fulfill({
+			contentType: "application/json",
+			body: JSON.stringify({
+				data: {
+					asset_id: assetId,
+					duration_s: 7.5,
+					shots: degraded
+						? [
+								{
+									start_s: 0,
+									end_s: 7.5,
+									evidence: null,
+								},
+							]
+						: [
+								{
+									start_s: 0,
+									end_s: 3.5,
+									evidence: {
+										...evidence,
+										mean_frame_diff: 0,
+										changed_pixel_ratio: 0,
+										freeze_ratio: 1,
+										global_shift_x_pct_per_s: 0,
+										motion_hint: "frozen",
+									},
+								},
+								{ start_s: 3.5, end_s: 7.5, evidence },
+							],
+					evidence_error: degraded
+						? "ffmpeg motion decoder failed"
+						: null,
+				},
+			}),
+		});
+	});
+
+	await initializeProjectStorage(page, projectId, { collapseAgent: true });
+	await page.goto("/ui/");
+	await expect(page.locator(".asset-list li")).toHaveCount(1);
+	await page.locator(".asset-list .asset").click();
+	await page.getByRole("button", { name: "逐镜头描述" }).click();
+	await expect(
+		page.getByText("已创建逐镜头分析作业，去任务页查看结果。"),
+	).toBeVisible();
+	await page.getByRole("button", { name: "场景分析" }).click();
+
+	const panel = page.locator(".asset-shots");
+	await expect(panel).toContainText("2 个镜头");
+	await expect(panel).toContainText("冻结帧 100%");
+	await expect(panel).toContainText("全局平移 · x +6.3%/s");
+
+	await page.getByRole("button", { name: "场景分析" }).click();
+	await expect(panel).toContainText("运动取证不可用");
+	await expect(panel).toContainText("无运动证据");
+	await expect(panel).toContainText("ffmpeg motion decoder failed");
 });
 
 test("cancel a queued job and filter the task list", async ({ page }) => {
@@ -192,7 +292,7 @@ test("desktop update settings only expose the desktop target", async ({
 			contentType: "application/json",
 			body: JSON.stringify({
 				data: {
-					started: false,
+					started: true,
 					dry_run: false,
 					version: "2.0.0-alpha.1+desktop",
 					signature: "valid",
@@ -215,6 +315,10 @@ test("desktop update settings only expose the desktop target", async ({
 		.getByRole("button", { name: /更新桌面端 v2\.0\.0-alpha\.1\+desktop/ })
 		.click();
 	await expect.poll(() => submittedTarget).toBe("desktop");
+	await expect(page.getByRole("button", { name: "安装中…" })).toBeVisible();
+	await expect(
+		page.getByRole("button", { name: /更新桌面端 v/ }),
+	).toHaveCount(0);
 });
 
 test("mobile update settings can update desktop and itself", async ({
@@ -255,18 +359,23 @@ test("mobile update settings can update desktop and itself", async ({
 			}),
 		}),
 	);
+	let releaseDesktop!: () => void;
+	const desktopGate = new Promise<void>((resolve) => {
+		releaseDesktop = resolve;
+	});
 	await page.route("**/api/v1/update/apply**", async (route) => {
-		submittedTargets.push(
-			new URL(route.request().url()).searchParams.get("target") ?? "",
-		);
+		const target =
+			new URL(route.request().url()).searchParams.get("target") ?? "";
+		submittedTargets.push(target);
+		if (target === "desktop") await desktopGate;
 		await route.fulfill({
 			contentType: "application/json",
 			body: JSON.stringify({
 				data: {
-					started: false,
+					started: true,
 					dry_run: false,
 					version: "2.0.0-alpha.1",
-					signature: "mobile_apk",
+					signature: target === "desktop" ? "valid" : "mobile_apk",
 				},
 				meta: {},
 			}),
@@ -292,6 +401,10 @@ test("mobile update settings can update desktop and itself", async ({
 		.getByRole("button", { name: /更新桌面端 v2\.0\.0-alpha\.1\+desktop/ })
 		.click();
 	await expect.poll(() => submittedTargets).toEqual(["desktop"]);
+	await expect(page.getByRole("button", { name: "下载中…" })).toBeDisabled();
+	await expect(
+		page.getByRole("button", { name: /更新移动端 v2\.0\.0-alpha\.1/ }),
+	).toBeEnabled();
 	await page.getByRole("button", { name: /更新移动端 v2\.0\.0-alpha\.1/ }).click();
 	await expect.poll(() => submittedTargets).toEqual(["desktop", "mobile"]);
 	await expect
@@ -306,6 +419,13 @@ test("mobile update settings can update desktop and itself", async ({
 			),
 		)
 		.toEqual(["https://updates.example/SDWorkflow-mobile.apk"]);
+	await expect(page.getByRole("button", { name: "安装中…" })).toHaveCount(1);
+	releaseDesktop();
+	// 两个独立按钮和一键更新按钮都进入安装态。
+	await expect(page.getByRole("button", { name: "安装中…" })).toHaveCount(3);
+	await expect(
+		page.getByRole("button", { name: /更新桌面端 v|更新移动端 v/ }),
+	).toHaveCount(0);
 });
 
 test("update status errors are visible and can be retried", async ({ page }) => {
@@ -710,6 +830,12 @@ test("review approve and reject updates state and label", async ({ page }) => {
 	await page.getByTestId("review-filter-approved").click();
 	await expect(page.locator(".review-state.approved")).toHaveText("approved");
 	await expect(page.getByText("review=approved")).toBeVisible();
+	await expect(
+		page.locator(".review-card").getByRole("button", { name: "通过", exact: true }),
+	).toHaveCount(0);
+	await expect(
+		page.locator(".review-card").getByRole("button", { name: "打回", exact: true }),
+	).toBeVisible();
 
 	await page
 		.locator(".review-card")
@@ -721,6 +847,12 @@ test("review approve and reject updates state and label", async ({ page }) => {
 	await page.getByTestId("review-filter-rejected").click();
 	await expect(page.locator(".review-state.rejected")).toHaveText("rejected");
 	await expect(page.getByText("review=rejected")).toBeVisible();
+	await expect(
+		page.locator(".review-card").getByRole("button", { name: "打回", exact: true }),
+	).toHaveCount(0);
+	await expect(
+		page.locator(".review-card").getByRole("button", { name: "通过", exact: true }),
+	).toBeVisible();
 });
 
 test("auto quality check labels a tiny image", async ({ page }) => {
@@ -1123,8 +1255,8 @@ test("compile prompt preview", async ({ page, request }) => {
 	});
 	expect(compiled.ok()).toBe(true);
 	const data = (await compiled.json()).data;
-	expect(data.positive).toContain("主体：雨夜女剑客");
-	expect(data.positive).toContain("动作：拔剑转身");
+	expect(data.positive).toContain("【镜头】 雨夜女剑客；拔剑转身");
+	expect(data.positive).toContain("【参数】 高细节");
 	expect(data.negative).toContain("低质量");
 	expect(data.negative).toContain("水印");
 });
@@ -1425,7 +1557,7 @@ test("show provider status without leaking keys", async ({ page }) => {
 	await expect(row).toContainText("openai_compatible");
 	await expect(row).toContainText("本地");
 	await expect(row).toContainText("未设置");
-	await expect(page.getByText(/本地 6 · 云端 0/)).toBeVisible();
+	await expect(page.getByText(/本地 7 · 云端 0/)).toBeVisible();
 
 	await page.getByTestId("config-cat-models").click();
 	// 本地模型按功能分组，每个模型都有真实下载按钮。

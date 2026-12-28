@@ -30,6 +30,7 @@ struct LinkTarget {
     obj: jobject,
     open_url: jmethodID,
     install_package: jmethodID,
+    save_download: jmethodID,
 }
 
 // SAFETY: JNI global references and `jmethodID`s are process-wide and safe to share across threads
@@ -503,13 +504,14 @@ unsafe fn replace_link_target(env: *mut JNIEnv, next: Option<LinkTarget>) {
     }
 }
 
-/// Binds `RuneView.openUrl` and `RuneView.installPackage`. Replaces any previous view's
-/// global ref.
+/// Binds `RuneView.openUrl`, `RuneView.installPackage` and `RuneView.saveDownload`. Replaces any
+/// previous view's global ref.
 pub(super) unsafe fn set_link_target(
     env: *mut JNIEnv,
     view: jobject,
     open_url: jmethodID,
     install_package: jmethodID,
+    save_download: jmethodID,
 ) {
     if open_url.is_null() { return; }
     // SAFETY: `env` and `view` are valid JNI handles on the UI thread.
@@ -527,6 +529,7 @@ pub(super) unsafe fn set_link_target(
                 obj: global,
                 open_url,
                 install_package,
+                save_download,
             }),
         )
     };
@@ -673,6 +676,63 @@ pub(crate) fn install_package(path: &str) -> Result<(), String> {
             }
             Err(from_jstring(env, ret.obj())
                 .unwrap_or_else(|| "couldn't launch package installer".into()))
+        }
+    })
+    .unwrap_or_else(|| Err("Android JNI unavailable".into()))
+}
+
+/// Hands a local downloaded file to `RuneView.saveDownload` so the host can place it in the
+/// phone's public Downloads collection.
+pub(crate) fn save_download(
+    source_path: &str,
+    display_name: &str,
+    mime_type: &str,
+) -> Result<(), String> {
+    with_jni_env(|env| {
+        // SAFETY: `env` is attached to the current thread. Promote the cached view global ref to a
+        // local ref under the lock so teardown cannot invalidate it during the Java call.
+        unsafe {
+            let (view_local, method) = {
+                let guard = LINK_VIEW.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(target) = guard.as_ref() else {
+                    return Err("no active Android view".into());
+                };
+                if target.save_download.is_null() {
+                    return Err("Android host does not support saving downloads".into());
+                }
+                let Some(local) = LocalRef::promote(env, target.obj) else {
+                    return Err("no active Android view".into());
+                };
+                (local, target.save_download)
+            };
+            let Some(path_jstr) = to_jstring_ref(env, source_path) else {
+                return Err("failed to encode download path for Android".into());
+            };
+            let Some(name_jstr) = to_jstring_ref(env, display_name) else {
+                return Err("failed to encode download name for Android".into());
+            };
+            let Some(mime_jstr) = to_jstring_ref(env, mime_type) else {
+                return Err("failed to encode download MIME type for Android".into());
+            };
+            let args = [
+                jvalue { l: path_jstr.obj() },
+                jvalue { l: name_jstr.obj() },
+                jvalue { l: mime_jstr.obj() },
+            ];
+            let ret = LocalRef::adopt(
+                env,
+                (**env)
+                    .CallObjectMethodA
+                    .map(|call| call(env, view_local.obj(), method, args.as_ptr()))
+                    .unwrap_or(ptr::null_mut()),
+            );
+            if jni_clear_exception(env) {
+                return Err("Android download saver threw an exception".into());
+            }
+            if ret.obj().is_null() {
+                return Ok(());
+            }
+            Err(from_jstring(env, ret.obj()).unwrap_or_else(|| "couldn't save download".into()))
         }
     })
     .unwrap_or_else(|| Err("Android JNI unavailable".into()))

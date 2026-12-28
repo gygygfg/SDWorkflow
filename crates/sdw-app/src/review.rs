@@ -141,7 +141,48 @@ pub fn generation_parameter_seed(labels: &[AssetLabel], input: &Value) -> Value 
     Value::Object(values)
 }
 
-/// 用户与 AI 可调整画面参数，但必须沿用首次生成时的渠道和模型。
+/// 修改作业至少需要一个可执行的提示词或结构化提示词请求。
+fn has_usable_prompt(parameters: &Value) -> bool {
+    let Some(object) = parameters.as_object() else {
+        return false;
+    };
+    object
+        .get("prompt")
+        .and_then(Value::as_str)
+        .is_some_and(|prompt| !prompt.trim().is_empty())
+        || object
+            .get("prompt_request")
+            .is_some_and(|value| !value.is_null())
+}
+
+/// 模型细化参数时可能把已有提示词写成空字符串；空值不能覆盖首版/用户提示词。
+fn restore_prompt_fallback(parameters: &mut Value, fallback: &Value) {
+    if has_usable_prompt(parameters) {
+        return;
+    }
+    let Some(target) = parameters.as_object_mut() else {
+        return;
+    };
+    let Some(source) = fallback.as_object() else {
+        return;
+    };
+    if let Some(prompt) = source
+        .get("prompt")
+        .and_then(Value::as_str)
+        .filter(|prompt| !prompt.trim().is_empty())
+    {
+        target.insert("prompt".into(), Value::String(prompt.to_string()));
+        return;
+    }
+    if let Some(request) = source
+        .get("prompt_request")
+        .filter(|value| !value.is_null())
+    {
+        target.insert("prompt_request".into(), request.clone());
+    }
+}
+
+/// 用户与 AI 可调整画面参数；用户显式选择的新渠道/模型生效，未填写时沿用首次生成。
 pub fn merge_generation_parameters(original: &Value, user: Option<&Value>) -> Value {
     let mut merged = original
         .as_object()
@@ -151,13 +192,13 @@ pub fn merge_generation_parameters(original: &Value, user: Option<&Value>) -> Va
     if let Some(user) = user.and_then(|value| clean_parameter_value(value, 0)) {
         if let Some(object) = user.as_object() {
             for (key, value) in object {
+                if matches!(key.as_str(), "provider" | "model")
+                    && value.as_str().is_some_and(|text| text.trim().is_empty())
+                {
+                    continue;
+                }
                 merged.insert(key.clone(), value.clone());
             }
-        }
-    }
-    for key in ["provider", "model"] {
-        if let Some(value) = original.get(key) {
-            merged.insert(key.to_string(), value.clone());
         }
     }
     Value::Object(merged)
@@ -495,35 +536,60 @@ impl ReviewService {
         });
         let first = versions.first().unwrap_or(&asset);
         let labels = self.assets.labels(&first.id)?;
-        let source_job = labels
-            .iter()
-            .find(|label| label.is_active() && label.key == "job_id")
-            .and_then(|label| label.value.parse::<JobId>().ok())
-            .and_then(|job_id| self.job_by_id(job_id))
-            .filter(|job| job.project_id == first.project_id);
+        // 首版可能是用户导入的底图（没有 job_id），种子仍取首版标签；
+        // 但提示词/原参数要回退到同一版本槽里最近一个有生成作业的版本，避免修改作业丢失原提示词。
+        let source_job = versions.iter().rev().find_map(|version| {
+            let labels = self.assets.labels(&version.id).ok()?;
+            labels
+                .iter()
+                .find(|label| label.is_active() && label.key == "job_id")
+                .and_then(|label| label.value.parse::<JobId>().ok())
+                .and_then(|job_id| self.job_by_id(job_id))
+                .filter(|job| job.project_id == version.project_id)
+        });
         let job_input = source_job
             .as_ref()
             .map(|job| job.input.clone())
             .unwrap_or(Value::Null);
         let original = generation_parameter_seed(&labels, &job_input);
-        let candidate = merge_generation_parameters(&original, user_parameters.as_ref());
-        let candidate =
-            sdw_domain::review::validate_rework_parameters(ReviewAction::Rework, Some(candidate))?
-                .unwrap_or_else(|| Value::Object(Map::new()));
+        let mut candidate = sdw_domain::review::validate_rework_parameters(
+            ReviewAction::Rework,
+            Some(merge_generation_parameters(
+                &original,
+                user_parameters.as_ref(),
+            )),
+        )?
+        .unwrap_or_else(|| Value::Object(Map::new()));
+        restore_prompt_fallback(&mut candidate, &original);
+
+        let validate_job_prompt = |parameters: &Value| -> Result<(), AppError> {
+            if self.job_service.is_some()
+                && matches!(asset.kind, AssetKind::Image | AssetKind::Video)
+                && !has_usable_prompt(parameters)
+                && note.trim().is_empty()
+            {
+                return Err(AppError::Domain(sdw_domain::DomainError::validation(
+                    "修改需要填写修改要求或提示词",
+                )));
+            }
+            Ok(())
+        };
 
         if note.trim().is_empty() && !has_rework_parameters(&user_parameters) {
+            validate_job_prompt(&candidate)?;
             return Ok(PreparedRework {
                 parameters: candidate,
                 source_job,
             });
         }
         let Some(refiner) = self.refiner.as_ref() else {
+            validate_job_prompt(&candidate)?;
             return Ok(PreparedRework {
                 parameters: candidate,
                 source_job,
             });
         };
-        let parameters = refiner
+        let mut parameters = refiner
             .reset_rework_parameters(
                 asset.project_id,
                 asset.kind.as_str(),
@@ -533,6 +599,9 @@ impl ReviewService {
                 &asset_id.to_string(),
             )
             .await?;
+        restore_prompt_fallback(&mut parameters, &candidate);
+        restore_prompt_fallback(&mut parameters, &original);
+        validate_job_prompt(&parameters)?;
         Ok(PreparedRework {
             parameters,
             source_job,
@@ -561,16 +630,61 @@ impl ReviewService {
         };
         let kind = rework_job_kind(asset.kind)?;
         let mut input = prepared.parameters.as_object().cloned().unwrap_or_default();
+        // 审阅修改的是当前这条素材本身：图片修改必须以被修改素材作为底图（图生图/局部编辑），
+        // 不能因为首版是文生图或底图字段缺失就退化成文生图重新画一个不同的人物。
+        if asset.kind == AssetKind::Image {
+            input.insert("asset_id".into(), Value::String(asset.id.to_string()));
+        }
+        if !input
+            .get("prompt")
+            .and_then(Value::as_str)
+            .is_some_and(|prompt| !prompt.trim().is_empty())
+            && !input
+                .get("prompt_request")
+                .is_some_and(|value| !value.is_null())
+        {
+            if let Some(source) = prepared.source_job.as_ref() {
+                if let Some(prompt) = source
+                    .input
+                    .get("prompt")
+                    .and_then(Value::as_str)
+                    .filter(|prompt| !prompt.trim().is_empty())
+                {
+                    input.insert("prompt".into(), Value::String(prompt.to_string()));
+                } else if let Some(request) = source
+                    .input
+                    .get("prompt_request")
+                    .filter(|value| !value.is_null())
+                {
+                    input.insert("prompt_request".into(), request.clone());
+                }
+            }
+        }
         if input
             .get("prompt")
             .and_then(Value::as_str)
             .is_none_or(|prompt| prompt.trim().is_empty())
+            && !input
+                .get("prompt_request")
+                .is_some_and(|value| !value.is_null())
             && !review_note.note.trim().is_empty()
         {
             input.insert(
                 "prompt".into(),
                 Value::String(review_note.note.trim().to_string()),
             );
+        }
+        let has_prompt = input
+            .get("prompt")
+            .and_then(Value::as_str)
+            .is_some_and(|prompt| !prompt.trim().is_empty())
+            || input
+                .get("prompt_request")
+                .is_some_and(|value| !value.is_null());
+        if matches!(asset.kind, AssetKind::Image | AssetKind::Video) && !has_prompt {
+            return Err(AppError::Domain(sdw_domain::DomainError::validation(
+                "修改需要填写修改要求或提示词",
+            )));
         }
         if let Some(source) = prepared.source_job.as_ref() {
             input
@@ -662,7 +776,8 @@ mod tests {
     use sdw_domain::ids::{ProjectId, SlotId};
 
     use super::*;
-    use crate::ports::{RepoError, RepoResult};
+    use crate::job::JobService;
+    use crate::ports::{JobRepo, RepoError, RepoResult};
 
     #[derive(Default)]
     struct FakeAssets {
@@ -780,6 +895,53 @@ mod tests {
     }
 
     #[derive(Default)]
+    struct FakeJobs {
+        rows: Mutex<Vec<Job>>,
+    }
+
+    impl JobRepo for FakeJobs {
+        fn insert(&self, job: &Job) -> RepoResult<()> {
+            self.rows.lock().unwrap().push(job.clone());
+            Ok(())
+        }
+        fn list(
+            &self,
+            project_id: Option<&ProjectId>,
+            _limit: usize,
+            _after: Option<&str>,
+        ) -> RepoResult<Vec<Job>> {
+            Ok(self
+                .rows
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|job| project_id.is_none_or(|id| job.project_id == *id))
+                .cloned()
+                .collect())
+        }
+        fn get(&self, id: &JobId) -> RepoResult<Option<Job>> {
+            Ok(self
+                .rows
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|job| job.id == *id)
+                .cloned())
+        }
+        fn update(&self, job: &Job) -> RepoResult<bool> {
+            let mut rows = self.rows.lock().unwrap();
+            if let Some(existing) = rows.iter_mut().find(|item| item.id == job.id) {
+                *existing = job.clone();
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        fn claim_next(&self) -> RepoResult<Option<Job>> {
+            Ok(None)
+        }
+    }
+
+    #[derive(Default)]
     struct FakeEvents {
         count: Mutex<usize>,
     }
@@ -864,7 +1026,7 @@ mod tests {
     }
 
     #[test]
-    fn rework_parameters_keep_the_original_provider_and_model() {
+    fn rework_parameters_allow_explicit_model_override_and_keep_original_when_omitted() {
         let original = serde_json::json!({
             "prompt": "原画面",
             "provider": "ark",
@@ -879,9 +1041,15 @@ mod tests {
                 "width": 1280
             })),
         );
-        assert_eq!(merged["provider"], "ark");
-        assert_eq!(merged["model"], "doubao-seedream-5-0-pro-260628");
+        assert_eq!(merged["provider"], "minimax");
+        assert_eq!(merged["model"], "another-model");
         assert_eq!(merged["width"], 1280);
+
+        let inherited =
+            merge_generation_parameters(&original, Some(&serde_json::json!({"width": 1536})));
+        assert_eq!(inherited["provider"], "ark");
+        assert_eq!(inherited["model"], "doubao-seedream-5-0-pro-260628");
+        assert_eq!(inherited["width"], 1536);
     }
 
     #[test]
@@ -1056,6 +1224,140 @@ mod tests {
         let parameters = note.parameters.unwrap();
         assert_eq!(parameters["seed"], 111, "V2 不能把当前版本种子当首版");
         assert_eq!(parameters["width"], 1920);
+    }
+
+    #[tokio::test]
+    async fn rework_job_uses_reviewed_image_as_edit_base_and_note_as_prompt() {
+        let assets = Arc::new(FakeAssets::default());
+        let reviews = Arc::new(FakeReviews::default());
+        let events = Arc::new(FakeEvents::default());
+        let jobs = Arc::new(FakeJobs::default());
+        let svc = ReviewService::new(assets.clone(), reviews, events.clone())
+            .with_job_service(Arc::new(JobService::new(jobs.clone(), events.clone())));
+        let asset = Asset::new(
+            AssetId::new(),
+            ProjectId::new(),
+            None,
+            AssetKind::Image,
+            "imported",
+            "imported.png",
+            1,
+        )
+        .unwrap();
+        AssetRepo::insert(&*assets, &asset).unwrap();
+
+        svc.review_with_parameters_async(
+            asset.id,
+            ReviewAction::Rework,
+            "把背景换成海边",
+            Some(serde_json::json!({"provider": "ark", "model": "seedream"})),
+        )
+        .await
+        .unwrap();
+
+        let rows = jobs.rows.lock().unwrap();
+        assert_eq!(rows.len(), 1);
+        let input = &rows[0].input;
+        assert_eq!(rows[0].kind, JobKind::Image);
+        assert_eq!(input["asset_id"], asset.id.to_string());
+        assert_eq!(input["revision_asset_id"], asset.id.to_string());
+        assert_eq!(input["prompt"], "把背景换成海边");
+        assert_eq!(input["provider"], "ark");
+    }
+
+    #[tokio::test]
+    async fn rework_job_recovers_prompt_from_source_generation_when_ai_omits_it() {
+        let assets = Arc::new(FakeAssets::default());
+        let reviews = Arc::new(FakeReviews::default());
+        let events = Arc::new(FakeEvents::default());
+        let jobs = Arc::new(FakeJobs::default());
+        let svc = ReviewService::new(assets.clone(), reviews, events.clone())
+            .with_job_service(Arc::new(JobService::new(jobs.clone(), events.clone())));
+        let project_id = ProjectId::new();
+        let mut asset = Asset::new(
+            AssetId::new(),
+            project_id,
+            None,
+            AssetKind::Image,
+            "h",
+            "a.png",
+            1,
+        )
+        .unwrap();
+        let source = Job::new(
+            JobId::new(),
+            project_id,
+            JobKind::Image,
+            serde_json::json!({"prompt": "红裙女孩站在海边", "asset_id": AssetId::new().to_string()}),
+        )
+        .unwrap();
+        asset.created_at = 10;
+        AssetRepo::insert(&*assets, &asset).unwrap();
+        JobRepo::insert(&*jobs, &source).unwrap();
+        AssetRepo::add_label(
+            &*assets,
+            &asset.id,
+            &AssetLabel::new("job_id", source.id.to_string(), "system").unwrap(),
+        )
+        .unwrap();
+
+        svc.review_with_parameters_async(
+            asset.id,
+            ReviewAction::Rework,
+            "",
+            Some(serde_json::json!({"width": 1280})),
+        )
+        .await
+        .unwrap();
+
+        let rows = jobs.rows.lock().unwrap();
+        let revised = rows
+            .iter()
+            .find(|job| job.id != source.id)
+            .expect("应创建修改作业");
+        assert_eq!(revised.input["prompt"], "红裙女孩站在海边");
+        assert_eq!(revised.input["asset_id"], asset.id.to_string());
+        assert_eq!(revised.input["width"], 1280);
+    }
+
+    #[tokio::test]
+    async fn rework_job_without_prompt_or_note_is_rejected_before_review_changes() {
+        let assets = Arc::new(FakeAssets::default());
+        let reviews = Arc::new(FakeReviews::default());
+        let events = Arc::new(FakeEvents::default());
+        let jobs = Arc::new(FakeJobs::default());
+        let svc = ReviewService::new(assets.clone(), reviews, events.clone())
+            .with_job_service(Arc::new(JobService::new(jobs.clone(), events.clone())));
+        let asset = Asset::new(
+            AssetId::new(),
+            ProjectId::new(),
+            None,
+            AssetKind::Image,
+            "imported",
+            "imported.png",
+            1,
+        )
+        .unwrap();
+        AssetRepo::insert(&*assets, &asset).unwrap();
+
+        let error = svc
+            .review_with_parameters_async(
+                asset.id,
+                ReviewAction::Rework,
+                "",
+                Some(serde_json::json!({"provider": "ark", "model": "seedream"})),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("修改要求或提示词"), "{error}");
+        assert!(jobs.rows.lock().unwrap().is_empty());
+        assert_eq!(
+            AssetRepo::get(&*assets, &asset.id)
+                .unwrap()
+                .unwrap()
+                .review_state,
+            ReviewState::Pending
+        );
     }
 
     #[test]

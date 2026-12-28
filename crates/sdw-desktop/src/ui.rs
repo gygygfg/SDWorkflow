@@ -92,6 +92,80 @@ fn c(r: u8, g: u8, b: u8) -> Color {
     Color::srgb_u8(r, g, b)
 }
 
+/// Viewport-derived bounds for modal dialogs.
+///
+/// Dialogs are rendered once in view points and must stay inside the phone screen, notch/status
+/// area, gesture bar, and software keyboard. Computing the bounds every frame keeps them correct
+/// across rotation, split-screen, and IME changes instead of relying on desktop-sized constants.
+#[derive(Clone, Copy, Debug)]
+struct DialogLayout {
+    compact: bool,
+    max_width: f32,
+    max_height: f32,
+    safe_top: f32,
+    safe_right: f32,
+    safe_bottom: f32,
+    safe_left: f32,
+}
+
+impl DialogLayout {
+    fn new(window_width: f32, window_height: f32, safe: [f32; 4]) -> Self {
+        let [safe_top, safe_right, safe_bottom, safe_left] = safe;
+        let available_width = content_width(window_width, safe_left, safe_right);
+        let available_height = (window_height - safe_top - safe_bottom).max(1.0);
+        let compact = available_width < MOBILE_BREAKPOINT;
+        let margin = if compact { 8.0 } else { 24.0 };
+        Self {
+            compact,
+            max_width: (available_width - margin * 2.0).max(1.0),
+            max_height: (available_height - margin * 2.0).max(1.0),
+            safe_top,
+            safe_right,
+            safe_bottom,
+            safe_left,
+        }
+    }
+
+    fn width(self, preferred: f32) -> f32 {
+        preferred.min(self.max_width).max(1.0)
+    }
+
+    fn height(self, preferred: f32) -> f32 {
+        preferred.min(self.max_height).max(1.0)
+    }
+
+    fn inner_width(self, outer_width: f32, padding: f32) -> f32 {
+        (outer_width - padding * 2.0).max(1.0)
+    }
+}
+
+fn dialog_header(
+    title_value: impl Into<String>,
+    hint: &str,
+    close_key: impl Into<String>,
+    dialog: DialogLayout,
+    p: &Palette,
+    on_close: impl Fn(&mut State) + 'static,
+) -> El {
+    let mut header = if dialog.compact {
+        row()
+            .w_full()
+            .center_y()
+            .gap(8.0)
+            .child(title(title_value, p).grow(1.0).min_w(0.0).truncate())
+    } else {
+        row()
+            .w_full()
+            .center_y()
+            .gap(8.0)
+            .child(title(title_value, p))
+            .child(muted(hint, p))
+            .child(el().grow(1.0))
+    };
+    header = header.child(button(close_key, "关闭", p, false).on_press(on_close));
+    header
+}
+
 fn brand_word_style(size: f32, weight: f32) -> TextStyle {
     TextStyle::new(size, weight).tracking(0.2)
 }
@@ -1229,10 +1303,14 @@ fn section_title(left: impl Into<String>, right: Option<String>, p: &Palette) ->
     r
 }
 
-fn dialog_shell(box_col: El) -> El {
+fn dialog_shell(box_col: El, dialog: DialogLayout) -> El {
     el().absolute(0.0, 0.0)
         .w_full()
         .h_full()
+        .pt(dialog.safe_top)
+        .pr(dialog.safe_right)
+        .pb(dialog.safe_bottom)
+        .pl(dialog.safe_left)
         .center()
         .fill(Color::BLACK.alpha(0.64))
         .child(box_col)
@@ -2003,11 +2081,16 @@ fn compact_sidebar_overlay(s: &State, p: &Palette, sidebar: El, available_width:
 }
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let (window_width, _) = cx.window_size();
+    let (window_width, window_height) = cx.window_size();
     let [safe_top, safe_right, safe_bottom, safe_left] = cx.safe_area();
     let safe_bottom = safe_bottom.max(cx.keyboard_inset());
     let available_width = content_width(window_width, safe_left, safe_right);
     let compact = available_width < MOBILE_BREAKPOINT;
+    let dialog = DialogLayout::new(
+        window_width,
+        window_height,
+        [safe_top, safe_right, safe_bottom, safe_left],
+    );
     let p = palette();
     if s.waiting_for_first_snapshot() {
         return with_android_video_warmup(
@@ -2032,7 +2115,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let parts = desk(s, &p, compact, available_width);
     let body = if compact {
         if s.mobile_agent_open {
-            agent_dock(s, &p)
+            agent_dock(s, &p, true)
                 .key("root-body")
                 .w_full()
                 .max_w_full()
@@ -2074,7 +2157,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .h_full()
         .min_h(0.0)
         .child(main);
-        let agent = agent_dock(s, &p);
+        let agent = agent_dock(s, &p, compact);
         let session_drawer =
             (s.agent_sessions_open && !s.agent_collapsed).then(|| agent_session_drawer(s, &p));
         let mut body = row()
@@ -2117,43 +2200,43 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     let mut root = root.child(body).child(statusbar(s, &p, compact));
     if s.adobe_dialog_open {
-        root = root.child(adobe_dialog(s, &p).key("adobe-dialog"));
+        root = root.child(adobe_dialog(s, &p, dialog).key("adobe-dialog"));
     }
     if s.workflow_editor_open {
-        root = root.child(workflow_dialog(s, &p).key("workflow-dialog"));
+        root = root.child(workflow_dialog(s, &p, dialog).key("workflow-dialog"));
     }
     if s.character_editor_open {
-        root = root.child(character_dialog(s, &p).key("character-dialog"));
+        root = root.child(character_dialog(s, &p, dialog).key("character-dialog"));
     }
     if s.style_editor_open {
-        root = root.child(style_dialog(s, &p).key("style-dialog"));
+        root = root.child(style_dialog(s, &p, dialog).key("style-dialog"));
     }
     if s.effect_editor_open {
-        root = root.child(effect_dialog(s, &p).key("effect-dialog"));
+        root = root.child(effect_dialog(s, &p, dialog).key("effect-dialog"));
     }
     if s.creative_editor_open {
-        root = root.child(creative_dialog(s, &p, compact).key("creative-dialog"));
+        root = root.child(creative_dialog(s, &p, dialog).key("creative-dialog"));
     }
     if s.episode_editor_open {
-        root = root.child(episode_dialog(s, &p).key("episode-dialog"));
+        root = root.child(episode_dialog(s, &p, dialog).key("episode-dialog"));
     }
     if s.job_retry_open {
-        root = root.child(job_retry_dialog(s, &p).key("job-retry-dialog"));
+        root = root.child(job_retry_dialog(s, &p, dialog).key("job-retry-dialog"));
     }
     if s.resource_picker.is_some() {
-        root = root.child(resource_picker_dialog(s, &p).key("resource-picker-dialog"));
+        root = root.child(resource_picker_dialog(s, &p, dialog).key("resource-picker-dialog"));
     }
     if let Some(ask) = &s.cost_pending {
-        root = root.child(cost_dialog(s, ask, &p).key("cost-dialog"));
+        root = root.child(cost_dialog(s, ask, &p, dialog).key("cost-dialog"));
     }
     if let Some(ask) = &s.agent_user_ask {
-        root = root.child(agent_user_ask_dialog(s, ask, &p).key("agent-user-ask-dialog"));
+        root = root.child(agent_user_ask_dialog(s, ask, &p, dialog).key("agent-user-ask-dialog"));
     }
     if s.review_preview_id.is_some() {
-        root = root.child(review_preview_dialog(s, &p).key("review-preview-dialog"));
+        root = root.child(review_preview_dialog(s, &p, dialog).key("review-preview-dialog"));
     }
     if !s.review_rework_ids.is_empty() {
-        root = root.child(review_rework_dialog(s, &p).key("review-rework-dialog"));
+        root = root.child(review_rework_dialog(s, &p, dialog).key("review-rework-dialog"));
     }
     if s.file_drop_over {
         root = root.child(global_file_drop_overlay(s, &p));
@@ -3945,8 +4028,10 @@ fn agent_session_drawer(s: &State, p: &Palette) -> El {
         .child(list)
 }
 
-fn agent_dock(s: &State, p: &Palette) -> El {
-    if s.agent_collapsed {
+fn agent_dock(s: &State, p: &Palette, compact: bool) -> El {
+    // 桌面端可以收起成窄条；手机端的 Agent 是整页面板，收起应直接回到工作台，
+    // 不能沿用桌面端的 agent_collapsed 状态显示一条竖直窄栏。
+    if !compact && s.agent_collapsed {
         return col()
             .key("agent-dock")
             .w(38.0)
@@ -4042,10 +4127,18 @@ fn agent_dock(s: &State, p: &Palette) -> El {
         .child(new_session)
         .child(
             button("agent-collapse", "‹", p, false)
-                .help("收起 Agent 栏")
-                .on_press(|s: &mut State| {
-                    s.agent_collapsed = true;
+                .help(if compact {
+                    "收起 Agent 并返回工作台"
+                } else {
+                    "收起 Agent 栏"
+                })
+                .on_press(move |s: &mut State| {
                     s.agent_sessions_open = false;
+                    if compact {
+                        s.mobile_agent_open = false;
+                    } else {
+                        s.agent_collapsed = true;
+                    }
                 }),
         );
 
@@ -4247,7 +4340,8 @@ fn agent_dock(s: &State, p: &Palette) -> El {
                     .max_h(200.0),
                 )
                 .child(
-                    button("agent-send", send_label, p, false)
+                    // 有内容可发送（或运行中可暂停）时用主按钮配色，空输入/不可用时才保持灰色。
+                    button("agent-send", send_label, p, !send_disabled)
                         .pin(None, None, Some(6.0), Some(6.0))
                         .disabled(send_disabled)
                         .on_press(|s: &mut State| {
@@ -4348,14 +4442,14 @@ fn is_agent_send_shortcut(event: &rune::KeyEvent, enter_sends: bool) -> bool {
 // ================================================================
 fn desk(s: &State, p: &Palette, compact: bool, available_width: f32) -> DeskParts {
     match s.tab {
-        Tab::Files => files_desk(s, p),
+        Tab::Files => files_desk(s, p, compact),
         Tab::Editor => editor_desk(s, p, compact, available_width),
-        Tab::Review => review_desk(s, p),
+        Tab::Review => review_desk(s, p, compact, available_width),
         Tab::Jobs => jobs_desk(s, p),
         Tab::Blockout => blockout_desk(s, p),
         Tab::Sources => sources_desk(s, p),
         Tab::Platforms => platforms_desk(s, p),
-        Tab::Exports => exports_desk(s, p),
+        Tab::Exports => exports_desk(s, p, compact),
         Tab::Config => config_desk(s, p, compact),
     }
 }
@@ -4363,7 +4457,7 @@ fn desk(s: &State, p: &Palette, compact: bool, available_width: f32) -> DeskPart
 // ================================================================
 // 文件
 // ================================================================
-fn files_desk(s: &State, p: &Palette) -> DeskParts {
+fn files_desk(s: &State, p: &Palette, compact: bool) -> DeskParts {
     let mut side = sidebar_box(s, p);
     side = side.child(section_title(
         "工程",
@@ -4769,30 +4863,30 @@ fn files_desk(s: &State, p: &Palette) -> DeskParts {
 
     main = main.child(adobe_panel(s, p));
     main = main.child(pack_panel(s, p));
-    main = main.child(export_panel(s, p));
+    main = main.child(export_panel(s, p, compact));
 
     desk_parts(s, p, side, main, true)
 }
 
-fn episode_dialog(s: &State, p: &Palette) -> El {
+fn episode_dialog(s: &State, p: &Palette, dialog: DialogLayout) -> El {
     let selected = s
         .episode_selected
         .as_deref()
         .and_then(|id| s.episodes.iter().find(|episode| episode.id == id));
     let status = EPISODE_STATUSES[s.episode_status.min(EPISODE_STATUSES.len() - 1)].1;
+    let box_width = dialog.width(640.0);
+    let box_height = dialog.height(540.0);
+    let inner_width = dialog.inner_width(box_width, 14.0);
     let field_box = |label_text: &'static str, field: El| -> El {
-        col()
-            .w_full()
-            .gap(3.0)
-            .child(label(label_text, p))
-            .child(field)
+        col().gap(3.0).child(label(label_text, p)).child(field)
     };
+    let number_width = if dialog.compact { inner_width } else { 180.0 };
     let mut body = scroll_col()
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .gap(8.0)
-        .child(muted("集数归属当前工程；留空序号时由服务端按顺序生成。", p))
+        .child(muted("集数归属当前工程；留空序号时由服务端按顺序生成。", p).wrap())
         .child(
             row()
                 .w_full()
@@ -4805,7 +4899,8 @@ fn episode_dialog(s: &State, p: &Palette) -> El {
                         text_field(&s.episode_number, "episode-number", "留空自动编号", p)
                             .on_edit(|s: &mut State| &mut s.episode_number),
                     )
-                    .w(180.0),
+                    .w(number_width)
+                    .max_w_full(),
                 )
                 .child(
                     field_box(
@@ -4813,7 +4908,10 @@ fn episode_dialog(s: &State, p: &Palette) -> El {
                         text_field(&s.episode_title, "episode-title", "集数标题", p)
                             .on_edit(|s: &mut State| &mut s.episode_title),
                     )
-                    .grow(1.0),
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .flex_basis(if dialog.compact { 0.0 } else { 180.0 })
+                    .max_w_full(),
                 )
                 .child(col().gap(3.0).child(label("制作状态", p)).child(
                     button("episode-status", status, p, false).on_press(|s: &mut State| {
@@ -4821,17 +4919,20 @@ fn episode_dialog(s: &State, p: &Palette) -> El {
                     }),
                 )),
         )
-        .child(field_box(
-            "简介",
-            area_field(
-                &s.episode_summary,
-                "episode-summary",
-                "本集剧情 / 制作说明",
-                110.0,
-                p,
+        .child(
+            field_box(
+                "简介",
+                area_field(
+                    &s.episode_summary,
+                    "episode-summary",
+                    "本集剧情 / 制作说明",
+                    110.0,
+                    p,
+                )
+                .on_edit(|s: &mut State| &mut s.episode_summary),
             )
-            .on_edit(|s: &mut State| &mut s.episode_summary),
-        ));
+            .w_full(),
+        );
     if let Some(message) = &s.episode_message {
         body = body.child(copy_text(message.clone()).font(theme::LABEL).color(
             if message.contains("不能") || message.contains("必须") {
@@ -4856,36 +4957,33 @@ fn episode_dialog(s: &State, p: &Palette) -> El {
                     .on_press(|s: &mut State| s.episode_editor_open = false),
             ),
     );
+    let header = dialog_header(
+        selected
+            .map(|episode| format!("编辑第 {} 集", episode.number))
+            .unwrap_or_else(|| "添加集数".into()),
+        "悬浮编辑",
+        "episode-close",
+        dialog,
+        p,
+        |s: &mut State| s.episode_editor_open = false,
+    );
     let box_col = col()
         .key("episode-dialog-box")
-        .w(640.0)
-        .h(540.0)
+        .w(box_width)
+        .max_w(dialog.max_width)
+        .h(box_height)
+        .max_h(dialog.max_height)
+        .min_w(0.0)
+        .min_h(0.0)
         .padding(14.0)
         .gap(9.0)
         .radius(12.0)
         .fill(p.card)
         .border(1.0, p.accent.alpha(0.65))
         .shadow(4.0, 18.0, p.shadow_alt)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(8.0)
-                .child(title(
-                    selected
-                        .map(|episode| format!("编辑第 {} 集", episode.number))
-                        .unwrap_or_else(|| "添加集数".into()),
-                    p,
-                ))
-                .child(muted("悬浮编辑", p))
-                .child(el().grow(1.0))
-                .child(
-                    button("episode-close", "关闭", p, false)
-                        .on_press(|s: &mut State| s.episode_editor_open = false),
-                ),
-        )
+        .child(header)
         .child(body);
-    dialog_shell(box_col)
+    dialog_shell(box_col, dialog)
 }
 
 #[cfg(test)]
@@ -4903,6 +5001,21 @@ mod tests {
         assert!(
             compact_timeline_width(pps, 10_000) <= compact_timeline_panel_width(width, 12.0) + 0.01
         );
+    }
+
+    #[test]
+    fn dialog_layout_tracks_safe_area_keyboard_and_rotation() {
+        let portrait = DialogLayout::new(390.0, 844.0, [32.0, 0.0, 24.0, 0.0]);
+        assert!(portrait.compact);
+        assert!(portrait.width(920.0) <= 390.0 - 16.0 + 0.01);
+        assert!(portrait.height(760.0) <= 844.0 - 32.0 - 24.0 - 16.0 + 0.01);
+        let keyboard = DialogLayout::new(390.0, 844.0, [32.0, 0.0, 304.0, 0.0]);
+        assert!(keyboard.max_height < portrait.max_height);
+        assert_eq!(keyboard.height(760.0), keyboard.max_height);
+        let landscape = DialogLayout::new(844.0, 390.0, [0.0, 0.0, 0.0, 0.0]);
+        assert!(!landscape.compact);
+        assert!(landscape.width(1180.0) <= 844.0 - 48.0 + 0.01);
+        assert!(landscape.height(780.0) <= 390.0 - 48.0 + 0.01);
     }
 
     #[test]
@@ -5034,46 +5147,35 @@ fn adobe_panel(s: &State, p: &Palette) -> El {
     panel_box
 }
 
-fn adobe_dialog(s: &State, p: &Palette) -> El {
-    let mut box_col = col()
-        .key("adobe-dialog-box")
-        .w(700.0)
-        .padding(14.0)
-        .gap(9.0)
-        .radius(12.0)
-        .fill(p.card)
-        .border(1.0, p.accent_alt.alpha(0.65))
-        .shadow(4.0, 18.0, p.shadow_alt)
-        .accepts_extensions(&["psd", "fla", "xfl", "prproj"])
-        .on_drop_files(|s: &mut State, files: &[std::path::PathBuf], _tx: &mut rune::Tx| {
-            if let Some(path) = files.first() {
-                s.adobe_path = TextEdit::new(path.display().to_string());
-                s.submit_adobe_open();
-            }
-        })
+fn adobe_dialog(s: &State, p: &Palette, dialog: DialogLayout) -> El {
+    let box_width = dialog.width(700.0);
+    let box_height = dialog.height(520.0);
+    let header = row()
+        .key("adobe-head")
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .child(title("打开 Adobe 工程", p).grow(1.0).min_w(0.0).truncate())
         .child(
-            row()
-                .key("adobe-head")
-                .w_full()
-                .center_y()
-                .gap(8.0)
-                .child(title("打开 Adobe 工程", p))
-                .child(el().grow(1.0))
-                .child(
-                    button("adobe-close", "关闭", p, false)
-                        .on_press(|s: &mut State| s.adobe_dialog_open = false),
-                ),
-        )
+            button("adobe-close", "关闭", p, false)
+                .on_press(|s: &mut State| s.adobe_dialog_open = false),
+        );
+    let mut body = scroll_col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(9.0)
         .child(muted(
             "输入或拖入 .psd / .fla / .prproj 文件路径；解析后 PSD 可进 P 图，FLA/PR 可导入为新分支。",
             p,
-        ).key("adobe-hint"))
+        ).key("adobe-hint").wrap())
         .child(
             row()
                 .key("adobe-path-row")
                 .w_full()
                 .center_y()
                 .gap(6.0)
+                .flex_wrap()
                 .child(
                     text_field(
                         &s.adobe_path,
@@ -5083,7 +5185,8 @@ fn adobe_dialog(s: &State, p: &Palette) -> El {
                     )
                     .on_edit(|s: &mut State| &mut s.adobe_path)
                     .on_submit(|s: &mut State, _| s.submit_adobe_open())
-                    .grow(1.0),
+                    .grow(1.0)
+                    .min_w(0.0),
                 )
                 .child(
                     button("adobe-open-submit", if s.action_pending { "解析中…" } else { "读取并解析" }, p, true)
@@ -5092,14 +5195,14 @@ fn adobe_dialog(s: &State, p: &Palette) -> El {
                 ),
         );
     if !s.adobe_filename.is_empty() {
-        box_col = box_col.child(
+        body = body.child(
             muted(format!("文件：{}", s.adobe_filename), p)
                 .truncate()
                 .key("adobe-filename"),
         );
     }
     if let Some(err) = &s.adobe_error {
-        box_col = box_col.child(
+        body = body.child(
             copy_text(err.clone())
                 .font(theme::LABEL)
                 .color(p.danger)
@@ -5137,7 +5240,7 @@ fn adobe_dialog(s: &State, p: &Palette) -> El {
         if doc.format == "prproj" {
             summary = summary.child(muted(format!("{} 个序列", doc.sequences.len()), p));
         }
-        box_col = box_col.child(summary);
+        body = body.child(summary);
         if doc.format == "psd" {
             let layers: Vec<String> = doc
                 .layers
@@ -5145,7 +5248,7 @@ fn adobe_dialog(s: &State, p: &Palette) -> El {
                 .take(6)
                 .map(|l| format!("{}{}", l.name, if l.visible { "" } else { "（隐藏）" }))
                 .collect();
-            box_col = box_col.child(
+            body = body.child(
                 muted(
                     format!(
                         "图层：{}{}；保存时用「保存为 PSD」写回真正分层 PSD。",
@@ -5172,7 +5275,7 @@ fn adobe_dialog(s: &State, p: &Palette) -> El {
                     )
                 })
                 .unwrap_or_else(|| "选择序列".into());
-            box_col = box_col.child(button("adobe-cycle-sequence", label, p, false).on_press(
+            body = body.child(button("adobe-cycle-sequence", label, p, false).on_press(
                 |s: &mut State| {
                     if let Some(doc) = &s.adobe_document
                         && !doc.sequences.is_empty()
@@ -5189,7 +5292,7 @@ fn adobe_dialog(s: &State, p: &Palette) -> El {
             ));
         }
         for (wi, warning) in doc.warnings.iter().take(4).enumerate() {
-            box_col = box_col.child(
+            body = body.child(
                 text(warning.clone())
                     .font(theme::small())
                     .color(p.warn)
@@ -5198,7 +5301,7 @@ fn adobe_dialog(s: &State, p: &Palette) -> El {
             );
         }
         if doc.format == "fla" || doc.format == "prproj" {
-            box_col = box_col
+            body = body
                 .child(
                     text_field(
                         &s.adobe_branch_name,
@@ -5215,19 +5318,25 @@ fn adobe_dialog(s: &State, p: &Palette) -> El {
                         .w_full()
                         .gap(6.0)
                         .center_y()
+                        .flex_wrap()
                         .child(
                             button("adobe-psd-import", "导入为新分支", p, true)
                                 .disabled(s.action_pending)
                                 .on_press(|s: &mut State| s.submit_adobe_import()),
                         )
-                        .child(muted(
-                            "导入后生成新分支；PR 片段按同名素材绑定，未绑定片段仍保留轨道与时长。",
-                            p,
-                        )),
+                        .child(
+                            muted(
+                                "导入后生成新分支；PR 片段按同名素材绑定，未绑定片段仍保留轨道与时长。",
+                                p,
+                            )
+                            .wrap()
+                            .grow(1.0)
+                            .min_w(0.0),
+                        ),
                 );
         }
         if let Some(result) = &s.adobe_import_result {
-            box_col = box_col.child(
+            body = body.child(
                 inset_card(p).key("adobe-import-result").child(
                     text(format!(
                         "已导入分支「{}」：{} 轨 / {} 片段",
@@ -5237,7 +5346,7 @@ fn adobe_dialog(s: &State, p: &Palette) -> El {
                     .color(p.ok),
                 ),
             );
-            box_col = box_col.child(
+            body = body.child(
                 row()
                     .key("adobe-result-row")
                     .w_full()
@@ -5260,7 +5369,7 @@ fn adobe_dialog(s: &State, p: &Palette) -> El {
         .as_ref()
         .is_some_and(|d| d.format == "psd" && d.layer_count > 0)
     {
-        box_col = box_col.child(
+        body = body.child(
             row()
                 .key("adobe-psd-actions")
                 .w_full()
@@ -5278,7 +5387,7 @@ fn adobe_dialog(s: &State, p: &Palette) -> El {
         );
     }
     if s.adobe_document.is_none() {
-        box_col = box_col.child(
+        body = body.child(
             row()
                 .key("adobe-cancel-row")
                 .w_full()
@@ -5290,13 +5399,32 @@ fn adobe_dialog(s: &State, p: &Palette) -> El {
                 ),
         );
     }
-    el().key("adobe-scrim")
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
-        .center()
-        .fill(Color::BLACK.alpha(0.6))
-        .child(box_col)
+    let box_col = col()
+        .key("adobe-dialog-box")
+        .w(box_width)
+        .max_w(dialog.max_width)
+        .h(box_height)
+        .max_h(dialog.max_height)
+        .min_w(0.0)
+        .min_h(0.0)
+        .padding(14.0)
+        .gap(9.0)
+        .radius(12.0)
+        .fill(p.card)
+        .border(1.0, p.accent_alt.alpha(0.65))
+        .shadow(4.0, 18.0, p.shadow_alt)
+        .accepts_extensions(&["psd", "fla", "xfl", "prproj"])
+        .on_drop_files(
+            |s: &mut State, files: &[std::path::PathBuf], _tx: &mut rune::Tx| {
+                if let Some(path) = files.first() {
+                    s.adobe_path = TextEdit::new(path.display().to_string());
+                    s.submit_adobe_open();
+                }
+            },
+        )
+        .child(header)
+        .child(body);
+    dialog_shell(box_col, dialog)
 }
 
 // ================================================================
@@ -5393,7 +5521,7 @@ fn pack_panel(s: &State, p: &Palette) -> El {
         .child(muted(format!("工程目录：{}", project_id), p).truncate())
 }
 
-fn export_panel(s: &State, p: &Palette) -> El {
+fn export_panel(s: &State, p: &Palette, compact: bool) -> El {
     let branch_id = s.current_branch().map(|b| b.id.clone());
     let branch_name = s
         .current_branch()
@@ -5419,7 +5547,7 @@ fn export_panel(s: &State, p: &Palette) -> El {
         Some(format!("{} 条记录", s.exports.len())),
         p,
     ));
-    let actions = row()
+    let mut actions = row()
         .w_full()
         .gap(8.0)
         .center_y()
@@ -5429,6 +5557,8 @@ fn export_panel(s: &State, p: &Palette) -> El {
                 "create-export",
                 if s.action_pending {
                     "导出中…"
+                } else if cfg!(target_os = "android") {
+                    "导出 MP4 到手机"
                 } else {
                     "导出 MP4"
                 },
@@ -5478,8 +5608,9 @@ fn export_panel(s: &State, p: &Palette) -> El {
         .child(
             button("refresh-export", "重新检查", p, false)
                 .on_press(|s: &mut State| s.start_refresh()),
-        )
-        .child(
+        );
+    if !cfg!(target_os = "android") {
+        actions = actions.child(
             button("open-export-dir", "打开导出目录", p, false)
                 .disabled(export_dir.is_none() || s.action_pending)
                 .help("在系统文件管理器中打开导出目录")
@@ -5493,16 +5624,25 @@ fn export_panel(s: &State, p: &Palette) -> El {
                     };
                     s.request_action(Action::OpenExportDirectory { path });
                 }),
-        )
+        );
+    }
+    actions = actions
         .child(
             text(format!("当前分支：{branch_name}"))
                 .font(theme::LABEL)
                 .color(p.text),
         )
-        .child(muted(
-            "时间轴 → H.264 MP4 或剪映草稿；导出到剪映会自动安装并启动剪映",
-            p,
-        ));
+        .child(
+            muted(
+                if cfg!(target_os = "android") {
+                    "导出完成后会直接下载到手机下载目录（Download/SDWorkflow）"
+                } else {
+                    "时间轴 → H.264 MP4 或剪映草稿；导出到剪映会自动安装并启动剪映"
+                },
+                p,
+            )
+            .wrap(),
+        );
     body = body.child(actions);
     if let Some(msg) = &s.export_message {
         body = body.child(
@@ -5607,55 +5747,122 @@ fn export_panel(s: &State, p: &Palette) -> El {
             .clone()
             .or_else(|| export_dir.clone())
             .unwrap_or_default();
-        let mut record_row = row()
-            .key(format!("export-record-{}", record.id))
-            .role("button")
-            .label(format!("{filename}，双击打开所在位置"))
-            .help("双击在文件管理器中打开所在位置")
-            .focusable(true)
-            .cursor(Cursor::Pointer)
-            .w_full()
-            .h(34.0)
-            .px(8.0)
-            .gap(8.0)
-            .center_y()
-            .radius(6.0)
-            .fill(p.panel2)
-            .border(1.0, p.border)
-            .hover_fill(p.hover)
-            .child(
-                text(format!("{}…", short_id(&record.id)))
-                    .font(theme::MONO)
-                    .color(p.text),
-            )
-            .child(badge(format!(".{format}"), p.accent, p))
-            .child(muted(filename, p).truncate())
-            .child(muted(fmt_bytes(record.size_bytes), p))
-            .child(muted(fmt_time(record.created_at), p))
-            .child(el().grow(1.0))
-            .child(
-                muted(
-                    format!(
-                        "分支 {}",
-                        record
-                            .branch_id
-                            .as_deref()
-                            .map(short_id)
-                            .unwrap_or_else(|| "—".into())
-                    ),
-                    p,
-                )
-                .truncate(),
-            )
-            .child(muted("双击定位", p));
-        if !reveal_path.is_empty() {
-            record_row = record_row.on_double_press(move |s: &mut State| {
-                s.request_action(Action::RevealExportFile {
-                    path: reveal_path.clone(),
-                });
+        let export_id = record.id.clone();
+        let download_name = filename.clone();
+        let download_button = button(
+            format!("export-download-{}", record.id),
+            if cfg!(target_os = "android") {
+                "下载到手机"
+            } else {
+                "下载"
+            },
+            p,
+            false,
+        )
+        .disabled(s.action_pending)
+        .on_press(move |s: &mut State| {
+            s.request_action(Action::DownloadExport {
+                export_id: export_id.clone(),
+                filename: download_name.clone(),
             });
+        });
+        let branch_label = format!(
+            "分支 {}",
+            record
+                .branch_id
+                .as_deref()
+                .map(short_id)
+                .unwrap_or_else(|| "—".into())
+        );
+        if compact {
+            let mut card = col()
+                .key(format!("export-record-{}", record.id))
+                .role("button")
+                .label(format!("{filename}，双击打开所在位置"))
+                .help("双击在文件管理器中打开所在位置")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .w_full()
+                .padding(8.0)
+                .gap(4.0)
+                .radius(6.0)
+                .fill(p.panel2)
+                .border(1.0, p.border)
+                .hover_fill(p.hover)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .center_y()
+                        .child(
+                            text(format!("{}…", short_id(&record.id)))
+                                .font(theme::MONO)
+                                .color(p.text),
+                        )
+                        .child(badge(format!(".{format}"), p.accent, p))
+                        .child(el().grow(1.0))
+                        .child(muted(fmt_bytes(record.size_bytes), p))
+                        .child(muted(fmt_time(record.created_at), p)),
+                )
+                .child(muted(filename.clone(), p).wrap())
+                .child(
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .center_y()
+                        .child(muted(branch_label, p).truncate())
+                        .child(el().grow(1.0))
+                        .child(download_button),
+                );
+            if !reveal_path.is_empty() {
+                card = card.on_double_press(move |s: &mut State| {
+                    s.request_action(Action::RevealExportFile {
+                        path: reveal_path.clone(),
+                    });
+                });
+            }
+            list = list.child(card);
+        } else {
+            let mut record_row = row()
+                .key(format!("export-record-{}", record.id))
+                .role("button")
+                .label(format!("{filename}，双击打开所在位置"))
+                .help("双击在文件管理器中打开所在位置")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .w_full()
+                .min_h(34.0)
+                .px(8.0)
+                .py(4.0)
+                .gap(8.0)
+                .center_y()
+                .flex_wrap()
+                .radius(6.0)
+                .fill(p.panel2)
+                .border(1.0, p.border)
+                .hover_fill(p.hover)
+                .child(
+                    text(format!("{}…", short_id(&record.id)))
+                        .font(theme::MONO)
+                        .color(p.text),
+                )
+                .child(badge(format!(".{format}"), p.accent, p))
+                .child(muted(filename, p).truncate())
+                .child(muted(fmt_bytes(record.size_bytes), p))
+                .child(muted(fmt_time(record.created_at), p))
+                .child(el().grow(1.0))
+                .child(muted(branch_label, p).truncate())
+                .child(download_button)
+                .child(muted("双击定位", p));
+            if !reveal_path.is_empty() {
+                record_row = record_row.on_double_press(move |s: &mut State| {
+                    s.request_action(Action::RevealExportFile {
+                        path: reveal_path.clone(),
+                    });
+                });
+            }
+            list = list.child(record_row);
         }
-        list = list.child(record_row);
     }
     if s.exports.is_empty() {
         list = list.child(muted("还没有导出记录", p));
@@ -7624,7 +7831,7 @@ fn timeline_panel(s: &State, p: &Palette, compact: bool, available_width: f32) -
 // ================================================================
 // 审阅
 // ================================================================
-fn review_desk(s: &State, p: &Palette) -> DeskParts {
+fn review_desk(s: &State, p: &Palette, compact: bool, available_width: f32) -> DeskParts {
     let mut side = sidebar_box(s, p);
     let counts = [
         s.review_summary.pending
@@ -7713,6 +7920,11 @@ fn review_desk(s: &State, p: &Palette) -> DeskParts {
             )),
             false,
         );
+    }
+
+    if compact && let Some(detail) = s.review_detail() {
+        let pane = review_detail_pane(s, detail, p, true, available_width);
+        return desk_parts(s, p, side, main.child(pane), false);
     }
 
     let rows = s.review_assets();
@@ -8008,12 +8220,10 @@ fn review_desk(s: &State, p: &Palette) -> DeskParts {
                         ),
                     ),
             )
-            .child(
-                row()
-                    .w_full()
-                    .gap(6.0)
-                    .flex_wrap()
-                    .child(
+            .child({
+                let mut actions = row().w_full().gap(6.0).flex_wrap();
+                if asset.review_state != "approved" {
+                    actions = actions.child(
                         button(format!("review-approve-{}", asset.id), "通过", p, true)
                             .disabled(s.action_pending)
                             .on_press(move |s: &mut State| {
@@ -8024,15 +8234,17 @@ fn review_desk(s: &State, p: &Palette) -> DeskParts {
                                     parameters: None,
                                 });
                             }),
-                    )
-                    .child(
-                        button(format!("review-rework-{}", asset.id), "修改", p, false)
-                            .disabled(s.action_pending)
-                            .on_press(move |s: &mut State| {
-                                s.open_review_rework(rework_id.clone());
-                            }),
-                    )
-                    .child(
+                    );
+                }
+                actions = actions.child(
+                    button(format!("review-rework-{}", asset.id), "修改", p, false)
+                        .disabled(s.action_pending)
+                        .on_press(move |s: &mut State| {
+                            s.open_review_rework(rework_id.clone());
+                        }),
+                );
+                if asset.review_state != "rejected" {
+                    actions = actions.child(
                         danger_button(format!("review-reject-{}", asset.id), "打回", p)
                             .disabled(s.action_pending)
                             .on_press(move |s: &mut State| {
@@ -8043,151 +8255,234 @@ fn review_desk(s: &State, p: &Palette) -> DeskParts {
                                     parameters: None,
                                 });
                             }),
-                    )
+                    );
+                }
+                actions
                     .child(el().grow(1.0))
-                    .child(muted(format!("id {}", short_id(&asset_id)), p)),
-            );
+                    .child(muted(format!("id {}", short_id(&asset_id)), p))
+            });
         grid = grid.child(card);
     }
     body = body.child(with_scroll_bar(grid, p));
 
-    if let Some(detail) = s.review_detail() {
-        let detail_ai_badge = match detail.ai_review.as_deref() {
-            Some("passed") => ("AI 通过", p.ok),
-            Some("needs_attention") => ("AI 需关注", p.danger),
-            Some("failed") => ("AI 检查失败", p.danger),
-            Some("cancelled") => ("AI 已取消", p.muted),
-            _ => ("", p.muted),
-        };
-        let mut pane = scroll_col()
-            .key("review-detail-pane")
-            .w(276.0)
-            .shrink()
-            .min_h(0.0)
-            .padding(12.0)
-            .gap(7.0)
-            .radius(10.0)
-            .fill(p.card2)
-            .border(1.0, p.accent_alt)
-            .shadow(2.0, 10.0, p.shadow_alt);
-        pane = pane.child(
-            row()
-                .w_full()
-                .justify_between()
-                .center_y()
-                .child(text("素材详情").font(theme::TITLE).color(p.text))
-                .child(
-                    button("review-detail-close", "关闭", p, false)
-                        .on_press(|s: &mut State| s.review_detail_id = None),
-                ),
-        );
-        let detail_versions: Vec<(String, bool)> = s
-            .asset_versions(&detail.id)
-            .into_iter()
-            .map(|asset| (asset.id.clone(), asset.id == detail.id))
-            .collect();
-        if detail_versions.len() > 1 {
-            pane = pane.child(version_picker(
-                "review-detail",
-                &detail_versions,
-                p,
-                VersionPickerTarget::Detail,
-            ));
-        }
-        if matches!(detail.kind.as_str(), "image" | "video") {
-            pane = pane.child(review_thumbnail_button(
-                s,
-                detail,
-                "review-detail-thumb",
-                244.0,
-                152.0,
-                p,
-            ));
-        }
-        pane = pane
-            .child(
-                text(detail.file_name().to_string())
-                    .font(theme::TITLE)
-                    .color(p.accent)
-                    .wrap(),
-            )
-            .child(mono(detail.rel_path.clone(), p).wrap())
-            .child(
-                row()
-                    .w_full()
-                    .gap(5.0)
-                    .flex_wrap()
-                    .child(badge(detail.kind.clone(), p.accent, p))
-                    .child(badge(
-                        detail.review_state.clone(),
-                        state_color(&detail.review_state, p),
-                        p,
-                    ))
-                    .child(
-                        badge(detail_ai_badge.0, detail_ai_badge.1, p)
-                            .hidden(detail_ai_badge.0.is_empty()),
-                    )
-                    .child(badge(
-                        detail.quality.clone(),
-                        state_color(&detail.quality, p),
-                        p,
-                    ))
-                    .child(badge(
-                        detail.media_state.clone(),
-                        state_color(&detail.media_state, p),
-                        p,
-                    )),
-            )
-            .child(muted(format!("大小 {}", fmt_bytes(detail.size_bytes)), p))
-            .child(muted(format!("创建 {}", fmt_time(detail.created_at)), p))
-            .child(muted(format!("素材 id {}", detail.id), p))
-            .child(el().h(1.0).w_full().fill(p.border))
-            .child(label("审阅操作", p))
-            .child(
-                row()
-                    .w_full()
-                    .gap(5.0)
-                    .flex_wrap()
-                    .child({
-                        let id = detail.id.clone();
-                        button("detail-approve", "通过", p, true)
-                            .disabled(s.action_pending)
-                            .on_press(move |s: &mut State| {
-                                s.request_action(Action::ReviewAsset {
-                                    asset_id: id.clone(),
-                                    action: "approve".into(),
-                                    note: String::new(),
-                                    parameters: None,
-                                });
-                            })
-                    })
-                    .child({
-                        let id = detail.id.clone();
-                        button("detail-rework", "修改", p, false)
-                            .disabled(s.action_pending)
-                            .on_press(move |s: &mut State| {
-                                s.open_review_rework(id.clone());
-                            })
-                    })
-                    .child({
-                        let id = detail.id.clone();
-                        danger_button("detail-reject", "打回", p)
-                            .disabled(s.action_pending)
-                            .on_press(move |s: &mut State| {
-                                s.request_action(Action::ReviewAsset {
-                                    asset_id: id.clone(),
-                                    action: "reject".into(),
-                                    note: String::new(),
-                                    parameters: None,
-                                });
-                            })
-                    }),
-            )
-            .child(muted("点击修改可设置准确参数；打回无需填写原因。", p).wrap());
+    if !compact && let Some(detail) = s.review_detail() {
+        let pane = review_detail_pane(s, detail, p, false, available_width);
         body = body.child(with_scroll_bar(pane, p));
     }
     main = main.child(body);
     desk_parts(s, p, side, main, false)
+}
+
+/// 审阅素材详情：桌面端是右侧窄栏，手机端是占满主区的详情页（不再挤压左侧列表）。
+fn review_detail_pane(
+    s: &State,
+    detail: &Asset,
+    p: &Palette,
+    compact: bool,
+    available_width: f32,
+) -> El {
+    let detail_ai_badge = match detail.ai_review.as_deref() {
+        Some("passed") => ("AI 通过", p.ok),
+        Some("needs_attention") => ("AI 需关注", p.danger),
+        Some("failed") => ("AI 检查失败", p.danger),
+        Some("cancelled") => ("AI 已取消", p.muted),
+        _ => ("", p.muted),
+    };
+    let mut pane = scroll_col()
+        .key("review-detail-pane")
+        .min_h(0.0)
+        .padding(12.0)
+        .gap(8.0)
+        .radius(10.0)
+        .fill(p.card2)
+        .border(1.0, p.accent_alt)
+        .shadow(2.0, 10.0, p.shadow_alt);
+    pane = if compact {
+        pane.w_full().grow(1.0).min_w(0.0)
+    } else {
+        pane.w(276.0).shrink()
+    };
+    pane = pane.child(
+        row()
+            .w_full()
+            .justify_between()
+            .center_y()
+            .gap(8.0)
+            .child(
+                text("素材详情")
+                    .font(theme::TITLE)
+                    .color(p.text)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
+            )
+            .child(
+                button(
+                    "review-detail-close",
+                    if compact { "返回列表" } else { "关闭" },
+                    p,
+                    false,
+                )
+                .on_press(|s: &mut State| s.review_detail_id = None),
+            ),
+    );
+    let detail_versions: Vec<(String, bool)> = s
+        .asset_versions(&detail.id)
+        .into_iter()
+        .map(|asset| (asset.id.clone(), asset.id == detail.id))
+        .collect();
+    if detail_versions.len() > 1 {
+        pane = pane.child(version_picker(
+            "review-detail",
+            &detail_versions,
+            p,
+            VersionPickerTarget::Detail,
+        ));
+    }
+    if matches!(detail.kind.as_str(), "image" | "video") {
+        let (thumb_width, thumb_height) = if compact {
+            let width = (available_width - 72.0).clamp(180.0, 520.0);
+            (width, (width * 0.62).clamp(140.0, 280.0))
+        } else {
+            (244.0, 152.0)
+        };
+        pane = pane.child(
+            row()
+                .w_full()
+                .justify_center()
+                .child(review_thumbnail_button(
+                    s,
+                    detail,
+                    "review-detail-thumb",
+                    thumb_width,
+                    thumb_height,
+                    p,
+                )),
+        );
+    }
+    let meta = col()
+        .w_full()
+        .gap(6.0)
+        .child(
+            text(detail.file_name().to_string())
+                .font(theme::TITLE)
+                .color(p.accent)
+                .wrap(),
+        )
+        .child(mono(detail.rel_path.clone(), p).wrap())
+        .child(
+            row()
+                .w_full()
+                .gap(5.0)
+                .flex_wrap()
+                .child(badge(detail.kind.clone(), p.accent, p))
+                .child(badge(
+                    detail.review_state.clone(),
+                    state_color(&detail.review_state, p),
+                    p,
+                ))
+                .child(
+                    badge(detail_ai_badge.0, detail_ai_badge.1, p)
+                        .hidden(detail_ai_badge.0.is_empty()),
+                )
+                .child(badge(
+                    detail.quality.clone(),
+                    state_color(&detail.quality, p),
+                    p,
+                ))
+                .child(badge(
+                    detail.media_state.clone(),
+                    state_color(&detail.media_state, p),
+                    p,
+                )),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .flex_wrap()
+                .child(muted(format!("大小 {}", fmt_bytes(detail.size_bytes)), p))
+                .child(muted(format!("创建 {}", fmt_time(detail.created_at)), p)),
+        )
+        .child(muted(format!("素材 id {}", detail.id), p).wrap());
+    pane = pane.child(meta);
+    pane = pane
+        .child(el().h(1.0).w_full().fill(p.border))
+        .child(label("审阅与导出", p));
+    let download_id = detail.id.clone();
+    let download_name = detail.file_name().to_string();
+    let download_kind = detail.kind.clone();
+    let mut review_actions = row().w_full().gap(5.0).flex_wrap();
+    if detail.review_state != "approved" {
+        let id = detail.id.clone();
+        review_actions = review_actions.child(
+            button("detail-approve", "通过", p, true)
+                .disabled(s.action_pending)
+                .on_press(move |s: &mut State| {
+                    s.request_action(Action::ReviewAsset {
+                        asset_id: id.clone(),
+                        action: "approve".into(),
+                        note: String::new(),
+                        parameters: None,
+                    });
+                }),
+        );
+    }
+    let rework_id = detail.id.clone();
+    review_actions = review_actions.child(
+        button("detail-rework", "修改", p, false)
+            .disabled(s.action_pending)
+            .on_press(move |s: &mut State| {
+                s.open_review_rework(rework_id.clone());
+            }),
+    );
+    if detail.review_state != "rejected" {
+        let id = detail.id.clone();
+        review_actions = review_actions.child(
+            danger_button("detail-reject", "打回", p)
+                .disabled(s.action_pending)
+                .on_press(move |s: &mut State| {
+                    s.request_action(Action::ReviewAsset {
+                        asset_id: id.clone(),
+                        action: "reject".into(),
+                        note: String::new(),
+                        parameters: None,
+                    });
+                }),
+        );
+    }
+    review_actions = review_actions.child(
+        button(
+            "detail-download",
+            if cfg!(target_os = "android") {
+                "下载到手机"
+            } else {
+                "下载素材"
+            },
+            p,
+            false,
+        )
+        .disabled(s.action_pending)
+        .on_press(move |s: &mut State| {
+            s.request_action(Action::DownloadAsset {
+                asset_id: download_id.clone(),
+                filename: download_name.clone(),
+                kind: download_kind.clone(),
+            });
+        }),
+    );
+    pane = pane.child(review_actions).child(
+        muted(
+            if cfg!(target_os = "android") {
+                "下载原文件会直接保存到手机下载目录（Download/SDWorkflow）。"
+            } else {
+                "下载原文件会保存到本机下载目录；点击修改可设置准确参数，打回无需填写原因。"
+            },
+            p,
+        )
+        .wrap(),
+    );
+    pane
 }
 
 fn video_surface(el: El, video: &VideoPreview) -> El {
@@ -8270,7 +8565,7 @@ fn video_controls(prefix: &str, video: &VideoPreview, p: &Palette) -> El {
     controls
 }
 
-fn review_preview_dialog(s: &State, p: &Palette) -> El {
+fn review_preview_dialog(s: &State, p: &Palette, dialog: DialogLayout) -> El {
     let preview_id = s.review_preview_id.as_deref();
     let asset = preview_id.and_then(|id| s.assets.iter().find(|asset| asset.id == id));
     let is_video = asset.is_some_and(|asset| asset.kind == "video");
@@ -8373,7 +8668,7 @@ fn review_preview_dialog(s: &State, p: &Palette) -> El {
         viewer = viewer.child(muted("没有可预览的图片内容。", p));
     }
 
-    let mut header = row().w_full().center_y().gap(8.0).child(
+    let mut header = row().w_full().center_y().gap(8.0).flex_wrap().child(
         text(title_text)
             .font(theme::TITLE)
             .color(p.text)
@@ -8394,12 +8689,16 @@ fn review_preview_dialog(s: &State, p: &Palette) -> El {
             .on_press(|s: &mut State| s.close_review_preview()),
     );
 
+    let box_width = dialog.width(1080.0);
+    let box_height = dialog.height(720.0);
     let box_col = col()
         .key("review-preview-box")
-        .w(1080.0)
-        .h(720.0)
-        .max_w_frac(0.92)
-        .max_h_frac(0.90)
+        .w(box_width)
+        .max_w(dialog.max_width)
+        .h(box_height)
+        .max_h(dialog.max_height)
+        .min_w(0.0)
+        .min_h(0.0)
         .padding(16.0)
         .gap(10.0)
         .radius(12.0)
@@ -8408,11 +8707,58 @@ fn review_preview_dialog(s: &State, p: &Palette) -> El {
         .shadow(5.0, 22.0, p.shadow_alt)
         .child(header)
         .child(viewer);
-    dialog_shell(box_col)
+    dialog_shell(box_col, dialog)
 }
 
-fn review_rework_dialog(s: &State, p: &Palette) -> El {
+fn rework_provider_choices(s: &State) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if let Some(catalog) = &s.provider_catalog {
+        for provider in &catalog.providers {
+            if provider.id.trim().is_empty() {
+                continue;
+            }
+            if out.iter().any(|(id, _)| id == &provider.id) {
+                continue;
+            }
+            out.push((provider.id.clone(), provider.name.clone()));
+        }
+    }
+    out
+}
+
+/// 修改素材弹窗的模型下拉选项：按当前素材类型（图片/视频）筛选。
+fn rework_model_choices(s: &State, kind: &str) -> Vec<(String, String, String)> {
+    let mut out: Vec<(String, String, String)> = Vec::new();
+    if !matches!(kind, "image" | "video") {
+        return out;
+    }
+    if let Some(catalog) = &s.provider_catalog {
+        for provider in &catalog.providers {
+            for model in &provider.models {
+                if model.model_type != kind || model.needs_review {
+                    continue;
+                }
+                if out.iter().any(|(provider_id, model_id, _)| {
+                    provider_id == &provider.id && model_id == &model.id
+                }) {
+                    continue;
+                }
+                out.push((
+                    provider.id.clone(),
+                    model.id.clone(),
+                    format!("{} · {}", provider.name, model.id),
+                ));
+            }
+        }
+    }
+    out
+}
+
+fn review_rework_dialog(s: &State, p: &Palette, dialog: DialogLayout) -> El {
     let count = s.review_rework_ids.len();
+    let box_width = dialog.width(760.0);
+    let box_height = dialog.height(680.0);
+    let inner_width = dialog.inner_width(box_width, 16.0);
     let names: Vec<String> = s
         .review_rework_ids
         .iter()
@@ -8456,6 +8802,8 @@ fn review_rework_dialog(s: &State, p: &Palette) -> El {
         "other"
     };
     let fields = job_fields::rework_fields(kind);
+    let provider_choices = rework_provider_choices(s);
+    let model_choices = rework_model_choices(s, kind);
     let active_asset = s
         .review_rework_ids
         .first()
@@ -8482,18 +8830,159 @@ fn review_rework_dialog(s: &State, p: &Palette) -> El {
         } else {
             field.label.as_str()
         };
-        let locked_model = matches!(field.path.as_str(), "provider" | "model");
-        let mut input = if locked_model {
-            readonly_field(
-                edit.text.clone(),
-                format!("review-rework-param-{}", field.path),
-                if edit.text.trim().is_empty() {
-                    "沿用首次生成模型".to_string()
+        let is_provider = field.path == "provider";
+        let is_model = field.path == "model";
+        let current_value = edit.text.trim().to_string();
+        let mut input = if is_provider || is_model {
+            let field_path = field.path.clone();
+            let picker_key = field_path.clone();
+            let picker_open = s.review_rework_picker.as_deref() == Some(field_path.as_str());
+            let button_label = if current_value.is_empty() {
+                "沿用首次生成 ▾".to_string()
+            } else {
+                format!("{current_value} ▾")
+            };
+            let mut selector = col().w_full().gap(3.0).child(
+                button(
+                    format!("review-rework-param-{}", field_path),
+                    button_label,
+                    p,
+                    false,
+                )
+                .w_full()
+                .on_press(move |s: &mut State| {
+                    if s.review_rework_picker.as_deref() == Some(picker_key.as_str()) {
+                        s.review_rework_picker = None;
+                    } else {
+                        s.review_rework_picker = Some(picker_key.clone());
+                    }
+                }),
+            );
+            if picker_open {
+                let clear_path = field_path.clone();
+                let mut list = scroll_col()
+                    .key(format!("review-rework-options-{}", field_path))
+                    .w_full()
+                    .max_h(180.0)
+                    .gap(2.0)
+                    .child(
+                        button(
+                            format!("review-rework-option-{}-inherit", field_path),
+                            "沿用首次生成",
+                            p,
+                            false,
+                        )
+                        .w_full()
+                        .on_press(move |s: &mut State| {
+                            s.review_rework_fields
+                                .entry(clear_path.clone())
+                                .or_default()
+                                .replace_text("");
+                            s.review_rework_picker = None;
+                        }),
+                    );
+                if is_provider {
+                    let current_model = s
+                        .review_rework_fields
+                        .get("model")
+                        .map(|edit| edit.text.trim().to_string())
+                        .unwrap_or_default();
+                    for (provider_id, provider_name) in &provider_choices {
+                        let provider_id_choice = provider_id.clone();
+                        let next_model = if !current_model.is_empty()
+                            && model_choices
+                                .iter()
+                                .any(|(pid, mid, _)| pid == provider_id && mid == &current_model)
+                        {
+                            current_model.clone()
+                        } else {
+                            model_choices
+                                .iter()
+                                .find(|(pid, _, _)| pid == provider_id)
+                                .map(|(_, mid, _)| mid.clone())
+                                .unwrap_or_default()
+                        };
+                        let has_model = !next_model.is_empty();
+                        list = list.child(
+                            button(
+                                format!("review-rework-option-provider-{}", provider_id),
+                                format!("{provider_name}（{provider_id}）"),
+                                p,
+                                false,
+                            )
+                            .w_full()
+                            .on_press(move |s: &mut State| {
+                                s.review_rework_fields
+                                    .entry("provider".to_string())
+                                    .or_default()
+                                    .replace_text(provider_id_choice.clone());
+                                if has_model {
+                                    s.review_rework_fields
+                                        .entry("model".to_string())
+                                        .or_default()
+                                        .replace_text(next_model.clone());
+                                }
+                                s.review_rework_picker = None;
+                            }),
+                        );
+                    }
+                    if provider_choices.is_empty() {
+                        list = list.child(
+                            muted("供应商目录尚未加载，请稍后重试或到「配置」页刷新", p).wrap(),
+                        );
+                    }
                 } else {
-                    edit.text.clone()
-                },
-                p,
-            )
+                    let selected_provider = s
+                        .review_rework_fields
+                        .get("provider")
+                        .map(|edit| edit.text.trim().to_string())
+                        .unwrap_or_default();
+                    let filtered: Vec<(String, String, String)> = model_choices
+                        .iter()
+                        .filter(|(provider_id, _, _)| {
+                            selected_provider.is_empty() || provider_id == &selected_provider
+                        })
+                        .cloned()
+                        .collect();
+                    if filtered.is_empty() {
+                        let hint = if s.provider_catalog.is_none() {
+                            "供应商目录尚未加载，请稍后重试或到「配置」页刷新"
+                        } else {
+                            "没有可选的模型"
+                        };
+                        list = list.child(muted(hint, p).wrap());
+                    }
+                    for (provider_id, model_id, choice_label) in filtered {
+                        let provider_id_choice = provider_id.clone();
+                        let model_id_choice = model_id.clone();
+                        let set_provider = selected_provider.is_empty();
+                        list = list.child(
+                            button(
+                                format!("review-rework-option-model-{}-{}", provider_id, model_id),
+                                choice_label,
+                                p,
+                                false,
+                            )
+                            .w_full()
+                            .on_press(move |s: &mut State| {
+                                s.review_rework_fields
+                                    .entry("model".to_string())
+                                    .or_default()
+                                    .replace_text(model_id_choice.clone());
+                                if set_provider {
+                                    s.review_rework_fields
+                                        .entry("provider".to_string())
+                                        .or_default()
+                                        .replace_text(provider_id_choice.clone());
+                                }
+                                s.review_rework_picker = None;
+                            }),
+                        );
+                    }
+                }
+                selector = selector.child(list);
+            }
+            selector
         } else if field.multiline {
             area_field(
                 edit,
@@ -8510,7 +8999,7 @@ fn review_rework_dialog(s: &State, p: &Palette) -> El {
                 p,
             )
         };
-        if !locked_model {
+        if !is_provider && !is_model {
             let field_path = field.path.clone();
             input = input.on_edit(move |s: &mut State| {
                 s.review_rework_fields
@@ -8518,9 +9007,18 @@ fn review_rework_dialog(s: &State, p: &Palette) -> El {
                     .or_default()
             });
         }
+        let field_width = if dialog.compact {
+            inner_width
+        } else if field.multiline {
+            704.0_f32.min(inner_width)
+        } else {
+            340.0_f32.min(inner_width)
+        };
         parameter_grid = parameter_grid.child(
             col()
-                .w(if field.multiline { 704.0 } else { 340.0 })
+                .w(field_width)
+                .max_w_full()
+                .min_w(0.0)
                 .gap(2.0)
                 .child(label(field_label, p))
                 .child(input),
@@ -8550,7 +9048,7 @@ fn review_rework_dialog(s: &State, p: &Palette) -> El {
             area_field(
                 &s.review_rework_extra,
                 "review-rework-extra",
-                "例如 {\"denoise\": 0.55, \"lora_strength\": 0.8}",
+                "例如 {\"denoise\": 0.55, \"lora_name\": \"face_identity.safetensors\", \"lora_strength\": 0.8}",
                 68.0,
                 p,
             )
@@ -8560,10 +9058,12 @@ fn review_rework_dialog(s: &State, p: &Palette) -> El {
         .child(muted("已填写的准确参数会随修改记录保存，原素材不会被覆盖。", p).wrap());
     let mut box_col = col()
         .key("review-rework-box")
-        .w(760.0)
-        .h(680.0)
-        .max_w_frac(0.90)
-        .max_h_frac(0.90)
+        .w(box_width)
+        .max_w(dialog.max_width)
+        .h(box_height)
+        .max_h(dialog.max_height)
+        .min_w(0.0)
+        .min_h(0.0)
         .padding(16.0)
         .gap(10.0)
         .radius(12.0)
@@ -8575,7 +9075,8 @@ fn review_rework_dialog(s: &State, p: &Palette) -> El {
                 .w_full()
                 .center_y()
                 .justify_between()
-                .child(title(heading, p))
+                .gap(8.0)
+                .child(title(heading, p).grow(1.0).min_w(0.0).truncate())
                 .child(
                     button("review-rework-close", "关闭", p, false)
                         .on_press(|s: &mut State| s.close_review_rework()),
@@ -8656,7 +9157,7 @@ fn review_rework_dialog(s: &State, p: &Palette) -> El {
                     .on_press(|s: &mut State| s.submit_review_rework()),
             ),
     );
-    dialog_shell(box_col)
+    dialog_shell(box_col, dialog)
 }
 
 fn toggle_review_pick(s: &mut State, id: &str) {
@@ -8869,7 +9370,7 @@ fn jobs_desk(s: &State, p: &Palette) -> DeskParts {
                     ),
             )
             .child(
-                col().w(116.0).gap(2.0).child(label("AI 细化", p)).child(
+                col().w(116.0).gap(2.0).child(label("AI 优化", p)).child(
                     button(
                         "job-ai-refine",
                         if s.job_ai_refine { "开启" } else { "关闭" },
@@ -8881,7 +9382,7 @@ fn jobs_desk(s: &State, p: &Palette) -> DeskParts {
                 ),
             )
             .child(
-                col().w(88.0).gap(2.0).child(label("细化轮数", p)).child(
+                col().w(88.0).gap(2.0).child(label("优化轮数", p)).child(
                     button(
                         "job-ai-refine-rounds",
                         format!("{} 轮", s.job_ai_refine_rounds),
@@ -9019,7 +9520,7 @@ fn jobs_desk(s: &State, p: &Palette) -> DeskParts {
             }
         }
         params = params.child(muted(
-            "提示词硬约束：大于 200 字符；AI 细化会给每个任务维护无工具子会话循环补足。",
+            "提示词由系统自动优化：默认开启，文本模型按用户原始要求逐点扩写成高质量画面描述；可关闭并回到确定性四段拼装。",
             p,
         ));
         create = create.child(params);
@@ -9132,7 +9633,10 @@ fn jobs_desk(s: &State, p: &Palette) -> DeskParts {
                 .child(
                     button("job-retry-edit", "修改", p, false)
                         .disabled(s.action_pending)
-                        .on_press(|s: &mut State| s.job_retry_open = true),
+                        .on_press(|s: &mut State| {
+                            s.job_retry_open = true;
+                            s.job_retry_picker = None;
+                        }),
                 )
                 .child(
                     purple_button(
@@ -9216,36 +9720,194 @@ fn job_field_grid(prefix: &str, value: &Value, p: &Palette) -> El {
     grid
 }
 
-fn job_retry_dialog(s: &State, p: &Palette) -> El {
+fn job_retry_dialog(s: &State, p: &Palette, dialog: DialogLayout) -> El {
     let Some(job) = s
         .job_selected
         .as_deref()
         .and_then(|id| s.jobs.iter().find(|job| job.id == id))
     else {
+        let empty_width = dialog.width(560.0);
         return dialog_shell(
             col()
                 .key("job-retry-dialog-empty")
-                .w(560.0)
+                .w(empty_width)
+                .max_w(dialog.max_width)
+                .max_h(dialog.max_height)
+                .min_w(0.0)
                 .padding(14.0)
                 .gap(8.0)
                 .radius(12.0)
                 .fill(p.card)
                 .border(1.0, p.border)
-                .child(title("作业重做", p))
-                .child(muted("找不到选中的作业。", p))
+                .child(title("作业重做", p).grow(1.0).min_w(0.0).truncate())
+                .child(muted("找不到选中的作业。", p).wrap())
                 .child(
                     button("job-retry-empty-close", "关闭", p, false)
                         .on_press(|s: &mut State| s.job_retry_open = false),
                 ),
+            dialog,
         );
     };
+    let box_width = dialog.width(760.0);
+    let box_height = dialog.height(520.0);
+    let inner_width = dialog.inner_width(box_width, 14.0);
     let fields = job_fields::retry_fields(&job.kind, &job.input);
+    let provider_choices = rework_provider_choices(s);
+    let model_choices = rework_model_choices(s, &job.kind);
     let empty_field = TextEdit::default();
     let mut retry_grid = row().w_full().gap(7.0).items_start().flex_wrap();
     for field in fields {
         let edit = s.job_retry_fields.get(&field.path).unwrap_or(&empty_field);
         let placeholder = retry_field_placeholder(&field.path);
-        let input = if field.multiline {
+        let is_provider = field.path == "provider";
+        let is_model = field.path == "model";
+        let current_value = edit.text.trim().to_string();
+        let input = if is_provider || is_model {
+            let field_path = field.path.clone();
+            let picker_key = field_path.clone();
+            let picker_open = s.job_retry_picker.as_deref() == Some(field_path.as_str());
+            let button_label = if current_value.is_empty() {
+                "自动路由 ▾".to_string()
+            } else {
+                format!("{current_value} ▾")
+            };
+            let mut selector = col().w_full().gap(3.0).child(
+                button(format!("job-retry-{}", field_path), button_label, p, false)
+                    .w_full()
+                    .on_press(move |s: &mut State| {
+                        if s.job_retry_picker.as_deref() == Some(picker_key.as_str()) {
+                            s.job_retry_picker = None;
+                        } else {
+                            s.job_retry_picker = Some(picker_key.clone());
+                        }
+                    }),
+            );
+            if picker_open {
+                let clear_path = field_path.clone();
+                let mut list = scroll_col()
+                    .key(format!("job-retry-options-{}", field_path))
+                    .w_full()
+                    .max_h(180.0)
+                    .gap(2.0)
+                    .child(
+                        button(
+                            format!("job-retry-option-{}-auto", field_path),
+                            "自动路由",
+                            p,
+                            false,
+                        )
+                        .w_full()
+                        .on_press(move |s: &mut State| {
+                            s.job_retry_fields
+                                .entry(clear_path.clone())
+                                .or_default()
+                                .replace_text("");
+                            s.job_retry_picker = None;
+                        }),
+                    );
+                if is_provider {
+                    let current_model = s
+                        .job_retry_fields
+                        .get("model")
+                        .map(|edit| edit.text.trim().to_string())
+                        .unwrap_or_default();
+                    for (provider_id, provider_name) in &provider_choices {
+                        let provider_id_choice = provider_id.clone();
+                        let next_model = if !current_model.is_empty()
+                            && model_choices
+                                .iter()
+                                .any(|(pid, mid, _)| pid == provider_id && mid == &current_model)
+                        {
+                            current_model.clone()
+                        } else {
+                            model_choices
+                                .iter()
+                                .find(|(pid, _, _)| pid == provider_id)
+                                .map(|(_, mid, _)| mid.clone())
+                                .unwrap_or_default()
+                        };
+                        let has_model = !next_model.is_empty();
+                        list = list.child(
+                            button(
+                                format!("job-retry-option-provider-{}", provider_id),
+                                format!("{provider_name}（{provider_id}）"),
+                                p,
+                                false,
+                            )
+                            .w_full()
+                            .on_press(move |s: &mut State| {
+                                s.job_retry_fields
+                                    .entry("provider".to_string())
+                                    .or_default()
+                                    .replace_text(provider_id_choice.clone());
+                                if has_model {
+                                    s.job_retry_fields
+                                        .entry("model".to_string())
+                                        .or_default()
+                                        .replace_text(next_model.clone());
+                                }
+                                s.job_retry_picker = None;
+                            }),
+                        );
+                    }
+                    if provider_choices.is_empty() {
+                        list = list.child(
+                            muted("供应商目录尚未加载，请稍后重试或到「配置」页刷新", p).wrap(),
+                        );
+                    }
+                } else {
+                    let selected_provider = s
+                        .job_retry_fields
+                        .get("provider")
+                        .map(|edit| edit.text.trim().to_string())
+                        .unwrap_or_default();
+                    let filtered: Vec<(String, String, String)> = model_choices
+                        .iter()
+                        .filter(|(provider_id, _, _)| {
+                            selected_provider.is_empty() || provider_id == &selected_provider
+                        })
+                        .cloned()
+                        .collect();
+                    if filtered.is_empty() {
+                        let hint = if s.provider_catalog.is_none() {
+                            "供应商目录尚未加载，请稍后重试或到「配置」页刷新"
+                        } else {
+                            "没有可选的模型"
+                        };
+                        list = list.child(muted(hint, p).wrap());
+                    }
+                    for (provider_id, model_id, choice_label) in filtered {
+                        let provider_id_choice = provider_id.clone();
+                        let model_id_choice = model_id.clone();
+                        let set_provider = selected_provider.is_empty();
+                        list = list.child(
+                            button(
+                                format!("job-retry-option-model-{}-{}", provider_id, model_id),
+                                choice_label,
+                                p,
+                                false,
+                            )
+                            .w_full()
+                            .on_press(move |s: &mut State| {
+                                s.job_retry_fields
+                                    .entry("model".to_string())
+                                    .or_default()
+                                    .replace_text(model_id_choice.clone());
+                                if set_provider {
+                                    s.job_retry_fields
+                                        .entry("provider".to_string())
+                                        .or_default()
+                                        .replace_text(provider_id_choice.clone());
+                                }
+                                s.job_retry_picker = None;
+                            }),
+                        );
+                    }
+                }
+                selector = selector.child(list);
+            }
+            selector
+        } else if field.multiline {
             area_field(
                 edit,
                 format!("job-retry-{}", field.path),
@@ -9257,12 +9919,25 @@ fn job_retry_dialog(s: &State, p: &Palette) -> El {
             text_field(edit, format!("job-retry-{}", field.path), placeholder, p)
         };
         let field_path = field.path.clone();
-        let input = input.on_edit(move |s: &mut State| {
-            s.job_retry_fields.entry(field_path.clone()).or_default()
-        });
+        let input = if is_provider || is_model {
+            input
+        } else {
+            input.on_edit(move |s: &mut State| {
+                s.job_retry_fields.entry(field_path.clone()).or_default()
+            })
+        };
+        let field_width = if dialog.compact {
+            inner_width
+        } else if field.multiline {
+            752.0_f32.min(inner_width)
+        } else {
+            350.0_f32.min(inner_width)
+        };
         retry_grid = retry_grid.child(
             col()
-                .w(if field.multiline { 752.0 } else { 350.0 })
+                .w(field_width)
+                .max_w_full()
+                .min_w(0.0)
                 .gap(2.0)
                 .child(label(&field.label, p))
                 .child(input),
@@ -9273,15 +9948,22 @@ fn job_retry_dialog(s: &State, p: &Palette) -> El {
         .grow(1.0)
         .min_h(0.0)
         .gap(8.0)
-        .child(muted(
-            "修改后的参数会创建一个新的重做作业；原失败记录保留，不覆盖。",
-            p,
-        ))
+        .child(
+            muted(
+                "修改后的参数会创建一个新的重做作业；原失败记录保留，不覆盖。",
+                p,
+            )
+            .wrap(),
+        )
         .child(retry_grid);
     let mut box_col = col()
         .key("job-retry-dialog-box")
-        .w(760.0)
-        .h(520.0)
+        .w(box_width)
+        .max_w(dialog.max_width)
+        .h(box_height)
+        .max_h(dialog.max_height)
+        .min_w(0.0)
+        .min_h(0.0)
         .padding(14.0)
         .gap(9.0)
         .radius(12.0)
@@ -9293,9 +9975,13 @@ fn job_retry_dialog(s: &State, p: &Palette) -> El {
                 .w_full()
                 .center_y()
                 .gap(8.0)
-                .child(title(format!("修改并重做 · {}", short_id(&job.id)), p))
+                .child(
+                    title(format!("修改并重做 · {}", short_id(&job.id)), p)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                )
                 .child(badge(job.kind.clone(), p.accent, p))
-                .child(el().grow(1.0))
                 .child(
                     button("job-retry-close", "关闭", p, false)
                         .on_press(|s: &mut State| s.job_retry_open = false),
@@ -9314,6 +10000,7 @@ fn job_retry_dialog(s: &State, p: &Palette) -> El {
             .w_full()
             .gap(6.0)
             .center_y()
+            .flex_wrap()
             .child(
                 purple_button("job-retry-submit", "保存修改并重做", p)
                     .disabled(s.action_pending)
@@ -9326,7 +10013,7 @@ fn job_retry_dialog(s: &State, p: &Palette) -> El {
             )
             .child(el().grow(1.0)),
     );
-    dialog_shell(box_col)
+    dialog_shell(box_col, dialog)
 }
 
 fn retry_field_placeholder(path: &str) -> &'static str {
@@ -9344,13 +10031,16 @@ fn retry_field_placeholder(path: &str) -> &'static str {
         "n" => "生成数量",
         "duration_s" => "时长（秒）",
         "fps" => "帧率",
-        "ai_refine" => "true / false",
+        "ai_refine" => "true / false（默认 true）",
         "ai_refine_rounds" => "1–3",
+        "include_project_settings" => "true / false",
+        "include_style_card" => "true / false",
+        "include_character_cards" => "true / false",
         _ => "参数值",
     }
 }
 
-fn cost_dialog(s: &State, ask: &CostAsk, p: &Palette) -> El {
+fn cost_dialog(s: &State, ask: &CostAsk, p: &Palette, dialog: DialogLayout) -> El {
     let confidence = match ask.confidence.as_str() {
         "official" => "价格表精确匹配",
         "estimated" => "按模型名估算",
@@ -9358,6 +10048,8 @@ fn cost_dialog(s: &State, ask: &CostAsk, p: &Palette) -> El {
         "free" => "免费",
         other => other,
     };
+    let box_width = dialog.width(640.0);
+    let box_height = dialog.height(380.0);
     let mut items = col().w_full().gap(4.0);
     for item in &ask.items {
         items = items.child(
@@ -9369,13 +10061,16 @@ fn cost_dialog(s: &State, ask: &CostAsk, p: &Palette) -> El {
                     text(item.label.clone())
                         .font(theme::LABEL)
                         .color(p.text)
-                        .grow(1.0),
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap(),
                 )
                 .child(
                     muted(
                         format!("{} {} × {}", item.quantity, item.unit, item.unit_price),
                         p,
                     )
+                    .min_w(0.0)
                     .truncate(),
                 )
                 .child(
@@ -9385,24 +10080,19 @@ fn cost_dialog(s: &State, ask: &CostAsk, p: &Palette) -> El {
                 ),
         );
     }
-    let mut box_col = col()
-        .key("cost-dialog-box")
-        .w(640.0)
-        .padding(16.0)
+    let header = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .flex_wrap()
+        .child(title("确认云端花费", p).grow(1.0).min_w(0.0).truncate())
+        .child(badge(confidence, p.warn, p));
+    let mut body = scroll_col()
+        .key("cost-dialog-body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
         .gap(10.0)
-        .radius(12.0)
-        .fill(p.card)
-        .border(1.0, p.warn.alpha(0.7))
-        .shadow(5.0, 22.0, p.shadow_alt)
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(title("确认云端花费", p))
-                .child(el().grow(1.0))
-                .child(badge(confidence, p.warn, p)),
-        )
         .child(
             copy_text(ask.summary.clone())
                 .font(theme::BODY)
@@ -9416,14 +10106,14 @@ fn cost_dialog(s: &State, ask: &CostAsk, p: &Palette) -> El {
         )
         .child(items);
     if let Some(note) = ask.note.as_deref().filter(|note| !note.trim().is_empty()) {
-        box_col = box_col.child(copy_muted(note.to_string(), p).wrap());
+        body = body.child(copy_muted(note.to_string(), p).wrap());
     }
-    box_col = box_col.child(copy_muted(format!("价格来源：{}", ask.source), p).wrap());
+    body = body.child(copy_muted(format!("价格来源：{}", ask.source), p).wrap());
     if !ask.local_reason.trim().is_empty() {
-        box_col = box_col.child(copy_muted(ask.local_reason.clone(), p).wrap());
+        body = body.child(copy_muted(ask.local_reason.clone(), p).wrap());
     }
     let approve_id = ask.id.clone();
-    let mut actions = row().w_full().gap(7.0).center_y().child(
+    let mut actions = row().w_full().gap(7.0).center_y().flex_wrap().child(
         purple_button("cost-approve", "确认花费", p)
             .disabled(s.action_pending)
             .on_press(move |s: &mut State| {
@@ -9457,10 +10147,29 @@ fn cost_dialog(s: &State, ask: &CostAsk, p: &Palette) -> El {
                 });
             }),
     );
-    dialog_shell(box_col.child(actions))
+    let box_col = col()
+        .key("cost-dialog-box")
+        .w(box_width)
+        .max_w(dialog.max_width)
+        .h(box_height)
+        .max_h(dialog.max_height)
+        .min_w(0.0)
+        .min_h(0.0)
+        .padding(16.0)
+        .gap(10.0)
+        .radius(12.0)
+        .fill(p.card)
+        .border(1.0, p.warn.alpha(0.7))
+        .shadow(5.0, 22.0, p.shadow_alt)
+        .child(header)
+        .child(body)
+        .child(actions);
+    dialog_shell(box_col, dialog)
 }
 
-fn agent_user_ask_dialog(s: &State, ask: &AgentUserAsk, p: &Palette) -> El {
+fn agent_user_ask_dialog(s: &State, ask: &AgentUserAsk, p: &Palette, dialog: DialogLayout) -> El {
+    let box_width = dialog.width(680.0);
+    let box_height = dialog.height(580.0);
     let is_style = ask.kind == "visual_style";
     let dialog_title = if is_style {
         "选择绘画风格"
@@ -9530,10 +10239,12 @@ fn agent_user_ask_dialog(s: &State, ask: &AgentUserAsk, p: &Palette) -> El {
 
     let mut box_col = col()
         .key("agent-user-ask-box")
-        .w(680.0)
-        .h(580.0)
-        .max_w_frac(0.92)
-        .max_h_frac(0.88)
+        .w(box_width)
+        .max_w(dialog.max_width)
+        .h(box_height)
+        .max_h(dialog.max_height)
+        .min_w(0.0)
+        .min_h(0.0)
         .padding(16.0)
         .gap(10.0)
         .radius(12.0)
@@ -9545,8 +10256,7 @@ fn agent_user_ask_dialog(s: &State, ask: &AgentUserAsk, p: &Palette) -> El {
                 .w_full()
                 .center_y()
                 .gap(8.0)
-                .child(title(dialog_title, p))
-                .child(el().grow(1.0))
+                .child(title(dialog_title, p).grow(1.0).min_w(0.0).truncate())
                 .child(badge(
                     if ask.multiple {
                         format!("多选 · 已选 {selected_count}")
@@ -9589,7 +10299,7 @@ fn agent_user_ask_dialog(s: &State, ask: &AgentUserAsk, p: &Palette) -> El {
                 .on_press(|s: &mut State| s.submit_agent_ask(true)),
         );
     }
-    dialog_shell(box_col.child(actions))
+    dialog_shell(box_col.child(actions), dialog)
 }
 
 // ================================================================
@@ -11380,7 +12090,7 @@ fn platforms_desk(s: &State, p: &Palette) -> DeskParts {
 // ================================================================
 // 导出
 // ================================================================
-fn exports_desk(s: &State, p: &Palette) -> DeskParts {
+fn exports_desk(s: &State, p: &Palette, compact: bool) -> DeskParts {
     let visible = s.filtered_export_projects();
     let mut side = sidebar_box(s, p);
     side = side.child(section_title(
@@ -11537,7 +12247,7 @@ fn exports_desk(s: &State, p: &Palette) -> DeskParts {
             p,
         ));
     } else {
-        main = main.child(export_panel(s, p));
+        main = main.child(export_panel(s, p, compact));
         main = main.child(pack_panel(s, p));
     }
     desk_parts(s, p, side, main, true)
@@ -11666,6 +12376,7 @@ fn config_desk(s: &State, p: &Palette, compact: bool) -> DeskParts {
                         s.agent_approval_dirty = false;
                         if cat == ConfigCat::Diagnostics {
                             s.log_upload_loaded = false;
+                            s.refresh_diagnostics();
                         }
                         s.start_refresh();
                     }
@@ -12117,12 +12828,33 @@ fn provider_catalog_panel(s: &State, p: &Palette) -> El {
 
 fn config_diagnostics(s: &State, p: &Palette) -> El {
     let Some(diag) = &s.diagnostics else {
+        let message = if s.diagnostics_loading {
+            "正在加载诊断信息…".to_string()
+        } else if let Some(error) = &s.diagnostics_error {
+            format!("诊断加载失败：{error}")
+        } else {
+            "诊断信息尚未加载。".to_string()
+        };
         return panel(p)
             .key("config-diagnostics")
             .selection_group(true)
             .freeze_while_selected(true)
             .child(title("诊断", p))
-            .child(muted("诊断信息尚未加载。", p));
+            .child(copy_muted(message, p).wrap())
+            .child(
+                button(
+                    "diagnostics-retry",
+                    if s.diagnostics_loading {
+                        "加载中…"
+                    } else {
+                        "重新加载诊断"
+                    },
+                    p,
+                    false,
+                )
+                .disabled(s.diagnostics_loading)
+                .on_press(|s: &mut State| s.refresh_diagnostics()),
+            );
     };
     let mut out = col()
         .key("config-diagnostics")
@@ -12400,9 +13132,18 @@ fn diagnostics_logs_card(s: &State, p: &Palette) -> El {
         );
     }
     toolbar = toolbar.child(
-        button("diagnostics-log-refresh", "刷新日志", p, false)
-            .disabled(s.loading)
-            .on_press(|s: &mut State| s.start_refresh()),
+        button(
+            "diagnostics-log-refresh",
+            if s.diagnostics_logs_loading {
+                "加载中…"
+            } else {
+                "刷新日志"
+            },
+            p,
+            false,
+        )
+        .disabled(s.diagnostics_logs_loading)
+        .on_press(|s: &mut State| s.load_diagnostics_logs()),
     );
 
     let mut card = panel(p)
@@ -12420,6 +13161,8 @@ fn diagnostics_logs_card(s: &State, p: &Palette) -> El {
                         ""
                     }
                 ),
+                None if s.diagnostics_logs_loading => "加载中".into(),
+                None if s.diagnostics_logs_error.is_some() => "加载失败".into(),
                 None => "未加载".into(),
             }),
             p,
@@ -12427,7 +13170,14 @@ fn diagnostics_logs_card(s: &State, p: &Palette) -> El {
         .child(toolbar);
 
     let Some(logs) = &s.diagnostics_logs else {
-        return card.child(muted("日志尚未加载。", p));
+        let message = if s.diagnostics_logs_loading {
+            "正在加载运行日志…".to_string()
+        } else if let Some(error) = &s.diagnostics_logs_error {
+            format!("日志加载失败：{error}")
+        } else {
+            "日志尚未加载。".to_string()
+        };
+        return card.child(copy_muted(message, p).wrap());
     };
     card = card.child(copy_muted(format!("路径 {}", logs.path), p).truncate());
     let entries: Vec<_> = logs
@@ -12730,10 +13480,13 @@ struct ResourcePickerEntry {
     preview_key: Option<String>,
 }
 
-fn resource_picker_dialog(s: &State, p: &Palette) -> El {
+fn resource_picker_dialog(s: &State, p: &Palette, dialog: DialogLayout) -> El {
     let Some(target) = s.resource_picker else {
         return el();
     };
+    let box_width = dialog.width(900.0);
+    let box_height = dialog.height(620.0);
+    let inner_width = dialog.inner_width(box_width, 14.0);
     let dialog_title = match target {
         ResourcePickerTarget::CreativeStyle => "选择风格卡".to_string(),
         ResourcePickerTarget::CreativeCharacters => "选择角色卡".to_string(),
@@ -12878,12 +13631,16 @@ fn resource_picker_dialog(s: &State, p: &Palette) -> El {
                     .font(theme::LABEL)
                     .color(p.accent_alt_strong),
             );
+        let card_width = if dialog.compact {
+            inner_width
+        } else if target == ResourcePickerTarget::CreativeStyle {
+            310.0_f32.min(inner_width)
+        } else {
+            270.0_f32.min(inner_width)
+        };
         let mut card = row()
-            .w(if target == ResourcePickerTarget::CreativeStyle {
-                310.0
-            } else {
-                270.0
-            })
+            .w(card_width)
+            .max_w_full()
             .padding(8.0)
             .gap(6.0)
             .items_start()
@@ -12937,8 +13694,12 @@ fn resource_picker_dialog(s: &State, p: &Palette) -> El {
         .child(grid);
     let box_col = col()
         .key("resource-picker-box")
-        .w(900.0)
-        .h(620.0)
+        .w(box_width)
+        .max_w(dialog.max_width)
+        .h(box_height)
+        .max_h(dialog.max_height)
+        .min_w(0.0)
+        .min_h(0.0)
         .padding(14.0)
         .gap(9.0)
         .radius(12.0)
@@ -12950,7 +13711,7 @@ fn resource_picker_dialog(s: &State, p: &Palette) -> El {
                 .w_full()
                 .center_y()
                 .gap(8.0)
-                .child(title(dialog_title, p))
+                .child(title(dialog_title, p).grow(1.0).min_w(0.0).truncate())
                 .child(muted(
                     if target.is_multiple() {
                         format!("可多选 · 已选 {selected_count}")
@@ -12961,7 +13722,6 @@ fn resource_picker_dialog(s: &State, p: &Palette) -> El {
                     },
                     p,
                 ))
-                .child(el().grow(1.0))
                 .child(
                     button("resource-picker-close", "关闭", p, false)
                         .on_press(|s: &mut State| s.close_resource_picker()),
@@ -12987,7 +13747,7 @@ fn resource_picker_dialog(s: &State, p: &Palette) -> El {
                         .on_press(|s: &mut State| s.confirm_resource_picker()),
                 ),
         );
-    dialog_shell(box_col)
+    dialog_shell(box_col, dialog)
 }
 
 const LAYOUT_PREVIEW_SCALE: f32 = 0.55;
@@ -14035,6 +14795,12 @@ fn config_update(s: &State, p: &Palette) -> El {
         && !mobile_version.is_empty()
         && !mobile_url.is_empty()
         && s.mobile_update_available(&mobile_version);
+    let desktop_applying = s.update_applying_targets.contains("desktop");
+    let mobile_applying = s.update_applying_targets.contains("mobile");
+    let desktop_installing = s.update_installing_targets.contains("desktop");
+    let mobile_installing = s.update_installing_targets.contains("mobile");
+    let desktop_busy = desktop_applying || desktop_installing;
+    let mobile_busy = mobile_applying || mobile_installing;
     let mut actions = row().gap(6.0).center_y().flex_wrap();
     if mobile_client {
         actions = actions.w_full();
@@ -14054,33 +14820,46 @@ fn config_update(s: &State, p: &Palette) -> El {
         .on_press(|s: &mut State| s.request_action(Action::CheckUpdate)),
     );
     if available {
+        let label = if desktop_installing {
+            "安装中…".to_string()
+        } else if desktop_applying {
+            "下载中…".to_string()
+        } else {
+            format!("更新桌面端 v{latest}")
+        };
         actions = actions.child(
-            purple_button(
-                "update-apply",
-                if s.update_applying {
-                    "下载中…".to_string()
-                } else {
-                    format!("更新桌面端 v{latest}")
-                },
-                p,
-            )
-            .disabled(s.action_pending)
-            .on_press(|s: &mut State| s.request_action(Action::ApplyUpdate)),
+            purple_button("update-apply", label, p)
+                .disabled(desktop_installing || desktop_applying)
+                .on_press(|s: &mut State| s.request_action(Action::ApplyUpdate)),
         );
     }
     if mobile_update_available {
+        let label = if mobile_installing {
+            "安装中…".to_string()
+        } else if mobile_applying {
+            "下载中…".to_string()
+        } else {
+            format!("更新移动端 v{mobile_version}")
+        };
         actions = actions.child(
-            purple_button(
-                "update-mobile",
-                if s.update_applying {
-                    "准备下载…".to_string()
-                } else {
-                    format!("更新移动端 v{mobile_version}")
-                },
-                p,
-            )
-            .disabled(s.action_pending)
-            .on_press(|s: &mut State| s.request_action(Action::ApplyMobileUpdate)),
+            purple_button("update-mobile", label, p)
+                .disabled(mobile_installing || mobile_applying)
+                .on_press(|s: &mut State| s.request_action(Action::ApplyMobileUpdate)),
+        );
+    }
+    if mobile_client && available && mobile_update_available {
+        let all_busy = desktop_busy && mobile_busy;
+        let label = if desktop_installing && mobile_installing {
+            "安装中…"
+        } else if all_busy {
+            "更新中…"
+        } else {
+            "一键更新所有"
+        };
+        actions = actions.child(
+            purple_button("update-all", label, p)
+                .disabled(all_busy)
+                .on_press(|s: &mut State| s.apply_all_updates()),
         );
     }
     let header = if mobile_client {
@@ -14301,7 +15080,10 @@ fn config_creative(s: &State, p: &Palette) -> El {
     col().w_full().gap(8.0).child(summary)
 }
 
-fn creative_dialog(s: &State, p: &Palette, compact: bool) -> El {
+fn creative_dialog(s: &State, p: &Palette, dialog: DialogLayout) -> El {
+    let box_width = dialog.width(980.0);
+    let box_height = dialog.height(760.0);
+    let inner_width = dialog.inner_width(box_width, 14.0);
     let project_name = s
         .project()
         .map(|project| project.name.clone())
@@ -14319,12 +15101,19 @@ fn creative_dialog(s: &State, p: &Palette, compact: bool) -> El {
         .grow(1.0)
         .min_h(0.0)
         .gap(10.0)
-        .child(muted(
-            "这些字段会作为当前工程的统一创作上下文；Agent 只能操作当前工程，不能跨工程读取或修改。",
-            p,
-        ));
+        .child(
+            muted(
+                "这些字段会作为当前工程的统一创作上下文；Agent 只能操作当前工程，不能跨工程读取或修改。",
+                p,
+            )
+            .wrap(),
+        );
 
-    let field_width = if compact { 320.0 } else { 446.0 };
+    let field_width = if dialog.compact {
+        inner_width
+    } else {
+        446.0_f32.min(inner_width)
+    };
     let mut fields = row().w_full().gap(6.0).items_start().flex_wrap();
     for &(key, field_label, multiline) in CREATIVE_FIELDS {
         let edit = s.creative_fields.get(key).unwrap_or(&empty_field);
@@ -14535,34 +15324,31 @@ fn creative_dialog(s: &State, p: &Palette, compact: bool) -> El {
             )
             .child(el().grow(1.0)),
     );
+    let header = dialog_header(
+        format!("项目设定 · {project_name}"),
+        "悬浮编辑",
+        "creative-close",
+        dialog,
+        p,
+        |s: &mut State| s.creative_editor_open = false,
+    );
     let box_col = col()
         .key("creative-dialog-box")
-        .w(if compact { 360.0 } else { 980.0 })
-        .max_w_frac(0.96)
-        .h(if compact { 720.0 } else { 760.0 })
-        .max_h_frac(0.92)
+        .w(box_width)
+        .max_w(dialog.max_width)
+        .h(box_height)
+        .max_h(dialog.max_height)
+        .min_w(0.0)
+        .min_h(0.0)
         .padding(14.0)
         .gap(9.0)
         .radius(12.0)
         .fill(p.card)
         .border(1.0, p.accent.alpha(0.65))
         .shadow(4.0, 18.0, p.shadow_alt)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(8.0)
-                .flex_wrap()
-                .child(title(format!("项目设定 · {project_name}"), p))
-                .child(muted("悬浮编辑", p))
-                .child(el().grow(1.0))
-                .child(
-                    button("creative-close", "关闭", p, false)
-                        .on_press(|s: &mut State| s.creative_editor_open = false),
-                ),
-        )
+        .child(header)
         .child(body);
-    dialog_shell(box_col)
+    dialog_shell(box_col, dialog)
 }
 
 fn config_workflows(s: &State, p: &Palette) -> El {
@@ -14644,7 +15430,9 @@ fn config_workflows(s: &State, p: &Palette) -> El {
     col().w_full().gap(8.0).child(top)
 }
 
-fn workflow_dialog(s: &State, p: &Palette) -> El {
+fn workflow_dialog(s: &State, p: &Palette, dialog: DialogLayout) -> El {
+    let box_width = dialog.width(1180.0);
+    let box_height = dialog.height(780.0);
     let pal = *p;
     let selected = if s.workflow_new {
         None
@@ -14661,7 +15449,7 @@ fn workflow_dialog(s: &State, p: &Palette) -> El {
             text_field(&s.workflow_name, "workflow-name", "工作流名称", p)
                 .on_edit(|s: &mut State| &mut s.workflow_name)
                 .grow(1.0)
-                .min_w(180.0),
+                .min_w(if dialog.compact { 0.0 } else { 180.0 }),
         )
         .child(
             button("workflow-create", "新建工作流", p, s.workflow_new)
@@ -14699,7 +15487,8 @@ fn workflow_dialog(s: &State, p: &Palette) -> El {
         out = out.child(
             text(message.clone())
                 .font(theme::LABEL)
-                .color(if s.workflow_dirty { p.warn } else { p.ok }),
+                .color(if s.workflow_dirty { p.warn } else { p.ok })
+                .wrap(),
         );
     }
 
@@ -14942,6 +15731,7 @@ fn workflow_dialog(s: &State, p: &Palette) -> El {
                     .key("workflow-node-details")
                     .selection_group(true)
                     .freeze_while_selected(true);
+                let detail_key_width = if dialog.compact { 96.0 } else { 140.0 };
                 let mut detail_grid = col().w_full().gap(3.0);
                 for (key, value) in std::iter::once(("id".to_string(), sel.clone()))
                     .chain(std::iter::once(("kind".to_string(), kind.clone())))
@@ -14952,7 +15742,12 @@ fn workflow_dialog(s: &State, p: &Palette) -> El {
                             .w_full()
                             .gap(6.0)
                             .items_start()
-                            .child(text(key).font(theme::MONO).color(p.accent_alt).w(140.0))
+                            .child(
+                                text(key)
+                                    .font(theme::MONO)
+                                    .color(p.accent_alt)
+                                    .w(detail_key_width),
+                            )
                             .child(
                                 copy_text(value)
                                     .font(theme::small())
@@ -14969,12 +15764,13 @@ fn workflow_dialog(s: &State, p: &Palette) -> El {
                 node_panel = node_panel.child(details);
 
                 let field_box = |label_text: &'static str, field: El| -> El {
-                    col()
-                        .grow(1.0)
-                        .min_w(150.0)
-                        .gap(3.0)
-                        .child(label(label_text, p))
-                        .child(field)
+                    let mut field_col = col().gap(3.0);
+                    if dialog.compact {
+                        field_col = field_col.w_full().min_w(0.0);
+                    } else {
+                        field_col = field_col.grow(1.0).min_w(150.0);
+                    }
+                    field_col.child(label(label_text, p)).child(field)
                 };
                 node_panel = node_panel.child(
                     row()
@@ -14982,6 +15778,7 @@ fn workflow_dialog(s: &State, p: &Palette) -> El {
                         .w_full()
                         .gap(6.0)
                         .items_start()
+                        .flex_wrap()
                         .child(
                             area_field(
                                 &s.workflow_node_prompt,
@@ -14991,7 +15788,8 @@ fn workflow_dialog(s: &State, p: &Palette) -> El {
                                 p,
                             )
                             .on_edit(|s: &mut State| &mut s.workflow_node_prompt)
-                            .grow(1.0),
+                            .grow(1.0)
+                            .min_w(0.0),
                         )
                         .child(field_box(
                             "标签 / 别名",
@@ -15201,6 +15999,7 @@ fn workflow_dialog(s: &State, p: &Palette) -> El {
                 .w_full()
                 .gap(6.0)
                 .items_start()
+                .flex_wrap()
                 .child(
                     area_field(
                         &s.workflow_input,
@@ -15210,7 +16009,8 @@ fn workflow_dialog(s: &State, p: &Palette) -> El {
                         p,
                     )
                     .on_edit(|s: &mut State| &mut s.workflow_input)
-                    .grow(1.0),
+                    .grow(1.0)
+                    .min_w(0.0),
                 )
                 .child(
                     purple_button("workflow-run", "运行工作流", p)
@@ -15278,35 +16078,36 @@ fn workflow_dialog(s: &State, p: &Palette) -> El {
     let title_text = selected
         .map(|wf| format!("工作流 · {}", wf.name))
         .unwrap_or_else(|| "工作流 · 新建".into());
+    let header = dialog_header(
+        title_text,
+        "悬浮编辑 · DAG / 节点参数 / 运行",
+        "workflow-close",
+        dialog,
+        p,
+        |s: &mut State| {
+            s.workflow_editor_open = false;
+            s.workflow_new = false;
+            s.workflow_drag = None;
+            s.start_refresh();
+        },
+    );
     let box_col = col()
         .key("workflow-dialog-box")
-        .w(1180.0)
-        .h(780.0)
+        .w(box_width)
+        .max_w(dialog.max_width)
+        .h(box_height)
+        .max_h(dialog.max_height)
+        .min_w(0.0)
+        .min_h(0.0)
         .padding(14.0)
         .gap(9.0)
         .radius(12.0)
         .fill(p.card)
         .border(1.0, p.accent.alpha(0.65))
         .shadow(4.0, 18.0, p.shadow_alt)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(8.0)
-                .child(title(title_text, p))
-                .child(muted("悬浮编辑 · DAG / 节点参数 / 运行", p))
-                .child(el().grow(1.0))
-                .child(
-                    button("workflow-close", "关闭", p, false).on_press(|s: &mut State| {
-                        s.workflow_editor_open = false;
-                        s.workflow_new = false;
-                        s.workflow_drag = None;
-                        s.start_refresh();
-                    }),
-                ),
-        )
+        .child(header)
         .child(out);
-    dialog_shell(box_col)
+    dialog_shell(box_col, dialog)
 }
 
 fn draw_dag_shape(
@@ -15505,7 +16306,10 @@ fn config_characters(s: &State, p: &Palette) -> El {
     col().w_full().gap(8.0).child(characters_panel)
 }
 
-fn character_dialog(s: &State, p: &Palette) -> El {
+fn character_dialog(s: &State, p: &Palette, dialog: DialogLayout) -> El {
+    let box_width = dialog.width(920.0);
+    let box_height = dialog.height(760.0);
+    let inner_width = dialog.inner_width(box_width, 14.0);
     let selected_character = s
         .character_selected
         .as_deref()
@@ -15525,101 +16329,114 @@ fn character_dialog(s: &State, p: &Palette) -> El {
         })
         .or_else(|| selected_character.as_ref().and_then(character_preview_key));
     let pixels = preview_key.as_deref().and_then(|key| s.thumbnail(key));
+    let preview_width = inner_width.min(220.0);
+    let preview_height = if preview_width < 220.0 {
+        (preview_width * 140.0 / 220.0).max(72.0)
+    } else {
+        140.0
+    };
+    let preview = preview_thumb(
+        pixels,
+        "character-dialog-thumb",
+        "选择三视图或缩略图后预览",
+        preview_width,
+        preview_height,
+        p,
+    );
+    let mut character_info = col()
+        .gap(5.0)
+        .child(
+            text(
+                selected_character
+                    .as_ref()
+                    .map(|card| card.name.clone())
+                    .unwrap_or_else(|| "新建角色卡".into()),
+            )
+            .font(theme::heading())
+            .color(p.text)
+            .wrap(),
+        )
+        .child(muted(
+            format!(
+                "三视图 {} / 3 · 参考图 {} 张",
+                s.character_turnaround
+                    .iter()
+                    .filter(|id| !id.is_empty())
+                    .count(),
+                s.character_refs.len()
+            ),
+            p,
+        ))
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .flex_wrap()
+                .child(
+                    button(
+                        "character-thumbnail-select",
+                        s.character_thumbnail
+                            .as_deref()
+                            .map(|id| format!("缩略图：{}", asset_label(s, id)))
+                            .unwrap_or_else(|| "缩略图：跟随三视图".into()),
+                        p,
+                        s.character_thumbnail.is_some(),
+                    )
+                    .disabled(s.assets.iter().all(|asset| asset.kind != "image"))
+                    .on_press(|s: &mut State| {
+                        s.open_resource_picker(ResourcePickerTarget::CharacterThumbnail);
+                    }),
+                )
+                .child(if s.character_thumbnail.is_some() {
+                    button("character-thumbnail-clear", "清除缩略图", p, false)
+                        .on_press(|s: &mut State| s.character_thumbnail = None)
+                } else {
+                    el()
+                }),
+        );
+    character_info = if dialog.compact {
+        character_info.w_full().min_w(0.0)
+    } else {
+        character_info.grow(1.0).min_w(260.0)
+    };
+    let preview_row = if dialog.compact {
+        col().w_full().gap(8.0).child(preview).child(character_info)
+    } else {
+        row()
+            .w_full()
+            .gap(10.0)
+            .items_start()
+            .flex_wrap()
+            .child(preview)
+            .child(character_info)
+    };
     let mut editor = scroll_col()
         .key("character-dialog-scroll")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .gap(8.0)
-        .child(muted(
-            if builtin_selected {
-                "内置角色卡不可原地修改；填写后点保存会创建自定义全局/工程角色卡。"
-            } else {
-                "工程角色可绑定正面、侧面、背面三视图，并指定卡片缩略图。"
-            },
-            p,
-        ))
         .child(
-            row()
-                .w_full()
-                .gap(10.0)
-                .items_start()
-                .flex_wrap()
-                .child(preview_thumb(
-                    pixels,
-                    "character-dialog-thumb",
-                    "选择三视图或缩略图后预览",
-                    220.0,
-                    140.0,
-                    p,
-                ))
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(260.0)
-                        .gap(5.0)
-                        .child(
-                            text(
-                                selected_character
-                                    .as_ref()
-                                    .map(|card| card.name.clone())
-                                    .unwrap_or_else(|| "新建角色卡".into()),
-                            )
-                            .font(theme::heading())
-                            .color(p.text),
-                        )
-                        .child(muted(
-                            format!(
-                                "三视图 {} / 3 · 参考图 {} 张",
-                                s.character_turnaround
-                                    .iter()
-                                    .filter(|id| !id.is_empty())
-                                    .count(),
-                                s.character_refs.len()
-                            ),
-                            p,
-                        ))
-                        .child(
-                            row()
-                                .w_full()
-                                .gap(6.0)
-                                .center_y()
-                                .flex_wrap()
-                                .child(
-                                    button(
-                                        "character-thumbnail-select",
-                                        s.character_thumbnail
-                                            .as_deref()
-                                            .map(|id| format!("缩略图：{}", asset_label(s, id)))
-                                            .unwrap_or_else(|| "缩略图：跟随三视图".into()),
-                                        p,
-                                        s.character_thumbnail.is_some(),
-                                    )
-                                    .disabled(s.assets.iter().all(|asset| asset.kind != "image"))
-                                    .on_press(
-                                        |s: &mut State| {
-                                            s.open_resource_picker(
-                                                ResourcePickerTarget::CharacterThumbnail,
-                                            );
-                                        },
-                                    ),
-                                )
-                                .child(if s.character_thumbnail.is_some() {
-                                    button("character-thumbnail-clear", "清除缩略图", p, false)
-                                        .on_press(|s: &mut State| s.character_thumbnail = None)
-                                } else {
-                                    el()
-                                }),
-                        ),
-                ),
-        );
+            muted(
+                if builtin_selected {
+                    "内置角色卡不可原地修改；填写后点保存会创建自定义全局/工程角色卡。"
+                } else {
+                    "工程角色可绑定正面、侧面、背面三视图，并指定卡片缩略图。"
+                },
+                p,
+            )
+            .wrap(),
+        )
+        .child(preview_row);
     let field_box = |label_text: &'static str, field: El| -> El {
-        col()
-            .grow(1.0)
-            .min_w(180.0)
-            .gap(3.0)
-            .child(label(label_text, p))
-            .child(field)
+        let mut field_col = col().gap(3.0).child(label(label_text, p)).child(field);
+        if dialog.compact {
+            field_col = field_col.w_full().min_w(0.0);
+        } else {
+            field_col = field_col.grow(1.0).min_w(180.0);
+        }
+        field_col
     };
     editor = editor
         .child(
@@ -15674,7 +16491,13 @@ fn character_dialog(s: &State, p: &Palette) -> El {
                             .get(slot)
                             .cloned()
                             .unwrap_or_default();
-                        let mut slot_box = col().w(250.0).gap(4.0).child(label(name, p));
+                        let slot_width = if dialog.compact { inner_width } else { 250.0 };
+                        let mut slot_box = col()
+                            .w(slot_width)
+                            .max_w_full()
+                            .min_w(0.0)
+                            .gap(4.0)
+                            .child(label(name, p));
                         slot_box = slot_box.child(
                             button(
                                 format!("character-turnaround-{slot}"),
@@ -15743,44 +16566,38 @@ fn character_dialog(s: &State, p: &Palette) -> El {
             },
         ));
     }
+    let header = dialog_header(
+        selected_character
+            .as_ref()
+            .map(|card| format!("角色卡 · {}", card.name))
+            .unwrap_or_else(|| "角色卡 · 新建".into()),
+        if builtin_selected {
+            "内置只读 · 保存为自定义副本"
+        } else {
+            "悬浮编辑"
+        },
+        "character-close",
+        dialog,
+        p,
+        |s: &mut State| s.character_editor_open = false,
+    );
     let box_col = col()
         .key("character-dialog-box")
-        .w(920.0)
-        .h(760.0)
+        .w(box_width)
+        .max_w(dialog.max_width)
+        .h(box_height)
+        .max_h(dialog.max_height)
+        .min_w(0.0)
+        .min_h(0.0)
         .padding(14.0)
         .gap(9.0)
         .radius(12.0)
         .fill(p.card)
         .border(1.0, p.accent.alpha(0.65))
         .shadow(4.0, 18.0, p.shadow_alt)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(8.0)
-                .child(title(
-                    selected_character
-                        .as_ref()
-                        .map(|card| format!("角色卡 · {}", card.name))
-                        .unwrap_or_else(|| "角色卡 · 新建".into()),
-                    p,
-                ))
-                .child(muted(
-                    if builtin_selected {
-                        "内置只读 · 保存为自定义副本"
-                    } else {
-                        "悬浮编辑"
-                    },
-                    p,
-                ))
-                .child(el().grow(1.0))
-                .child(
-                    button("character-close", "关闭", p, false)
-                        .on_press(|s: &mut State| s.character_editor_open = false),
-                ),
-        )
+        .child(header)
         .child(editor);
-    dialog_shell(box_col)
+    dialog_shell(box_col, dialog)
 }
 
 fn config_styles(s: &State, p: &Palette) -> El {
@@ -16154,7 +16971,10 @@ fn style_model_order_editor(
     editor.child(order)
 }
 
-fn style_dialog(s: &State, p: &Palette) -> El {
+fn style_dialog(s: &State, p: &Palette, dialog: DialogLayout) -> El {
+    let box_width = dialog.width(940.0);
+    let box_height = dialog.height(780.0);
+    let inner_width = dialog.inner_width(box_width, 14.0);
     let selected_style = s.style_selected.as_deref().and_then(|id| s.find_style(id));
     let builtin_selected = selected_style.as_ref().is_some_and(|card| {
         card.get("builtin")
@@ -16172,13 +16992,78 @@ fn style_dialog(s: &State, p: &Palette) -> El {
         .filter(|id| !id.is_empty())
         .or_else(|| selected_style.as_ref().and_then(style_preview_key));
     let pixels = preview_key.as_deref().and_then(|key| s.thumbnail(key));
+    let preview_width = inner_width.min(220.0);
+    let preview_height = if preview_width < 220.0 {
+        (preview_width * 140.0 / 220.0).max(72.0)
+    } else {
+        140.0
+    };
+    let preview = preview_thumb(
+        pixels,
+        "style-dialog-thumb",
+        "暂无真实缩略图",
+        preview_width,
+        preview_height,
+        p,
+    );
+    let mut style_info = col()
+        .gap(6.0)
+        .child(muted(
+            "卡片缩略图优先使用工程内真实图片；未指定时使用后端生成过的风格帧。",
+            p,
+        ))
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .flex_wrap()
+                .child(
+                    button(
+                        "style-thumbnail-select",
+                        s.style_thumbnail
+                            .as_deref()
+                            .map(|id| format!("缩略图：{}", asset_label(s, id)))
+                            .unwrap_or_else(|| "缩略图：使用真实风格帧".into()),
+                        p,
+                        s.style_thumbnail.is_some(),
+                    )
+                    .disabled(s.assets.iter().all(|asset| asset.kind != "image"))
+                    .on_press(|s: &mut State| {
+                        s.open_resource_picker(ResourcePickerTarget::StyleThumbnail);
+                    }),
+                )
+                .child(if s.style_thumbnail.is_some() {
+                    button("style-thumbnail-clear", "清除缩略图", p, false)
+                        .on_press(|s: &mut State| s.style_thumbnail = None)
+                } else {
+                    el()
+                }),
+        );
+    style_info = if dialog.compact {
+        style_info.w_full().min_w(0.0)
+    } else {
+        style_info.grow(1.0).min_w(260.0)
+    };
+    let preview_row = if dialog.compact {
+        col().w_full().gap(8.0).child(preview).child(style_info)
+    } else {
+        row()
+            .w_full()
+            .gap(10.0)
+            .items_start()
+            .flex_wrap()
+            .child(preview)
+            .child(style_info)
+    };
     let field_box = |label_text: &'static str, field: El| -> El {
-        col()
-            .grow(1.0)
-            .min_w(180.0)
-            .gap(3.0)
-            .child(label(label_text, p))
-            .child(field)
+        let mut field_col = col().gap(3.0).child(label(label_text, p)).child(field);
+        if dialog.compact {
+            field_col = field_col.w_full().min_w(0.0);
+        } else {
+            field_col = field_col.grow(1.0).min_w(180.0);
+        }
+        field_col
     };
     let image_model_options = style_model_options(s, "image");
     let video_model_options = style_model_options(s, "video");
@@ -16190,71 +17075,18 @@ fn style_dialog(s: &State, p: &Palette) -> El {
         .grow(1.0)
         .min_h(0.0)
         .gap(8.0)
-        .child(muted(
-            if builtin_selected {
-                "内置风格卡不可原地修改；填写后点保存会创建自定义全局/工程风格卡。"
-            } else {
-                "画风、画幅、材质、文字策略、色板、字体、运动参数统一在这里编辑。"
-            },
-            p,
-        ))
         .child(
-            row()
-                .w_full()
-                .gap(10.0)
-                .items_start()
-                .flex_wrap()
-                .child(preview_thumb(
-                    pixels,
-                    "style-dialog-thumb",
-                    "暂无真实缩略图",
-                    220.0,
-                    140.0,
-                    p,
-                ))
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(260.0)
-                        .gap(6.0)
-                        .child(muted(
-                            "卡片缩略图优先使用工程内真实图片；未指定时使用后端生成过的风格帧。",
-                            p,
-                        ))
-                        .child(
-                            row()
-                                .w_full()
-                                .gap(6.0)
-                                .center_y()
-                                .flex_wrap()
-                                .child(
-                                    button(
-                                        "style-thumbnail-select",
-                                        s.style_thumbnail
-                                            .as_deref()
-                                            .map(|id| format!("缩略图：{}", asset_label(s, id)))
-                                            .unwrap_or_else(|| "缩略图：使用真实风格帧".into()),
-                                        p,
-                                        s.style_thumbnail.is_some(),
-                                    )
-                                    .disabled(s.assets.iter().all(|asset| asset.kind != "image"))
-                                    .on_press(
-                                        |s: &mut State| {
-                                            s.open_resource_picker(
-                                                ResourcePickerTarget::StyleThumbnail,
-                                            );
-                                        },
-                                    ),
-                                )
-                                .child(if s.style_thumbnail.is_some() {
-                                    button("style-thumbnail-clear", "清除缩略图", p, false)
-                                        .on_press(|s: &mut State| s.style_thumbnail = None)
-                                } else {
-                                    el()
-                                }),
-                        ),
-                ),
+            muted(
+                if builtin_selected {
+                    "内置风格卡不可原地修改；填写后点保存会创建自定义全局/工程风格卡。"
+                } else {
+                    "画风、画幅、材质、文字策略、色板、字体、运动参数统一在这里编辑。"
+                },
+                p,
+            )
+            .wrap(),
         )
+        .child(preview_row)
         .child(
             row()
                 .w_full()
@@ -16317,24 +17149,40 @@ fn style_dialog(s: &State, p: &Palette) -> El {
                 .gap(10.0)
                 .items_start()
                 .flex_wrap()
-                .child(col().grow(1.0).min_w(300.0).child(style_model_order_editor(
-                    p,
-                    "style-image-model",
-                    "生图模型次序",
-                    true,
-                    &s.style_image_models,
-                    &image_model_options,
-                    image_defaults,
-                )))
-                .child(col().grow(1.0).min_w(300.0).child(style_model_order_editor(
-                    p,
-                    "style-video-model",
-                    "生视频模型次序",
-                    false,
-                    &s.style_video_models,
-                    &video_model_options,
-                    video_defaults,
-                ))),
+                .child({
+                    let mut col_box = col().child(style_model_order_editor(
+                        p,
+                        "style-image-model",
+                        "生图模型次序",
+                        true,
+                        &s.style_image_models,
+                        &image_model_options,
+                        image_defaults,
+                    ));
+                    col_box = if dialog.compact {
+                        col_box.w_full().min_w(0.0)
+                    } else {
+                        col_box.grow(1.0).min_w(300.0)
+                    };
+                    col_box
+                })
+                .child({
+                    let mut col_box = col().child(style_model_order_editor(
+                        p,
+                        "style-video-model",
+                        "生视频模型次序",
+                        false,
+                        &s.style_video_models,
+                        &video_model_options,
+                        video_defaults,
+                    ));
+                    col_box = if dialog.compact {
+                        col_box.w_full().min_w(0.0)
+                    } else {
+                        col_box.grow(1.0).min_w(300.0)
+                    };
+                    col_box
+                }),
         )
         .child(field_box(
             "摘要",
@@ -16601,45 +17449,39 @@ fn style_dialog(s: &State, p: &Palette) -> El {
                 .on_press(|s: &mut State| s.delete_style()),
         );
     }
+    let header = dialog_header(
+        selected_style
+            .as_ref()
+            .and_then(|card| card.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("新建风格卡"),
+        if builtin_selected {
+            "内置只读 · 保存为自定义"
+        } else {
+            "悬浮编辑"
+        },
+        "style-close",
+        dialog,
+        p,
+        |s: &mut State| s.style_editor_open = false,
+    );
     let box_col = col()
         .key("style-dialog-box")
-        .w(940.0)
-        .h(780.0)
+        .w(box_width)
+        .max_w(dialog.max_width)
+        .h(box_height)
+        .max_h(dialog.max_height)
+        .min_w(0.0)
+        .min_h(0.0)
         .padding(14.0)
         .gap(9.0)
         .radius(12.0)
         .fill(p.card)
         .border(1.0, p.accent_alt.alpha(0.65))
         .shadow(4.0, 18.0, p.shadow_alt)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(8.0)
-                .child(title(
-                    selected_style
-                        .as_ref()
-                        .and_then(|card| card.get("name"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("新建风格卡"),
-                    p,
-                ))
-                .child(muted(
-                    if builtin_selected {
-                        "内置只读 · 保存为自定义"
-                    } else {
-                        "悬浮编辑"
-                    },
-                    p,
-                ))
-                .child(el().grow(1.0))
-                .child(
-                    button("style-close", "关闭", p, false)
-                        .on_press(|s: &mut State| s.style_editor_open = false),
-                ),
-        )
+        .child(header)
         .child(body);
-    dialog_shell(box_col)
+    dialog_shell(box_col, dialog)
 }
 
 fn config_effects(s: &State, p: &Palette) -> El {
@@ -16814,7 +17656,9 @@ fn config_effects(s: &State, p: &Palette) -> El {
     col().w_full().gap(8.0).child(effects_panel)
 }
 
-fn effect_dialog(s: &State, p: &Palette) -> El {
+fn effect_dialog(s: &State, p: &Palette, dialog: DialogLayout) -> El {
+    let box_width = dialog.width(860.0);
+    let box_height = dialog.height(680.0);
     let selected_effect = s
         .effect_selected
         .as_deref()
@@ -16830,12 +17674,13 @@ fn effect_dialog(s: &State, p: &Palette) -> El {
                 .unwrap_or(false)
     });
     let field_box = |label_text: &'static str, field: El| -> El {
-        col()
-            .grow(1.0)
-            .min_w(180.0)
-            .gap(3.0)
-            .child(label(label_text, p))
-            .child(field)
+        let mut field_col = col().gap(3.0).child(label(label_text, p)).child(field);
+        if dialog.compact {
+            field_col = field_col.w_full().min_w(0.0);
+        } else {
+            field_col = field_col.grow(1.0).min_w(180.0);
+        }
+        field_col
     };
     let mut editor = scroll_col()
         .key("effect-dialog-scroll")
@@ -16845,30 +17690,37 @@ fn effect_dialog(s: &State, p: &Palette) -> El {
         .gap(8.0)
         .child(section_title(
             "特效模板编辑",
-            selected_effect.as_ref().map(|effect| {
-                format!(
-                    "{}{}",
-                    effect
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or("特效模板"),
-                    if builtin_selected {
-                        " · 内置只读，保存为自定义"
-                    } else {
-                        ""
-                    }
-                )
-            }),
+            if dialog.compact {
+                None
+            } else {
+                selected_effect.as_ref().map(|effect| {
+                    format!(
+                        "{}{}",
+                        effect
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("特效模板"),
+                        if builtin_selected {
+                            " · 内置只读，保存为自定义"
+                        } else {
+                            ""
+                        }
+                    )
+                })
+            },
             p,
         ));
-    editor = editor.child(muted(
-        if builtin_selected {
-            "内置特效模板不可原地修改；填写后点保存会创建自定义全局/工程模板。"
-        } else {
-            "可编辑字段并选择保存到全局或当前工程。"
-        },
-        p,
-    ));
+    editor = editor.child(
+        muted(
+            if builtin_selected {
+                "内置特效模板不可原地修改；填写后点保存会创建自定义全局/工程模板。"
+            } else {
+                "可编辑字段并选择保存到全局或当前工程。"
+            },
+            p,
+        )
+        .wrap(),
+    );
     editor = editor
         .child(
             row()
@@ -16968,43 +17820,37 @@ fn effect_dialog(s: &State, p: &Palette) -> El {
             },
         ));
     }
+    let header = dialog_header(
+        selected_effect
+            .as_ref()
+            .and_then(|effect| effect.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("新建特效模板"),
+        if builtin_selected {
+            "内置只读 · 保存为自定义副本"
+        } else {
+            "悬浮编辑"
+        },
+        "effect-close",
+        dialog,
+        p,
+        |s: &mut State| s.effect_editor_open = false,
+    );
     let box_col = col()
         .key("effect-dialog-box")
-        .w(860.0)
-        .h(680.0)
+        .w(box_width)
+        .max_w(dialog.max_width)
+        .h(box_height)
+        .max_h(dialog.max_height)
+        .min_w(0.0)
+        .min_h(0.0)
         .padding(14.0)
         .gap(9.0)
         .radius(12.0)
         .fill(p.card)
         .border(1.0, p.accent_alt.alpha(0.65))
         .shadow(4.0, 18.0, p.shadow_alt)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(8.0)
-                .child(title(
-                    selected_effect
-                        .as_ref()
-                        .and_then(|effect| effect.get("name"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("新建特效模板"),
-                    p,
-                ))
-                .child(muted(
-                    if builtin_selected {
-                        "内置只读 · 保存为自定义副本"
-                    } else {
-                        "悬浮编辑"
-                    },
-                    p,
-                ))
-                .child(el().grow(1.0))
-                .child(
-                    button("effect-close", "关闭", p, false)
-                        .on_press(|s: &mut State| s.effect_editor_open = false),
-                ),
-        )
+        .child(header)
         .child(editor);
-    dialog_shell(box_col)
+    dialog_shell(box_col, dialog)
 }

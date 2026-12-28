@@ -132,6 +132,8 @@ fn prepare_request(
                     appearance: card.appearance,
                     wardrobe: card.wardrobe,
                     consistency: card.consistency,
+                    negative: card.negative,
+                    reference_labels: Vec::new(),
                     turnaround_asset_ids: card.turnaround_asset_ids,
                 });
             }

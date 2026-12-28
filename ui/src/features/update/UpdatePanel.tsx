@@ -49,9 +49,9 @@ function UpdateBanner({
 
 function UpdateActions({
 	data,
-	pending,
 	checking,
-	applyingTarget,
+	applyingTargets,
+	installingTargets,
 	retryingStatus,
 	statusFailed,
 	mobileClient,
@@ -59,11 +59,12 @@ function UpdateActions({
 	onRetryStatus,
 	onApplyDesktop,
 	onApplyMobile,
+	onApplyAll,
 }: {
 	data?: UpdateStatus;
-	pending: boolean;
 	checking: boolean;
-	applyingTarget: "desktop" | "mobile" | null;
+	applyingTargets: ReadonlySet<"desktop" | "mobile">;
+	installingTargets: ReadonlySet<"desktop" | "mobile">;
 	retryingStatus: boolean;
 	statusFailed: boolean;
 	mobileClient: boolean;
@@ -71,12 +72,17 @@ function UpdateActions({
 	onRetryStatus: () => void;
 	onApplyDesktop: () => void;
 	onApplyMobile: () => void;
+	onApplyAll: () => void;
 }) {
 	const ready = Boolean(data?.configured);
 	const latest =
 		data?.configured && !data.available && data.checked_at_ms ? (
 			<span className="muted">桌面端已经是最新版本</span>
 		) : null;
+	const desktopBusy =
+		applyingTargets.has("desktop") || installingTargets.has("desktop");
+	const mobileBusy =
+		applyingTargets.has("mobile") || installingTargets.has("mobile");
 	return (
 		<div className="config-actions">
 			{statusFailed ? (
@@ -93,23 +99,49 @@ function UpdateActions({
 					type="button"
 					className="ghost"
 					onClick={onCheck}
-					disabled={pending || !ready}
+					disabled={checking || !ready}
 				>
 					{checking ? "检查中…" : "检查更新"}
 				</button>
 			)}
 			{data?.available ? (
-				<button type="button" onClick={onApplyDesktop} disabled={pending}>
-					{applyingTarget === "desktop"
-						? "更新桌面端中…"
-						: `更新桌面端 v${data.latest_version}`}
+				<button
+					type="button"
+					onClick={onApplyDesktop}
+					disabled={desktopBusy}
+				>
+					{installingTargets.has("desktop")
+						? "安装中…"
+						: applyingTargets.has("desktop")
+							? "下载中…"
+							: `更新桌面端 v${data.latest_version}`}
 				</button>
 			) : null}
 			{mobileClient && data?.mobile ? (
-				<button type="button" onClick={onApplyMobile} disabled={pending}>
-					{applyingTarget === "mobile"
-						? "准备移动端下载…"
-						: `更新移动端 v${data.mobile.version}`}
+				<button
+					type="button"
+					onClick={onApplyMobile}
+					disabled={mobileBusy}
+				>
+					{installingTargets.has("mobile")
+						? "安装中…"
+						: applyingTargets.has("mobile")
+							? "下载中…"
+							: `更新移动端 v${data.mobile.version}`}
+				</button>
+			) : null}
+			{mobileClient && data?.available && data?.mobile ? (
+				<button
+					type="button"
+					onClick={onApplyAll}
+					disabled={desktopBusy && mobileBusy}
+				>
+					{installingTargets.has("desktop") &&
+					installingTargets.has("mobile")
+						? "安装中…"
+						: desktopBusy && mobileBusy
+							? "更新中…"
+							: "一键更新所有"}
 				</button>
 			) : null}
 			{latest}
@@ -131,7 +163,7 @@ function UpdateApplyResult({
 	if (target === "mobile" && hasResult) {
 		return (
 			<p className="muted">
-				已通过桌面端校验移动端安装包，正在下载并请求系统安装；失败时改用浏览器。
+				已通过桌面端校验移动端安装包，正在安装；如系统要求请允许 SDWorkflow 安装应用。
 			</p>
 		);
 	}
@@ -194,9 +226,20 @@ function UpdateErrorBlock({
 export function UpdatePanel() {
 	const queryClient = useQueryClient();
 	const mobileClient = isMobileClient();
-	const [applyTarget, setApplyTarget] = useState<"desktop" | "mobile" | null>(
-		null,
-	);
+	const [applyingTargets, setApplyingTargets] = useState<
+		Set<"desktop" | "mobile">
+	>(() => new Set());
+	const [installingTargets, setInstallingTargets] = useState<
+		Set<"desktop" | "mobile">
+	>(() => new Set());
+	const addApplying = (target: "desktop" | "mobile") =>
+		setApplyingTargets((current) => new Set(current).add(target));
+	const removeApplying = (target: "desktop" | "mobile") =>
+		setApplyingTargets((current) => {
+			const next = new Set(current);
+			next.delete(target);
+			return next;
+		});
 	const status = useQuery({
 		queryKey: ["update-status"],
 		queryFn: () => updateApi.status(),
@@ -206,10 +249,39 @@ export function UpdatePanel() {
 		mutationFn: () => updateApi.check(),
 		onSuccess: (result) => queryClient.setQueryData(["update-status"], result),
 	});
-	const apply = useMutation({
-		mutationFn: (target: "desktop" | "mobile") => updateApi.apply(target),
-		onMutate: (target) => setApplyTarget(target),
-		onSettled: () => setApplyTarget(null),
+	// 桌面端与移动端各用独立 mutation，互不阻塞、可同时下载。
+	const desktopApply = useMutation({
+		mutationFn: () => updateApi.apply("desktop"),
+		onMutate: () => addApplying("desktop"),
+		onSuccess: (result) => {
+			removeApplying("desktop");
+			if (Boolean(result.data?.started)) {
+				setInstallingTargets((current) => new Set(current).add("desktop"));
+			}
+		},
+		onError: () => removeApplying("desktop"),
+	});
+	const mobileApply = useMutation({
+		mutationFn: async (url: string) => ({
+			result: await updateApi.apply("mobile"),
+			url,
+		}),
+		onMutate: () => addApplying("mobile"),
+		onSuccess: ({ result, url }) => {
+			removeApplying("mobile");
+			setInstallingTargets((current) => new Set(current).add("mobile"));
+			if (result.data === undefined) return;
+			const bridge = androidUpdateBridge();
+			if (bridge?.downloadMobileUpdate) {
+				bridge.downloadMobileUpdate(url);
+				return;
+			}
+			const link = document.createElement("a");
+			link.href = url;
+			link.rel = "noopener";
+			link.click();
+		},
+		onError: () => removeApplying("mobile"),
 	});
 	const uploadLogs = useMutation({
 		mutationFn: (note: string) => systemApi.uploadLogs(note),
@@ -218,25 +290,24 @@ export function UpdatePanel() {
 	const data = status.data?.data;
 	const statusError = errorText(status.error);
 	const error =
-		data?.error ?? statusError ?? errorText(check.error) ?? errorText(apply.error);
-	const pending = check.isPending || apply.isPending;
-	const applyDesktop = () => apply.mutate("desktop");
+		data?.error ??
+		statusError ??
+		errorText(check.error) ??
+		errorText(desktopApply.error) ??
+		errorText(mobileApply.error);
+	const applyDesktop = () => desktopApply.mutate();
 	const applyMobile = () => {
 		const url = data?.mobile?.url;
 		if (!url) return;
-		apply.mutate("mobile", {
-			onSuccess: () => {
-				const bridge = androidUpdateBridge();
-				if (bridge?.downloadMobileUpdate) {
-					bridge.downloadMobileUpdate(url);
-					return;
-				}
-				const link = document.createElement("a");
-				link.href = url;
-				link.rel = "noopener";
-				link.click();
-			},
-		});
+		mobileApply.mutate(url);
+	};
+	const desktopBusy =
+		applyingTargets.has("desktop") || installingTargets.has("desktop");
+	const mobileBusy =
+		applyingTargets.has("mobile") || installingTargets.has("mobile");
+	const applyAll = () => {
+		if (!desktopBusy && data?.available) applyDesktop();
+		if (!mobileBusy && data?.mobile?.url) applyMobile();
 	};
 
 	return (
@@ -252,9 +323,9 @@ export function UpdatePanel() {
 			/>
 			<UpdateActions
 				data={data}
-				pending={pending}
 				checking={check.isPending}
-				applyingTarget={applyTarget}
+				applyingTargets={applyingTargets}
+				installingTargets={installingTargets}
 				retryingStatus={status.isFetching}
 				statusFailed={Boolean(statusError)}
 				mobileClient={mobileClient}
@@ -264,16 +335,27 @@ export function UpdatePanel() {
 				}}
 				onApplyDesktop={applyDesktop}
 				onApplyMobile={applyMobile}
+				onApplyAll={applyAll}
 			/>
 			{data?.available && data.notes ? (
 				<p className="muted update-notes">{data.notes}</p>
 			) : null}
-			<UpdateApplyResult
-				started={Boolean(apply.data?.data.started)}
-				hasResult={Boolean(apply.data)}
-				signature={apply.data?.data.signature}
-				target={applyTarget ?? apply.variables ?? null}
-			/>
+			{desktopApply.data ? (
+				<UpdateApplyResult
+					started={Boolean(desktopApply.data.data.started)}
+					hasResult
+					signature={desktopApply.data.data.signature}
+					target="desktop"
+				/>
+			) : null}
+			{mobileApply.data ? (
+				<UpdateApplyResult
+					started={Boolean(mobileApply.data.result.data.started)}
+					hasResult
+					signature={mobileApply.data.result.data.signature}
+					target="mobile"
+				/>
+			) : null}
 			{error ? (
 				<UpdateErrorBlock
 					error={error}

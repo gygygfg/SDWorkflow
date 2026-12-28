@@ -125,9 +125,15 @@ test("review card opens a detail drawer with history and safe purge", async ({
 	await expect(detail.locator(".label-form")).toHaveCount(0);
 	await expect(detail.locator(".chip-x")).toHaveCount(0);
 
-	// 详情里通过 → 状态立即更新。
+	// 详情里通过 → 状态立即更新，通过按钮消失但仍可打回。
 	await detail.getByRole("button", { name: "通过", exact: true }).click();
 	await expect(detail.locator(".state")).toHaveText("approved");
+	await expect(
+		detail.getByRole("button", { name: "通过", exact: true }),
+	).toHaveCount(0);
+	await expect(
+		detail.getByRole("button", { name: "打回", exact: true }),
+	).toBeVisible();
 
 	// Esc 关闭。
 	await page.keyboard.press("Escape");

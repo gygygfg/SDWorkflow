@@ -4,6 +4,7 @@
 
 use std::path::{Component, Path, PathBuf};
 
+use crate::prompt::{merge_negative_terms, visual_text_guard_terms};
 use crate::styles::{StyleAssetPack, StyleAssetsConfig, StyleCard};
 
 pub const INSTALL_MARKER: &str = ".installed";
@@ -172,8 +173,12 @@ pub fn frame_size(style: &StyleCard) -> &'static str {
     }
 }
 
-/// 在风格卡提示词上补足参考图构图约束，避免模型把文字/水印画进底图。
-pub fn frame_prompt(style: &StyleCard) -> String {
+/// 风格参考帧的正向提示词。
+///
+/// 实测里把“不要文字/不要相机/不要水彩”这类否定句写进正向描述会触发反效果
+/// （模型反而把被否定的对象画出来），所以正向只描述目标画面，禁止项放到 negative
+/// 由具体模型的调用方式投递（独立 negative 字段，或没有该字段时由 `frame_prompt` 内联）。
+pub fn frame_positive_prompt(style: &StyleCard) -> String {
     let base = if style.image_prompt.trim().is_empty() {
         style.video_prompt.trim()
     } else {
@@ -184,15 +189,27 @@ pub fn frame_prompt(style: &StyleCard) -> String {
     } else {
         "横向 16:9"
     };
-    let mut prompt = format!(
-        "{base}\n{orientation}完整构图，主体明确，画面细节完整，适合作为风格参考图。\
-         不要生成可读文字、字幕、水印、品牌标志、UI 控件或分镜边框。"
-    );
-    if !style.negative.trim().is_empty() {
-        prompt.push_str("\n避免：");
-        prompt.push_str(style.negative.trim());
+    format!(
+        "{base}\n{orientation}完整构图，主体与背景层次清晰，色彩统一，材质明确，画面干净完整，适合作为风格参考图。"
+    )
+}
+
+/// 风格参考帧的负向词：角色卡/工程卡负面之外，自动补上通用视觉文字守卫。
+pub fn frame_negative_prompt(style: &StyleCard) -> String {
+    merge_negative_terms(style.negative.trim(), visual_text_guard_terms(true))
+}
+
+/// 旧接口/无独立 negative 字段的渠道（如火山方舟 Seedream）使用的完整提示词：
+/// 正向描述 + “避免：...”内联负向段。支持独立 negative 字段的渠道应分别发送
+/// `frame_positive_prompt` 与 `frame_negative_prompt`，不要把负向词塞进正向。
+pub fn frame_prompt(style: &StyleCard) -> String {
+    let positive = frame_positive_prompt(style);
+    let negative = frame_negative_prompt(style);
+    if negative.is_empty() {
+        positive
+    } else {
+        format!("{positive}\n避免：{negative}")
     }
-    prompt
 }
 
 fn generated_style_dir(home: &Path, style_id: &str) -> Result<PathBuf, String> {
@@ -280,9 +297,18 @@ mod tests {
         assert_eq!(path.file_name().unwrap(), "frame-01.jpg");
         assert_eq!(frame_path(catalog.assets(), &home, style), Some(path));
         assert_eq!(frame_size(style), "1152x2048");
+        let positive = frame_positive_prompt(style);
+        assert!(positive.contains("竖向 9:16"));
+        assert!(!positive.contains("不要生成可读文字"));
+        let negative = frame_negative_prompt(style);
+        assert!(negative.contains("可读文字"));
+        assert!(negative.contains("伪文字"));
+        assert!(negative.contains("UI 控件"));
+        assert!(negative.contains("分镜边框"));
         let prompt = frame_prompt(style);
         assert!(prompt.contains("竖向 9:16"));
-        assert!(prompt.contains("不要生成可读文字"));
+        assert!(prompt.contains("避免："));
+        assert!(prompt.contains("可读文字"));
         assert!(save_generated_frame(&home, "../escape", "image/jpeg", b"x").is_err());
         std::fs::remove_dir_all(home).ok();
     }

@@ -81,3 +81,43 @@ pub use update::{
     UpdateManifest,
 };
 pub use user_ask::UserAskHub;
+
+#[derive(Debug, Clone)]
+pub(crate) struct ReferenceImage {
+    pub image_url: String,
+}
+
+/// 读取执行器解析好的参考图列表。`options.reference_images` 里的顺序与提示词
+/// 里的“图1/图2...”编号一致；网关按自身协议决定发送方式。
+pub(crate) fn reference_images(options: &serde_json::Value) -> Vec<ReferenceImage> {
+    options
+        .get("reference_images")
+        .and_then(serde_json::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let image_url = item.get("image_url")?.as_str()?.trim().to_string();
+                    if image_url.is_empty() {
+                        return None;
+                    }
+                    Some(ReferenceImage { image_url })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub(crate) fn decode_data_url(raw: &str) -> Option<(Vec<u8>, String)> {
+    let rest = raw.strip_prefix("data:")?;
+    let (meta, payload) = rest.split_once(',')?;
+    let mime = meta.split(';').next().unwrap_or("application/octet-stream");
+    if !meta.contains(";base64") {
+        return None;
+    }
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(payload.trim())
+        .ok()?;
+    Some((bytes, mime.to_string()))
+}

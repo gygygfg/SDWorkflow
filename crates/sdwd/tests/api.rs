@@ -1207,6 +1207,70 @@ async fn video_shots_reject_non_video_and_missing_assets() {
 }
 
 #[tokio::test]
+async fn video_shots_returns_deterministic_motion_evidence() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let (router, _) = app();
+    let project = create_project(&router, "shots-evidence").await;
+    let project_id = project["id"].as_str().unwrap();
+    let dir =
+        std::env::temp_dir().join(format!("sdw-api-shots-{}", sdw_domain::ids::AssetId::new()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("static.mp4");
+    let status = std::process::Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=gray:duration=2:size=128x72:rate=10",
+            "-pix_fmt",
+            "yuv420p",
+        ])
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let bytes = std::fs::read(&path).unwrap();
+    let resp = router
+        .clone()
+        .oneshot(post_bytes(
+            &format!("/api/v1/projects/{project_id}/assets?filename=static.mp4"),
+            &bytes,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let asset_id = json_body(resp).await["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let resp = router
+        .oneshot(post_json(
+            &format!("/api/v1/assets/{asset_id}/shots"),
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    let status = resp.status();
+    let body = json_body(resp).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["shots"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        body["data"]["shots"][0]["evidence"]["motion_hint"],
+        "frozen"
+    );
+    assert_ne!(
+        body["data"]["shots"][0]["evidence"]["sampled_frames"],
+        json!(0)
+    );
+    assert!(body["data"]["evidence_error"].is_null());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn asr_segments_apply_to_timeline() {
     let (router, _) = app();
     let project = create_project(&router, "asr-apply").await;
@@ -2081,8 +2145,9 @@ async fn prompt_compile_returns_plan_and_validates() {
     assert_eq!(resp.status(), StatusCode::OK);
     let body = json_body(resp).await;
     let positive = body["data"]["positive"].as_str().unwrap();
-    assert!(positive.contains("subject: a cat"));
-    assert!(positive.contains("action: sitting"));
+    assert!(positive.contains("【Shot】") || positive.contains("[Shot]"));
+    assert!(positive.contains("a cat"));
+    assert!(positive.contains("sitting"));
     assert!(positive.contains("Momo"));
     assert!(positive.contains("[0.5s] Momo: meow"));
     assert!(body["data"]["negative"]
@@ -3995,7 +4060,7 @@ async fn cloud_image_job_waits_for_cost_approval_and_records_usage() {
 }
 
 #[tokio::test]
-async fn cloud_image_job_refines_prompt_through_cost_gateway_by_default() {
+async fn cloud_image_job_refines_prompt_through_cost_gateway_when_enabled() {
     let (state, _router, _) = cloud_mock_state().await;
     let project = state
         .projects
@@ -4017,7 +4082,7 @@ async fn cloud_image_job_refines_prompt_through_cost_gateway_by_default() {
         .create(sdw_app::job::NewJob {
             project_id: project.id,
             kind: sdw_domain::job::JobKind::Image,
-            input: json!({"prompt": "雨夜天台", "width": 1024, "height": 1024}),
+            input: json!({"prompt": "雨夜天台", "width": 1024, "height": 1024, "ai_refine": true}),
         })
         .unwrap();
 
@@ -4043,7 +4108,7 @@ async fn cloud_image_job_refines_prompt_through_cost_gateway_by_default() {
         panic!("expected success, got {outcome:?}");
     };
     assert_eq!(completed.id, job.id);
-    // 默认 2 轮文本细化 + 1 次图片生成，每次付费调用都单独确认。
+    // 显式开启 2 轮文本细化 + 1 次图片生成，每次付费调用都单独确认。
     assert_eq!(approvals, 3);
     let output = completed.output.expect("image job output");
     assert_eq!(output["ai_refine"]["rounds"], 2);
@@ -4745,7 +4810,7 @@ async fn review_writes_label_and_note() {
 }
 
 #[tokio::test]
-async fn review_rework_queues_job_with_original_model_and_selected_version() {
+async fn review_rework_queues_job_with_selected_model_and_version() {
     let (router, state) = app();
     let project = create_project(&router, "rework-queue").await;
     let project_id: sdw_domain::ids::ProjectId = project["id"].as_str().unwrap().parse().unwrap();
@@ -4804,8 +4869,8 @@ async fn review_rework_queues_job_with_original_model_and_selected_version() {
                 "action": "rework",
                 "note": "改成更紧的竖构图",
                 "parameters": {
-                    "provider": "should-not-switch",
-                    "model": "should-not-switch",
+                    "provider": "bailian",
+                    "model": "qwen-image-2.0",
                     "width": 768,
                     "seed": 999
                 }
@@ -4823,8 +4888,8 @@ async fn review_rework_queues_job_with_original_model_and_selected_version() {
         .expect("rework 应创建新的修改作业");
     assert_eq!(queued.state, sdw_domain::job::JobState::Queued);
     assert_eq!(queued.kind, sdw_domain::job::JobKind::Image);
-    assert_eq!(queued.input["provider"], "ark");
-    assert_eq!(queued.input["model"], "doubao-seedream-5-0-pro-260628");
+    assert_eq!(queued.input["provider"], "bailian");
+    assert_eq!(queued.input["model"], "qwen-image-2.0");
     assert_eq!(queued.input["width"], 768);
     assert_eq!(queued.input["seed"], 999);
     assert_eq!(queued.input["revision_of"], source.id.to_string());
@@ -7245,7 +7310,7 @@ async fn provider_status_lists_roles_and_masks_keys() {
     assert_eq!(resp.status(), StatusCode::OK);
     let body = json_body(resp).await["data"].clone();
     let providers = body["providers"].as_array().unwrap();
-    assert_eq!(providers.len(), 6);
+    assert_eq!(providers.len(), 7);
     let text = providers
         .iter()
         .find(|item| item["role"] == "text")
@@ -7269,7 +7334,7 @@ async fn provider_status_lists_roles_and_masks_keys() {
     assert_eq!(video["workflow_ready"], true);
     // 只有显式配置了 loopback base_url 的两个角色算本地。
     assert_eq!(body["local_count"], 2);
-    assert_eq!(body["cloud_count"], 4);
+    assert_eq!(body["cloud_count"], 5);
 }
 
 #[tokio::test]

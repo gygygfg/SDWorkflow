@@ -118,6 +118,12 @@ pub fn install_package(path: &str) -> Result<(), String> {
     bridge::install_package(path)
 }
 
+/// Hands a local file to the Android host so it can be saved into the phone's Downloads.
+#[cfg(target_os = "android")]
+pub fn save_download(source_path: &str, display_name: &str, mime_type: &str) -> Result<(), String> {
+    bridge::save_download(source_path, display_name, mime_type)
+}
+
 /// `winit`'s Android backend links `android-activity`'s `NativeActivity` glue, whose exported
 /// `ANativeActivity_onCreate` calls `android_main`. Rune hosts Android apps through
 /// `dev.rune.RuneView` (`JNI_OnLoad`), so that glue never runs; this no-op satisfies the

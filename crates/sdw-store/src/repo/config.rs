@@ -13,7 +13,15 @@ use crate::db::{Db, StoreError};
 use crate::repo::{parse_enum, parse_id};
 
 const COLUMNS: &str = "kind, name, scope, project_id, value_json, revision, created_at, updated_at";
-const MODEL_ROLES: [&str; 6] = ["text", "image", "video", "vision", "asr", "audio"];
+const MODEL_ROLES: [&str; 7] = [
+    "text",
+    "image",
+    "image_edit",
+    "video",
+    "vision",
+    "asr",
+    "audio",
+];
 
 fn json_error(e: serde_json::Error) -> rusqlite::Error {
     rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))

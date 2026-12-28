@@ -1,0 +1,568 @@
+version: 1
+
+# 生产配方目录：把开源项目里经过真实项目沉淀的制作方法与参数，收敛成
+# SDWorkflow 可查询、可校验、可落进工作流的数据。
+#
+# 规则：
+# - 每条配方必须保留来源、许可证边界和核对日期；
+# - 这里的时长/镜头区间是生产起点与验收依据，不替代用户明确要求或模型实时能力；
+# - 不复制上游第三方模板、封面、样片或提示词，只吸收 Apache-2.0 范围内的
+#   自有 SOP、能力表、方法和工作流结构。
+sources:
+  - id: rea-video
+    repo: https://github.com/JuneYaooo/rea-video
+    commit: f0de8e6273ab102b415348ef4f769ad586683484
+    license: Apache-2.0
+    license_scope: 仓库代码、能力表、提示词规则和拆解文档；未复制上游样例视频、报告及第三方模型资料。
+    checked_at: "2026-12-28"
+    notes: 主要吸收证据优先的逐镜逆向、11 类制作方式分类、原语路由、生成单元拆分和模型能力约束。
+  - id: opentv
+    repo: https://github.com/nexu-io/opentv
+    commit: 47af62d88d0e94c377bbcd0b11f993ec2dc6e59c
+    license: Apache-2.0
+    license_scope: 仓库自有的 skills/SOP、产品规范与工作方法；第三方模板、封面、视频和提示词不随 Apache-2.0 授权。
+    checked_at: "2026-12-28"
+    notes: 主要吸收短剧/漫剧/商业 UGC/反应节奏 SOP、时长预算、镜头语法、连续性检查和制片流程，并重新组织为本项目配方。
+
+camera_grammar:
+  shot_scales:
+    - id: ews
+      name: 极远景 / 建立镜头
+      min_lens_mm: 21
+      max_lens_mm: 24
+      best_for: 世界揭示、城市天际线、建筑与空间尺度
+    - id: ws
+      name: 全景 / 全身
+      min_lens_mm: 28
+      max_lens_mm: 35
+      best_for: 人物调度、追逐地理关系、多人站位
+    - id: ms
+      name: 中景
+      min_lens_mm: 50
+      max_lens_mm: 50
+      best_for: 对话交换、上半身动作与关系表达
+    - id: cu
+      name: 特写
+      min_lens_mm: 85
+      max_lens_mm: 85
+      best_for: 情绪转折、台词口型、反应镜头
+    - id: ecu
+      name: 大特写 / 插入镜头
+      min_lens_mm: 100
+      max_lens_mm: 100
+      best_for: 线索、道具、手机屏幕、手部细节
+  rules:
+    - 一个约 5 秒的视频镜头只保留一个主要运镜；不要同时堆叠环绕、推近和升摇。
+    - 9:16 竖屏把脸和关键道具放在画面上方约 70%，底部 20–25% 留给字幕，不要被主体遮挡。
+    - 把“紧张、悲伤、震撼”等抽象情绪翻译成可见动作、重心、呼吸、视线、手指和衣物物理。
+    - 同一场戏保持 180 度轴线、视线方向、人物左右关系、道具归属、光向和服装连续性。
+    - 多人正脸同框时，只有当前说话者动嘴；听者闭嘴，用眼神、呼吸和身体反应回应。
+    - 有首帧的镜头只写首帧之后发生的运动；不要重复描述首帧已经锁定的全部外貌与布景。
+    - 需要强调反应时，先给触发细节，再切到听者，并保留足够时间看完一次可见反应。
+    - 成品默认检查：主体/人脸/年龄阶段一致、场景连贯、动作可读、字幕安全区、口型归属和时长总和。
+
+pacing_defaults:
+  subtitle_safe_bottom_pct: 22.5
+  zh_chars_per_sec_min: 3.5
+  zh_chars_per_sec_max: 4.5
+  en_words_per_sec_min: 2.2
+  en_words_per_sec_max: 2.8
+
+playbooks:
+  - id: reverse-engineer-remake
+    title: 视频逆向拆解与复刻计划
+    category: reverse_engineering
+    source_ids: [rea-video]
+    summary: 逐镜判断内容由实拍、AI、数字人、3D、代码、录屏、静图还是已有影视片段构成，给出证据、置信度与最低成本复刻路线。
+    target:
+      aspect_ratios: ["16:9", "9:16", "1:1"]
+      duration_s: {min_s: 1, max_s: 900}
+      shot_duration_s: {min_s: 0.5, prefer_s: 5, max_s: 15}
+    stages:
+      - id: split
+        title: 切镜与分层
+        goal: 先得到客观剪辑镜头，再把画面拆成底图、生成层、素材层和文字/UI 叠加层。
+        deliverables:
+          - 镜头起止时间与时长
+          - 连续同场镜头分组
+          - 跨镜头的字幕、贴纸、UI 与图形包装层
+        rules:
+          - 剪辑镜头是客观事实；一次模型调用可能跨多个剪辑镜头，不要混为一谈。
+          - 文字、UI、图表和图形动效优先独立成代码层，不要让视频模型重绘准确文字。
+          - 一个生成单元内连续硬切尽量不超过约 8 秒，超过约 10 秒必须拆分或改成多段生成。
+          - 同角色、同场景且总时长在目标模型单次上限内的连续镜头，可合并为一个生成单元。
+          - 普通生成单元按 4–15 秒组织；动作驱动视频每段优先约 10 秒、允许 3–15 秒，在动作停顿处切，最终仍以目标模型实时能力为准。
+      - id: evidence
+        title: 逐镜取证
+        goal: 先列可观察事实，再写推断；证据不足时必须标记待确认。
+        deliverables:
+          - 可见画面事实
+          - 分类证据与反证
+          - 分类置信度或待确认项
+        rules:
+          - 冻结画面不能判为视频生成；整帧刚体推拉应优先考虑静图运动，但运动提示本身不能替代来源证据。
+          - 本地帧差、冻结比例和全局平移只作画面变化线索，必须与中点帧的事实和反证一起判断，不能把运动提示直接当作实拍、AI 或静图来源。
+          - 不要从单帧猜音频、口型、拍摄器材或不可见动机。
+          - 同一镜头可以同时有“AI 视频底图 + 代码字幕/UI”两层。
+          - 真实录屏、截图、产品图、标志和用户已有素材必须单列为 user_assets，不用模型重造。
+      - id: classify
+        title: 制作方式分类
+        goal: 为每个镜头给出一个底层制作方式，并保留不确定与混合层说明。
+        deliverables:
+          - 11 类之一：live_action / ai_video / avatar / cg_3d / code_render / screen_capture / still_motion / static_hold / anim_2d / stop_motion / film_footage
+          - 每类所需证据
+          - 与分类冲突的待复核镜头
+        rules:
+          - 硬证据优先于“看起来像”；平台重编码会抹掉噪声和帧率证据，此时降低置信度并请求看图复核。
+          - 页面、文字、图表和 UI 操作演示应走代码重建或真实录屏，不交给生成模型。
+          - 实拍优先重新拍摄；预算不足时再用角色图、场景图与首尾帧近似。
+      - id: remake_plan
+        title: 生成单元与复刻计划
+        goal: 按实际模型能力重新组织镜头，输出每组生成单元、首尾帧、提示词与验收方法。
+        deliverables:
+          - 生成单元分组与每段时长
+          - 首帧、尾帧、参考图与排除项
+          - 每镜可执行提示词或代码/拍摄任务
+          - 用户必须提供的真实素材清单
+          - 逐项验证指标
+        rules:
+          - 超出目标模型单次时长时，在动作停顿处切开，后段以前段尾帧作为首帧。
+          - 遮挡转场、换装瞬间和强动作变化点单独切开，用首尾帧或关键帧精确控制。
+          - 每段提示词写清动作过程、结束状态和下一段衔接条件。
+          - 不得写死未验证的模型上限；实际长度、参考数、原生音频和互斥输入必须以当前能力/路由为准。
+      - id: verify
+        title: 复刻验收
+        goal: 用分镜表、关键帧和试生成先验小样，再批量生成。
+        deliverables:
+          - 卡点、文字、人物和动作一致性检查
+          - 失败镜头及定点重做参数
+        rules:
+          - 代码层核对 OCR 文字、版式和节奏；静图运镜核对路径与相似度；生成层核对人物、动作、镜头与时长。
+          - 只重做未通过的具体镜头，不因单镜失败盲目重跑整片。
+    routes:
+      - classification: code_render
+        method: render_code
+        summary: 用 Remotion、HTML/Canvas/SVG 或 Three.js 重建；文字与动效要求像素级准确且可修改。
+        verify: [ocr_text_match, layout_iou, timing_curve_error]
+      - classification: screen_capture
+        method: capture_real_screen
+        summary: 用真实网页/软件录制或可复现界面重建，记录关键操作与鼠标轨迹。
+        verify: [ocr_text_match, layout_iou]
+      - classification: still_motion
+        method: local_ffmpeg_motion
+        summary: 一张图加测得的缩放/平移路径，用本地 ffmpeg 或时间轴精确复刻，不调用视频模型。
+        verify: [camera_path_error, perceptual_similarity]
+      - classification: static_hold
+        method: local_still_compose
+        summary: 静态画面按测得时长停留，必要时加代码文字或轻量转场。
+        verify: [perceptual_similarity]
+      - classification: live_action
+        method: reshoot_or_ai_i2v
+        summary: 优先按景别、机位、布光、道具和表演重拍；预算不足时用参考图和首尾帧做 AI 近似。
+        verify: [identity_consistency, camera_path_error, perceptual_similarity]
+      - classification: ai_video
+        method: keyframe_i2v
+        summary: 先用图像模型锁定角色与首尾关键帧，再用视频模型生成动作；同场镜头按能力合并。
+        verify: [identity_consistency, perceptual_similarity, cut_alignment]
+      - classification: avatar
+        method: tts_avatar_lipsync
+        summary: 先锁定肖像与音色，再走 TTS + 数字人或口型重配。
+        verify: [lip_sync, identity_consistency, speech_wer]
+      - classification: cg_3d
+        method: render_3d_or_i2v
+        summary: 商品多角度和复杂相机优先 3D 白模/场景渲染；简单镜头可用白模参考加视频模型近似。
+        verify: [identity_consistency, camera_path_error]
+      - classification: anim_2d
+        method: keyframe_first_last_2_5d
+        summary: 先锁角色设定图和画风，再首尾帧或分层 2.5D 动效；精确口型与逐帧动作交给 2D 工程。
+        verify: [identity_consistency, perceptual_similarity]
+      - classification: stop_motion
+        method: real_stop_motion_or_i2v
+        summary: 优先实拍定格动画，约 12fps 逐帧；AI 只用于近似顿挫质感。
+        verify: [perceptual_similarity]
+      - classification: film_footage
+        method: licensed_asset_reuse_or_reshoot
+        summary: 已有影视片段先确认版权与授权后复用；否则按同样景别、机位、打光和表演重拍。
+        verify: [cut_alignment, perceptual_similarity]
+    quality_gates:
+      - 每个镜头都有分类、可见证据、置信度和复刻路线。
+      - 不确定项明确标记，不把推测写成事实。
+      - 冻结画面没有被判成视频生成；整帧刚体推拉优先走静图运动。
+      - 代码/UI/文字层与底图生成层分开处理。
+      - 真实素材、版权片段和用户必须提供的文件被单独列出。
+      - AI 生成单元不超出目标模型实时能力，硬切段与动作段在合理边界拆分。
+      - 每段都有结束状态与下一段衔接条件。
+      - 验收项可测量，失败时能定位到单镜或单层。
+    workflow_id: "01900000-0000-7000-8000-000000000104"
+
+  - id: storyboard-runtime-audit
+    title: 分镜表与时长预算审计
+    category: preproduction
+    source_ids: [opentv]
+    summary: 把剧本或梗概拆成全局设定、节奏预算和逐镜生产表，并用可复核的数学校验锁住目标总时长。
+    target:
+      aspect_ratios: ["9:16", "16:9", "1:1"]
+      duration_s: {min_s: 5, max_s: 300}
+      shot_duration_s: {min_s: 3, prefer_s: 5, max_s: 6}
+    beats:
+      - id: hook
+        title: 钩子
+        goal: 开场立即给出视觉矛盾或情绪风险。
+      - id: escalation
+        title: 升级
+        goal: 每隔一个小节翻转局面、抛出信息或抬高代价。
+      - id: turn
+        title: 转折
+        goal: 角色做出关键选择，并让观众看见后果。
+      - id: climax
+        title: 回报
+        goal: 兑现开场承诺，给足动作与反应时间。
+      - id: cliffhanger
+        title: 尾钩
+        goal: 在信息揭示或动作结果未完成时收束。
+    stages:
+      - id: bible
+        title: 全局设定与保留项
+        goal: 先锁画幅、目标时长、风格/配色、角色、场景、道具、声音和不可改动信息。
+        deliverables: [全局设定表, 角色与声音映射, 用户指定项]
+        rules:
+          - 用户已经指定的台词、模型、参考素材和结尾不得被静默改写；冲突要明确标出。
+          - 每个反复出现的角色至少有三项稳定视觉锚点：发型轮廓、标志性服装、专属道具或伤痕配饰。
+      - id: budget
+        title: 节奏与时长预算
+        goal: 按段落列出主镜头时长，并校验总和与目标成片时长一致。
+        deliverables: [段落预算, 主镜头总时长, 差额说明]
+        rules:
+          - A/B 模型对比分支不计入最终成片时长。
+          - 主镜头总时长与目标相差超过 2 秒时，先重排预算再交付。
+          - 中文对白按约 3.5–4.5 字/秒、英文对白按约 2.2–2.8 词/秒估算，并给停顿与反应留时间。
+          - 单镜默认 3–6 秒；更长节拍拆成两个镜头，或按目标模型能力延长。
+      - id: shot_table
+        title: 逐镜生产表
+        goal: 每镜都能直接进入制片，不靠上下文补脑。
+        deliverables:
+          - 镜号、段落、时长
+          - 景别、机位、焦段、运镜
+          - 角色/场景/道具依赖
+          - 首帧提示词、运动提示词
+          - 原文台词、音效/BGM、建议模型能力
+        rules:
+          - 每镜重新写明开场站位、视线和道具归属，不写“同上”。
+          - 每镜只保留一个主要运镜；需要多个运镜时拆镜。
+          - 台词必须能按估算语速放进镜头时长；放不下先删解释，不要靠加速。
+          - 参考素材用稳定编号或标签，并在依赖中写清职责。
+    quality_gates:
+      - 全局设定、预算和逐镜表三张表齐全。
+      - 主镜头时长总和与目标误差不超过 2 秒，或明确写出差额。
+      - 对比分支没有计入总时长。
+      - 每镜有角色/场景/道具依赖，下游可以检查缺项。
+      - 对白时长可读且符合画面动作，不靠截断结尾压缩。
+      - 所有镜头默认 3–6 秒，超出有明确理由。
+    workflow_id: "01900000-0000-7000-8000-000000000105"
+
+  - id: short-drama-vertical
+    title: 9:16 竖屏短剧黄金三秒
+    category: short_drama
+    source_ids: [opentv]
+    summary: 从一句话 premise 到角色锁定、关键帧、镜头视频和多角色声音的竖屏短剧生产 SOP。
+    target:
+      aspect_ratios: ["9:16"]
+      duration_s: {min_s: 15, max_s: 180}
+      shot_duration_s: {min_s: 3, prefer_s: 5, max_s: 6}
+    pacing:
+      hook_seconds: 3.0
+    beats:
+      - id: hook
+        title: 冷开场
+        duration_s: 3
+        goal: 0–3 秒直接给出高代价冲突、反常动作或一句锋利台词。
+      - id: escalation
+        title: 升级
+        goal: 每个 5 秒左右的小节翻转地位、抛出线索或抬高情绪风险。
+      - id: turn
+        title: 转折
+        goal: 让角色做出影响关系或结局的选择。
+      - id: cliffhanger
+        title: 集尾钩子
+        goal: 在揭示尚未完成时硬切收束，留下下一集问题。
+    stages:
+      - id: hook_and_script
+        title: 三秒钩子与分镜
+        goal: 删除背景铺垫，从当下的视觉矛盾开拍，并写清 4–6 个可演的连续节拍。
+        deliverables: [三秒钩子诊断, 4–6 拍节拍表, 逐镜动作与台词]
+        rules:
+          - 开场台词尽量不超过 14 个中文字或 9 个英文词；必须能由画面动作而非解释支撑。
+          - 每个 5 秒左右都要有地位变化、新信息、道具出现或情绪升级，删除无目的走动与等待。
+          - 集尾停在门、转身、消息、面具或揭示动作发生的一刻，不要用解释收尾。
+      - id: entity_lock
+        title: 实体与一致性锁定
+        goal: 在花大钱生成前先抽出角色、场景、道具、声音和视觉不变量。
+        deliverables: [角色圣经, 场景锚点, 道具清单, 声音角色映射]
+        rules:
+          - 每个核心角色有固定音色 ID 与三项视觉不变量。
+          - 角色三视图用中性背景、均匀柔光；真实人脸请输入约束与肖像策略必须在发视频前核对。
+          - 下游关键帧和视频继承同一套角色、场景与风格锚点。
+      - id: keyframes
+        title: 关键帧
+        goal: 先做可审查的 9:16 首帧，再进入视频生成。
+        deliverables: [逐镜首帧, 构图与字幕安全区检查]
+        rules:
+          - 主体脸和关键道具放在上方约 70%，底部 20–25% 不压人物和关键动作。
+          - 一镜一主运镜；首帧只锁定起幅，给后续动作留空间。
+      - id: motion
+        title: 镜头视频与口型
+        goal: 按模型实际时长、参考图和音频能力生成动作，关键对白镜优先锁口型。
+        deliverables: [逐镜视频, 口型/配音交接表]
+        rules:
+          - 优先用实时可用且成本合适的模型；草稿和终版可分开。
+          - 单人近景对白用口型同步；多人同框时只有说话者动嘴，听者闭嘴并用眼神和身体反应。
+          - 同一角色跨镜头不得突然变老、变年轻、换脸或换服装主特征。
+      - id: audio_and_review
+        title: 声音、剪辑与审片
+        goal: 分离 voiceover、BGM、SFX，检查口型归属、节奏与连续性后出片。
+        deliverables: [多轨声音表, 字幕时间线, 审片返修单]
+        rules:
+          - BGM 自动压低到不影响对白；环境声在停顿中保留 room tone。
+          - 只返修具体失败的镜头，保留已通过镜头与历史 take。
+    quality_gates:
+      - 前 3 秒出现明确视觉冲突或高代价问题，没有先讲背景故事。
+      - 每 5 秒左右存在一次升级，镜头没有无意义空转。
+      - 9:16 主体和道具位于上部，底部字幕安全区干净。
+      - 角色脸型、年龄阶段、发型、服装和声音跨镜一致。
+      - 每个台词镜头归属清楚；多人同框只有说话者动嘴。
+      - 单镜 3–6 秒，叙事推进与时长预算一致。
+      - 成品包含对白、环境声、SFX、BGM 与字幕检查。
+    workflow_id: "01900000-0000-7000-8000-000000000106"
+
+  - id: commerce-ugc-15s
+    title: 15 秒竖屏商业 UGC 四拍
+    category: commerce
+    source_ids: [opentv]
+    summary: 3 秒痛点钩子、4 秒产品揭示、5 秒人物口播、3 秒 CTA 的转化结构，禁止编造未提供的商品参数和优惠。
+    target:
+      aspect_ratios: ["9:16"]
+      duration_s: {min_s: 15, max_s: 15}
+      exact_duration_s: 15
+      shot_duration_s: {min_s: 3, prefer_s: 4, max_s: 5}
+    pacing:
+      hook_seconds: 3.0
+    beats:
+      - id: pain_hook
+        title: 痛点钩子
+        duration_s: 3
+        goal: 用可共情的生活矛盾或问题在 3 秒内停住手指。
+      - id: product_reveal
+        title: 产品英雄揭示
+        duration_s: 4
+        goal: 准确展示真实商品外观，只用已提供的卖点。
+      - id: presenter_lipsync
+        title: 口播见证
+        duration_s: 5
+        goal: 用自然口播把卖点变成个人体验，必要时做口型同步。
+      - id: cta
+        title: 行动收束
+        duration_s: 3
+        goal: 清晰提示下一步，同时保持字幕安全区和品牌信息准确。
+    stages:
+      - id: brief_and_compliance
+        title: 简报与合规
+        goal: 锁定产品图、真实规格、允许宣称和最想突出的卖点。
+        deliverables: [真实卖点表, 禁用/未证实宣称, 商品参考图]
+        rules:
+          - 不得编造折扣、医疗功效、认证、参数、销量或用户评价。
+          - 商品必须来自用户提供的产品图或已确认资产；保留外观、颜色、结构和标志。
+      - id: build_beats
+        title: 四拍生产
+        goal: 每拍先做关键帧，再按拍长生成，不让一镜承担多种相互冲突的运镜。
+        deliverables: [4 个关键帧, 4 个镜头视频, 4 拍节奏检查]
+        rules:
+          - 3s 钩子只写一个痛点；4s 产品揭示只用一种主运镜突出外观；5s 口播一镜一句；3s CTA 保持底部干净。
+          - 商品近景与手部结构要在各拍保持一致，不用夸张物理与不可信透视。
+      - id: audio
+        title: 声音与字幕
+        goal: 口播、SFX、BGM 与字幕各司其职，字幕不遮挡商品和 CTA。
+        deliverables: [口播轨, SFX 落点, BGM, 字幕安全区]
+        rules:
+          - 卖点只按真实简报说；音乐与音效不能盖过口播。
+          - 字幕放在底部安全区，不压产品主轮廓与 CTA。
+      - id: review
+        title: 成片检查
+        goal: 逐项核对商品牌权、时长、口型和字幕后交付。
+        deliverables: [15 秒时长核对, 商品一致性, 合规清单]
+        rules:
+          - 四拍总时长严格为 15 秒；不把 A/B 版本算入主版本。
+          - 最终导出检查 9:16、音频轨和字幕时间戳。
+    quality_gates:
+      - 四个节拍时长为 3 + 4 + 5 + 3 = 15 秒。
+      - 前 3 秒有明确痛点问题或视觉钩子。
+      - 商品外观与用户提供的参考保持一致，没有新增标志或虚构细节。
+      - 所有功效、优惠和规格都能在简报中找到依据。
+      - 口播清晰，字幕在底部安全区，不挡住商品和 CTA。
+      - 4 个镜头各只有一个主运镜。
+    workflow_id: "01900000-0000-7000-8000-000000000107"
+
+  - id: motion-comic
+    title: 动态漫画 / 漫剧生产
+    category: motion_comic
+    source_ids: [opentv]
+    summary: 从小说或章节先锁角色、画风与配色，再做漫画分格与 2.5D 动效，禁止视频模型把线稿漂成写实。
+    target:
+      aspect_ratios: ["9:16", "16:9"]
+      duration_s: {min_s: 15, max_s: 180}
+      shot_duration_s: {min_s: 3, prefer_s: 5, max_s: 6}
+    stages:
+      - id: entity_and_style
+        title: 实体与美术方向
+        goal: 先抽出角色、场景、道具，并选择单一画风与配色体系。
+        deliverables: [角色表, 场景表, 道具表, 画风与配色]
+        rules:
+          - 所有画格共享同一线宽、赛璐璐明暗、材质和配色，不在镜头间换画派。
+          - 角色外观用三项以上不变量锁定：线稿轮廓、发色/瞳色、服装纹样或身体部件。
+      - id: turnaround_and_panel
+        title: 定妆图与分格
+        goal: 先出角色三视图，再以定妆图为锚点生成可审查的画格。
+        deliverables: [角色三视图, 逐镜漫画画格]
+        rules:
+          - 先用低成本模型确认构图与分格，再出终版。
+          - 复杂特写进入视频前可先放大，保持线稿边缘清晰。
+      - id: motion_2_5d
+        title: 2.5D 动效
+        goal: 用分层视差、头发衣摆、粒子、雨雪和慢推/环绕建立运动，不把 2D 画面变成照片。
+        deliverables: [逐镜动效视频, 线稿保持检查]
+        rules:
+          - 视频提示词必须明确保持清晰的 2D 赛璐璐/漫画线稿与手绘阴影，禁止写实漂移。
+          - 主运动只选一个：慢推、侧移、轻微环绕或分层视差；动作集中在头发、衣摆、粒子和表情。
+          - 角色转身、复杂口型和精确手部动作交给 2D/Live2D/Spine 工程，不强行交给生成模型。
+      - id: audio_and_edit
+        title: 配音与剪辑
+        goal: 分轨处理旁白、角色声道、BGM 与 SFX，并保持画格节奏。
+        deliverables: [旁白/角色配音, BGM, SFX, 字幕]
+        rules:
+          - 不同角色使用稳定音色，旁白与角色声部分开。
+          - BGM 压低，字幕不要压住人物表情与关键画格。
+    quality_gates:
+      - 所有画格保持同一画风、线宽、阴影和配色体系。
+      - 视频结果没有从 2D 动画漂成写实照片或 3D 塑料感。
+      - 角色三视图与各画格的脸、发型、服装和身体部件一致。
+      - 运动主要是分层视差与环境元素，画面主体没有被模型重画。
+      - 配音、BGM、SFX 和字幕均分轨可替换。
+    workflow_id: "01900000-0000-7000-8000-000000000108"
+
+  - id: romance-reaction-pacing
+    title: 爱情戏“先看听者反应”节奏
+    category: drama_pacing
+    source_ids: [opentv]
+    summary: 15 秒竖屏关系转折：先给出双方位置，再展示触发细节，切到听者在台词结束前产生可见反应，最后让回应改变距离。
+    target:
+      aspect_ratios: ["9:16"]
+      duration_s: {min_s: 15, max_s: 15}
+      exact_duration_s: 15
+      shot_duration_s: {min_s: 2, prefer_s: 3.5, max_s: 5}
+    beats:
+      - id: establish_positions
+        title: 双方位置
+        duration_s: 3
+        goal: 中景双人交代屏幕左右、视线和暖光源位置。
+      - id: triggering_detail
+        title: 触发细节
+        duration_s: 2
+        goal: 从听者视角看清一个不需要台词解释的物件或动作。
+      - id: listener_reaction
+        title: 听者反应
+        duration_s: 3
+        goal: 说话者台词跨切，留给听者一次可见的眼神或手部反应。
+      - id: reply_changes_distance
+        title: 回应改变距离
+        duration_s: 4
+        goal: 回应推动两人靠近、离开或形成新的停顿。
+      - id: held_outcome
+        title: 停留结果
+        duration_s: 3
+        goal: 给观众看清对方是否接受，并保留原结局的未决问题。
+    stages:
+      - id: turning_point
+        title: 找转折
+        goal: 用一句话写清听者原本相信什么、哪个可见细节改变了判断。
+        deliverables: [信念变化句, 触发道具/手势]
+        rules:
+          - 优先复用剧本已有的道具或动作；新增道具只能作为明确提案。
+          - 保留原来的台词、关系亲密度和结局是否开放。
+      - id: blocking
+        title: 竖屏调度
+        goal: 先给空间关系，再从听者位置看细节，最后让回应改变物理距离。
+        deliverables: [0 秒到目标时长的连续镜头表]
+        rules:
+          - 双人中景确定每人屏幕一侧，反打保持视线一致。
+          - 在说话者说完之前切到听者，把最后几个字带过切点，再留一个安静反应。
+          - 时间紧时先删铺垫，不删听者反应。
+      - id: lighting
+        title: 光源跟随调度
+        goal: 让灯源位置在正反打中保持一致，用真实光源变化标记认识或接受。
+        deliverables: [光位与反打检查]
+        rules:
+          - 双人中景先建立暖光源位置；人物转向时让眼神接光，反打保持同一方向。
+          - 不在切镜处突然换色温；若场景需要冷平光，用视线或焦点变化标记转折。
+    quality_gates:
+      - 一句话能说清“听者原本相信什么、什么可见细节改变了判断”。
+      - 听者反应至少占一个完整可读的镜头，且不是抽象标签。
+      - 正反打左右关系与视线一致，光向不在切镜处突变。
+      - 默认 15 秒时，各时段连续、从 0 开始且正好结束于目标时长。
+      - 保留原结局的未决问题，不擅自补充圆满答案。
+    workflow_id: null
+
+  - id: vertical-horror-rules
+    title: 竖屏规则惊悚 20–60 秒
+    category: drama_pacing
+    source_ids: [opentv]
+    summary: 围绕一条明确规则和一次延迟揭示：先立规则，再给近失与静止延迟，最后用硬切让画面新增且仅新增一个事实。
+    target:
+      aspect_ratios: ["9:16"]
+      duration_s: {min_s: 20, max_s: 60}
+      shot_duration_s: {min_s: 3, prefer_s: 5, max_s: 6}
+    pacing:
+      subtitle_safe_bottom_pct: 25.0
+    beats:
+      - id: rule
+        title: 立规则
+        goal: 在任何人测试规则前，让观众看见或听见一句明确规则。
+      - id: near_miss
+        title: 近失
+        goal: 一个动作开始但未完成就停住，建立“差一点”的悬置。
+      - id: delay
+        title: 延迟
+        goal: 保持画面信息不变，让声音消失，逼迫观众盯住同一构图。
+      - id: reveal
+        title: 揭示
+        goal: 硬切到同构图，只新增一个明确事实。
+    stages:
+      - id: premise_lock
+        title: 前提锁定
+        goal: 锁定规则原文、谁能违反、最终揭示事实、时长和平台。
+        deliverables: [规则卡, 时长目标, 揭示事实]
+        rules:
+          - 只保留一条规则、一个主要威胁和一个最终揭示；不要发明第二条规则或背景史。
+          - 20 秒以下改为三秒钩子或延长；60 秒以上拆成多段，每段以揭示收束。
+      - id: suspense_clock
+        title: 悬念时钟
+        goal: 按规则 → 遵守（可选）→ 近失 → 延迟 → 揭示安排节拍。
+        deliverables: [时间表, 声音动机状态表]
+        rules:
+          - 延迟段不新增画面事实；揭示段首帧只新增一个事实。
+          - 揭示前后使用相同景别和构图；揭示和延迟之间不使用视频延长来桥接。
+          - 一个实际音效先建立，延迟时消失，揭示时以变化后的版本回来。
+      - id: continuity
+        title: 连续性与安全区
+        goal: 锁住规则道具、光向、威胁方位、视线、服装和 180 度轴线。
+        deliverables: [构图/光位/声音检查]
+        rules:
+          - 一镜最多一个运镜；揭示保持静止。
+          - 主体放在上方三分之二，规则道具放上部，底部留给字幕。
+          - 声音消失不代表画面要变暗，不要用无依据的光照跳变提示恐怖。
+    quality_gates:
+      - 规则在近失之前已经清楚可见或可听。
+      - 延迟段没有新增画面事实，声音动机明确消失。
+      - 揭示段只新增一个事实，且硬切不能靠延长桥接。
+      - 成片时长在目标 ±2 秒内，未检查的素材不计入时长。
+      - 9:16 字幕安全区留足，底部 25% 不遮挡规则道具。
+      - 没有为了恐怖效果擅自添加第二条规则、怪物或背景故事。
+    workflow_id: null

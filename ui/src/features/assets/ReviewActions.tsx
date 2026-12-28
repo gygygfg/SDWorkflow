@@ -56,20 +56,24 @@ export function ReviewActions({
 
 	return (
 		<span className="review-actions">
-			<button
-				type="button"
-				className="ghost small"
-				onClick={() => act("approve")}
-			>
-				通过
-			</button>
-			<button
-				type="button"
-				className="ghost small"
-				onClick={() => act("reject")}
-			>
-				打回
-			</button>
+			{asset.review_state !== "approved" ? (
+				<button
+					type="button"
+					className="ghost small"
+					onClick={() => act("approve")}
+				>
+					通过
+				</button>
+			) : null}
+			{asset.review_state !== "rejected" ? (
+				<button
+					type="button"
+					className="ghost small"
+					onClick={() => act("reject")}
+				>
+					打回
+				</button>
+			) : null}
 			<button
 				type="button"
 				className="ghost small"

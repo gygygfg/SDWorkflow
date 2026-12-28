@@ -28,6 +28,9 @@ export function JobsPanel({ projectId }: { projectId: string }) {
 	const [maskId, setMaskId] = useState("");
 	const [aiRefine, setAiRefine] = useState(true);
 	const [aiRefineRounds, setAiRefineRounds] = useState(2);
+	const [includeProjectSettings, setIncludeProjectSettings] = useState(true);
+	const [includeStyleCard, setIncludeStyleCard] = useState(true);
+	const [includeCharacterCards, setIncludeCharacterCards] = useState(true);
 	const [deleteArmedId, setDeleteArmedId] = useState<string | null>(null);
 
 	const project = useQuery({
@@ -106,6 +109,9 @@ export function JobsPanel({ projectId }: { projectId: string }) {
 											? {
 													ai_refine: aiRefine,
 													ai_refine_rounds: aiRefineRounds,
+													include_project_settings: includeProjectSettings,
+													include_style_card: includeStyleCard,
+													include_character_cards: includeCharacterCards,
 												}
 											: {}),
 									},
@@ -313,19 +319,53 @@ export function JobsPanel({ projectId }: { projectId: string }) {
 					}
 				/>
 				{kind === "image" || kind === "video" ? (
-					<label className="muted inline-check job-refine-toggle">
-						<input
-							type="checkbox"
-							checked={aiRefine}
-							onChange={(event) => setAiRefine(event.target.checked)}
-						/>
-						AI 循环细化提示词
-						<AiRefineRoundsSelect
-							value={aiRefineRounds}
-							disabled={!aiRefine}
-							onChange={setAiRefineRounds}
-						/>
-					</label>
+					<>
+						<label className="muted inline-check job-refine-toggle">
+							<input
+								type="checkbox"
+								checked={aiRefine}
+								onChange={(event) => setAiRefine(event.target.checked)}
+							/>
+							AI 自动优化提示词（默认开启）
+							<AiRefineRoundsSelect
+								value={aiRefineRounds}
+								disabled={!aiRefine}
+								onChange={setAiRefineRounds}
+							/>
+						</label>
+						{!editMode ? (
+							<>
+								<label className="muted inline-check">
+									<input
+										type="checkbox"
+										checked={includeProjectSettings}
+										onChange={(event) =>
+											setIncludeProjectSettings(event.target.checked)
+										}
+									/>
+									引用工程设定
+								</label>
+								<label className="muted inline-check">
+									<input
+										type="checkbox"
+										checked={includeStyleCard}
+										onChange={(event) => setIncludeStyleCard(event.target.checked)}
+									/>
+									引用风格卡
+								</label>
+								<label className="muted inline-check">
+									<input
+										type="checkbox"
+										checked={includeCharacterCards}
+										onChange={(event) =>
+											setIncludeCharacterCards(event.target.checked)
+										}
+									/>
+									引用角色卡
+								</label>
+							</>
+						) : null}
+					</>
 				) : null}
 				<button
 					type="submit"

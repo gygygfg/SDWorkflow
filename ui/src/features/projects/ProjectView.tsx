@@ -3,7 +3,6 @@ import { useEffect, useState } from "react";
 
 import { ComponentScope } from "../../app/ComponentScope";
 import type { List } from "../../shared/api/client";
-import { jobsApi } from "../../shared/api/jobs";
 import { assetsApi, projectsApi } from "../../shared/api/projects";
 import type {
 	Asset,
@@ -12,7 +11,6 @@ import type {
 	Quality,
 	ReviewAction,
 	ReviewState,
-	VideoShots,
 } from "../../shared/api/types";
 import { formatBytes } from "../../shared/format";
 import { invalidateProjectAssets } from "../../shared/query";
@@ -21,6 +19,7 @@ import {
 	ReviewFilterSelect,
 } from "../assets/AssetFilterSelects";
 import { AssetLabels } from "../assets/AssetLabels";
+import { AssetShotEvidence } from "../assets/AssetShotEvidence";
 import {
 	assetDragLeave,
 	assetDragOver,
@@ -29,6 +28,7 @@ import {
 import { ReviewActions } from "../assets/ReviewActions";
 import { ReviewReworkDialog } from "../assets/ReviewReworkDialog";
 import { promptReviewNote } from "../assets/reviewAction";
+import { useVideoAnalysis } from "../assets/useVideoAnalysis";
 import { CharacterPanel } from "../characters/CharacterPanel";
 import { ExportPanel } from "../exports/ExportPanel";
 import { JobsPanel } from "../jobs/JobsPanel";
@@ -45,7 +45,6 @@ type Props = {
 export function ProjectView({ projectId, onDeleted, onOpenReview }: Props) {
 	const queryClient = useQueryClient();
 	const [dragging, setDragging] = useState(false);
-	const [shots, setShots] = useState<Record<string, VideoShots>>({});
 	const [selectedAssets, setSelectedAssets] = useState<string[]>([]);
 	const [query, setQuery] = useState("");
 	const [kindFilter, setKindFilter] = useState<"all" | AssetKind>("all");
@@ -53,6 +52,7 @@ export function ProjectView({ projectId, onDeleted, onOpenReview }: Props) {
 	const [qualityFilter, setQualityFilter] = useState<"all" | Quality>("all");
 	const [showTrash, setShowTrash] = useState(false);
 	const [batchReworkOpen, setBatchReworkOpen] = useState(false);
+	const { shots, describe, analyze } = useVideoAnalysis(projectId);
 
 	useEffect(() => {
 		void projectId;
@@ -114,32 +114,6 @@ export function ProjectView({ projectId, onDeleted, onOpenReview }: Props) {
 				.find((asset) => asset.review_state !== "approved");
 			if (pending) onOpenReview?.(pending.id);
 			invalidateProjectAssets(queryClient, projectId);
-		},
-	});
-
-	const describe = useMutation({
-		mutationFn: (assetId: string) =>
-			jobsApi.create({
-				project_id: projectId,
-				kind: "vision",
-				input: {
-					asset_id: assetId,
-					prompt: "描述这个镜头的画面、人物和动作",
-					shots: true,
-				},
-			}),
-		onSuccess: () => {
-			void queryClient.invalidateQueries({ queryKey: ["jobs", projectId] });
-		},
-	});
-
-	const analyze = useMutation({
-		mutationFn: (assetId: string) => assetsApi.shots(assetId),
-		onSuccess: (result) => {
-			setShots((old) => ({
-				...old,
-				[result.data.asset_id]: result.data,
-			}));
 		},
 	});
 
@@ -555,17 +529,7 @@ export function ProjectView({ projectId, onDeleted, onOpenReview }: Props) {
 								</div>
 								<AssetLabels assetId={asset.id} />
 								{shots[asset.id] ? (
-									<p className="muted asset-shots">
-										{shots[asset.id].shots.length} 个镜头：
-										{shots[asset.id].shots
-											.slice(0, 8)
-											.map(
-												(shot) =>
-													`${shot.start_s.toFixed(1)}–${shot.end_s.toFixed(1)}s`,
-											)
-											.join(" · ")}
-										{shots[asset.id].shots.length > 8 ? " …" : ""}
-									</p>
+									<AssetShotEvidence data={shots[asset.id]} />
 								) : null}
 							</li>
 						))}

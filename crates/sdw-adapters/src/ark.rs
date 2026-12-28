@@ -18,6 +18,8 @@ use sdw_app::ports::{
 };
 use sdw_domain::job::JobKind;
 
+use crate::reference_images;
+
 const MAX_MEDIA_BYTES: usize = 256 * 1024 * 1024;
 const MAX_IMAGE_BYTES: usize = 48 * 1024 * 1024;
 
@@ -59,12 +61,14 @@ impl ArkGateway {
 
     fn request_body(route: &ModelRoute, request: &MediaRequest) -> Value {
         let mut content = vec![json!({"type": "text", "text": request.prompt})];
+        let mut frame_count = 0usize;
         if let Some(url) = option_string(route, request, "first_frame_image") {
             content.push(json!({
                 "type": "image_url",
                 "image_url": {"url": url},
                 "role": "first_frame"
             }));
+            frame_count += 1;
         }
         if let Some(url) = option_string(route, request, "last_frame_image") {
             content.push(json!({
@@ -72,6 +76,18 @@ impl ArkGateway {
                 "image_url": {"url": url},
                 "role": "last_frame"
             }));
+            frame_count += 1;
+        }
+        // Seedance 2.0 多模态参考图：每张图带统一 role=reference_image，最多 9 张。
+        // 只包含真正随本次请求发送的参考图，提示词中的“图N”编号与这里顺序一致。
+        if frame_count == 0 {
+            for reference in reference_images(&request.options).into_iter().take(9) {
+                content.push(json!({
+                    "type": "image_url",
+                    "image_url": {"url": reference.image_url},
+                    "role": "reference_image"
+                }));
+            }
         }
         let resolution = option_string(route, request, "resolution")
             .unwrap_or_else(|| resolution_for(request.height).to_string());
@@ -125,8 +141,20 @@ impl ArkGateway {
             "prompt": request.prompt,
             "size": request.size(),
             "response_format": "url",
-            "watermark": option_bool(route, request, "watermark").unwrap_or(false)
+            "watermark": option_bool(route, request, "watermark").unwrap_or(false),
+            // 火山方舟 Seedream 显式开启官方提示词优化（默认 standard 模式）。
+            "optimize_prompt_options": { "mode": "standard" }
         });
+        let refs: Vec<String> = reference_images(&request.options)
+            .into_iter()
+            .take(14)
+            .map(|reference| reference.image_url)
+            .collect();
+        if refs.len() == 1 {
+            body["image"] = json!(refs[0]);
+        } else if refs.len() > 1 {
+            body["image"] = json!(refs);
+        }
         if let Some(seed) = request.options.get("seed").and_then(Value::as_u64) {
             body["seed"] = json!(seed);
         }
@@ -152,7 +180,19 @@ impl ArkGateway {
             ));
         }
         let encoded = base64::engine::general_purpose::STANDARD.encode(&request.bytes);
-        let image_url = format!("data:{};base64,{encoded}", request.mime);
+        let base_image_url = format!("data:{};base64,{encoded}", request.mime);
+        let refs: Vec<String> = reference_images(&request.options)
+            .into_iter()
+            .take(14)
+            .map(|reference| reference.image_url)
+            .collect();
+        let image_value = if refs.is_empty() {
+            json!(base_image_url)
+        } else if refs.len() == 1 {
+            json!(refs[0])
+        } else {
+            json!(refs)
+        };
         let watermark = request
             .options
             .get("watermark")
@@ -162,10 +202,12 @@ impl ArkGateway {
         let mut body = json!({
             "model": route.model,
             "prompt": request.prompt,
-            "image": image_url,
+            "image": image_value,
             "size": format!("{}x{}", request.width, request.height),
             "response_format": "url",
-            "watermark": watermark
+            "watermark": watermark,
+            // 图生图/参考图编辑同样显式开启官方提示词优化。
+            "optimize_prompt_options": { "mode": "standard" }
         });
         if let Some(seed) = request.options.get("seed").and_then(Value::as_u64) {
             body["seed"] = json!(seed);
@@ -792,6 +834,7 @@ mod tests {
         assert_eq!(body["size"], "1152x2048");
         assert_eq!(body["response_format"], "url");
         assert_eq!(body["watermark"], false);
+        assert_eq!(body["optimize_prompt_options"]["mode"], "standard");
     }
 
     #[tokio::test]
@@ -827,6 +870,7 @@ mod tests {
         assert_eq!(body["prompt"], "二次元化，保持人物姿势");
         assert_eq!(body["size"], "768x1024");
         assert_eq!(body["seed"], 7);
+        assert_eq!(body["optimize_prompt_options"]["mode"], "standard");
         assert!(body["image"]
             .as_str()
             .unwrap()
@@ -861,5 +905,69 @@ mod tests {
         assert_eq!(body["watermark"], true);
         assert_eq!(body["generate_audio"], false);
         assert_eq!(body["seed"], 9);
+    }
+    #[tokio::test]
+    async fn image_with_multiple_reference_images_sends_array() {
+        std::env::set_var("SDW_TEST_ARK_MULTI_IMG", "ark-test");
+        let (base, mock) = image_server().await;
+        let route = ModelRoute {
+            provider: "ark".into(),
+            base_url: base,
+            model: "doubao-seedream-5-5-261028".into(),
+            api_key_env: Some("SDW_TEST_ARK_MULTI_IMG".into()),
+            timeout_secs: 30,
+            options: json!({}),
+        };
+        let request = MediaRequest {
+            kind: JobKind::Image,
+            prompt: "参考图1的角色站在图2的场景里".into(),
+            count: 1,
+            width: 1024,
+            height: 1024,
+            fps: 0,
+            duration_s: 0.0,
+            options: json!({
+                "reference_images": [
+                    {"label": "图1", "role": "character_turnaround", "image_url": "data:image/png;base64,QQ=="},
+                    {"label": "图2", "role": "scene", "image_url": "data:image/png;base64,Qg=="}
+                ]
+            }),
+        };
+        ArkGateway::new().media(&route, &request).await.unwrap();
+        let submitted = mock.submitted.lock().unwrap();
+        let body = &submitted[0];
+        assert_eq!(body["image"][0], "data:image/png;base64,QQ==");
+        assert_eq!(body["image"][1], "data:image/png;base64,Qg==");
+    }
+
+    #[tokio::test]
+    async fn video_with_reference_images_adds_reference_role_items() {
+        std::env::set_var("SDW_TEST_ARK_MULTI_VID", "ark-test");
+        let (base, mock) = server().await;
+        let request = MediaRequest {
+            kind: JobKind::Video,
+            prompt: "图1的角色走进图2的雨夜街道".into(),
+            count: 1,
+            width: 720,
+            height: 1280,
+            fps: 24,
+            duration_s: 5.0,
+            options: json!({
+                "reference_images": [
+                    {"label": "图1", "role": "character_reference", "image_url": "data:image/png;base64,QQ=="},
+                    {"label": "图2", "role": "scene", "image_url": "data:image/png;base64,Qg=="}
+                ]
+            }),
+        };
+        ArkGateway::new()
+            .media(&route(&base, "SDW_TEST_ARK_MULTI_VID"), &request)
+            .await
+            .unwrap();
+        let submitted = mock.submitted.lock().unwrap();
+        let content = submitted[0]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 3);
+        assert_eq!(content[1]["role"], "reference_image");
+        assert_eq!(content[2]["role"], "reference_image");
+        assert_eq!(content[2]["image_url"]["url"], "data:image/png;base64,Qg==");
     }
 }

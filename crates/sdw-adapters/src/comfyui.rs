@@ -124,17 +124,17 @@ impl ModelGateway for ComfyUiGateway {
             Some(raw) if !raw.trim().is_empty() => raw.to_string(),
             _ => String::new(),
         };
-        let workflow = with_defaults(
-            substitute(
-                workflow,
-                request,
-                negative,
-                seed,
-                &first_frame,
-                &last_frame,
-                "",
-            ),
-            &request.options,
+        let workflow_options = merge_workflow_options(&request.options, &route.options);
+        let workflow = prepare_workflow(
+            workflow,
+            request,
+            negative,
+            seed,
+            &first_frame,
+            &last_frame,
+            "",
+            &workflow_options,
+            false,
         );
         return self.run_workflow(route, request, workflow).await;
     }
@@ -145,13 +145,32 @@ impl ModelGateway for ComfyUiGateway {
         edit: &ImageEditRequest,
     ) -> Result<GeneratedMedia, GatewayError> {
         validate_model_endpoint(&route.base_url).await?;
-        let workflow = resolve_workflow(&route.options)?;
+        let mut workflow = resolve_workflow(&route.options)?;
         let base = route.base_url.trim_end_matches('/');
         let first_frame = self.upload_bytes(base, &edit.bytes, &edit.mime).await?;
         let mask = match &edit.mask {
             Some(mask) => self.upload_bytes(base, &mask.bytes, &mask.mime).await?,
             None => String::new(),
         };
+        // 默认 image_edit 走 sd15_i2i/sd35_i2i；如果用户传了遮罩，必须切换到对应的
+        // inpaint 工作流，否则遮罩只是上传却被 i2i 忽略，整张图会被重新生成。
+        if edit.mask.is_some() {
+            let workflow_ref = route
+                .options
+                .get("workflow_ref")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let inpaint = match workflow_ref {
+                "sd15_i2i" | "sd15_t2i" => Some("sd15_inpaint"),
+                "sd35_i2i" | "sd35_t2i" => Some("sd35_inpaint"),
+                _ => None,
+            };
+            if let Some(id) = inpaint {
+                workflow = crate::comfy_workflows::get(id)
+                    .map(|(value, _)| value)
+                    .map_err(GatewayError::Failed)?;
+            }
+        }
         let options = edit.options.clone();
         let request = MediaRequest {
             kind: JobKind::Image,
@@ -181,11 +200,38 @@ impl ModelGateway for ComfyUiGateway {
             .and_then(Value::as_u64)
             .or_else(|| route.options.get("seed").and_then(Value::as_u64))
             .unwrap_or_else(fresh_seed);
-        let workflow = with_defaults(
-            substitute(workflow, &request, negative, seed, &first_frame, "", &mask),
-            &options,
+        let workflow_options = merge_workflow_options(&options, &route.options);
+        let primary = prepare_workflow(
+            workflow.clone(),
+            &request,
+            negative,
+            seed,
+            &first_frame,
+            "",
+            &mask,
+            &workflow_options,
+            false,
         );
-        self.run_workflow(route, &request, workflow).await
+        match self.run_workflow(route, &request, primary).await {
+            Ok(media) => Ok(media),
+            Err(error) if face_lock_unavailable(&error.to_string()) => {
+                // 人脸锁定需要 ComfyUI 安装 MediaPipe 检测模型；未安装时自动退回普通工作流，
+                // 不阻断本地改图，也不再重复提交一次带人脸节点的工作流。
+                let fallback = prepare_workflow(
+                    workflow,
+                    &request,
+                    negative,
+                    seed,
+                    &first_frame,
+                    "",
+                    &mask,
+                    &workflow_options,
+                    true,
+                );
+                self.run_workflow(route, &request, fallback).await
+            }
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -406,6 +452,268 @@ fn find_output(history: &Value, prompt_id: &str) -> Option<OutputFile> {
     None
 }
 
+fn merge_workflow_options(request_options: &Value, route_options: &Value) -> Value {
+    let mut merged = route_options.clone();
+    let Some(map) = merged.as_object_mut() else {
+        return request_options.clone();
+    };
+    if let Some(request) = request_options.as_object() {
+        for (key, value) in request {
+            map.insert(key.clone(), value.clone());
+        }
+    }
+    Value::Object(map.clone())
+}
+
+fn option_bool(options: &Value, key: &str) -> Option<bool> {
+    let value = options.get(key)?;
+    if let Some(flag) = value.as_bool() {
+        return Some(flag);
+    }
+    let text = value.as_str()?.trim().to_ascii_lowercase();
+    match text.as_str() {
+        "true" | "1" | "yes" | "on" => Some(true),
+        "false" | "0" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+fn option_f64(options: &Value, key: &str) -> Option<f64> {
+    let value = options.get(key)?;
+    value
+        .as_f64()
+        .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
+}
+
+/// 调用方工作流里用 `{{lora_name}}` / `{{lora_strength}}` 标记可选 LoRA 节点：
+/// - 指定 lora_name 时替换占位符并设置强度；LoraLoaderModelOnly/LoraLoader 均支持；
+/// - 未指定（包括默认空值）时把节点短路掉，模型链接直接回到原输入，不要求 ComfyUI
+///   一定存在该 LoRA 文件；
+/// - 固定写死 LoRA 文件名的自定义工作流不会被误删。
+fn apply_lora_options(mut workflow: Value, options: &Value) -> Value {
+    let lora_name = options
+        .get("lora_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let strength = option_f64(options, "lora_strength").unwrap_or(0.8);
+    for _ in 0..8 {
+        let target = workflow.as_object().and_then(|map| {
+            map.iter().find_map(|(id, node)| {
+                let class = node.get("class_type").and_then(Value::as_str)?;
+                if !matches!(class, "LoraLoader" | "LoraLoaderModelOnly") {
+                    return None;
+                }
+                let raw = node.pointer("/inputs/lora_name").and_then(Value::as_str)?;
+                (raw.contains("{{lora_name}}") || raw.contains("__LORA_NAME__"))
+                    .then(|| (id.clone(), class.to_string(), raw.to_string()))
+            })
+        });
+        let Some((id, class, raw)) = target else {
+            break;
+        };
+        if lora_name.is_empty() {
+            let Some(node) = workflow.get(&id).cloned() else {
+                break;
+            };
+            let inputs = node.get("inputs").cloned().unwrap_or(Value::Null);
+            let model = inputs.get("model").cloned().unwrap_or(Value::Null);
+            let clip = inputs.get("clip").cloned().unwrap_or(Value::Null);
+            if !model.is_null() {
+                workflow = replace_link_refs(workflow, &id, 0, &model);
+            }
+            if class == "LoraLoader" && !clip.is_null() {
+                workflow = replace_link_refs(workflow, &id, 1, &clip);
+            }
+            if let Some(map) = workflow.as_object_mut() {
+                map.remove(&id);
+            }
+        } else {
+            if let Some(inputs) = workflow
+                .get_mut(&id)
+                .and_then(|node| node.get_mut("inputs"))
+                .and_then(Value::as_object_mut)
+            {
+                inputs.insert(
+                    "lora_name".into(),
+                    Value::String(
+                        raw.replace("{{lora_name}}", &lora_name)
+                            .replace("__LORA_NAME__", &lora_name),
+                    ),
+                );
+                inputs.insert("strength_model".into(), Value::from(strength));
+                if class == "LoraLoader" {
+                    inputs.insert("strength_clip".into(), Value::from(strength));
+                }
+            }
+            break;
+        }
+    }
+    workflow
+}
+
+fn replace_link_refs(value: Value, from_id: &str, from_slot: u64, replacement: &Value) -> Value {
+    if let Some(items) = value.as_array() {
+        if items.len() == 2
+            && items.first().and_then(Value::as_str) == Some(from_id)
+            && items.get(1).and_then(Value::as_u64) == Some(from_slot)
+        {
+            return replacement.clone();
+        }
+    }
+    match value {
+        Value::Array(items) => Value::Array(
+            items
+                .into_iter()
+                .map(|item| replace_link_refs(item, from_id, from_slot, replacement))
+                .collect(),
+        ),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(key, item)| {
+                    (
+                        key,
+                        replace_link_refs(item, from_id, from_slot, replacement),
+                    )
+                })
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+fn is_face_lock_node(node: &Value) -> bool {
+    matches!(
+        node.get("class_type").and_then(Value::as_str),
+        Some("LoadMediaPipeFaceLandmarker" | "MediaPipeFaceLandmarker" | "MediaPipeFaceMask")
+    )
+}
+
+/// 本地改图的人脸锁定：用 ComfyUI 内置 MediaPipe 在底图上框出人脸区域，
+/// 再把底图的人脸像素贴回生成结果；只有 `preserve_face` 为真时保留这些节点，
+/// 否则短路合成节点并删掉 MediaPipe 节点，兼容没有安装人脸检测模型的机器。
+fn apply_face_lock(mut workflow: Value, options: &Value, force_disable: bool) -> Value {
+    let Some(map) = workflow.as_object() else {
+        return workflow;
+    };
+    let marker = map.values().any(|node| {
+        matches!(
+            node.get("class_type").and_then(Value::as_str),
+            Some("LoadMediaPipeFaceLandmarker" | "MediaPipeFaceLandmarker" | "MediaPipeFaceMask")
+        )
+    });
+    if !marker {
+        return workflow;
+    }
+    let enabled = !force_disable && option_bool(options, "preserve_face").unwrap_or(false);
+    if enabled {
+        let model = options
+            .get("face_model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("mediapipe_face_fp32.safetensors")
+            .to_string();
+        if let Some(map) = workflow.as_object_mut() {
+            for node in map.values_mut() {
+                if node.get("class_type").and_then(Value::as_str)
+                    == Some("LoadMediaPipeFaceLandmarker")
+                {
+                    if let Some(inputs) = node.get_mut("inputs").and_then(Value::as_object_mut) {
+                        inputs.insert("model_name".into(), Value::String(model.clone()));
+                    }
+                }
+            }
+        }
+        return workflow;
+    }
+    loop {
+        let Some(map) = workflow.as_object() else {
+            break;
+        };
+        let face_ids: Vec<String> = map
+            .iter()
+            .filter(|(_, node)| {
+                matches!(
+                    node.get("class_type").and_then(Value::as_str),
+                    Some(
+                        "LoadMediaPipeFaceLandmarker"
+                            | "MediaPipeFaceLandmarker"
+                            | "MediaPipeFaceMask"
+                    )
+                )
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        let composite = map.iter().find_map(|(id, node)| {
+            if node.get("class_type").and_then(Value::as_str) != Some("ImageCompositeMasked") {
+                return None;
+            }
+            let mask = node.pointer("/inputs/mask")?.as_array()?;
+            let source_id = mask.first()?.as_str()?;
+            if !face_ids.iter().any(|face| face == source_id) {
+                return None;
+            }
+            let destination = node.pointer("/inputs/destination").cloned()?;
+            Some((id.clone(), destination))
+        });
+        let Some((composite_id, destination)) = composite else {
+            break;
+        };
+        workflow = replace_link_refs(workflow, &composite_id, 0, &destination);
+        if let Some(map) = workflow.as_object_mut() {
+            map.remove(&composite_id);
+        }
+    }
+    if let Some(map) = workflow.as_object_mut() {
+        let remove: Vec<String> = map
+            .iter()
+            .filter(|(_, node)| is_face_lock_node(node))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in remove {
+            map.remove(&id);
+        }
+    }
+    workflow
+}
+
+fn face_lock_unavailable(error: &str) -> bool {
+    let lower = error.to_lowercase();
+    lower.contains("mediapipe_face")
+        || lower.contains("loadmediapipefacelandmarker")
+        || lower.contains("mediapipefacelandmarker")
+        || lower.contains("mediapipefacemask")
+        || lower.contains("mediapipe_face_fp32")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_workflow(
+    template: Value,
+    request: &MediaRequest,
+    negative: &str,
+    seed: u64,
+    first_frame: &str,
+    last_frame: &str,
+    mask: &str,
+    options: &Value,
+    disable_face_lock: bool,
+) -> Value {
+    let workflow = substitute(
+        template,
+        request,
+        negative,
+        seed,
+        first_frame,
+        last_frame,
+        mask,
+    );
+    let workflow = apply_lora_options(workflow, options);
+    let workflow = with_defaults(workflow, options);
+    apply_face_lock(workflow, options, disable_face_lock)
+}
+
 /// 取工作流：内联 `workflow` 优先；为空时按 `workflow_ref` 读内置目录。
 ///
 /// 内置目录默认 `config/comfy-workflows/<id>.json`，可用 `SDW_COMFY_WORKFLOWS` 覆盖。
@@ -532,7 +840,17 @@ fn with_defaults(workflow: Value, overrides: &Value) -> Value {
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-    for key in ["steps", "cfg", "sampler", "scheduler", "shift", "denoise"] {
+    for key in [
+        "steps",
+        "cfg",
+        "sampler",
+        "scheduler",
+        "shift",
+        "denoise",
+        "lora_name",
+        "lora_strength",
+        "face_model",
+    ] {
         if let Some(value) = overrides.get(key) {
             if value.is_number() || value.is_string() {
                 defaults.insert(key.to_string(), value.clone());
@@ -804,6 +1122,97 @@ mod tests {
         assert_eq!(wf["9"]["inputs"]["text"], "blurry");
     }
 
+    #[tokio::test]
+    async fn i2i_scales_base_to_target_and_uses_conservative_denoise() {
+        let (base, mock) = server().await;
+        let gateway = ComfyUiGateway::new();
+        let mut route = route(&base);
+        route.options = json!({ "workflow_ref": "sd15_i2i" });
+        let edit = ImageEditRequest {
+            bytes: b"base-png".to_vec(),
+            mime: "image/png".into(),
+            mask: None,
+            prompt: "oil painting".into(),
+            width: 640,
+            height: 360,
+            options: json!({"seed": 7, "job_id": "i2i-job"}),
+        };
+        gateway.edit_image(&route, &edit).await.unwrap();
+        let submitted = mock.submitted.lock().unwrap();
+        let wf = &submitted[0]["prompt"];
+        assert_eq!(wf["5"]["class_type"], "LoadImage");
+        assert_eq!(wf["11"]["class_type"], "ImageScale");
+        assert_eq!(wf["11"]["inputs"]["width"], "640");
+        assert_eq!(wf["11"]["inputs"]["height"], "360");
+        assert_eq!(wf["10"]["inputs"]["pixels"][0], "11");
+        assert_eq!(wf["3"]["inputs"]["denoise"], "0.35");
+        assert_eq!(wf["3"]["inputs"]["seed"], "7");
+    }
+
+    #[tokio::test]
+    async fn edit_with_mask_auto_switches_i2i_to_inpaint_workflow() {
+        let (base, mock) = server().await;
+        let gateway = ComfyUiGateway::new();
+        let mut route = route(&base);
+        // 默认 image_edit 配置是 sd15_i2i；带遮罩时必须自动切到 sd15_inpaint。
+        route.options = json!({ "workflow_ref": "sd15_i2i" });
+        let edit = ImageEditRequest {
+            bytes: b"base-png".to_vec(),
+            mime: "image/png".into(),
+            mask: Some(sdw_app::ports::AssetBytes {
+                bytes: b"mask-png".to_vec(),
+                mime: "image/png".into(),
+            }),
+            prompt: "换成夜空".into(),
+            width: 512,
+            height: 512,
+            options: json!({"negative": "blurry", "seed": 9, "steps": 12, "denoise": 0.9, "job_id": "inpaint-job"}),
+        };
+        gateway.edit_image(&route, &edit).await.unwrap();
+        let submitted = mock.submitted.lock().unwrap();
+        let wf = &submitted[0]["prompt"];
+        assert_eq!(wf["6"]["class_type"], "LoadImageMask");
+        assert_eq!(wf["6"]["inputs"]["channel"], "red");
+        assert_eq!(wf["7"]["class_type"], "VAEEncodeForInpaint");
+        assert_eq!(wf["7"]["inputs"]["mask"][0], "6");
+        assert_eq!(wf["3"]["inputs"]["seed"], "9");
+        assert_eq!(wf["3"]["inputs"]["steps"], "12");
+        assert_eq!(wf["3"]["inputs"]["denoise"], "0.9");
+        assert_eq!(wf["11"]["inputs"]["filename_prefix"], "sdw/inpaint-job");
+        assert!(wf.get("12").is_none());
+        assert!(wf.get("20").is_none());
+        assert_eq!(wf["11"]["inputs"]["images"], json!(["10", 0]));
+    }
+
+    #[tokio::test]
+    async fn sd35_edit_with_mask_switches_to_sd35_inpaint() {
+        let (base, mock) = server().await;
+        let gateway = ComfyUiGateway::new();
+        let mut route = route(&base);
+        route.options = json!({ "workflow_ref": "sd35_i2i" });
+        let edit = ImageEditRequest {
+            bytes: b"base-png".to_vec(),
+            mime: "image/png".into(),
+            mask: Some(sdw_app::ports::AssetBytes {
+                bytes: b"mask-png".to_vec(),
+                mime: "image/png".into(),
+            }),
+            prompt: "换成夜空".into(),
+            width: 512,
+            height: 512,
+            options: json!({"seed": 1}),
+        };
+        gateway.edit_image(&route, &edit).await.unwrap();
+        let submitted = mock.submitted.lock().unwrap();
+        let wf = &submitted[0]["prompt"];
+        assert_eq!(wf["4"]["class_type"], "LoadImageMask");
+        assert_eq!(wf["11"]["class_type"], "SetLatentNoiseMask");
+        assert_eq!(wf["11"]["inputs"]["mask"][0], "4");
+        assert!(wf.get("12").is_none());
+        assert!(wf.get("20").is_none());
+        assert_eq!(wf["10"]["inputs"]["images"], json!(["9", 0]));
+    }
+
     /// 视频末帧走 `MediaRequest.options.last_frame_image` 也要上传并替换占位。
     #[tokio::test]
     async fn uploads_video_last_frame_and_upgrades_h3_i2v() {
@@ -880,6 +1289,115 @@ mod tests {
         let (embedded, _) = crate::comfy_workflows::get("sd15_t2i").unwrap();
         assert!(embedded.is_object());
         assert!(crate::comfy_workflows::get("../etc/passwd").is_err());
+    }
+
+    #[tokio::test]
+    async fn local_i2i_without_options_bypasses_optional_lora_and_face_lock() {
+        let (base, mock) = server().await;
+        let gateway = ComfyUiGateway::new();
+        let mut route = route(&base);
+        route.options = json!({"workflow_ref": "sd15_i2i"});
+        let edit = ImageEditRequest {
+            bytes: b"base-png".to_vec(),
+            mime: "image/png".into(),
+            mask: None,
+            prompt: "red jacket".into(),
+            width: 512,
+            height: 512,
+            options: json!({"seed": 7, "job_id": "bypass-job"}),
+        };
+        gateway.edit_image(&route, &edit).await.unwrap();
+        let submitted = mock.submitted.lock().unwrap();
+        let wf = &submitted[0]["prompt"];
+        assert!(wf.get("12").is_none(), "未指定 LoRA 时不应提交 LoRA 节点");
+        assert!(
+            wf.get("20").is_none(),
+            "未开启人脸锁定时不应提交 MediaPipe 节点"
+        );
+        assert_eq!(wf["3"]["inputs"]["model"], json!(["4", 0]));
+        assert_eq!(wf["9"]["inputs"]["images"], json!(["8", 0]));
+    }
+
+    #[tokio::test]
+    async fn local_i2i_applies_face_lora_and_composites_original_face() {
+        let (base, mock) = server().await;
+        let gateway = ComfyUiGateway::new();
+        let mut route = route(&base);
+        route.options = json!({"workflow_ref": "sd15_i2i"});
+        let edit = ImageEditRequest {
+            bytes: b"base-png".to_vec(),
+            mime: "image/png".into(),
+            mask: None,
+            prompt: "red jacket".into(),
+            width: 512,
+            height: 512,
+            options: json!({
+                "seed": 7,
+                "job_id": "face-lock-job",
+                "lora_name": "face_identity.safetensors",
+                "lora_strength": 0.75,
+                "preserve_face": true
+            }),
+        };
+        gateway.edit_image(&route, &edit).await.unwrap();
+        let submitted = mock.submitted.lock().unwrap();
+        let wf = &submitted[0]["prompt"];
+        assert_eq!(wf["12"]["class_type"], "LoraLoaderModelOnly");
+        assert_eq!(wf["12"]["inputs"]["lora_name"], "face_identity.safetensors");
+        assert_eq!(wf["12"]["inputs"]["strength_model"], 0.75);
+        assert_eq!(wf["3"]["inputs"]["model"], json!(["12", 0]));
+        assert_eq!(
+            wf["20"]["inputs"]["model_name"],
+            "mediapipe_face_fp32.safetensors"
+        );
+        assert_eq!(wf["21"]["inputs"]["image"], json!(["11", 0]));
+        assert_eq!(wf["23"]["inputs"]["destination"], json!(["8", 0]));
+        assert_eq!(wf["23"]["inputs"]["source"], json!(["11", 0]));
+        assert_eq!(wf["23"]["inputs"]["mask"], json!(["22", 0]));
+        assert_eq!(wf["9"]["inputs"]["images"], json!(["23", 0]));
+    }
+
+    #[tokio::test]
+    async fn route_configured_lora_is_used_when_job_does_not_override_it() {
+        let (base, mock) = server().await;
+        let gateway = ComfyUiGateway::new();
+        let mut route = route(&base);
+        route.options = json!({
+            "workflow_ref": "sd15_i2i",
+            "lora_name": "character_face.safetensors",
+            "lora_strength": 0.6
+        });
+        let edit = ImageEditRequest {
+            bytes: b"base-png".to_vec(),
+            mime: "image/png".into(),
+            mask: None,
+            prompt: "red jacket".into(),
+            width: 512,
+            height: 512,
+            options: json!({"seed": 7}),
+        };
+        gateway.edit_image(&route, &edit).await.unwrap();
+        let submitted = mock.submitted.lock().unwrap();
+        let wf = &submitted[0]["prompt"];
+        assert_eq!(
+            wf["12"]["inputs"]["lora_name"],
+            "character_face.safetensors"
+        );
+        assert_eq!(wf["12"]["inputs"]["strength_model"], 0.6);
+        assert_eq!(wf["3"]["inputs"]["model"], json!(["12", 0]));
+    }
+
+    #[test]
+    fn face_lock_missing_model_error_is_recognized() {
+        assert!(face_lock_unavailable(
+            "ComfyUI HTTP 400: value not in list model_name mediapipe_face_fp32.safetensors"
+        ));
+        assert!(face_lock_unavailable(
+            "ComfyUI HTTP 400: LoadMediaPipeFaceLandmarker missing"
+        ));
+        assert!(!face_lock_unavailable(
+            "ComfyUI HTTP 500: CUDA out of memory"
+        ));
     }
 
     #[tokio::test]

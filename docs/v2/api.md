@@ -120,7 +120,7 @@
 | GET | `/api/v1/assets/:id/labels` | 生效标签列表 |
 | POST | `/api/v1/assets/:id/review` | 审阅 `{action: approve|reject|rework, note?}` |
 | GET | `/api/v1/assets/:id/reviews` | 审阅记录列表 |
-| POST | `/api/v1/assets/:id/shots` | 视频镜头切分（本地 ffmpeg，无费用） |
+| POST | `/api/v1/assets/:id/shots` | 视频镜头切分与本地运动取证（ffmpeg，无费用） |
 | POST | `/api/v1/projects/:id/adobe/open?filename=` | 打开 Adobe 工程（PSD/FLA/PRPROJ，`application/octet-stream`） |
 | POST | `/api/v1/projects/:id/adobe/psd` | 图层(JSON+base64 PNG) → 分层 PSD 素材 |
 | POST | `/api/v1/projects/:id/adobe/fla` | 当前分支 → Animate `.fla` 素材 |
@@ -490,8 +490,41 @@ PUT /api/v1/config/models/default?scope=project&project_id=<id>
 
 - 字段均可省略；服务端会 `trim`、去空、去重，并校验长度、数量、画幅格式和总大小（≤64KB）。
 - 工程响应始终带 `creative`，旧数据/旧客户端缺省为 `{}`。
-- 图片/视频作业会自动引用 `creative`、角色卡和风格卡；`ai_refine` 默认开启（局部重绘默认关闭），
-  可用 `ai_refine_rounds` / `refine_rounds`（1–3）覆盖。
+- 图片/视频作业默认引用 `creative`、风格卡和角色卡，可用 `include_project_settings` /
+  `include_style_card` / `include_character_cards` 分别传 `false` 关闭；**带 `asset_id` 的图生图/
+  图片改写默认不注入工程设定、风格卡和角色卡**（避免工程场景/logline 覆盖用户要改的内容），
+  只有显式传 `include_*=true` 才作为补充，并标注“不得覆盖编辑要求”。
+- 图片/视频作业（含图生图/图片改写）默认开启豆包式 AI 提示词自动优化（`ai_refine=true`）：
+  优化器先根据用户原始要求、会话历史、视觉简报、项目设定与草稿判断**用户意图与侧重点**，
+  写入 `intent` / `focus_points`，再按用户最看重的方面把素材描述和最终提示词尽量详细优化成
+  自然、具体、可直接生成的高质量描述（在目标模型长度/格式限制内，用户侧重点相关细节优先写足；
+  不得编造未见事实或用空泛词凑字数），逐点保留主体/数量/身份/服装/颜色/动作/场景/构图/风格/
+  画内文字/限制条件。若缺少会显著改变画面的关键信息且无法从上下文推断，优化器可返回
+  `clarification.needed=true` 与 2–5 个可点击选项，通过现有 `ask_user` 挂起队列向用户确认
+  （`kind=prompt_refine`，桌面/移动端/Web 共用弹窗），用户选择或取消/超时后按补充后的意图重新
+  优化；意图明确时不得多问。并把
+  **人物与人脸一致性**作为仅次于用户原始要求的最高优先级：要求优化器直接写出明确的年龄阶段与
+  年龄感、脸型、五官/眉眼、肤色、发型/发色、体型、标志性服装与配饰等可见身份锚点（有参考图/
+  角色卡/视觉简报时明确图N 负责角色身份或人脸参考），除用户明确要求改变年龄外不得换脸、改变
+  人物身份、让人物变老/变年轻或跨年龄阶段漂移；视觉简报/素材描述也要求先判断意图与侧重点，
+  再逐人记录年龄阶段、可见依据及与侧重点相关的详细外观（建议约 300–600 字，重点多时约 1200 字）；
+  多人/多镜头/组图沿用同一套角色与年龄锚点。
+  **带图优化**：作业带底图/参考图（图生图 `asset_id`、`reference_assets`、角色卡参考图、视频首尾帧）
+  且配置了 `models/vision` 时（百炼预设默认含 `qwen3-vl-plus` 视觉模型，也可在配置页/供应商发现中指定），
+  先调用视觉模型客观描述实际可见内容，生成视觉简报再交给文本模型优化；
+  简报只作为可见事实参考，禁止编造简报没有的主体/服装/场景/文字，也不会据此新增用户没要求的元素。
+  未配置视觉模型、视觉调用失败/超时/成本确认取消或读图失败时，记录在 `ai_refine.visual_brief`
+  （`used=false` + `reason`）并自动降级回纯文本优化；此时文本模型仍看不到底图，禁止猜测或补充
+  底图里的具体人物/服装/场景，只把编辑要求改写为可执行指令，未点名的部分保持与底图一致。
+  可显式传 `ai_refine=false` 关闭并回到确定性四段拼装，
+  `ai_refine_rounds` / `refine_rounds`（1–3）可控制优化轮数（第 1 轮扩写，第 2 轮逐点查漏并润色）。
+  没有配置可用的 `models/text` 或调用失败时自动回退到确定性编译结果继续生成。
+- 除火山方舟 Seedream 外，默认都关闭供应商的提示词改写（`prompt_extend=false` /
+  `disable_prompt_enhanced=true`），避免二次扩写稀释用户要点；只有显式传 `prompt_extend=true`
+  才交给供应商改写。火山方舟图片生成/图生图请求显式携带
+  `optimize_prompt_options: {"mode":"standard"}`，开启其官方提示词优化。
+- 任务执行记录 `execution.prompt.skill.assembly` 区分 `ai_optimized` 与 `four_part`；
+  `ai_refine` 记录实际优化模型、轮数、每轮输出和 token 用量，跳过时记录 `skipped=true` 及原因。
 
 ## 工程分支
 
@@ -768,7 +801,7 @@ POST /api/v1/prompts/compile
 {
   "data": {
     "provider": "generic",
-    "positive": "subject: a cat\naction: sitting\n...",
+    "positive": "【风格】...；【角色】...；【镜头】...；【参数】...",
     "negative": "low quality, blurry, ...",
     "sections": [{ "key": "subject", "text": "a cat" }],
     "truncated": false
@@ -776,7 +809,10 @@ POST /api/v1/prompts/compile
 }
 ```
 
-- 领域层是纯函数编译；`POST /prompts/compile` 带 `project_id` 时会从数据库加载工程创作设定、角色卡与风格卡后注入，输出确定且可复现。
+- 领域层是纯函数编译；`POST /prompts/compile` 带 `project_id` 时会从数据库加载工程视觉设定、角色卡与风格卡后注入，输出确定且可复现。
+- 非 `comfy` provider 输出统一按四段拼装：`【风格】`（画风/光线/色彩/材质）、`【角色】`（身份锚点/参考图编号/角色负向词并入 negative）、`【镜头】`（主体/动作/分镜字段/场景/景别/运镜/台词/声音）、`【参数】`（画幅/时长/画质/限制/台词后配音说明）。项目设定只抽取视觉字段，不把受众、叙事结构、人物弧光、参考作品等非画面信息写进提示词。
+- 支持分镜字段：`shot_id`、`episode`（兼容 `ep`）、`scene_id`、`shot_size`、`camera_move`、`emotion`、`transition`、`shot_context`；`duration_ms` 与 `aspect_ratio` 会进入 `【参数】`。
+- 支持参考图说明：`references: [{label, role, description}]` 会渲染为“参考图分工：图1=角色三视图（…）”；`post_tts=true` 时不渲染对白，并写明只保留环境声/音效、不生成口型。
 - provider 支持 `h3_local` / `comfy` / `seedance` / `generic`。
 - `subject` 为空时会回退到工程创作设定的 `logline`；两者都为空、时长 0、max_chars 0、比例格式错误返回 422。
 - `max_chars` 按字符边界截断，`truncated` 标记。
@@ -801,10 +837,21 @@ POST /api/v1/prompts/refine
 
 - 先执行与 `/prompts/compile` 相同的确定性编译（含项目创作设定、角色、风格与负面词），
   再走 `models/text` 路由做 1–3 轮 AI 细化；默认 2 轮，`rounds=0` 只返回确定性编译结果。
-- 每轮聚焦不同维度：主体动作/环境/服装/光线/材质/情绪/镜头 → 微表情/纵深/连续性 → 导演审校。
+- 每轮先判断用户意图与侧重点，忠实保留用户要求并重点补足用户最看重的细节 → 删除冲突/重复/
+  擅自扩写 → 最终审校；输出要求按【风格】【角色】【镜头】【参数】四段拼装，不写非画面元信息。
+- 图片/视频作业的自动优化走另一条更接近豆包提示词优化的流程：先判断用户意图与侧重点，再以
+  用户原始要求为最高优先级，输出自然语言正向提示词（主体与动作前置，按用户侧重点尽量详细
+  补足场景/构图/光线/色彩/材质/动作/镜头细节，逐点覆盖用户要点；越详细越好但不编造、不堆空泛词），
+  不输出四段标签，也不把“避免：...”写进正向正文；负向词仍由确定性编译与模型 skill 的 negative
+  投递规则维护。模型输出为 JSON（`intent` / `focus_points` / `prompt` / `parameters` /
+  `clarification`），纯文本输出仍兼容兜底；需要澄清时通过 `ask_user` 弹窗确认后在同一轮重试。
+  带底图/参考图时，若 `models/vision` 可用则先由视觉模型按用户意图与侧重点生成尽量详细的可见
+  内容简报（素材描述）注入优化上下文，失败自动降级为纯文本优化；`ai_refine.visual_brief`
+  记录是否使用、模型、图片清单与用量，`ai_refine.intent` / `ai_refine.clarifications` 记录意图
+  判断与用户澄清结果。
 - 调用经过 `CostService.authorize_text` 与预算/花费确认网关，返回真实模型名与 token 用量。
 - 响应：`{plan, prompt, rounds:[{round, focus, output}], model, prompt_tokens, completion_tokens}`。
-- 模型未配置或调用失败返回错误（不伪造细化文本）；图片/视频作业中的细化失败会记录
+- 模型未配置或调用失败返回错误（不伪造细化文本）；图片/视频作业中的优化失败会记录
   `ai_refine.skipped=true` 并使用确定性编译结果继续生成。
 
 - 读取优先级（默认 → 全局 → 工程）由应用层实现；`GET .../resolve` 返回合并后的值和来源。
@@ -839,13 +886,86 @@ ComfyUI：
 }
 ```
 
-- `models/text`、`models/image`、`models/video` 是当前支持的路由。
-- `provider` 支持 `openai_compatible`、`comfyui`、`minimax`。
+- `models/text`、`models/image`、`models/image_edit`、`models/video`、`models/vision`、
+  `models/asr`、`models/audio` 是当前支持的路由。
+- 图生图/图片编辑作业（`kind=image` 且带 `asset_id`）优先解析 `models/image_edit`，
+  未单独配置时兼容回落到 `models/image`。默认 `models/image_edit` 指向本地 ComfyUI：
+  `provider=comfyui`、`workflow_ref=sd15_i2i`、`model=sd15-emaonly`（权重用
+  `sdwd models install --id sd15-emaonly` 下载）；本地模型/ComfyUI 不可用时按自动候选回退云端。
+  可在全局/工程配置覆盖 `models/image_edit`，或设置 `enabled:false` 关闭该路由。
+  本地扩散工作流（`sd15_*` / `sd35_*` / `sdxl_*`）走 `diffusion_tags` 提示词方言：
+  确定性草稿、AI 自动优化和负向词都按纯英文目标画面提示词处理，不拼接中文“图1是待编辑底图/
+  保持与底图一致”等编辑脚手架，确保底图真正作为 `LoadImage → ImageScale → VAEEncode`
+  的图生图潜空间参考送进工作流：默认 1024×1024 作业框会按 512 框等比缩放底图（不放大，
+  宽高向下取整到 8 的倍数），`sd15_i2i`/`sd35_i2i` 的 `ImageScale` 用 `lanczos` 缩到底图尺寸，
+  避免高分辨率 OOD 重绘。未显式传 `denoise` 时，本地图生图统一走保守去噪：只换风格用
+  `0.35`，换背景/换装/增删物体用 `0.5`；显式传 `denoise` 或配置里写 `denoise` 时以用户为准。
+  带 `mask_asset_id` 的本地编辑会自动从 `sd15_i2i`/`sd35_i2i` 切到对应的
+  `sd15_inpaint`/`sd35_inpaint` 工作流，并用 `LoadImageMask` 读取遮罩红通道，只重绘遮罩区域，
+  遮罩外保持原图（不再把遮罩上传后又被 i2i 忽略）。
+- 本地 SD 改图的人脸一致性：
+  - **人脸锁定（默认开启）**：`sd15_i2i`/`sd15_inpaint`/`sd35_i2i`/`sd35_inpaint` 内置
+    MediaPipe 检测节点，开启 `preserve_face`（默认 true）时会检测底图人脸并把底图人脸区域
+    贴回生成结果，避免换背景/换装/换风格时脸变；作业输入显式传 `preserve_face=false`，或
+    用户原始要求明确涉及改脸/五官/表情/年龄/发型/肤色/性别时会自动跳过。需要安装
+    `sdwd models install --id face-mediapipe`；未安装时自动退回不带人脸节点的普通工作流，
+    不阻断本地改图。
+  - **LoRA 微调/挂载**：本地 SD 工作流支持可选 `LoraLoaderModelOnly` 节点，作业输入或
+    `models/image_edit` 配置可传 `lora_name`（ComfyUI `models/loras/` 下的文件名，如角色人脸
+    LoRA）与 `lora_strength`（默认 0.8）；未指定时自动短路该节点，不要求机器上存在 LoRA 文件。
+    工作流里用 `{{lora_name}}`/`{{lora_strength}}` 标记可选 LoRA 节点。
+- `provider` 支持 `openai_compatible`、`comfyui`、`minimax`。本地 ComfyUI/H3 路由不要求
+  `api_key_env`，旧配置继承的 key 环境变量不会把本地路由丢掉。
 - 所有供应商共用统一作业参数：`width` / `height` / `duration_s` / `fps` / `count` /
   `seed` / `negative` / `aspect_ratio` / `first_frame_asset_id` / `last_frame_asset_id` /
-  `asset_id` / `mask_asset_id` / `generate_audio` / `watermark` / `prompt_extend`。
+  `asset_id` / `mask_asset_id` / `generate_audio` / `watermark` / `prompt_extend` /
+  `lora_name` / `lora_strength` / `preserve_face` /
+  `post_tts` / `reference_asset_ids` / `reference_assets` / `shot_id` / `episode` /
+  `scene_id` / `shot_size` / `camera_move` / `emotion` / `transition` / `shot_context`。
   系统默认自动路由到可用模型，也可在输入里可选指定 `provider` / `model`；由对应网关转换成各家协议参数（尺寸/画幅/分辨率/时长/负向词/水印等），
   不支持的参数由网关忽略或按官方限制收敛。
+- 多参考图：`reference_assets: [{asset_id, role, description}]`（role 可为 `base` / `character_turnaround` / `character_reference` / `scene` / `prop` / `style`）或 `reference_asset_ids`；执行器按实际路由能力解析成 data URL 并写入 `options.reference_images`，提示词里的“图N”顺序与发送顺序一致。角色卡的三视图/参考图在未显式给首尾帧时自动加入。
+  - 火山方舟 Seedream：图片编辑/生成把参考图写成 `image`（单图字符串、多图数组，按模型上限 10/14 张）；Seedance 2.0 写成 `content[].role=reference_image`（最多 9 张），与首尾帧模式互斥。
+  - MiniMax H3：视频写成 `content[].role=reference_image`（与首尾帧互斥）；H3-Image 编辑写成 `images[]`（最多 16 张）；Hailuo v1 不支持多参考图。`input.prompt_extend=false` 时 Hailuo 显式发送 `prompt_optimizer=false`；`post_tts=true` 时自动关闭 `generate_audio` 并在提示词中移除对白/口型。
+  - 百炼 qwen-image：编辑/参考生成按顺序写成多个 `input.messages[0].content[].image`（qwen-image-2.1 最多 10 张，其他 3 张）。
+  - 视频首尾帧模式与多参考图模式互斥；同时传 `first_frame_asset_id`/`last_frame_asset_id` 和显式参考图会返回明确错误。
+- 实时执行记录 `execution.references.reference_images` 只保留编号、角色和说明，不写入 data URL；`execution.prompt.skill.applied_to_prompt` 标明本次是否真的经过文本模型细化（默认确定性四段拼装时为 `false`）。
+- 模型自动注入：执行器按实际路由的 `provider` / `model` / `kind` 从 `config/prompt-skills/catalog.yaml`
+  选择 skill 的 `injection` 规则并按真实调用方式投递提示词：
+  - `negative_mode=separate`（百炼 qwen-image / ComfyUI / H3）：负向词走独立
+    `negative` / `negative_prompt` / 工作流占位符，并按 `negative_max_chars` 收敛
+    （qwen-image 官方上限 500 字符）；
+  - `negative_mode=inline`（方舟 Seedream/Seedance、MiniMax、OpenAI-compatible 等）：
+    没有独立负向字段时自动追加到正向正文“避免：...”，并剔除正文里已有的重复词；图生图
+    自动附加的抽象防漂移词（改变姿势/构图/背景/主体位置等）不会内联进正向，只保留文字、
+    边框、质量等具体视觉负向词，避免提示词过长或冲突导致 Seedream 等模型裁切放大画面；
+  - `negative_mode=omit`（FLUX.2）：不发送 negative，改按 skill 的 `positive_guard`
+    追加正向可观察的干净画面约束；
+  - 用户没有明确要求画内文字/字幕/标题/招牌字/海报字时，系统自动把
+    “可读文字、伪文字乱码、水印、品牌标志、UI 控件、分镜边框、签名”并入负向约束；
+    明确要求画面文字时不会误加该守卫。
+  - 每个模型/工作流还有独立的提示词模板与自动参数 schema（`config/model-prompts.yaml`）：
+    `comfyui-sd15-i2i`、`comfyui-sd35-i2i`、`qwen-image-2.0`、`qwen-image-pro`、
+    `doubao-seedream-5` 等以及 `generic-image` / `generic-video` 兜底。执行器按
+    provider / model / workflow_ref / kind 选择最具体的一条，AI 优化时必须按该 profile
+    的 `template` 槽位填充提示词，同时只能为该 profile 列出的 `parameters` 推荐值
+    （整数/数字范围、枚举、布尔校验后才生效）；用户作业输入里显式填写的参数优先于 AI
+    推荐值，非法/越界/未声明的参数会被丢弃。`execution.prompt.skill.profile_id` /
+    `profile_title` / `profile_template` 记录实际使用的模板，`execution.prompt.refine`
+    记录 `parameters`（AI 原始推荐）与 `applied_parameters`（校验并实际应用的参数），
+    最终生效值同时出现在 `execution.parameters`。
+  - 模型 skill 新增 `dialect` / `output_language` / `workflows`：
+    `dialect=diffusion_tags`（本地 SD/SDXL/SD3.5 ComfyUI 工作流）时，AI 自动优化强制输出
+    英文目标画面提示词（纯英文校验，输出中文会自动纠正重试；不使用中文“必须保留的用户要求”
+    兜底），并在清洗阶段丢掉中文、编号/编辑元指令、`same pose/same composition` 保留短语
+    与负面词；负向词过滤掉中文只保留英文条目；`workflows` 让自定义权重文件名的
+    `sd15_i2i` 等内置工作流也能按工作流选中正确方言。`execution.prompt.skill.dialect`
+    与 `execution.prompt.injection.dialect` 记录实际方言。
+  - `execution.prompt.injection` 记录 `negative_mode`、`negative_max_chars`、`text_guard`、
+    `positive_guard_applied`、`prompt_changed` 等；`execution.prompt.skill.auto_injected`
+    标记确定性 skill 注入是否生效。
+  - 风格参考帧 `frame_prompt` 同样自动追加主体/背景层次、色彩材质约束与
+    可读文字/伪文字/水印/UI 控件/分镜边框的负面守卫。
 - `provider: minimax` 视频按模型分流：H3 系列走原生 v2 协议，Hailuo 2.3/02 走原生 v1 协议；
   `MiniMax-H3-Image` 走 `/v1/images/generations` 与 `/v1/images/edits`：
   `POST /v2/video_generation` 提交，`GET /v2/query/video_generation/{task_id}` 轮询，
@@ -860,6 +980,10 @@ ComfyUI：
   - 用量：`usage.output_seconds` 回写花费账本
 - ComfyUI 调用 `/prompt` → 轮询 `/history/:id` → 下载 `/view`；
   workflow 里的 `__PROMPT__` / `__NEGATIVE__` / `__SEED__` 会被替换。
+- 本地图生图 `sd15_i2i` / `sd35_i2i` 先 `LoadImage` 上传底图，再用 `ImageScale`
+  （lanczos、保持比例）缩到目标尺寸后 `VAEEncode`；默认只换风格 `denoise=0.35`、
+  内容修改 `denoise=0.5`。带 `mask_asset_id` 时 gateway 自动切 `sd15_inpaint` /
+  `sd35_inpaint`，遮罩用 `LoadImageMask(channel=red)` 读取，未遮罩区域保持底图。
 - 作业输入优先于模型配置：`negative`/`seed`/`steps`/`cfg`/`sampler`/`scheduler`/`shift`/`denoise`
   从作业 `input` 读（没给才用模型配置或 v1 工作流的 `_defaults`），宽高/时长始终以作业为准。
   没显式给 `seed` 时每单随机，给了才可复现。
@@ -909,11 +1033,17 @@ POST /api/v1/assets/review
 GET  /api/v1/projects/:id/review-summary
 ```
 
-- 通过、打回和修改都不要求填写原因。
+- 通过、打回不要求填写原因；修改默认沿用原素材的生成提示词，图片/视频修改若原素材没有提示词且未填写
+  修改要求/提示词，服务端返回 422，不会创建必败的修改作业。
 - 审阅状态写入 `asset_label(review=approved|rejected|rework)`；旧的 review 标签写 `removed_at`。
 - 同时更新 `asset.review_state` 作为列表缓存，并写一条 `review_note`。
 - 修改（API 动作仍为 `rework`）可在 `parameters` 提交详细生成参数 JSON 对象（最大 64 KB）；只随修改记录保存，
   不会覆盖原素材。图片宽高、数量、帧率、时长等已知数值字段会在服务端校验。
+- `parameters.provider` / `parameters.model` 可从模型目录下拉选择覆盖首次生成模型；未填时沿用原模型。
+  用户显式选择的新渠道/模型不会被 AI 参数重设改回旧值，新修改作业会优先路由到所选渠道/模型。
+- 图片修改作业自动以**被修改的当前素材**作为底图（`revision_asset_id`，同时写入 `asset_id` 防止退化成文生图），
+  走图生图/图片编辑路由，因此不会因为首版是文生图或首版底图不同就换掉人物身份；AI 参数重设返回空
+  `prompt` 时也不会覆盖已有提示词。
 - 同一状态重复审阅返回 `409 conflict`。
 - `GET /api/v1/assets/:id/reviews` 返回动作、原因、详细参数、时间。
 - 批量审阅 1–100 个不重复素材：逐项返回 `ok/error`，单项失败（不存在、已终态、
@@ -1190,7 +1320,11 @@ POST   /api/v1/workflow-runs/:id/retry
   ComfyUI workflow 可用 `__FIRST_FRAME__` / `__LAST_FRAME__` 或 `{{first_frame}}` /
   `{{last_frame}}` 占位，`workflow_ref: h3_i2v` 收到末帧时自动切到 `h3_flf2v`。
 - 图生图：直接 `POST /api/v1/jobs` 创建 `kind=image` 作业，`input.asset_id` 可传任意版本素材 ID
-  作为模板底图，生成结果写入该素材槽的新版本，无需配置工作流。
+  作为底图，生成结果写入该素材槽的新版本，无需配置工作流。编辑要求会放在提示词最前面，默认不注入
+  工程设定/风格卡/角色卡（可显式 `include_*=true` 开启）；`ai_refine` 默认开启，配置了
+  `models/vision` 时会先看底图/参考图生成可见内容简报再优化，视觉不可用时退回纯文本优化且
+  不猜测底图内容；未点名的部分保持与底图一致，换背景/换装/去掉物体等点名修改不会被
+  “只准改画风”之类的保留约束拦掉。
 - 讨论：`discussion: {participants: ["导演","摄影"], rounds: 2, synthesis: true}`，
   只用于 `text` 节点，且不能叠加 matrix/loop。按轮次让参与者依次发言，最后可让主持人总结；
   结果里 `outputs` 是每条发言，`transcript` 是全文，`text` 优先取总结。
@@ -1212,6 +1346,17 @@ POST   /api/v1/workflow-runs/:id/retry
 
 - Agent 固定为通用助手身份 `assistant`，不提供身份列表或切换接口；旧客户端传入的
   `identity` 会被忽略，会话响应中的 `identity` 始终为 `assistant`。
+- 每次调用模型前，会按实际路由的 `provider`/`model` 从 `config/prompt-skills/catalog.yaml`
+  选择 `kinds` 含 `text` 的 skill 注入 system prompt（未匹配时回退 `generic-agent`）；
+  本轮某个模型调用失败并降级到下一候选时，system prompt 会同步切换到对应模型的 skill。
+- 媒体 generation 的模型 skill 与模型专属提示词模板由执行器自动注入，不需要 Agent 把
+  元信息重复写进 `job.prompt`：系统按目标模型选择独立模板（`config/model-prompts.yaml`），
+  AI 自动填充模板槽位并推荐该模型允许的细节参数（steps/cfg/sampler/scheduler/denoise/
+  shift/watermark 等），通过范围与枚举校验后仅补充用户未显式设置的参数；同时统一带入
+  项目视觉设定、风格卡、角色卡、参考图分工、模型负向词投递方式和文字/水印守卫；
+  Agent 只填业务字段即可。本地 ComfyUI SD/SDXL/SD3.5 走 `diffusion_tags`
+  英文提示词方言，AI 优化会输出英文目标画面描述而不是中文编辑指令；本地图生图统一保守
+  `denoise`（风格转换 0.35 / 内容修改 0.5）并用 `ImageScale` 缩放底图，带遮罩自动切 inpaint。
 - 历史超过 24k 字符预算时，按完整用户轮次裁剪；被裁掉的旧轮次先让模型压成
   400 字摘要（同样走 `authorize_text` 花费门禁），摘要失败则退化为“已省略”提示。
 - `agent_subtask`：模型可把独立子任务交给新子会话执行。子会话出现在会话列表，
@@ -1224,7 +1369,11 @@ POST   /api/v1/workflow-runs/:id/retry
   （界面高亮/操作引导脚本），以及服务端注入的 `agent_subtask` 和 `ask_user`。
 - `job` 的 `create/update` 接受与界面/API 一致的统一生成参数（`width`/`height`/`count`/
   `duration_s`/`fps`/`seed`/`negative`/`aspect_ratio`/首尾帧/`asset_id`/`watermark` 等）；
+  新增结构化分镜字段 `shot_id`/`episode`/`scene_id`/`shot_size`/`camera_move`/`emotion`/
+  `transition`/`shot_context`、多参考图 `reference_asset_ids`/`reference_assets`、
+  台词后配音 `post_tts`，以及 `action`/`camera`/`lighting`/`mood`/`location`/`style`。
   可选的 `provider`/`model` 用于指定模型，未指定时系统统一自动路由并映射到各供应商参数。
+- Agent system prompt 内置短剧制作规范：立项/角色圣经→分镜 CSV→资产图→单镜提示词四段拼装→审查定点返修，并明确要求不得写“如前/仍然”、相邻镜头避免同机位同景别硬切。
 - `workspace action=query` 只接受白名单表、列、标量过滤、排序和行数，不接受 SQL 文本；
   `config_resolve` 读取生效配置，`model_config_set` 修改当前作用域的模型路由覆盖。
 - Python、Shell 和配置修改都先操作当前作用域数据库副本。副本剥离 `project_id`、`scope`
@@ -1282,16 +1431,39 @@ POST /api/v1/assets/:id/shots
   "asset_id": "...",
   "duration_s": 12.5,
   "shots": [
-    { "start_s": 0.0, "end_s": 4.2 },
-    { "start_s": 4.2, "end_s": 12.5 }
-  ]
+    {
+      "start_s": 0.0,
+      "end_s": 4.2,
+      "evidence": {
+        "sampled_frames": 17,
+        "sample_interval_s": 0.25,
+        "mean_luma": 84.0,
+        "mean_frame_diff": 0.0,
+        "changed_pixel_ratio": 0.0,
+        "freeze_ratio": 1.0,
+        "global_shift_x_pct_per_s": 0.0,
+        "global_shift_y_pct_per_s": 0.0,
+        "motion_hint": "frozen"
+      }
+    },
+    {
+      "start_s": 4.2,
+      "end_s": 12.5,
+      "evidence": null
+    }
+  ],
+  "evidence_error": null
 }
 ```
 
 - 只接受 `video` 素材；`ffprobe/ffmpeg` 必须可用
 - 用 `select='gt(scene,0.3)'` 检测场景切换，返回连续镜头区间
 - 纯本地计算，不调用模型、不产生费用；最多 300 个镜头
-- 前端视频素材行显示「场景分析」，结果直接列出镜头区间
+- 同一份临时输入再解码为 64×36 灰度帧，默认按 4fps 抽样，长视频降到最低约 0.25fps 且最多约 6000 帧
+- 每镜返回平均亮度、相邻帧平均绝对差、变化像素比例、冻结帧对比例，以及按画面宽/高百分比每秒计的全局平移速率；`motion_hint` 为 `insufficient_samples` / `frozen` / `global_shift` / `moving`
+- 帧差、冻结比例和全局平移只描述画面变化，不直接证明实拍、AI 生成、数字人或静图来源
+- 运动取证失败时仍返回已切好的镜头，`shots[].evidence` 为空，具体原因写入 `evidence_error`
+- 前端选中视频素材后显示「场景分析」，结果列出镜头区间、运动提示和取证失败状态
 
 ## 语音转写（ASR）
 
@@ -1375,12 +1547,13 @@ POST /api/v1/jobs
 ```
 
 - `shots: true` 时接受 `video/*` 素材（最大 1GB），`ffprobe/ffmpeg` 必须可用
-- 先本地切镜头（与 `/assets/:id/shots` 同一套场景检测），镜头过多时等距抽样到
+- 先本地切镜头并计算运动证据（与 `/assets/:id/shots` 同一套检测），镜头过多时等距抽样到
   `max_shots`（默认 12，最多 60）
-- 每个镜头取中点帧，缩到最长边 1280 的 JPEG，再逐帧调用 VLM
-- 结果：`{shots:[{index, start_s, end_s, text}], shot_count, duration_s, model, usage}`
+- 每个镜头取中点帧，缩到最长边 1280 的 JPEG，再逐帧调用 VLM；调用前把该镜的本地帧差、冻结比例和全局平移写入提示词，并约束模型不要违背冻结/运动证据或把运动提示当成制作来源
+- 结果：`{shots:[{index, start_s, end_s, evidence, text}], shot_count, duration_s, model, motion_evidence_error, usage}`
+- 运动取证失败时仍继续逐镜视觉分析，但 `evidence` 为空、`motion_evidence_error` 给出原因，模型提示词明确要求不能声称已测量冻结比例或平移数值
 - **每一帧单独走花费网关并记账**；中途失败时已完成镜头的费用记录保留
-- 作业页勾选「逐镜头分析（视频）」；素材行也提供「逐镜头描述」快捷入口
+- 作业页勾选「逐镜头分析（视频）」；剪辑页选中视频素材后也提供「逐镜头描述」快捷入口
 
 ## 图片局部重绘
 
@@ -1398,10 +1571,21 @@ POST /api/v1/jobs
 }
 ```
 
-- `asset_id` 是底图（`image/*`，最大 20MB）；`asset_id` 决定走局部重绘
-- `mask_asset_id` 可选（同尺寸 PNG，透明区域为可编辑区），最大 20MB
-- provider 走 OpenAI-compatible `POST /images/edits`（multipart：
-  `model/image/mask/prompt/size/response_format=b64_json`）
+- `asset_id` 是底图（`image/*`，最大 20MB）；`asset_id` 决定走图片编辑/图生图
+- `mask_asset_id` 可选（同尺寸 PNG，透明区域为可编辑区），最大 20MB；有遮罩时提示词追加
+  “只重绘遮罩选中的区域，遮罩外保持底图不变”
+- 图片编辑默认走各供应商的编辑协议：本地 ComfyUI 默认 `models/image_edit` 用 `sd15_i2i`
+  工作流（底图先 `/upload/image` 再填 `{{first_frame}}`）、百炼 qwen-image 原生多模态接口
+  （底图/参考图以 data URL 传入 content，负向词走独立 `negative_prompt`）、方舟 Seedream
+  `images/generations` 的 `image` 字段、MiniMax-H3-Image `/v1/images/edits`、
+  OpenAI-compatible `/images/edits` multipart、ComfyUI `{{image}}` / `{{mask}}` 工作流占位
+- 编辑提示词以“图1是待编辑底图。编辑要求：...”开头，用户点名的对象/区域/属性优先修改，
+  未点名部分保持与底图一致；不再套用“只准改画风、禁止改背景服装”的固定模板。多处修改会保持
+  短提示逐项列清并锁定人物/景别/裁切不放大；换背景时整体替换旧环境（用户点名保留前景除外）；
+  换装时明确新服装结构与旧服装腰带/纽扣/翻领等版型细节不保留，避免只改颜色不改款式
+- `qwen-image-2.0`（非 pro）对长编辑提示词敏感，会自动把 AI 优化结果收短到约 100 字内，
+  避免换装/风格转换时改变姿势、重排构图或丢掉原有元素；`2.0-pro` / `2.1-pro` / `3.0-pro`
+  仍可输出完整编辑说明。编辑负向词会按用户请求动态排除已点名的修改对象，并抑制白边/画框漂移
 - 没传 `asset_id` 时退回普通 `images/generations`
 - 估价/记账与普通图片生成相同（图片价格表，查不到需要确认）
 - 结果：`{asset_id, hash, mime, model, edited:true, usage}`

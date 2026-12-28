@@ -9,7 +9,7 @@ export function AiRefineRoundsSelect({
 }) {
 	return (
 		<select
-			aria-label="AI 细化轮数"
+			aria-label="AI 优化轮数"
 			value={value}
 			disabled={disabled}
 			onChange={(event) => onChange(Number(event.target.value))}

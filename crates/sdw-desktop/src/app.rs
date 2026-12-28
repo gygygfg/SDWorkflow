@@ -60,6 +60,15 @@ pub struct NotificationTarget {
     pub job_id: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskNotification {
+    pub id: String,
+    pub title: String,
+    pub body: String,
+    pub tone: ToastTone,
+    pub target: NotificationTarget,
+}
+
 #[derive(Debug, Clone)]
 pub struct GlobalToast {
     pub id: u64,
@@ -943,7 +952,11 @@ pub struct State {
     pub provider_models_open: HashSet<String>,
     pub models: Option<ModelsResponse>,
     pub diagnostics: Option<Diagnostics>,
+    pub diagnostics_loading: bool,
+    pub diagnostics_error: Option<String>,
     pub diagnostics_logs: Option<DiagnosticsLogsResponse>,
+    pub diagnostics_logs_loading: bool,
+    pub diagnostics_logs_error: Option<String>,
     pub diagnostics_log_level: usize,
     pub log_upload_settings: Option<LogUploadSettings>,
     pub log_upload_url: TextEdit,
@@ -1070,6 +1083,7 @@ pub struct State {
     pub review_rework_note: TextEdit,
     pub review_rework_fields: HashMap<String, TextEdit>,
     pub review_rework_extra: TextEdit,
+    pub review_rework_picker: Option<String>,
     pub review_preview_id: Option<String>,
     pub review_preview_doc: Option<PhotoDoc>,
     pub review_preview_requested: Option<String>,
@@ -1095,6 +1109,7 @@ pub struct State {
     pub job_retry_open: bool,
     pub job_retry_original: Option<Value>,
     pub job_retry_fields: HashMap<String, TextEdit>,
+    pub job_retry_picker: Option<String>,
     pub retrying_job_id: Option<String>,
     pub episode_editor_open: bool,
     pub episode_selected: Option<String>,
@@ -1149,7 +1164,10 @@ pub struct State {
     pub action_pending: bool,
     pub agent_sending: bool,
     pub update_checking: bool,
-    pub update_applying: bool,
+    /// 各目标当前正在下载/校验并准备启动安装器；桌面端和移动端互相独立，可同时进行。
+    pub update_applying_targets: HashSet<String>,
+    /// 安装器已经启动、正在等待系统完成安装的目标；请求结束后也不能退回下载按钮。
+    pub update_installing_targets: HashSet<String>,
     pub toast: Option<String>,
     pub global_toasts: Vec<GlobalToast>,
     toast_seq: u64,
@@ -1158,7 +1176,13 @@ pub struct State {
     pending_notification: Option<NotificationTarget>,
     pub action_error: Option<String>,
     pub refresh: Latest<Result<Snapshot, String>>,
+    /// 诊断页独立的诊断主体/日志加载通道，不依赖整份页面快照完成。
+    diagnostics_loader: Latest<Result<(Diagnostics, Option<LogUploadSettings>), String>>,
+    diagnostics_logs_loader: Latest<Result<DiagnosticsLogsResponse, String>>,
     pub action_loader: Latest<Result<ActionResult, String>>,
+    /// 桌面端/移动端更新各自独立的请求通道，一个在下载时另一个仍可点击。
+    update_desktop_loader: Latest<Result<ActionResult, String>>,
+    update_mobile_loader: Latest<Result<ActionResult, String>>,
     pub agent_ask_loader: Latest<Result<ActionResult, String>>,
     pub agent_cancel_loader: Latest<Result<ActionResult, String>>,
     pub platform_login_loader: Latest<Result<ActionResult, String>>,
@@ -1331,7 +1355,11 @@ impl State {
             provider_models_open: HashSet::new(),
             models: None,
             diagnostics: None,
+            diagnostics_loading: false,
+            diagnostics_error: None,
             diagnostics_logs: None,
+            diagnostics_logs_loading: false,
+            diagnostics_logs_error: None,
             diagnostics_log_level: 0,
             log_upload_settings: None,
             log_upload_url: TextEdit::default(),
@@ -1459,6 +1487,7 @@ impl State {
             review_rework_note: TextEdit::default(),
             review_rework_fields: HashMap::new(),
             review_rework_extra: TextEdit::default(),
+            review_rework_picker: None,
             review_preview_id: None,
             review_preview_doc: None,
             review_preview_requested: None,
@@ -1484,6 +1513,7 @@ impl State {
             job_retry_open: false,
             job_retry_original: None,
             job_retry_fields: HashMap::new(),
+            job_retry_picker: None,
             retrying_job_id: None,
             episode_editor_open: false,
             episode_selected: None,
@@ -1538,7 +1568,8 @@ impl State {
             action_pending: false,
             agent_sending: false,
             update_checking: false,
-            update_applying: false,
+            update_applying_targets: HashSet::new(),
+            update_installing_targets: HashSet::new(),
             toast: None,
             global_toasts: Vec::new(),
             toast_seq: 0,
@@ -1547,7 +1578,11 @@ impl State {
             pending_notification: None,
             action_error: None,
             refresh: Latest::default(),
+            diagnostics_loader: Latest::default(),
+            diagnostics_logs_loader: Latest::default(),
             action_loader: Latest::default(),
+            update_desktop_loader: Latest::default(),
+            update_mobile_loader: Latest::default(),
             agent_ask_loader: Latest::default(),
             agent_cancel_loader: Latest::default(),
             platform_login_loader: Latest::default(),
@@ -1927,186 +1962,49 @@ impl State {
         }
     }
 
-    fn post_system_notification(title: &str, body: &str, target: &NotificationTarget, id: &str) {
-        #[cfg(windows)]
+    pub(crate) fn post_system_notification(notice: &TaskNotification) {
+        #[cfg(any(windows, target_os = "android"))]
         {
-            let mut notification = rune_notify::Notification::new(id, title).body(body);
-            if !target.project_id.is_empty() {
-                notification = notification.info("project_id", target.project_id.clone());
+            let mut notification =
+                rune_notify::Notification::new(notice.id.clone(), notice.title.clone())
+                    .body(notice.body.clone());
+            if !notice.target.project_id.is_empty() {
+                notification = notification.info("project_id", notice.target.project_id.clone());
             }
-            if !target.asset_id.is_empty() {
-                notification = notification.info("asset_id", target.asset_id.clone());
+            if !notice.target.asset_id.is_empty() {
+                notification = notification.info("asset_id", notice.target.asset_id.clone());
             }
-            if !target.job_id.is_empty() {
-                notification = notification.info("job_id", target.job_id.clone());
+            if !notice.target.job_id.is_empty() {
+                notification = notification.info("job_id", notice.target.job_id.clone());
+            }
+            #[cfg(target_os = "android")]
+            {
+                // 任务创建只留在通知栏，真正完成/失败/审阅检查才响铃提醒。
+                notification = notification
+                    .sound(!matches!(notice.tone, ToastTone::Info))
+                    .group("sdworkflow-tasks");
             }
             let _ = rune_notify::post(&notification);
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "android")))]
         {
-            let _ = (title, body, target, id);
+            let _ = notice;
         }
     }
 
     fn notify_job_snapshot(&mut self, context_changed: bool) {
-        let jobs = self.jobs.clone();
-        let mut next_seen = HashMap::with_capacity(jobs.len());
-        let auto_checked_assets: HashSet<String> = jobs
-            .iter()
-            .filter(|job| is_review_auto_check_job(job))
-            .filter_map(review_check_asset_id)
-            .collect();
-        if context_changed {
-            for job in &jobs {
-                next_seen.insert(job.id.clone(), job.state.clone());
-            }
-            self.jobs_seen = next_seen;
-            return;
-        }
-
-        for job in &jobs {
-            next_seen.insert(job.id.clone(), job.state.clone());
-            let previous = self.jobs_seen.get(&job.id);
-            let changed = previous.is_none() || previous.is_some_and(|state| state != &job.state);
-            if !changed {
-                continue;
-            }
-            if is_review_auto_check_job(job) {
-                match job.state.as_str() {
-                    "succeeded" => self.notify_review_check_finished(job, true),
-                    "failed" => self.notify_review_check_finished(job, false),
-                    _ => {}
-                }
-                continue;
-            }
-            if job.state == "succeeded" || job.state == "failed" {
-                let checked_by_ai = job_output_asset_ids(job)
-                    .iter()
-                    .any(|asset_id| auto_checked_assets.contains(asset_id));
-                if checked_by_ai {
-                    continue;
-                }
-                if job.state == "succeeded" {
-                    self.notify_job_finished(job, true);
-                } else {
-                    self.notify_job_finished(job, false);
-                }
-            } else if previous.is_none() && job.state != "cancelled" {
-                let target = NotificationTarget {
-                    project_id: job.project_id.clone(),
-                    job_id: job.id.clone(),
-                    ..NotificationTarget::default()
-                };
-                let label = job_kind_label(&job.kind);
-                let body = format!("{label}任务已加入队列");
-                self.push_global_toast(
-                    "任务已创建",
-                    body.clone(),
-                    ToastTone::Info,
-                    Some(target.clone()),
-                );
-                Self::post_system_notification(
-                    "任务已创建",
-                    &body,
-                    &target,
-                    &format!("job-created-{}", job.id),
-                );
-            }
-        }
+        let (next_seen, notices) =
+            job_snapshot_notifications(&self.jobs_seen, &self.jobs, context_changed);
         self.jobs_seen = next_seen;
-    }
-
-    fn notify_review_check_finished(&mut self, job: &Job, succeeded: bool) {
-        let asset_id = review_check_asset_id(job).unwrap_or_default();
-        let target = NotificationTarget {
-            project_id: job.project_id.clone(),
-            asset_id,
-            job_id: job.id.clone(),
-        };
-        let (title, body, tone) = if succeeded {
-            let passed = job
-                .output
-                .get("status")
-                .and_then(Value::as_str)
-                .is_some_and(|status| status == "passed");
-            if passed {
-                (
-                    "自动检查完成",
-                    "素材自动检查通过，点击到审阅页查看".to_string(),
-                    ToastTone::Success,
-                )
-            } else {
-                (
-                    "自动检查完成",
-                    "素材需要人工关注，点击到审阅页查看".to_string(),
-                    ToastTone::Danger,
-                )
-            }
-        } else {
-            let reason = job
-                .error
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .unwrap_or("视觉模型执行失败");
-            (
-                "自动检查失败",
-                format!("{reason}，点击到审阅页查看"),
-                ToastTone::Danger,
-            )
-        };
-        self.push_global_toast(title, body.clone(), tone, Some(target.clone()));
-        Self::post_system_notification(
-            title,
-            &body,
-            &target,
-            &format!("review-check-{}-{}", job.id, job.state),
-        );
-    }
-
-    fn notify_job_finished(&mut self, job: &Job, succeeded: bool) {
-        let asset_id = job
-            .output
-            .get("asset_id")
-            .and_then(Value::as_str)
-            .or_else(|| {
-                job.output
-                    .get("asset_ids")
-                    .and_then(Value::as_array)
-                    .and_then(|items| items.first())
-                    .and_then(Value::as_str)
-            })
-            .unwrap_or_default()
-            .to_string();
-        let target = NotificationTarget {
-            project_id: job.project_id.clone(),
-            asset_id: asset_id.clone(),
-            job_id: job.id.clone(),
-        };
-        let label = job_kind_label(&job.kind);
-        let (title, body, tone) = if succeeded {
-            let body = if asset_id.is_empty() {
-                format!("{label}任务已完成，点击查看任务")
-            } else {
-                format!("{label}任务已完成，点击到审阅页查看")
-            };
-            ("任务完成", body, ToastTone::Success)
-        } else {
-            let reason = job
-                .error
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .unwrap_or("任务执行失败，点击查看详情");
-            ("任务失败", reason.to_string(), ToastTone::Danger)
-        };
-        self.push_global_toast(title, body.clone(), tone, Some(target.clone()));
-        Self::post_system_notification(
-            title,
-            &body,
-            &target,
-            &format!("job-{}-{}", job.id, job.state),
-        );
+        for notice in notices {
+            self.push_global_toast(
+                notice.title.clone(),
+                notice.body.clone(),
+                notice.tone,
+                Some(notice.target.clone()),
+            );
+            Self::post_system_notification(&notice);
+        }
     }
 
     pub fn select_project(&mut self, id: String) {
@@ -2201,6 +2099,7 @@ impl State {
         self.review_rework_note = TextEdit::default();
         self.review_rework_fields.clear();
         self.review_rework_extra = TextEdit::default();
+        self.review_rework_picker = None;
         self.publish_asset_id = None;
         self.publish_cover_id = None;
         self.publish_title = TextEdit::default();
@@ -2274,6 +2173,7 @@ impl State {
         self.job_retry_open = false;
         self.job_retry_original = None;
         self.job_retry_fields.clear();
+        self.job_retry_picker = None;
         self.job_first_frame_id = None;
         self.job_last_frame_id = None;
         self.job_base_asset_id = None;
@@ -2555,6 +2455,11 @@ impl State {
     }
 
     pub fn open_review_rework(&mut self, asset_id: String) {
+        // 修改提交请求还在进行中（提交修改/优化参数）时忽略再次打开，
+        // 避免关闭弹窗后的点击穿透或重复点击把同一修改界面重新弹出来。
+        if self.action_pending {
+            return;
+        }
         self.review_rework_ids = vec![self.latest_asset_version_id(&asset_id)];
         self.review_rework_note = TextEdit::default();
         self.prepare_review_rework_fields();
@@ -2577,7 +2482,7 @@ impl State {
     }
 
     pub fn open_review_batch_rework(&mut self) {
-        if self.review_picked.is_empty() {
+        if self.action_pending || self.review_picked.is_empty() {
             return;
         }
         self.review_rework_ids = self.review_picked.clone();
@@ -2593,6 +2498,7 @@ impl State {
             .map(|field| (field.path, TextEdit::default()))
             .collect();
         self.review_rework_extra = TextEdit::new("{}");
+        self.review_rework_picker = None;
     }
 
     fn review_rework_kind(&self) -> &'static str {
@@ -2703,6 +2609,13 @@ impl State {
                 edit.replace_text(field.value);
             }
         }
+        // 图片修改的底图必须是被修改的当前版本素材，不能用首版生成时记录的旧底图。
+        if self.review_rework_kind() == "image" {
+            self.review_rework_fields
+                .entry("asset_id".into())
+                .or_default()
+                .replace_text(source.asset_id.clone());
+        }
         let extra = job_fields::rework_extra_from_generation(source.input.as_ref(), &labels);
         if !extra.is_empty() && matches!(self.review_rework_extra.text.trim(), "" | "{}") {
             self.review_rework_extra = TextEdit::new(workflow::pretty_json(&Value::Object(extra)));
@@ -2714,6 +2627,7 @@ impl State {
         self.review_rework_note = TextEdit::default();
         self.review_rework_fields.clear();
         self.review_rework_extra = TextEdit::default();
+        self.review_rework_picker = None;
     }
 
     pub fn submit_review_rework(&mut self) {
@@ -2746,6 +2660,21 @@ impl State {
                 return;
             }
         };
+        if matches!(kind, "image" | "video")
+            && note.is_empty()
+            && !parameters.as_ref().is_some_and(|parameters| {
+                parameters
+                    .get("prompt")
+                    .and_then(Value::as_str)
+                    .is_some_and(|prompt| !prompt.trim().is_empty())
+                    || parameters
+                        .get("prompt_request")
+                        .is_some_and(|value| !value.is_null())
+            })
+        {
+            self.action_error = Some("修改需要填写修改要求或提示词".into());
+            return;
+        }
         self.action_error = None;
         let ids = self.review_rework_ids.clone();
         if !self.live {
@@ -5120,6 +5049,7 @@ impl State {
     pub fn select_job(&mut self, id: String) {
         self.job_retry_open = false;
         self.job_retry_fields.clear();
+        self.job_retry_picker = None;
         self.job_retry_original = self
             .jobs
             .iter()
@@ -6109,9 +6039,83 @@ impl State {
         self.open_photo_asset(doc.asset_id.clone(), self.adobe_filename.clone(), true);
     }
 
+    /// 立即重新加载诊断主体、日志上传设置与运行日志（诊断页进入/手动刷新时调用）。
+    pub fn refresh_diagnostics(&mut self) {
+        self.diagnostics_error = None;
+        self.diagnostics_logs_error = None;
+        self.load_diagnostics();
+        self.load_diagnostics_logs();
+    }
+
+    pub fn load_diagnostics(&mut self) {
+        if !self.live {
+            return;
+        }
+        self.diagnostics_loading = true;
+        self.diagnostics_error = None;
+        let client = self.client.clone();
+        self.diagnostics_loader
+            .request((), move |_| client.load_diagnostics());
+    }
+
+    pub fn load_diagnostics_logs(&mut self) {
+        if !self.live {
+            return;
+        }
+        self.diagnostics_logs_loading = true;
+        self.diagnostics_logs_error = None;
+        let client = self.client.clone();
+        self.diagnostics_logs_loader
+            .request((), move |_| client.load_diagnostics_logs());
+    }
+
+    fn apply_diagnostics_result(
+        &mut self,
+        result: Result<(Diagnostics, Option<LogUploadSettings>), String>,
+    ) {
+        self.diagnostics_loading = false;
+        match result {
+            Ok((diagnostics, settings)) => {
+                self.diagnostics = Some(diagnostics);
+                self.diagnostics_error = None;
+                if let Some(settings) = settings {
+                    if !self.log_upload_loaded {
+                        self.log_upload_url = TextEdit::new(settings.url.clone());
+                        self.log_upload_loaded = true;
+                    }
+                    self.log_upload_settings = Some(settings);
+                }
+            }
+            Err(error) => {
+                self.diagnostics_error = Some(error);
+            }
+        }
+    }
+
+    fn apply_diagnostics_logs_result(&mut self, result: Result<DiagnosticsLogsResponse, String>) {
+        self.diagnostics_logs_loading = false;
+        match result {
+            Ok(logs) => {
+                self.diagnostics_logs = Some(logs);
+                self.diagnostics_logs_error = None;
+            }
+            Err(error) => {
+                self.diagnostics_logs_error = Some(error);
+            }
+        }
+    }
+
     pub fn start_refresh(&mut self) {
         if !self.live {
             return;
+        }
+        if self.tab == Tab::Config
+            && self.config_cat == ConfigCat::Diagnostics
+            && self.diagnostics.is_none()
+            && !self.diagnostics_loading
+            && self.diagnostics_error.is_none()
+        {
+            self.load_diagnostics();
         }
         let req = FetchRequest {
             tab: self.tab.id().into(),
@@ -7287,6 +7291,10 @@ impl State {
     }
 
     pub fn request_action(&mut self, action: Action) {
+        if matches!(action, Action::ApplyUpdate | Action::ApplyMobileUpdate) {
+            self.request_update_action(action);
+            return;
+        }
         self.action_error = None;
         if !self.live {
             self.toast = Some("测试状态：动作未发送到服务".into());
@@ -7307,6 +7315,70 @@ impl State {
         });
     }
 
+    /// 一键更新所有可用目标：分别触发桌面端与移动端更新，共用各自的独立请求通道；
+    /// 已经在下/安装中的目标由 request_update_action 自动跳过，不会重复提交。
+    pub fn apply_all_updates(&mut self) {
+        let desktop_available = self
+            .update
+            .as_ref()
+            .and_then(|update| update.get("available"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mobile = self
+            .update
+            .as_ref()
+            .and_then(|update| update.get("mobile"))
+            .filter(|value| value.is_object());
+        let mobile_version = mobile
+            .and_then(|value| value.get("version"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let mobile_url = mobile
+            .and_then(|value| value.get("url"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let mobile_available = self.mobile_client
+            && !mobile_version.is_empty()
+            && !mobile_url.is_empty()
+            && self.mobile_update_available(mobile_version);
+        if desktop_available {
+            self.request_update_action(Action::ApplyUpdate);
+        }
+        if mobile_available {
+            self.request_update_action(Action::ApplyMobileUpdate);
+        }
+    }
+
+    /// 更新桌面端/移动端走独立后台请求，不占用全局 action_pending，也不互相阻塞。
+    fn request_update_action(&mut self, action: Action) {
+        self.action_error = None;
+        if !self.live {
+            self.toast = Some("测试状态：动作未发送到服务".into());
+            return;
+        }
+        let target = match action {
+            Action::ApplyUpdate => "desktop",
+            Action::ApplyMobileUpdate => "mobile",
+            _ => return,
+        };
+        if self.update_applying_targets.contains(target)
+            || self.update_installing_targets.contains(target)
+        {
+            return;
+        }
+        self.update_applying_targets.insert(target.to_string());
+        let client = self.client.clone();
+        let loader = if target == "desktop" {
+            &mut self.update_desktop_loader
+        } else {
+            &mut self.update_mobile_loader
+        };
+        loader.request(action, move |a| {
+            ensure_service_connection(&client)?;
+            client.execute(&a)
+        });
+    }
+
     fn begin_action(&mut self, action: &Action) {
         self.action_pending = true;
         self.agent_sending = matches!(action, Action::SendAgentMessage { .. });
@@ -7322,7 +7394,6 @@ impl State {
             _ => None,
         };
         self.update_checking = matches!(action, Action::CheckUpdate);
-        self.update_applying = matches!(action, Action::ApplyUpdate | Action::ApplyMobileUpdate);
     }
 
     fn finish_action(&mut self) {
@@ -7332,10 +7403,29 @@ impl State {
         self.agent_code_pending = None;
         self.retrying_job_id = None;
         self.update_checking = false;
-        self.update_applying = false;
         self.optimistic_quiet = false;
         self.optimistic_rollback = None;
         self.optimistic_temp_id = None;
+    }
+
+    fn apply_update_result(&mut self, target: &str, result: Result<ActionResult, String>) {
+        self.update_applying_targets.remove(target);
+        match result {
+            Ok(outcome) => {
+                if outcome.update_install_started
+                    && let Some(installed) = outcome.update_install_target
+                {
+                    self.update_installing_targets.insert(installed);
+                }
+                if let Some(message) = outcome.message {
+                    self.toast = Some(message);
+                }
+            }
+            Err(error) => {
+                self.action_error = Some(error);
+                self.start_refresh();
+            }
+        }
     }
 
     pub fn apply_snapshot(&mut self, snap: Snapshot) {
@@ -7417,8 +7507,15 @@ impl State {
             self.provider_catalog = snap.provider_catalog;
         }
         self.models = snap.models;
-        self.diagnostics = snap.diagnostics;
-        self.diagnostics_logs = snap.diagnostics_logs;
+        // 诊断数据走独立 loader；快照里没有带这一页数据时不能把已加载的诊断清空。
+        if let Some(diagnostics) = snap.diagnostics {
+            self.diagnostics = Some(diagnostics);
+            self.diagnostics_error = None;
+        }
+        if let Some(logs) = snap.diagnostics_logs {
+            self.diagnostics_logs = Some(logs);
+            self.diagnostics_logs_error = None;
+        }
         if let Some(settings) = snap.log_upload_settings {
             if !self.log_upload_loaded {
                 self.log_upload_url = TextEdit::new(settings.url.clone());
@@ -7780,7 +7877,12 @@ impl State {
             platform_login_platform,
             platform_login_start,
             platform_login_status,
+            update_install_target,
+            update_install_started,
         } = outcome;
+        if update_install_started && let Some(target) = update_install_target {
+            self.update_installing_targets.insert(target);
+        }
         if let (Some(platform), Some(start)) = (platform_login_platform, platform_login_start)
             && !start.session_id.is_empty()
         {
@@ -8330,6 +8432,163 @@ fn job_output_asset_ids(job: &Job) -> Vec<String> {
     ids
 }
 
+/// 对比两次作业快照，得到需要提示的创建/完成/失败/自动检查结果。
+///
+/// 桌面端 UI 轮询和 Android 后台任务监听共用同一份判定，避免两边文案、通知 id 或
+/// 自动检查延迟处理的逻辑漂移。
+pub(crate) fn job_snapshot_notifications(
+    seen: &HashMap<String, String>,
+    jobs: &[Job],
+    context_changed: bool,
+) -> (HashMap<String, String>, Vec<TaskNotification>) {
+    let mut next_seen = HashMap::with_capacity(jobs.len());
+    if context_changed {
+        for job in jobs {
+            next_seen.insert(job.id.clone(), job.state.clone());
+        }
+        return (next_seen, Vec::new());
+    }
+    let auto_checked_assets: HashSet<String> = jobs
+        .iter()
+        .filter(|job| is_review_auto_check_job(job))
+        .filter_map(review_check_asset_id)
+        .collect();
+    let mut notices = Vec::new();
+    for job in jobs {
+        next_seen.insert(job.id.clone(), job.state.clone());
+        let previous = seen.get(&job.id);
+        let changed = previous.is_none() || previous.is_some_and(|state| state != &job.state);
+        if !changed {
+            continue;
+        }
+        if is_review_auto_check_job(job) {
+            match job.state.as_str() {
+                "succeeded" => notices.push(review_check_notification(job, true)),
+                "failed" => notices.push(review_check_notification(job, false)),
+                _ => {}
+            }
+            continue;
+        }
+        if job.state == "succeeded" || job.state == "failed" {
+            let checked_by_ai = job_output_asset_ids(job)
+                .iter()
+                .any(|asset_id| auto_checked_assets.contains(asset_id));
+            if checked_by_ai {
+                continue;
+            }
+            notices.push(job_finished_notification(job, job.state == "succeeded"));
+        } else if previous.is_none() && job.state != "cancelled" {
+            let target = NotificationTarget {
+                project_id: job.project_id.clone(),
+                job_id: job.id.clone(),
+                ..NotificationTarget::default()
+            };
+            let label = job_kind_label(&job.kind);
+            notices.push(TaskNotification {
+                id: format!("job-created-{}", job.id),
+                title: "任务已创建".into(),
+                body: format!("{label}任务已加入队列"),
+                tone: ToastTone::Info,
+                target,
+            });
+        }
+    }
+    (next_seen, notices)
+}
+
+fn review_check_notification(job: &Job, succeeded: bool) -> TaskNotification {
+    let asset_id = review_check_asset_id(job).unwrap_or_default();
+    let target = NotificationTarget {
+        project_id: job.project_id.clone(),
+        asset_id,
+        job_id: job.id.clone(),
+    };
+    let (title, body, tone) = if succeeded {
+        let passed = job
+            .output
+            .get("status")
+            .and_then(Value::as_str)
+            .is_some_and(|status| status == "passed");
+        if passed {
+            (
+                "自动检查完成",
+                "素材自动检查通过，点击到审阅页查看".to_string(),
+                ToastTone::Success,
+            )
+        } else {
+            (
+                "自动检查完成",
+                "素材需要人工关注，点击到审阅页查看".to_string(),
+                ToastTone::Danger,
+            )
+        }
+    } else {
+        let reason = job
+            .error
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("视觉模型执行失败");
+        (
+            "自动检查失败",
+            format!("{reason}，点击到审阅页查看"),
+            ToastTone::Danger,
+        )
+    };
+    TaskNotification {
+        id: format!("review-check-{}-{}", job.id, job.state),
+        title: title.into(),
+        body,
+        tone,
+        target,
+    }
+}
+
+fn job_finished_notification(job: &Job, succeeded: bool) -> TaskNotification {
+    let asset_id = job
+        .output
+        .get("asset_id")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            job.output
+                .get("asset_ids")
+                .and_then(Value::as_array)
+                .and_then(|items| items.first())
+                .and_then(Value::as_str)
+        })
+        .unwrap_or_default()
+        .to_string();
+    let target = NotificationTarget {
+        project_id: job.project_id.clone(),
+        asset_id: asset_id.clone(),
+        job_id: job.id.clone(),
+    };
+    let label = job_kind_label(&job.kind);
+    let (title, body, tone) = if succeeded {
+        let body = if asset_id.is_empty() {
+            format!("{label}任务已完成，点击查看任务")
+        } else {
+            format!("{label}任务已完成，点击到审阅页查看")
+        };
+        ("任务完成", body, ToastTone::Success)
+    } else {
+        let reason = job
+            .error
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("任务执行失败，点击查看详情");
+        ("任务失败", reason.to_string(), ToastTone::Danger)
+    };
+    TaskNotification {
+        id: format!("job-{}-{}", job.id, job.state),
+        title: title.into(),
+        body,
+        tone,
+        target,
+    }
+}
+
 fn job_kind_label(kind: &str) -> &'static str {
     match kind {
         "text" => "文本",
@@ -8345,7 +8604,11 @@ fn job_kind_label(kind: &str) -> &'static str {
 pub fn setup(state: &mut State, waker: Waker) {
     let waker = state.service_waker.clone().unwrap_or(waker);
     state.refresh.set_waker(waker.clone());
+    state.diagnostics_loader.set_waker(waker.clone());
+    state.diagnostics_logs_loader.set_waker(waker.clone());
     state.action_loader.set_waker(waker.clone());
+    state.update_desktop_loader.set_waker(waker.clone());
+    state.update_mobile_loader.set_waker(waker.clone());
     state.agent_ask_loader.set_waker(waker.clone());
     state.agent_cancel_loader.set_waker(waker.clone());
     state.platform_login_loader.set_waker(waker.clone());
@@ -8673,6 +8936,22 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         };
         state.next_refresh_at = now + refresh_secs;
         tx.wake_after(Duration::from_secs_f64(refresh_secs));
+        changed = true;
+    }
+    if let Some(result) = state.diagnostics_loader.take() {
+        state.apply_diagnostics_result(result);
+        changed = true;
+    }
+    if let Some(result) = state.diagnostics_logs_loader.take() {
+        state.apply_diagnostics_logs_result(result);
+        changed = true;
+    }
+    if let Some(result) = state.update_desktop_loader.take() {
+        state.apply_update_result("desktop", result);
+        changed = true;
+    }
+    if let Some(result) = state.update_mobile_loader.take() {
+        state.apply_update_result("mobile", result);
         changed = true;
     }
     if let Some(result) = state.action_loader.take() {
@@ -9456,6 +9735,33 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn diagnostics_loader_keeps_loaded_data_and_survives_unrelated_snapshots() {
+        let mut s = fixture();
+        s.apply_diagnostics_result(Ok((
+            Diagnostics {
+                version: "diag-test".into(),
+                ..Diagnostics::default()
+            },
+            None,
+        )));
+        assert!(!s.diagnostics_loading);
+        assert_eq!(
+            s.diagnostics.as_ref().map(|diag| diag.version.as_str()),
+            Some("diag-test")
+        );
+        s.apply_snapshot(Snapshot::default());
+        assert!(
+            s.diagnostics.is_some(),
+            "非诊断页快照不能把已加载的诊断清空"
+        );
+        s.apply_diagnostics_result(Err("连接超时".into()));
+        assert_eq!(s.diagnostics_error.as_deref(), Some("连接超时"));
+        assert!(s.diagnostics.is_some(), "重新加载失败时保留旧诊断");
+        s.apply_diagnostics_logs_result(Err("日志超时".into()));
+        assert_eq!(s.diagnostics_logs_error.as_deref(), Some("日志超时"));
+    }
+
+    #[test]
     fn optimistic_review_changes_immediately_and_restores_on_failure() {
         let mut s = fixture();
         let before = s.review_summary.clone();
@@ -9610,6 +9916,40 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn update_install_started_survives_action_finish_and_stays_installing() {
+        let mut s = State::new();
+        s.update_applying_targets.insert("mobile".into());
+        s.apply_update_result(
+            "mobile",
+            Ok(ActionResult {
+                update_install_target: Some("mobile".into()),
+                update_install_started: true,
+                ..Default::default()
+            }),
+        );
+        assert!(s.update_installing_targets.contains("mobile"));
+        assert!(s.update_applying_targets.is_empty());
+
+        // 之后的检查更新/其它动作不能把安装中的目标清掉。
+        s.begin_action(&Action::CheckUpdate);
+        s.finish_action();
+        assert!(s.update_installing_targets.contains("mobile"));
+
+        let mut s = State::new();
+        s.update_applying_targets.insert("desktop".into());
+        s.apply_update_result(
+            "desktop",
+            Ok(ActionResult {
+                update_install_target: Some("desktop".into()),
+                update_install_started: false,
+                ..Default::default()
+            }),
+        );
+        assert!(s.update_installing_targets.is_empty());
+        assert!(s.update_applying_targets.is_empty());
+    }
+
+    #[test]
     fn mobile_client_embeds_the_shared_build_version() {
         let s = State::new();
         assert_eq!(s.mobile_version, env!("SDW_APP_VERSION"));
@@ -9636,31 +9976,45 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn update_action_does_not_put_agent_composer_into_thinking_state() {
+    fn desktop_and_mobile_updates_track_independent_applying_targets() {
         let mut s = State::new();
-        s.begin_action(&Action::ApplyUpdate);
-        assert!(s.action_pending);
-        assert!(s.update_applying);
-        assert!(!s.agent_sending);
-
-        s.finish_action();
+        s.update_applying_targets.insert("desktop".into());
+        s.update_applying_targets.insert("mobile".into());
+        assert_eq!(s.update_applying_targets.len(), 2);
         assert!(!s.action_pending);
-        assert!(!s.update_applying);
 
+        // 其它检查/动作不受两个更新下载影响，也不能清掉正在下载的目标。
         s.begin_action(&Action::CheckUpdate);
+        assert!(s.action_pending);
         assert!(s.update_checking);
         assert!(!s.agent_sending);
-        assert!(!s.update_applying);
         s.finish_action();
+        assert!(!s.action_pending);
+        assert_eq!(s.update_applying_targets.len(), 2);
+
+        // 桌面端先完成时只结束桌面端下载，移动端仍然保持下载中。
+        s.apply_update_result(
+            "desktop",
+            Ok(ActionResult {
+                update_install_target: Some("desktop".into()),
+                update_install_started: true,
+                message: Some("正在安装桌面端".into()),
+                ..Default::default()
+            }),
+        );
+        assert!(s.update_installing_targets.contains("desktop"));
+        assert!(!s.update_applying_targets.contains("desktop"));
+        assert!(s.update_applying_targets.contains("mobile"));
 
         s.begin_action(&Action::SendAgentMessage {
             session_id: "s1".into(),
             content: "你好".into(),
         });
         assert!(s.agent_sending);
-        assert!(!s.update_applying);
+        assert!(s.update_applying_targets.contains("mobile"));
         s.finish_action();
         assert!(!s.agent_sending);
+        assert!(s.update_applying_targets.contains("mobile"));
     }
 
     #[test]
@@ -9705,6 +10059,52 @@ pub(crate) mod tests {
         assert_eq!(s.review_filter, 0);
         assert_eq!(s.review_detail_id.as_deref(), Some("a1"));
         assert_eq!(s.selected_asset_id.as_deref(), Some("a1"));
+    }
+
+    #[test]
+    fn background_watch_reuses_job_transition_rules_and_seeds_silently() {
+        let image = Job {
+            id: "j-bg-image".into(),
+            project_id: "p1".into(),
+            kind: "image".into(),
+            state: "queued".into(),
+            ..Job::default()
+        };
+        let check = Job {
+            id: "j-bg-check".into(),
+            project_id: "p1".into(),
+            kind: "vision".into(),
+            state: "queued".into(),
+            input: json!({
+                "asset_id": "a-bg",
+                "review_auto_check": true,
+                "review_session_id": "s-bg"
+            }),
+            ..Job::default()
+        };
+        let (seen, notices) =
+            job_snapshot_notifications(&HashMap::new(), &[image.clone(), check.clone()], true);
+        assert!(
+            notices.is_empty(),
+            "后台监听首次轮询只记录已有作业，不补发历史通知"
+        );
+
+        let mut image_done = image;
+        image_done.state = "succeeded".into();
+        image_done.output = json!({"asset_id": "a-bg"});
+        let (seen, notices) =
+            job_snapshot_notifications(&seen, &[image_done, check.clone()], false);
+        assert!(notices.is_empty(), "素材任务完成后应等自动检查");
+
+        let mut check_done = check;
+        check_done.state = "succeeded".into();
+        check_done.output = json!({"status": "passed"});
+        let (_, notices) = job_snapshot_notifications(&seen, &[check_done], false);
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].id, "review-check-j-bg-check-succeeded");
+        assert_eq!(notices[0].title, "自动检查完成");
+        assert_eq!(notices[0].target.asset_id, "a-bg");
+        assert_eq!(notices[0].target.project_id, "p1");
     }
 
     #[test]

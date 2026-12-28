@@ -71,6 +71,9 @@ export function JobsDesk({ projectId }: Props) {
 	const [prompt, setPrompt] = useState("");
 	const [aiRefine, setAiRefine] = useState(true);
 	const [aiRefineRounds, setAiRefineRounds] = useState(2);
+	const [includeProjectSettings, setIncludeProjectSettings] = useState(true);
+	const [includeStyleCard, setIncludeStyleCard] = useState(true);
+	const [includeCharacterCards, setIncludeCharacterCards] = useState(true);
 	const [baseAssetId, setBaseAssetId] = useState("");
 	const [firstFrameId, setFirstFrameId] = useState("");
 	const [lastFrameId, setLastFrameId] = useState("");
@@ -185,7 +188,11 @@ export function JobsDesk({ projectId }: Props) {
 								ai_refine_rounds: aiRefineRounds,
 								...(kind === "image" && baseAssetId.trim()
 									? { asset_id: baseAssetId.trim() }
-									: {}),
+									: {
+											include_project_settings: includeProjectSettings,
+											include_style_card: includeStyleCard,
+											include_character_cards: includeCharacterCards,
+										}),
 								...(kind === "video" && firstFrameId.trim()
 									? { first_frame_asset_id: firstFrameId.trim() }
 									: {}),
@@ -448,19 +455,55 @@ export function JobsDesk({ projectId }: Props) {
 									</>
 								) : null}
 								{kind === "image" || kind === "video" ? (
-									<label className="muted inline-check">
-										<input
-											type="checkbox"
-											checked={aiRefine}
-											onChange={(event) => setAiRefine(event.target.checked)}
-										/>
-										AI 循环细化
-										<AiRefineRoundsSelect
-											value={aiRefineRounds}
-											disabled={!aiRefine}
-											onChange={setAiRefineRounds}
-										/>
-									</label>
+									<>
+										<label className="muted inline-check">
+											<input
+												type="checkbox"
+												checked={aiRefine}
+												onChange={(event) => setAiRefine(event.target.checked)}
+											/>
+											AI 自动优化（默认开启）
+											<AiRefineRoundsSelect
+												value={aiRefineRounds}
+												disabled={!aiRefine}
+												onChange={setAiRefineRounds}
+											/>
+										</label>
+										{!(kind === "image" && baseAssetId.trim()) ? (
+											<>
+												<label className="muted inline-check">
+													<input
+														type="checkbox"
+														checked={includeProjectSettings}
+														onChange={(event) =>
+															setIncludeProjectSettings(event.target.checked)
+														}
+													/>
+													引用工程设定
+												</label>
+												<label className="muted inline-check">
+													<input
+														type="checkbox"
+														checked={includeStyleCard}
+														onChange={(event) =>
+															setIncludeStyleCard(event.target.checked)
+														}
+													/>
+													引用风格卡
+												</label>
+												<label className="muted inline-check">
+													<input
+														type="checkbox"
+														checked={includeCharacterCards}
+														onChange={(event) =>
+															setIncludeCharacterCards(event.target.checked)
+														}
+													/>
+													引用角色卡
+												</label>
+											</>
+										) : null}
+									</>
 								) : null}
 								<button
 									type="submit"
@@ -808,6 +851,7 @@ export function JobsDesk({ projectId }: Props) {
 								<EditableJobFields
 									fields={retryFields}
 									onChange={setRetryFields}
+									kind={active.kind}
 								/>
 								<div className="config-actions">
 									<button

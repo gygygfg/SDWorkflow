@@ -253,11 +253,11 @@ pub fn build_state(args: BuildStateArgs<'_>) -> Result<Arc<AppState>, StoreError
         )
         .with_config(config.clone()),
     );
-    let prompt_refiner = Arc::new(PromptRefiner::new(
-        routes.clone(),
-        model_gateway.clone(),
-        costs.clone(),
-    ));
+    let user_asks: Arc<dyn sdw_app::ports::UserAskGate> = Arc::new(UserAskHub::new(events.clone()));
+    let prompt_refiner = Arc::new(
+        PromptRefiner::new(routes.clone(), model_gateway.clone(), costs.clone())
+            .with_user_asks(user_asks.clone()),
+    );
     let reviews = Arc::new(
         ReviewService::new(db.clone(), db.clone(), events.clone())
             .with_rework_parameters(db.clone(), prompt_refiner.clone())
@@ -277,7 +277,7 @@ pub fn build_state(args: BuildStateArgs<'_>) -> Result<Arc<AppState>, StoreError
             Arc::new(ToolApprovalHub::new(events.clone())),
             Arc::new(ConfigToolApprovalPolicy::new(config.clone())),
         )
-        .with_user_asks(Arc::new(UserAskHub::new(events.clone())), cards.clone())
+        .with_user_asks(user_asks.clone(), cards.clone())
         .with_error_logger(|event, fields| {
             crate::logging::log(crate::logging::Level::Error, event, fields);
         }),
@@ -286,6 +286,7 @@ pub fn build_state(args: BuildStateArgs<'_>) -> Result<Arc<AppState>, StoreError
         ModelExecutor::new(routes.clone(), model_gateway, assets.clone(), costs.clone())
             .with_project_context(db.clone(), characters.clone(), cards.clone())
             .with_prompt_sessions(db.clone())
+            .with_prompt_user_asks(user_asks.clone())
             .with_asset_source(assets.clone())
             .with_home(home.to_path_buf())
             .with_video_tools(

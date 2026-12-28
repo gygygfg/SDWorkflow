@@ -27,6 +27,7 @@ pub mod models;
 pub mod pack;
 pub mod page;
 pub mod platform;
+pub mod playbooks;
 pub mod ports;
 pub mod project;
 pub mod prompt;

@@ -246,6 +246,15 @@ grep -q 'FileProvider' android/app/src/main/AndroidManifest.xml \
 grep -Fq 'view.installPackageHandler = { path -> UpdateInstaller.install(this, path) }' \
   android/app/src/main/java/com/sdworkflow/app/MainActivity.kt \
   || fail "Rune Android 没有接上系统安装器回调"
+grep -Fq 'val handler = installPackageHandler ?: return "当前宿主未注册安装器处理器"' \
+  third_party/rune/crates/rune/android/src/main/java/dev/rune/RuneView.kt \
+  || fail "RuneView.installPackage 不能用 Elvis 把宿主返回 null 当成未注册处理器"
+grep -q 'canRequestPackageInstalls' android/app/src/main/java/com/sdworkflow/app/UpdateInstaller.kt \
+  || fail "Android 更新安装前没有检查安装未知应用权限"
+grep -q 'PackageInstaller.SessionParams' android/app/src/main/java/com/sdworkflow/app/UpdateInstaller.kt \
+  || fail "Android 更新没有使用 PackageInstaller Session 安装"
+grep -q 'UpdateInstaller.resumePending(this)' android/app/src/main/java/com/sdworkflow/app/MainActivity.kt \
+  || fail "Android 授权安装未知应用返回后没有自动继续安装"
 grep -q 'rune::android::install_package' crates/sdw-desktop/src/system_files.rs \
   || fail "移动端更新没有调用 Rune Android 安装桥"
 grep -q 'update check' crates/sdwd/src/main.rs || fail "没有 update CLI"

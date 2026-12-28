@@ -2012,8 +2012,27 @@ open class RuneView @JvmOverloads constructor(
      * Called by Rust (via JNI) with an already downloaded and hash-verified local APK path.
      * Returns `null` when the system installer was launched, or an error string.
      */
-    fun installPackage(path: String): String? =
-        installPackageHandler?.invoke(path) ?: "当前宿主未注册安装器处理器"
+    fun installPackage(path: String): String? {
+        val handler = installPackageHandler ?: return "当前宿主未注册安装器处理器"
+        // 宿主返回 null 表示安装器已成功启动；不能用 Elvis 把它当成未注册处理器。
+        return handler(path)
+    }
+
+    /**
+     * Host-registered Android download saver. Called by Rust on its API worker thread with a
+     * local cache file path, the user-visible display name, and its MIME type.
+     */
+    @Volatile
+    var saveDownloadHandler: ((String, String, String) -> String?)? = null
+
+    /**
+     * Called by Rust (via JNI) to put a downloaded file into the phone's Downloads collection.
+     * Returns `null` on success, or an error string.
+     */
+    fun saveDownload(sourcePath: String, displayName: String, mimeType: String): String? {
+        val handler = saveDownloadHandler ?: return "当前宿主未注册下载处理器"
+        return handler(sourcePath, displayName, mimeType)
+    }
 
     /**
      * Forwards an incoming URL (custom scheme or Android App Link) to `App::on_open_url`.

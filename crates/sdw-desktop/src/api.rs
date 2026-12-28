@@ -142,6 +142,9 @@ pub struct ActionResult {
     pub platform_login_platform: Option<String>,
     pub platform_login_start: Option<PlatformLoginStart>,
     pub platform_login_status: Option<PlatformLoginStatus>,
+    /// 更新安装器已经启动的目标（desktop / mobile）；界面据此保持「安装中…」。
+    pub update_install_target: Option<String>,
+    pub update_install_started: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -230,6 +233,15 @@ pub enum Action {
     },
     RevealExportFile {
         path: String,
+    },
+    DownloadAsset {
+        asset_id: String,
+        filename: String,
+        kind: String,
+    },
+    DownloadExport {
+        export_id: String,
+        filename: String,
     },
     CreatePack {
         project_id: String,
@@ -672,6 +684,28 @@ impl Client {
             .map_err(|e| format!("读取资源失败：{e}"))
     }
 
+    /// 手机端导出 FLA / Premiere 交换包 / PSD 后，把服务端生成的文件直接下载到手机。
+    fn append_android_export_download(
+        &self,
+        message: String,
+        asset_id: &str,
+        filename: &str,
+    ) -> Result<String, String> {
+        #[cfg(target_os = "android")]
+        if !asset_id.is_empty() {
+            let name = safe_download_filename(filename, asset_id);
+            let bytes = self.get_bytes_with_timeout(
+                &format!("/api/v1/assets/{}/file", q(asset_id)),
+                Some(EXPORT_TIMEOUT),
+            )?;
+            let saved = save_download_bytes(&name, &bytes, download_mime(&name, ""))?;
+            return Ok(format!("{message}，{saved}"));
+        }
+        #[cfg(not(target_os = "android"))]
+        let _ = (asset_id, filename);
+        Ok(message)
+    }
+
     fn download_mobile_update(
         &self,
         version: &str,
@@ -810,6 +844,17 @@ impl Client {
         Ok(env.data)
     }
 
+    fn get_data_with_timeout<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        timeout: Duration,
+    ) -> Result<T, String> {
+        let payload = self.request_with_timeout(reqwest::Method::GET, path, None, Some(timeout))?;
+        let env: Data<T> =
+            serde_json::from_value(payload).map_err(|e| format!("响应解析失败：{e}"))?;
+        Ok(env.data)
+    }
+
     fn get_tab<T: DeserializeOwned>(&self, path: &str) -> Result<Vec<T>, String> {
         let payload = self.get_value(path)?;
         let env: List<T> =
@@ -864,6 +909,37 @@ impl Client {
 
     pub fn health(&self) -> Result<Health, String> {
         self.get_data("/api/v1/health")
+    }
+
+    /// 诊断页独立加载：只取小体积诊断快照和日志上传设置，不等待整份页面快照，
+    /// 这样移动端/P2P 慢链路不会因为日志或其它配置请求而一直停在“尚未加载”。
+    pub fn load_diagnostics(&self) -> Result<(Diagnostics, Option<LogUploadSettings>), String> {
+        let diagnostics = self
+            .get_data_with_timeout::<Diagnostics>("/api/v1/diagnostics", Duration::from_secs(30))?;
+        let settings = self
+            .get_data::<LogUploadSettings>("/api/v1/diagnostics/log-upload")
+            .ok();
+        Ok((diagnostics, settings))
+    }
+
+    /// 运行日志独立加载，允许比普通接口更长的超时，避免日志较多时卡住诊断页。
+    pub fn load_diagnostics_logs(&self) -> Result<DiagnosticsLogsResponse, String> {
+        self.get_data_with_timeout::<DiagnosticsLogsResponse>(
+            "/api/v1/diagnostics/logs?level=all&limit=200",
+            Duration::from_secs(30),
+        )
+    }
+
+    /// Android 后台任务监听只需要作业列表，不加载整份界面快照。
+    #[cfg(target_os = "android")]
+    pub fn fetch_jobs(&self) -> Result<Vec<Job>, String> {
+        self.get_tab::<Job>("/api/v1/jobs?limit=100")
+    }
+
+    fn load_provider_catalog(&self, snap: &mut Snapshot) {
+        if let Ok(data) = self.get_data::<ProviderCatalogResponse>("/api/v1/providers/catalog") {
+            snap.provider_catalog = Some(data);
+        }
     }
 
     pub fn load_snapshot(&self, req: &FetchRequest) -> Result<Snapshot, String> {
@@ -1048,6 +1124,10 @@ impl Client {
         }
 
         match req.tab.as_str() {
+            // 审阅修改 / 失败作业重做都提供供应商与模型下拉，不能只在配置页加载目录。
+            "review" | "jobs" => {
+                self.load_provider_catalog(&mut snap);
+            }
             "sources" => {
                 if let Ok(data) = self.get_data::<SourcesResponse>("/api/v1/sources") {
                     snap.sources = Some(data);
@@ -1085,11 +1165,7 @@ impl Client {
                 {
                     snap.providers = Some(data);
                 }
-                if let Ok(data) =
-                    self.get_data::<ProviderCatalogResponse>("/api/v1/providers/catalog")
-                {
-                    snap.provider_catalog = Some(data);
-                }
+                self.load_provider_catalog(&mut snap);
                 match req.config_cat.as_str() {
                     "models" => {
                         if let Ok(data) = self.get_data::<ModelsResponse>("/api/v1/models") {
@@ -1121,6 +1197,8 @@ impl Client {
                         }
                     }
                     "diagnostics" => {
+                        // 日志与诊断主体在诊断页通过独立 loader 加载，避免大响应拖慢整份快照；
+                        // 这里只做轻量兼容填充，不请求 /diagnostics/logs。
                         if let Ok(data) = self.get_data::<Diagnostics>("/api/v1/diagnostics") {
                             snap.diagnostics = Some(data);
                         }
@@ -1128,11 +1206,6 @@ impl Client {
                             self.get_data::<LogUploadSettings>("/api/v1/diagnostics/log-upload")
                         {
                             snap.log_upload_settings = Some(settings);
-                        }
-                        if let Ok(logs) = self.get_data::<DiagnosticsLogsResponse>(
-                            "/api/v1/diagnostics/logs?level=all&limit=200",
-                        ) {
-                            snap.diagnostics_logs = Some(logs);
                         }
                     }
                     "agent" => {
@@ -1174,9 +1247,23 @@ impl Client {
             }
         }
         if let Ok(asks) = self.get_tab::<AgentUserAsk>("/api/v1/agent/user-asks/pending") {
-            snap.agent_user_ask = asks
-                .into_iter()
-                .find(|ask| snap.agent_session_id.as_deref() == Some(ask.session_id.as_str()));
+            let mut fallback_refine = None;
+            let mut selected = None;
+            for ask in asks {
+                if ask.project_id.is_some() && ask.project_id != effective_project {
+                    continue;
+                }
+                if snap.agent_session_id.as_deref() == Some(ask.session_id.as_str()) {
+                    selected = Some(ask);
+                    break;
+                }
+                // 提示词优化器在作业执行中发起的澄清提问没有对应普通 Agent 会话，
+                // 也要弹到当前工程界面上，避免后台任务一直等待。
+                if ask.kind == "prompt_refine" && fallback_refine.is_none() {
+                    fallback_refine = Some(ask);
+                }
+            }
+            snap.agent_user_ask = selected.or(fallback_refine);
         }
         Ok(snap)
     }
@@ -1435,12 +1522,27 @@ impl Client {
                     .as_ref()
                     .map(|b| format!("?branch_id={}", q(b)))
                     .unwrap_or_default();
-                self.post_data_with_timeout::<Export>(
+                let result: Export = self.post_data_with_timeout(
                     &format!("/api/v1/projects/{project_id}/exports{query}"),
                     serde_json::json!({}),
                     EXPORT_TIMEOUT,
                 )?;
-                out.message = Some("导出任务已提交".into());
+                #[cfg(target_os = "android")]
+                {
+                    let name = safe_download_filename(&result.filename, &result.id);
+                    let bytes = self.get_bytes_with_timeout(
+                        &format!("/api/v1/exports/{}/file", q(&result.id)),
+                        Some(EXPORT_TIMEOUT),
+                    )?;
+                    let saved = save_download_bytes(&name, &bytes, download_mime(&name, ""))?;
+                    out.export_message = Some(format!("导出完成：{}\n{saved}", result.filename));
+                    out.message = Some(format!("导出完成，{saved}"));
+                }
+                #[cfg(not(target_os = "android"))]
+                {
+                    let _ = result;
+                    out.message = Some("导出任务已提交".into());
+                }
             }
             Action::CreateJianYingExport {
                 project_id,
@@ -1459,53 +1561,80 @@ impl Client {
                     &format!("/api/v1/exports/{}/file", q(&result.export.id)),
                     Some(EXPORT_TIMEOUT),
                 )?;
-                let folder = download_dir();
-                std::fs::create_dir_all(&folder)
-                    .map_err(|error| format!("创建下载目录失败：{error}"))?;
-                let filename = safe_download_name(&result.export.filename, &result.export.id);
-                let target = folder.join(filename);
-                std::fs::write(&target, &bytes)
-                    .map_err(|error| format!("保存剪映草稿包失败：{error}"))?;
-                let install_result = if let Some(draft_dir) = result
-                    .draft_dir
-                    .as_deref()
-                    .map(std::path::Path::new)
-                    .filter(|path| path.is_dir())
+                #[cfg(target_os = "android")]
                 {
-                    crate::jianying_launcher::install_and_launch(draft_dir, &result.draft_name)
-                } else {
-                    match crate::jianying_launcher::extract_draft_zip(&bytes, &result.export.id) {
-                        Ok(extracted) => crate::jianying_launcher::install_and_launch(
-                            extracted.draft_dir(),
-                            &result.draft_name,
-                        ),
-                        Err(error) => Err(error),
+                    let filename =
+                        safe_download_filename(&result.export.filename, &result.export.id);
+                    let saved =
+                        save_download_bytes(&filename, &bytes, download_mime(&filename, ""))?;
+                    let mut message = format!(
+                        "剪映草稿「{}」已生成（{} 段 / {:.1}s），{saved}",
+                        result.draft_name,
+                        result.clip_count,
+                        result.duration_ms as f64 / 1000.0
+                    );
+                    if !result.warnings.is_empty() {
+                        message.push('；');
+                        message.push_str(&result.warnings.join("；"));
                     }
-                };
-                let install_message = match install_result {
-                    Ok(message) => message,
-                    Err(error) => format!("未自动装入剪映：{error}"),
-                };
-                let mut message = format!(
-                    "剪映草稿「{}」已保存到 {}（{} 段 / {:.1}s）",
-                    result.draft_name,
-                    target.display(),
-                    result.clip_count,
-                    result.duration_ms as f64 / 1000.0
-                );
-                message.push('；');
-                message.push_str(&install_message);
-                if !result.warnings.is_empty() {
-                    message.push('；');
-                    message.push_str(&result.warnings.join("；"));
+                    out.export_message = Some(format!(
+                        "剪映草稿「{}」\n{}\n{saved}",
+                        result.draft_name, result.export.filename
+                    ));
+                    out.message = Some(message);
                 }
-                out.message = Some(message);
-                out.export_message = Some(format!(
-                    "已生成剪映草稿「{}」\n{}\n{}",
-                    result.draft_name,
-                    target.display(),
-                    install_message
-                ));
+                #[cfg(not(target_os = "android"))]
+                {
+                    let folder = download_dir();
+                    std::fs::create_dir_all(&folder)
+                        .map_err(|error| format!("创建下载目录失败：{error}"))?;
+                    let filename =
+                        safe_download_filename(&result.export.filename, &result.export.id);
+                    let target = folder.join(filename);
+                    std::fs::write(&target, &bytes)
+                        .map_err(|error| format!("保存剪映草稿包失败：{error}"))?;
+                    let install_result = if let Some(draft_dir) = result
+                        .draft_dir
+                        .as_deref()
+                        .map(std::path::Path::new)
+                        .filter(|path| path.is_dir())
+                    {
+                        crate::jianying_launcher::install_and_launch(draft_dir, &result.draft_name)
+                    } else {
+                        match crate::jianying_launcher::extract_draft_zip(&bytes, &result.export.id)
+                        {
+                            Ok(extracted) => crate::jianying_launcher::install_and_launch(
+                                extracted.draft_dir(),
+                                &result.draft_name,
+                            ),
+                            Err(error) => Err(error),
+                        }
+                    };
+                    let install_message = match install_result {
+                        Ok(message) => message,
+                        Err(error) => format!("未自动装入剪映：{error}"),
+                    };
+                    let mut message = format!(
+                        "剪映草稿「{}」已保存到 {}（{} 段 / {:.1}s）",
+                        result.draft_name,
+                        target.display(),
+                        result.clip_count,
+                        result.duration_ms as f64 / 1000.0
+                    );
+                    message.push('；');
+                    message.push_str(&install_message);
+                    if !result.warnings.is_empty() {
+                        message.push('；');
+                        message.push_str(&result.warnings.join("；"));
+                    }
+                    out.message = Some(message);
+                    out.export_message = Some(format!(
+                        "已生成剪映草稿「{}」\n{}\n{}",
+                        result.draft_name,
+                        target.display(),
+                        install_message
+                    ));
+                }
             }
             Action::BatchExport { project_ids } => {
                 self.post_data_with_timeout::<serde_json::Value>(
@@ -1522,6 +1651,31 @@ impl Client {
             Action::RevealExportFile { path } => {
                 crate::system_files::reveal_file(std::path::Path::new(path))?;
                 out.message = Some("已在文件管理器中定位文件".into());
+            }
+            Action::DownloadAsset {
+                asset_id,
+                filename,
+                kind,
+            } => {
+                let name = safe_download_filename(&filename, &asset_id);
+                let bytes = self.get_bytes_with_timeout(
+                    &format!("/api/v1/assets/{}/file", q(&asset_id)),
+                    Some(EXPORT_TIMEOUT),
+                )?;
+                let saved = save_download_bytes(&name, &bytes, download_mime(&name, &kind))?;
+                out.message = Some(saved);
+            }
+            Action::DownloadExport {
+                export_id,
+                filename,
+            } => {
+                let name = safe_download_filename(&filename, &export_id);
+                let bytes = self.get_bytes_with_timeout(
+                    &format!("/api/v1/exports/{}/file", q(&export_id)),
+                    Some(EXPORT_TIMEOUT),
+                )?;
+                let saved = save_download_bytes(&name, &bytes, download_mime(&name, ""))?;
+                out.message = Some(saved);
             }
             Action::CreatePack { project_id } => {
                 self.post_data_with_timeout::<Pack>(
@@ -1859,13 +2013,15 @@ impl Client {
                     .unwrap_or("");
                 out.message = Some(if started {
                     if version.is_empty() {
-                        "安装程序已启动，应用即将退出并安装".into()
+                        "正在安装：安装程序已启动，应用即将退出".into()
                     } else {
-                        format!("已启动 v{version} 安装程序，应用即将退出并安装")
+                        format!("正在安装 v{version}：安装程序已启动，应用即将退出")
                     }
                 } else {
                     "更新包已下载并校验".into()
                 });
+                out.update_install_target = Some("desktop".into());
+                out.update_install_started = started;
             }
             Action::ApplyMobileUpdate => {
                 let payload = self.request_with_timeout(
@@ -1930,8 +2086,10 @@ impl Client {
                         match crate::system_files::install_verified_apk(&path) {
                             Ok(()) => {
                                 out.message = Some(format!(
-                                    "已通过桌面端证书校验，正在安装移动端 v{display_version}"
+                                    "正在安装移动端 v{display_version}：已通过桌面端证书校验"
                                 ));
+                                out.update_install_target = Some("mobile".into());
+                                out.update_install_started = true;
                             }
                             Err(error) => {
                                 out.message = Some(mobile_update_browser_fallback(
@@ -2293,10 +2451,12 @@ impl Client {
                     &format!("/api/v1/projects/{project_id}/adobe/fla"),
                     serde_json::json!({ "branch_id": branch_id, "filename": filename }),
                 )?;
-                out.message = Some(format!(
-                    "已导出 FLA：{}（{}）",
-                    res.filename, res.size_bytes
-                ));
+                let message = self.append_android_export_download(
+                    format!("已导出 FLA：{}（{}）", res.filename, res.size_bytes),
+                    &res.asset_id,
+                    &res.filename,
+                )?;
+                out.message = Some(message);
             }
             Action::AdobeExportPremiere {
                 project_id,
@@ -2306,10 +2466,15 @@ impl Client {
                     &format!("/api/v1/projects/{project_id}/adobe/premiere"),
                     serde_json::json!({ "branch_id": branch_id }),
                 )?;
-                out.message = Some(format!(
-                    "已导出 Premiere 交换包：{}（{}）",
-                    res.filename, res.size_bytes
-                ));
+                let message = self.append_android_export_download(
+                    format!(
+                        "已导出 Premiere 交换包：{}（{}）",
+                        res.filename, res.size_bytes
+                    ),
+                    &res.asset_id,
+                    &res.filename,
+                )?;
+                out.message = Some(message);
             }
             Action::SavePhotoAsset {
                 project_id,
@@ -2330,7 +2495,16 @@ impl Client {
                 ) {
                     out.created_asset_id = Some(asset.id);
                 }
-                out.message = Some("已导出为新素材".into());
+                #[cfg(target_os = "android")]
+                {
+                    let name = safe_download_filename(&filename, "photo");
+                    let saved = save_download_bytes(&name, &png, "image/png")?;
+                    out.message = Some(format!("已导出为新素材，{saved}"));
+                }
+                #[cfg(not(target_os = "android"))]
+                {
+                    out.message = Some("已导出为新素材".into());
+                }
             }
             Action::SavePhotoPsd {
                 project_id,
@@ -2348,13 +2522,19 @@ impl Client {
                         "layers": layers,
                     }),
                 )?;
-                out.message = Some(format!("已保存 PSD：{}", res.filename));
+                let message = self.append_android_export_download(
+                    format!("已保存 PSD：{}", res.filename),
+                    &res.asset_id,
+                    &res.filename,
+                )?;
+                out.message = Some(message);
             }
         }
         Ok(out)
     }
 }
 
+#[cfg(not(target_os = "android"))]
 fn download_dir() -> std::path::PathBuf {
     if let Ok(dir) = std::env::var("SDW_DOWNLOAD_DIR")
         && !dir.trim().is_empty()
@@ -2370,6 +2550,86 @@ fn download_dir() -> std::path::PathBuf {
         return std::path::PathBuf::from(home).join("Downloads");
     }
     std::env::temp_dir().join("SDWorkflow-downloads")
+}
+
+#[cfg(target_os = "android")]
+fn save_download_bytes(name: &str, bytes: &[u8], mime: &str) -> Result<String, String> {
+    let root = rune::android::cache_dir()
+        .ok_or_else(|| "Android 缓存目录尚未就绪".to_string())?
+        .join("download-cache");
+    std::fs::create_dir_all(&root).map_err(|error| format!("创建下载缓存目录失败：{error}"))?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.as_nanos())
+        .unwrap_or(0);
+    let temporary = root.join(format!("{stamp}-{name}"));
+    std::fs::write(&temporary, bytes).map_err(|error| format!("写入下载缓存失败：{error}"))?;
+    let result = rune::android::save_download(&temporary.to_string_lossy(), name, mime);
+    let _ = std::fs::remove_file(&temporary);
+    result.map_err(|error| format!("保存到手机失败：{error}"))?;
+    Ok(format!("已下载到手机：Download/SDWorkflow/{name}"))
+}
+
+#[cfg(not(target_os = "android"))]
+fn save_download_bytes(name: &str, bytes: &[u8], _mime: &str) -> Result<String, String> {
+    let folder = download_dir();
+    std::fs::create_dir_all(&folder).map_err(|error| format!("创建下载目录失败：{error}"))?;
+    let target = unique_download_target(&folder, name);
+    std::fs::write(&target, bytes).map_err(|error| format!("保存下载文件失败：{error}"))?;
+    Ok(format!("已下载到：{}", target.display()))
+}
+
+#[cfg(not(target_os = "android"))]
+fn unique_download_target(folder: &std::path::Path, name: &str) -> PathBuf {
+    let initial = folder.join(name);
+    if !initial.exists() {
+        return initial;
+    }
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => (stem, format!(".{ext}")),
+        _ => (name, String::new()),
+    };
+    let mut index = 1;
+    loop {
+        let candidate = folder.join(format!("{stem} ({index}){ext}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+        index += 1;
+    }
+}
+
+fn download_mime(filename: &str, kind: &str) -> &'static str {
+    let ext = filename
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        "tif" | "tiff" => "image/tiff",
+        "mp4" | "m4v" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "mkv" => "video/x-matroska",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "m4a" | "aac" => "audio/mp4",
+        "flac" => "audio/flac",
+        "zip" => "application/zip",
+        "psd" => "image/vnd.adobe.photoshop",
+        "json" => "application/json",
+        "txt" => "text/plain",
+        _ => match kind {
+            "image" => "image/*",
+            "video" => "video/*",
+            "audio" => "audio/*",
+            _ => "application/octet-stream",
+        },
+    }
 }
 
 fn mobile_update_cache_path(version: &str) -> Result<PathBuf, String> {
@@ -2401,15 +2661,23 @@ fn mobile_update_browser_fallback(
     ))
 }
 
-fn safe_download_name(filename: &str, id: &str) -> String {
-    let cleaned: String = filename
+fn safe_download_filename(filename: &str, fallback_id: &str) -> String {
+    let base = filename
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(filename)
+        .trim();
+    let cleaned: String = base
         .chars()
-        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_'))
+        .filter(|ch| {
+            !ch.is_control() && !matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        })
         .collect();
-    if cleaned.is_empty() || cleaned.starts_with('.') {
-        format!("{id}.zip")
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        format!("{fallback_id}.bin")
     } else {
-        cleaned
+        trimmed.chars().take(140).collect()
     }
 }
 
@@ -2715,6 +2983,76 @@ mod tests {
                 .as_deref()
                 .is_some_and(|msg| msg.contains("2.1.0") && msg.contains("安装程序"))
         );
+        assert!(out.update_install_started);
+        assert_eq!(out.update_install_target.as_deref(), Some("desktop"));
+        server.join().expect("server");
+    }
+
+    #[test]
+    fn snapshot_loads_provider_catalog_for_review_and_jobs_tabs() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let stop = Arc::new(AtomicBool::new(false));
+        let catalog_hits = Arc::new(AtomicUsize::new(0));
+        let stop_server = Arc::clone(&stop);
+        let hits = Arc::clone(&catalog_hits);
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop_server.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(mut stream) = stream else { break };
+                let mut buf = [0u8; 4096];
+                let read = stream.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..read]);
+                let body = if request.starts_with("GET /api/v1/health ") {
+                    r#"{"data":{"status":"ok","version":"2.0.0","schema_version":27,"stage":"idle"}}"#
+                        .to_string()
+                } else if request.starts_with("GET /api/v1/providers/catalog ") {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    r#"{"data":{"providers":[{"id":"ark","name":"火山方舟","models":[{"id":"doubao-seedream-5-0-pro-260628","model_type":"image"}]}]}}"#
+                        .to_string()
+                } else {
+                    r#"{"data":[]}"#.to_string()
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.flush();
+            }
+        });
+
+        let client = Client::new(format!("http://{addr}"), None);
+        for tab in ["review", "jobs"] {
+            let req = FetchRequest {
+                tab: tab.into(),
+                project_id: None,
+                platform_id: None,
+                agent_session_id: None,
+                config_cat: "models".into(),
+                workflow_id: None,
+                library_global: false,
+            };
+            let snap = client.load_snapshot(&req).expect("snapshot");
+            let catalog = snap
+                .provider_catalog
+                .unwrap_or_else(|| panic!("{tab} 快照应包含供应商模型目录"));
+            let model = &catalog.providers[0].models[0];
+            assert_eq!(model.id, "doubao-seedream-5-0-pro-260628");
+            assert_eq!(model.model_type, "image");
+        }
+        assert_eq!(catalog_hits.load(Ordering::SeqCst), 2);
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = std::net::TcpStream::connect(addr);
         server.join().expect("server");
     }
 

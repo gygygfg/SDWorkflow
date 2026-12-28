@@ -1,7 +1,10 @@
 package com.sdworkflow.app
 
+import android.Manifest
+import android.app.NotificationManager
 import android.content.Intent
 import android.content.SharedPreferences
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.net.Uri
 import android.os.Build
@@ -22,6 +25,7 @@ import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import androidx.activity.ComponentActivity
 import androidx.activity.result.ActivityResultLauncher
+import androidx.activity.result.contract.ActivityResultContracts
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import computer.iroh.IrohAndroid
@@ -59,6 +63,7 @@ class MainActivity : ComponentActivity() {
     private val keyTicket = "ticket"
     private val keyPublicUrl = "public_url"
     private val keySavedRune = "rune_saved_state"
+    private val keyNotificationPrompted = "notification_prompted"
     private val nativeLibrary = "sdw_android"
 
     // 真机验收脚本（scripts/android/acceptance.sh）用 logcat 等这些标记：
@@ -79,8 +84,12 @@ class MainActivity : ComponentActivity() {
     private var activityResumed = false
     private var backCallback: Any? = null
     private var backGestureInterceptEnabled = false
+    private var pendingNotificationIntent: Intent? = null
+    private var pendingNotificationRecreated = false
+    private var suppressTaskWatchOnPause = false
     private val pairScanner: ActivityResultLauncher<ScanOptions> =
         registerForActivityResult(ScanContract()) { result ->
+            suppressTaskWatchOnPause = false
             val contents = result.contents
             if (contents.isNullOrBlank()) {
                 showSetup("已取消扫码")
@@ -88,12 +97,19 @@ class MainActivity : ComponentActivity() {
                 handlePairingQr(contents)
             }
         }
+    private val notificationPermissionLauncher: ActivityResultLauncher<String> =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            suppressTaskWatchOnPause = false
+            Log.i(tag, "notification_permission granted=$granted")
+        }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         IrohAndroid.installAndroidContext(applicationContext)
         configureSetupWindow()
         setContentView(R.layout.activity_main)
+        pendingNotificationIntent = intent?.let { Intent(it) }
+        pendingNotificationRecreated = savedInstanceState != null
         Log.i(tag, "onCreate server_url=${intent?.getStringExtra("server_url")}")
 
         setupPanel = findViewById(R.id.setup_panel)
@@ -154,8 +170,10 @@ class MainActivity : ComponentActivity() {
             .setBeepEnabled(false)
             .setOrientationLocked(false)
             .setBarcodeImageEnabled(false)
+        suppressTaskWatchOnPause = true
         runCatching { pairScanner.launch(options) }
             .onFailure {
+                suppressTaskWatchOnPause = false
                 Log.i(tag, "qr_scan_open_failed ${it.message}")
                 showSetup("无法打开扫码：${it.message}")
             }
@@ -188,6 +206,12 @@ class MainActivity : ComponentActivity() {
             urlInput.setText(fromIntent)
             connect(fromIntent, intent.getStringExtra("pair_code").orEmpty())
         } else {
+            if (runeView != null) {
+                handleNotificationIntent(intent, false)
+            } else {
+                pendingNotificationIntent = Intent(intent)
+                pendingNotificationRecreated = false
+            }
             runeView?.let {
                 it.handleViewIntent(intent)
                 it.handleShareIntent(intent)
@@ -547,6 +571,9 @@ class MainActivity : ComponentActivity() {
         }
         view.autoRegisterMemoryCallbacks = false
         view.installPackageHandler = { path -> UpdateInstaller.install(this, path) }
+        view.saveDownloadHandler = { sourcePath, displayName, mimeType ->
+            DownloadStore.saveToDownloads(this, sourcePath, displayName, mimeType)
+        }
         view.layoutParams = android.view.ViewGroup.LayoutParams(
             android.view.ViewGroup.LayoutParams.MATCH_PARENT,
             android.view.ViewGroup.LayoutParams.MATCH_PARENT,
@@ -559,7 +586,84 @@ class MainActivity : ComponentActivity() {
         view.requestFocus()
         if (activityStarted) view.onStart()
         if (activityResumed) view.onResume()
+        runCatching {
+            TaskNotifications.nativeSetAppDirs(filesDir.absolutePath, cacheDir.absolutePath)
+            TaskNotifications.nativeInit(this, R.drawable.ic_notification)
+            TaskNotifications.ensureChineseChannels(this)
+        }.onFailure {
+            Log.i(tag, "notification_init_failed ${it.message}")
+        }
+        pendingNotificationIntent?.let { pending ->
+            pendingNotificationIntent = null
+            val recreated = pendingNotificationRecreated
+            pendingNotificationRecreated = false
+            handleNotificationIntent(pending, recreated)
+        }
+        mainHandler.post { ensureNotificationPermission() }
         Log.i(tag, "rune_ready base=$base")
+    }
+
+    private fun handleNotificationIntent(intent: Intent, recreated: Boolean) {
+        if (runeView == null) return
+        val handled = runCatching {
+            TaskNotifications.nativeHandleIntent(this, intent, recreated)
+        }.getOrElse {
+            Log.i(tag, "notification_intent_error ${it.message}")
+            false
+        }
+        Log.i(tag, "notification_intent handled=$handled recreated=$recreated")
+    }
+
+    private fun ensureNotificationPermission() {
+        if (Build.VERSION.SDK_INT < 33) return
+        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) {
+            return
+        }
+        val prefs = getSharedPreferences(prefsName, MODE_PRIVATE)
+        if (prefs.getBoolean(keyNotificationPrompted, false)) return
+        prefs.edit().putBoolean(keyNotificationPrompted, true).apply()
+        suppressTaskWatchOnPause = true
+        runCatching {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            Log.i(tag, "notification_permission_request")
+        }.onFailure {
+            suppressTaskWatchOnPause = false
+            Log.i(tag, "notification_permission_request_failed ${it.message}")
+        }
+    }
+
+    private fun canPostNotifications(): Boolean {
+        if (
+            Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
+                PackageManager.PERMISSION_GRANTED
+        ) {
+            return false
+        }
+        val manager = getSystemService(NotificationManager::class.java) ?: return false
+        return manager.areNotificationsEnabled()
+    }
+
+    private fun startTaskWatchService() {
+        if (runeView == null) return
+        if (!canPostNotifications()) {
+            Log.i(tag, "task_watch_skip notifications_disabled")
+            return
+        }
+        runCatching {
+            TaskWatchService.requestStart(this)
+            Log.i(tag, "task_watch_start")
+        }.onFailure {
+            Log.i(tag, "task_watch_start_failed ${it.message}")
+            runCatching { TaskNotifications.nativeSetBackgroundWatch(true) }
+        }
+    }
+
+    private fun stopTaskWatchService() {
+        TaskWatchService.requestStop(this)
+        if (runeView != null) {
+            runCatching { TaskNotifications.nativeSetBackgroundWatch(false) }
+        }
     }
 
     private fun destroyRuneView() {
@@ -569,6 +673,7 @@ class MainActivity : ComponentActivity() {
         backGestureInterceptEnabled = false
         view.onBackGestureInterceptChanged = null
         view.installPackageHandler = null
+        view.saveDownloadHandler = null
         runePanel.removeView(view)
         view.onDestroy()
     }
@@ -718,11 +823,14 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         activityResumed = true
         runeView?.onResume()
+        stopTaskWatchService()
+        UpdateInstaller.resumePending(this)
     }
 
     override fun onPause() {
         runeView?.onPause()
         activityResumed = false
+        if (!isFinishing && !suppressTaskWatchOnPause) startTaskWatchService()
         super.onPause()
     }
 
@@ -753,6 +861,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         mainHandler.removeCallbacksAndMessages(null)
+        stopTaskWatchService()
         scope.cancel()
         p2p?.close()
         p2p = null

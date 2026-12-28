@@ -2,8 +2,8 @@ use serde::{Deserialize, Serialize};
 
 use sdw_domain::ids::{CharacterId, ProjectId};
 use sdw_domain::prompt::{
-    PromptCharacter, PromptDialogue, PromptLanguage, PromptPlan, PromptProvider, PromptRequest,
-    PromptSectionKey,
+    PromptCharacter, PromptDialogue, PromptLanguage, PromptPlan, PromptProvider, PromptReference,
+    PromptRequest, PromptSectionKey,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -24,6 +24,24 @@ pub struct CompilePromptRequest {
     #[serde(default)]
     pub style: String,
     #[serde(default)]
+    pub shot_id: String,
+    #[serde(default, alias = "ep")]
+    pub episode: Option<u32>,
+    #[serde(default)]
+    pub scene_id: String,
+    #[serde(default)]
+    pub shot_size: String,
+    #[serde(default)]
+    pub camera_move: String,
+    #[serde(default)]
+    pub emotion: String,
+    #[serde(default)]
+    pub transition: String,
+    #[serde(default)]
+    pub shot_context: String,
+    #[serde(default)]
+    pub references: Vec<PromptReference>,
+    #[serde(default)]
     pub characters: Vec<PromptCharacter>,
     #[serde(default)]
     pub dialogue: Vec<PromptDialogue>,
@@ -33,6 +51,8 @@ pub struct CompilePromptRequest {
     pub duration_ms: Option<u64>,
     #[serde(default)]
     pub aspect_ratio: String,
+    #[serde(default)]
+    pub post_tts: bool,
     #[serde(default)]
     pub max_chars: Option<usize>,
     /// 使用角色卡时的工程；`character_ids` 非空时必须提供。
@@ -58,11 +78,21 @@ impl From<CompilePromptRequest> for PromptRequest {
             mood: value.mood,
             location: value.location,
             style: value.style,
+            shot_id: value.shot_id,
+            episode: value.episode,
+            scene_id: value.scene_id,
+            shot_size: value.shot_size,
+            camera_move: value.camera_move,
+            emotion: value.emotion,
+            transition: value.transition,
+            shot_context: value.shot_context,
+            references: value.references,
             characters: value.characters,
             dialogue: value.dialogue,
             negative: value.negative,
             duration_ms: value.duration_ms,
             aspect_ratio: value.aspect_ratio,
+            post_tts: value.post_tts,
             max_chars: value.max_chars,
             project: None,
         }

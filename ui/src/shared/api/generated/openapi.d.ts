@@ -3051,24 +3051,35 @@ export interface components {
             action?: string;
             aspect_ratio?: string;
             camera?: string;
+            camera_move?: string;
             /** @description 角色卡 id：服务端展开成 `characters` 里的外貌/服装/一致性字段。 */
             character_ids?: components["schemas"]["CharacterId"][];
             characters?: components["schemas"]["PromptCharacter"][];
             dialogue?: components["schemas"]["PromptDialogue"][];
             /** Format: int64 */
             duration_ms?: number | null;
+            emotion?: string;
+            /** Format: int32 */
+            episode?: number | null;
             language: components["schemas"]["PromptLanguage"];
             lighting?: string;
             location?: string;
             max_chars?: number | null;
             mood?: string;
             negative?: string[];
+            post_tts?: boolean;
             project_id?: null | components["schemas"]["ProjectId"];
             provider: components["schemas"]["PromptProvider"];
+            references?: components["schemas"]["PromptReference"][];
+            scene_id?: string;
+            shot_context?: string;
+            shot_id?: string;
+            shot_size?: string;
             style?: string;
             /** @description 风格卡 id：服务端把 image_prompt 追加到 style，并把 negative 合并进负面词。 */
             style_id?: string | null;
             subject: string;
+            transition?: string;
         };
         CompleteJobRequest: {
             output?: Record<string, never>;
@@ -3877,6 +3888,10 @@ export interface components {
             appearance?: string;
             consistency?: string;
             name: string;
+            /** @description 角色专属禁止项，编译时并入负面词，避免不同角色串脸/串服装。 */
+            negative?: string;
+            /** @description 该角色绑定的参考图编号（如 `图2`、`图3`），与请求里实际发送的参考图顺序一致。 */
+            reference_labels?: string[];
             turnaround_asset_ids?: components["schemas"]["AssetId"][];
             wardrobe?: string;
         };
@@ -3897,6 +3912,14 @@ export interface components {
         };
         /** @enum {string} */
         PromptProvider: "h3_local" | "comfy" | "seedance" | "generic";
+        PromptReference: {
+            /** @description 可选的简短说明（角色名、场景名等），帮助模型知道每张图的用途。 */
+            description?: string;
+            /** @description 画面提示词里的编号，如 `图1` / `图2`。 */
+            label?: string;
+            /** @description 参考素材承担的职责：base / character_turnaround / character_reference / scene / prop / style / reference。 */
+            role?: string;
+        };
         PromptRefineResponse: {
             /** Format: int64 */
             completion_tokens: number;
@@ -3916,7 +3939,7 @@ export interface components {
             round: number;
         };
         /** @enum {string} */
-        PromptSectionKey: "subject" | "action" | "creative" | "location" | "scene" | "lighting" | "camera" | "mood" | "style" | "characters" | "dialogue" | "audio" | "constraints" | "quality";
+        PromptSectionKey: "subject" | "action" | "creative" | "shot" | "location" | "scene" | "lighting" | "camera" | "mood" | "style" | "characters" | "references" | "dialogue" | "audio" | "constraints" | "parameters" | "quality";
         PromptSectionResponse: {
             key: components["schemas"]["PromptSectionKey"];
             text: string;
@@ -4580,9 +4603,49 @@ export interface components {
             /** Format: int64 */
             unsettled_calls: number;
         };
+        /** @enum {string} */
+        VideoMotionHintResponse: "insufficient_samples" | "frozen" | "global_shift" | "moving";
+        VideoShotEvidenceResponse: {
+            /**
+             * Format: double
+             * @description 相邻帧中变化超过阈值的像素比例，范围 0–1。
+             */
+            changed_pixel_ratio: number;
+            /**
+             * Format: double
+             * @description 相邻帧几乎不变的帧对比例，范围 0–1。
+             */
+            freeze_ratio: number;
+            /**
+             * Format: double
+             * @description 全局平移速率，按画面宽度/高度的百分比每秒计；符号表示方向。
+             */
+            global_shift_x_pct_per_s: number;
+            /** Format: double */
+            global_shift_y_pct_per_s: number;
+            /**
+             * Format: double
+             * @description 相邻帧平均绝对亮度差，范围 0–255。
+             */
+            mean_frame_diff: number;
+            /**
+             * Format: double
+             * @description 抽样帧平均亮度，范围 0–255。
+             */
+            mean_luma: number;
+            motion_hint: components["schemas"]["VideoMotionHintResponse"];
+            /** Format: double */
+            sample_interval_s: number;
+            /**
+             * Format: int32
+             * @description 进入统计的灰度抽样帧数量。
+             */
+            sampled_frames: number;
+        };
         VideoShotResponse: {
             /** Format: double */
             end_s: number;
+            evidence?: null | components["schemas"]["VideoShotEvidenceResponse"];
             /** Format: double */
             start_s: number;
         };
@@ -4590,6 +4653,7 @@ export interface components {
             asset_id: components["schemas"]["AssetId"];
             /** Format: double */
             duration_s: number;
+            evidence_error?: string | null;
             shots: components["schemas"]["VideoShotResponse"][];
         };
         /** @description 作品指标。缺的字段保持 `None`；平台没给就是没给。 */

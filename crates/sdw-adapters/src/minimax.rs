@@ -24,6 +24,8 @@ use sdw_app::ports::{
 };
 use sdw_domain::job::JobKind;
 
+use crate::reference_images;
+
 pub struct MiniMaxGateway {
     http: reqwest::Client,
 }
@@ -119,12 +121,23 @@ impl MiniMaxGateway {
                 "role": "first_frame"
             }));
         }
+        let has_frame = content.len() > 1;
         if let Some(url) = option_string(route, request, "last_frame_image") {
             content.push(json!({
                 "type": "image_url",
                 "image_url": { "url": url },
                 "role": "last_frame"
             }));
+        }
+        // H3 多模态参考图：与首尾帧模式互斥，执行器已保证二者不会同时出现。
+        if !has_frame {
+            for reference in reference_images(&request.options).into_iter().take(9) {
+                content.push(json!({
+                    "type": "image_url",
+                    "image_url": { "url": reference.image_url },
+                    "role": "reference_image"
+                }));
+            }
         }
         let generate_audio = option_bool(route, request, "generate_audio").unwrap_or(true);
         let mut body = json!({
@@ -140,9 +153,13 @@ impl MiniMaxGateway {
         });
         // 官方 v2 schema 仅 H3-Max 支持 extra.prompt_expansion_mode；其他模型不传。
         if route.model.to_ascii_lowercase().contains("h3-max") {
-            if let Some(mode) = option_string(route, request, "prompt_expansion_mode")
+            let mode = option_string(route, request, "prompt_expansion_mode")
                 .filter(|mode| matches!(mode.as_str(), "disabled" | "balanced" | "quality"))
-            {
+                .or_else(|| {
+                    option_bool(route, request, "prompt_extend")
+                        .map(|enabled| if enabled { "balanced" } else { "disabled" }.to_string())
+                });
+            if let Some(mode) = mode {
                 body["extra"] = json!({ "prompt_expansion_mode": mode });
             }
         }
@@ -182,8 +199,10 @@ impl MiniMaxGateway {
                 .or_else(|| option_bool(route, request, "watermark"))
                 .unwrap_or(false)
         });
+        let prompt_optimizer = option_bool(route, request, "prompt_optimizer")
+            .or_else(|| option_bool(route, request, "prompt_extend"));
         if is_hailuo_02 || is_hailuo_23 {
-            if let Some(value) = option_bool(route, request, "prompt_optimizer") {
+            if let Some(value) = prompt_optimizer {
                 body["prompt_optimizer"] = json!(value);
             }
             if is_hailuo_23 {
@@ -191,7 +210,7 @@ impl MiniMaxGateway {
                     body["fast_pretreatment"] = json!(value);
                 }
             }
-        } else if let Some(value) = option_bool(route, request, "prompt_optimizer") {
+        } else if let Some(value) = prompt_optimizer {
             body["prompt_optimizer"] = json!(value);
         }
         if let Some(url) = first_frame(route, request) {
@@ -672,14 +691,26 @@ impl MiniMaxGateway {
         request: &MediaRequest,
     ) -> Result<GeneratedMedia, GatewayError> {
         Self::ensure_image_model(route)?;
-        let body = Self::image_request_body(
+        let refs = reference_images(&request.options);
+        let edit = !refs.is_empty();
+        let mut body = Self::image_request_body(
             route,
             &request.prompt,
             request.width,
             request.height,
             &request.options,
-            false,
+            edit,
         );
+        if edit {
+            body["images"] = json!(refs
+                .into_iter()
+                .take(16)
+                .map(|reference| json!({ "image_url": reference.image_url }))
+                .collect::<Vec<_>>());
+            return self
+                .request_h3_image(route, "/v1/images/edits", &body)
+                .await;
+        }
         self.request_h3_image(route, "/v1/images/generations", &body)
             .await
     }
@@ -702,7 +733,15 @@ impl MiniMaxGateway {
             ));
         }
         let encoded = base64::engine::general_purpose::STANDARD.encode(&request.bytes);
-        let image_url = format!("data:{};base64,{encoded}", request.mime);
+        let base_image_url = format!("data:{};base64,{encoded}", request.mime);
+        let mut urls: Vec<String> = reference_images(&request.options)
+            .into_iter()
+            .take(16)
+            .map(|reference| reference.image_url)
+            .collect();
+        if urls.is_empty() {
+            urls.push(base_image_url);
+        }
         let mut body = Self::image_request_body(
             route,
             &request.prompt,
@@ -711,7 +750,10 @@ impl MiniMaxGateway {
             &request.options,
             true,
         );
-        body["images"] = json!([{ "image_url": image_url }]);
+        body["images"] = json!(urls
+            .into_iter()
+            .map(|image_url| json!({ "image_url": image_url }))
+            .collect::<Vec<_>>());
         self.request_h3_image(route, "/v1/images/edits", &body)
             .await
     }
@@ -1577,5 +1619,70 @@ mod tests {
         v1_route.options = json!({"resolution": "512P"});
         let (body, _) = MiniMaxGateway::v1_request_body(&v1_route, &request(1280, 720, 6.0));
         assert_eq!(body["resolution"], "512P");
+    }
+    #[tokio::test]
+    async fn h3_video_reference_images_and_post_tts_are_mapped() {
+        let mut route = route("http://127.0.0.1:1", "SDW_TEST_MINIMAX_KEY_REF");
+        route.model = "MiniMax-H3".into();
+        let mut req = request(720, 1280, 5.0);
+        req.options = json!({
+            "generate_audio": false,
+            "reference_images": [
+                {"label": "图1", "role": "character_reference", "image_url": "data:image/png;base64,QQ=="},
+                {"label": "图2", "role": "scene", "image_url": "data:image/png;base64,Qg=="}
+            ]
+        });
+        let body = MiniMaxGateway::v2_request_body(&route, &req).await;
+        assert_eq!(body["generate_audio"], false);
+        let content = body["content"].as_array().unwrap();
+        assert_eq!(content.len(), 3);
+        assert_eq!(content[1]["role"], "reference_image");
+        assert_eq!(content[2]["image_url"]["url"], "data:image/png;base64,Qg==");
+    }
+
+    #[test]
+    fn hailuo_prompt_extend_false_disables_prompt_optimizer() {
+        let mut route = route("http://127.0.0.1:1", "SDW_TEST_MINIMAX_KEY_OPT");
+        route.model = "MiniMax-Hailuo-2.3-Fast".into();
+        route.options = json!({"call_method": "minimax_video_v1"});
+        let mut req = request(1280, 720, 6.0);
+        req.options = json!({"prompt_extend": false});
+        let (body, _) = MiniMaxGateway::v1_request_body(&route, &req);
+        assert_eq!(body["prompt_optimizer"], false);
+    }
+
+    #[tokio::test]
+    async fn h3_image_edit_sends_all_reference_images() {
+        std::env::set_var("SDW_TEST_MINIMAX_KEY_IMG_MULTI", "sk-test");
+        let (base, mock) = image_server().await;
+        let route = {
+            let mut route = route(&base, "SDW_TEST_MINIMAX_KEY_IMG_MULTI");
+            route.model = "MiniMax-H3-Image".into();
+            route
+        };
+        let request = ImageEditRequest {
+            bytes: b"base".to_vec(),
+            mime: "image/png".into(),
+            mask: None,
+            prompt: "图1和图2的角色换到图3场景".into(),
+            width: 1024,
+            height: 1024,
+            options: json!({
+                "reference_images": [
+                    {"label": "图1", "role": "base", "image_url": "data:image/png;base64,YmFzZQ=="},
+                    {"label": "图2", "role": "character_reference", "image_url": "data:image/png;base64,cmVm"},
+                    {"label": "图3", "role": "scene", "image_url": "data:image/png;base64,c2NlbmU="}
+                ]
+            }),
+        };
+        MiniMaxGateway::new()
+            .edit_image(&route, &request)
+            .await
+            .unwrap();
+        let submitted = mock.submitted.lock().unwrap();
+        let images = submitted[0]["images"].as_array().unwrap();
+        assert_eq!(images.len(), 3);
+        assert_eq!(images[1]["image_url"], "data:image/png;base64,cmVm");
+        assert_eq!(images[2]["image_url"], "data:image/png;base64,c2NlbmU=");
     }
 }

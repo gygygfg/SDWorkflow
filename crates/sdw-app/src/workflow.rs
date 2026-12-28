@@ -1160,6 +1160,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn builtin_production_workflows_render_inputs_and_wire_media() {
+        let executor = Arc::new(Executor::default());
+        let (service, project_id, _workflows, _runs) = service(executor.clone());
+        let service = service.with_builtins(Arc::new(BuiltinLibrary::load().unwrap()));
+        let cases = [
+            (
+                "01900000-0000-7000-8000-000000000104",
+                json!({
+                    "asset_id": Uuid::new_v4().to_string(),
+                    "goal": "忠实复刻"
+                }),
+                2,
+            ),
+            (
+                "01900000-0000-7000-8000-000000000105",
+                json!({
+                    "script": "雨夜里，女主发现旧怀表仍在倒计时。",
+                    "target_duration": 15
+                }),
+                3,
+            ),
+            (
+                "01900000-0000-7000-8000-000000000106",
+                json!({"topic": "雨夜归还旧怀表"}),
+                4,
+            ),
+            (
+                "01900000-0000-7000-8000-000000000107",
+                json!({
+                    "topic": "便携咖啡机真实使用体验",
+                    "product_asset_id": Uuid::new_v4().to_string()
+                }),
+                10,
+            ),
+            (
+                "01900000-0000-7000-8000-000000000108",
+                json!({"topic": "国风赛博少女雨夜出剑"}),
+                4,
+            ),
+        ];
+
+        for (workflow_id, input, expected_jobs) in cases {
+            let workflow_id = workflow_id.parse::<WorkflowId>().unwrap();
+            let before = executor.jobs.lock().unwrap().len();
+            let run = service
+                .start_run_in_project(workflow_id, Some(project_id), input)
+                .unwrap();
+            let run = service.run(run.id).await.unwrap();
+            assert_eq!(
+                run.state,
+                WorkflowRunState::Succeeded,
+                "内置工作流 {workflow_id} 执行失败: {:?}",
+                run.error
+            );
+            assert_eq!(
+                executor.jobs.lock().unwrap().len() - before,
+                expected_jobs,
+                "内置工作流 {workflow_id} 作业数不符"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn discussion_runs_participants_rounds_and_synthesis() {
         let executor = Arc::new(Executor::default());
         let (service, p, _workflows, _runs) = service(executor.clone());

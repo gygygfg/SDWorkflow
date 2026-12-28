@@ -19,7 +19,8 @@ Windows 单机 AI 短剧生产工具的 **v2 全量重写分支**。
 - 提示词编译：`PromptPlan` IR、provider renderer、确定性输出、前端预览；角色卡/20 张风格卡注入
 - 作业 worker：原子领取、执行器端口、成功/失败/取消回写；全局任务队列按工程分组 + 批量取消；默认不启用真实模型
 - 模型路由：配置优先级（默认 → 全局 → 工程）+ 供应商状态（key 只回显有无/打码前缀）+ 阿里百炼/火山引擎方舟/MiniMax/DeepSeek 四家供应商目录、自动拉取并缓存模型列表与类型/调用方式识别（供应商页模型列表默认折叠，不展示系统自动配置的文本/图片等角色卡片） + 内置 ComfyUI 工作流目录（v1 迁入）+ 本地 OpenAI-compatible text/image/video（同步 + 异步 Sora）/TTS/ASR 转写/字幕回填、VLM 视觉分析/视频逐镜头描述/图片局部重绘、素材源目录/搜索、3D 白模（含 AI 生成）+ ComfyUI workflow（image/video/audio）；云端作业/Agent 调用统一走花费与预算门禁
-- 本地模型部署：`config/models.lock.yaml` 清单；`sdwd models list/status/plan/install/verify`；ModelScope 优先 → hf-mirror 回落、`.part` 续传、size+sha256 校验、离线 `--file` 导入；HTTP 只读 `/api/v1/models` + 配置页只读面板
+- 生产配方库：从 `rea-video` 与 `opentv` 吸收证据优先拉片、11 类制作方式、短剧/漫剧/商业 UGC/反应节奏 SOP、镜头焦段、9:16 安全区、对白语速和时长审计；启动期校验 7 条配方并绑定 5 条内置 DAG 工作流，Agent 可用只读 `workspace action=production_playbook` 查询（见 [production-playbooks.md](docs/v2/production-playbooks.md)）
+- 本地模型部署：`config/models.lock.yaml` 清单；`sdwd models list/status/plan/install/verify`；ModelScope 优先 → hf-mirror 回落、`.part` 续传、size+sha256 校验、离线 `--file` 导入；HTTP 只读 `/api/v1/models` + 配置页只读面板；图生图默认 `models/image_edit` 走本地 ComfyUI `sd15_i2i`（`sd15-emaonly`），本地不可用时回退云端
 - 素材：上传/入库体检/缩略图、原文件名 `name` 标签、按名称/类型/审阅/体检/缺失搜索筛选、回收站/恢复/彻底删除（用户确认）；标签追加/移除（removed_at）、前端 chips
 - 审阅：通过/打回/修改写入 `review=...` 标签 + review_note 记录 + 批量审阅/汇总计数 + 前端操作
 - OpenAPI/TS 契约生成：Rust DTO → `/api/v1/openapi.json` → 前端类型别名，生成物 diff 门禁
@@ -41,7 +42,8 @@ Windows 单机 AI 短剧生产工具的 **v2 全量重写分支**。
   `Runtime` 与真实服务测试（`cargo test -p sdw-desktop`），见
   [docs/v2/rune-desktop.md](docs/v2/rune-desktop.md)
 - Android Rune 原生客户端：保留扫码/配对码/P2P/局域网连接，连接成功后直接进入共享 Rune 界面，
-  窄屏按安全区上下堆叠，视频预览走 Android MediaCodec，release 自签 APK
+  窄屏按安全区上下堆叠，视频预览走 Android MediaCodec，任务完成/失败/自动检查有系统通知
+  （后台用前台服务继续监听，点击通知跳转对应素材/任务），release 自签 APK
 - 手机配对：自签 CA 指纹二维码 + 一次性 6 位配对码（10 分钟、一次性、只留最近 5 个）、设备 token 只存 SHA-256、列表打码前缀、撤销立即 401；没有 CA 指纹时拒绝出码；P2P 仅如实返回未启用
 - 真机验收：Windows Rune 原生 UI（UIAutomation：九个工作台/Agent/托盘/单实例/关窗后台+再次打开恢复/缺省骨架/真实上传与拖放/签名校验/`SDW_TOKEN` 回环 Cookie/启动失败诊断/运行中覆盖安装/65MB 413/自动更新真实静默安装）、Android 模拟器/真机脚本（非法地址 + `ui_ready` + 截图）
 - Authenticode 签名流水线：`sign-pe.sh` + `SDW_CODESIGN_PFX`/`CERT+KEY`，拒绝 TLS 证书；测试自签名在 VM 里 `Get-AuthenticodeSignature = Valid`
@@ -104,6 +106,8 @@ npm run dev      # 开发页，/api 代理到 18765
 target/debug/sdwd models list --preset h3
 target/debug/sdwd models plan --preset h3
 target/debug/sdwd models install --preset h3
+target/debug/sdwd models install --id sd15-emaonly   # 图生图默认本地模型（sd15_i2i）
+target/debug/sdwd models install --id face-mediapipe # 本地改图人脸锁定检测（未装时自动退回普通改图）
 target/debug/sdwd models install --id h3-fl2va-int8 --file /data/weights/h3.safetensors
 target/debug/sdwd models verify
 target/debug/sdwd models status
@@ -183,6 +187,7 @@ powershell -ExecutionPolicy Bypass -File scripts\windows\acceptance.ps1
 - [API 契约](docs/v2/api.md)
 - [数据模型](docs/v2/data-model.md)
 - [算法重写清单](docs/v2/algorithms.md)
+- [生产配方库](docs/v2/production-playbooks.md)
 - [Adobe 工程（PS / PR / AN）](docs/v2/adobe.md)
 - [Windows/Android 打包](docs/v2/packaging.md)
 - [自动更新](docs/v2/updates.md)

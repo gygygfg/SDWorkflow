@@ -31,3 +31,6 @@ tiny-skia = "0.12"
 qrcode = { version = "0.14", default-features = false }
 zip.workspace = true
 uuid.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni-sys = "0.3"

@@ -148,6 +148,110 @@ fi
 
 OUT="$ROOT/dist/installers"
 mkdir -p "$ROOT/dist"
+
+# 串行化一键打包：避免两个打包进程并发时，后启动的一方清理掉前一方仍在使用的
+# `.installers-build.*` / `.stage.*` 目录，导致 cp 找不到输出目录。
+LOCK_FILE="$ROOT/dist/.build-installers.lock"
+LOCK_DIR="$ROOT/dist/.build-installers.lock.d"
+acquire_build_lock() {
+  if command -v flock >/dev/null 2>&1; then
+    exec 9>"$LOCK_FILE"
+    flock 9
+    return 0
+  fi
+  local holder=""
+  while ! mkdir "$LOCK_DIR" 2>/dev/null; do
+    holder=""
+    if [ -f "$LOCK_DIR/pid" ]; then
+      holder="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+    fi
+    if [ -n "$holder" ] && kill -0 "$holder" 2>/dev/null; then
+      echo "等待另一个打包进程（PID $holder）结束..."
+      sleep 2
+      continue
+    fi
+    rm -rf -- "$LOCK_DIR"
+  done
+  echo "$$" > "$LOCK_DIR/pid"
+}
+release_build_lock() {
+  if [ -n "${LOCK_DIR:-}" ] && [ -d "$LOCK_DIR" ] && [ -f "$LOCK_DIR/pid" ]; then
+    if [ "$(cat "$LOCK_DIR/pid" 2>/dev/null || true)" = "$$" ]; then
+      rm -rf -- "$LOCK_DIR"
+    fi
+  fi
+}
+acquire_build_lock
+
+# 清理上轮异常中断/超时留下的临时与半成品目录，避免 dist 越积越多。
+# 如果上一轮刚好在执行最终目录替换时被杀掉，dist/installers 可能不存在，
+# 这里优先把留下的上一版交付目录恢复出来，再清理其它残留。
+cleanup_stale_build_dirs() {
+  local restored=""
+  local removed=0
+  local dir
+  for dir in "$ROOT"/dist/.installers-prev.*; do
+    [ -d "$dir" ] || continue
+    if [ ! -e "$OUT" ] && [ -z "$restored" ]; then
+      restored="$dir"
+    else
+      rm -rf -- "$dir"
+      removed=$((removed + 1))
+    fi
+  done
+  if [ -n "$restored" ]; then
+    if mv -- "$restored" "$OUT"; then
+      echo "已恢复上轮未完成替换的交付目录：$OUT"
+    else
+      echo "警告：无法恢复上轮交付目录：$restored" >&2
+    fi
+  fi
+  for dir in \
+    "$ROOT"/dist/.installers-build.* \
+    "$ROOT"/dist/windows/.stage.* \
+    "$ROOT"/dist/windows/.setup.*; do
+    [ -d "$dir" ] || continue
+    rm -rf -- "$dir"
+    removed=$((removed + 1))
+  done
+  if [ "$removed" -gt 0 ]; then
+    echo "已清理上轮构建临时产物：${removed} 个目录"
+  fi
+}
+cleanup_stale_build_dirs
+
+# 构建成功后只保留本轮版本化产物，避免 dist/windows、dist/android 里
+# 每次构建都多出一份历史安装包。
+prune_previous_windows_builds() {
+  local keep="$1"
+  local path
+  local removed=0
+  [ -d "$ROOT/dist/windows" ] || return 0
+  while IFS= read -r -d '' path; do
+    [ "$path" = "$keep" ] && continue
+    rm -f -- "$path"
+    removed=$((removed + 1))
+  done < <(find "$ROOT/dist/windows" -maxdepth 1 -type f -name 'SDWorkflow-*-setup.exe' -print0)
+  if [ "$removed" -gt 0 ]; then
+    echo "已清理上轮 Windows 安装包：${removed} 个"
+  fi
+}
+
+prune_previous_android_builds() {
+  local keep="$1"
+  local path
+  local removed=0
+  [ -d "$ROOT/dist/android" ] || return 0
+  while IFS= read -r -d '' path; do
+    [ "$path" = "$keep" ] && continue
+    rm -f -- "$path"
+    removed=$((removed + 1))
+  done < <(find "$ROOT/dist/android" -maxdepth 1 -type f -name '*.apk' -print0)
+  if [ "$removed" -gt 0 ]; then
+    echo "已清理上轮 Android APK：${removed} 个"
+  fi
+}
+
 # 先在隐藏临时目录完成全部产物与校验和，成功后再替换正式目录。
 # 否则重建期间会暴露空目录/半成品，打包检查或其他任务会误判 SHA256SUMS 丢失。
 OUT_STAGE="$(mktemp -d "$ROOT/dist/.installers-build.XXXXXX")"
@@ -163,11 +267,14 @@ cleanup() {
       rm -rf "$BACKUP_OUT"
     fi
   fi
+  release_build_lock
   return 0
 }
 trap cleanup EXIT
 
 WINDOWS_SETUP=""
+BUILT_SETUP=""
+BUILT_APK=""
 DELIVERABLES=()
 if [ "$DO_WINDOWS" = 1 ]; then
   echo
@@ -271,6 +378,13 @@ OUT_STAGE=""
 if [ -n "$BACKUP_OUT" ]; then
   rm -rf "$BACKUP_OUT"
   BACKUP_OUT=""
+fi
+
+if [ -n "$BUILT_SETUP" ]; then
+  prune_previous_windows_builds "$BUILT_SETUP"
+fi
+if [ -n "$BUILT_APK" ]; then
+  prune_previous_android_builds "$BUILT_APK"
 fi
 
 ls -lh "$OUT"

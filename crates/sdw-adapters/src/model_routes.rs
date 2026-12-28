@@ -27,7 +27,15 @@ use crate::provider_catalog::{
 
 const DEFAULT_LOCAL_BASE_URL: &str = "http://127.0.0.1:8080/v1";
 const DEFAULT_COMFY_BASE_URL: &str = "http://127.0.0.1:8188";
-const CONFIG_ROLES: [&str; 6] = ["text", "image", "video", "vision", "asr", "audio"];
+const CONFIG_ROLES: [&str; 7] = [
+    "text",
+    "image",
+    "image_edit",
+    "video",
+    "vision",
+    "asr",
+    "audio",
+];
 const ARK_SEEDREAM_FLASH: &str = "doubao-seedream-5-0-flash-260915";
 const ARK_SEEDREAM_PRO: &str = "doubao-seedream-5-0-pro-260628";
 const ARK_SEEDREAM_55: &str = "doubao-seedream-5-5-261028";
@@ -67,6 +75,14 @@ impl ConfigRouteResolver {
         self.resolve_requirement(None, &ModelRouteRequirement::for_kind(kind))
     }
 
+    /// 按输入模态预览路由（例如图生图带底图输入时走 image_edit）。
+    pub fn preview_requirement(
+        &self,
+        requirement: &ModelRouteRequirement,
+    ) -> Result<Option<ModelRoute>, String> {
+        self.resolve_requirement(None, requirement)
+    }
+
     fn resolve_requirement(
         &self,
         project_id: Option<ProjectId>,
@@ -78,18 +94,34 @@ impl ConfigRouteResolver {
             .next())
     }
 
+    fn resolve_role_config(
+        &self,
+        role: &str,
+        project_id: Option<ProjectId>,
+    ) -> Result<Option<sdw_app::config::ResolvedConfig>, String> {
+        let resolved = self
+            .config
+            .resolve("models", role, project_id)
+            .map_err(|error| error.to_string())?;
+        // 兼容只有 models/image 的旧配置：没有单独配置 image_edit 时沿用 image。
+        if resolved.is_none() && role == "image_edit" {
+            return self
+                .config
+                .resolve("models", "image", project_id)
+                .map_err(|error| error.to_string());
+        }
+        Ok(resolved)
+    }
+
     fn resolve_candidates_requirement(
         &self,
         project_id: Option<ProjectId>,
         requirement: &ModelRouteRequirement,
     ) -> Result<Vec<ModelRoute>, String> {
-        let Some(role) = role_for_kind(requirement.kind) else {
+        let Some(role) = role_for_requirement(requirement) else {
             return Ok(Vec::new());
         };
-        let resolved = self
-            .config
-            .resolve("models", role, project_id)
-            .map_err(|error| error.to_string())?;
+        let resolved = self.resolve_role_config(role, project_id)?;
 
         let mut configured = None;
         if let Some(resolved) = resolved {
@@ -290,7 +322,22 @@ fn role_for_kind(kind: JobKind) -> Option<&'static str> {
     }
 }
 
+fn role_for_requirement(requirement: &ModelRouteRequirement) -> Option<&'static str> {
+    if requirement.kind == JobKind::Image && requirement.inputs.contains(&ModelModality::Image) {
+        return Some("image_edit");
+    }
+    role_for_kind(requirement.kind)
+}
+
 fn route_key_available(route: &ModelRoute) -> bool {
+    // 本地 ComfyUI/H3 工作流不读云端 API key；即使旧配置继承了 api_key_env 也不能因此
+    // 把本地路由丢掉或降级到云端。
+    if matches!(
+        route.provider.trim().to_ascii_lowercase().as_str(),
+        "comfyui" | "comfy_local" | "h3_local"
+    ) {
+        return true;
+    }
     match route.api_key_env.as_deref() {
         None => true,
         Some(name) => std::env::var(name)
@@ -856,6 +903,42 @@ mod tests {
     }
 
     #[test]
+    fn image_edit_uses_dedicated_role_and_local_comfy_needs_no_api_key() {
+        let edit = ModelRouteRequirement::for_kind(JobKind::Image).with_image_input();
+        assert_eq!(role_for_requirement(&edit), Some("image_edit"));
+        assert_eq!(
+            role_for_requirement(&ModelRouteRequirement::for_kind(JobKind::Image)),
+            Some("image")
+        );
+
+        let mut local = parse_route(&json!({
+            "enabled": true,
+            "provider": "comfyui",
+            "base_url": "http://127.0.0.1:8188",
+            "model": "sd15-emaonly",
+            "workflow_ref": "sd15_i2i",
+            "api_key_env": "SDW_IMAGE_KEY"
+        }))
+        .unwrap()
+        .unwrap();
+        let missing = format!("SDW_MISSING_LOCAL_KEY_{}", std::process::id());
+        local.api_key_env = Some(missing);
+        assert!(route_key_available(&local));
+
+        let missing_cloud = format!("SDW_MISSING_CLOUD_KEY_{}", std::process::id());
+        let cloud = parse_route(&json!({
+            "enabled": true,
+            "provider": "ark",
+            "base_url": "https://ark.cn-beijing.volces.com/api/v3",
+            "model": "doubao-seedream-5-0-pro-260628",
+            "api_key_env": missing_cloud
+        }))
+        .unwrap()
+        .unwrap();
+        assert!(!route_key_available(&cloud));
+    }
+
+    #[test]
     fn valid_route_parses_defaults_and_clamps_timeout() {
         let route = parse_route(&json!({
             "enabled": true,
@@ -1132,6 +1215,20 @@ mod tests {
         )
         .expect("视觉理解自动路由");
         assert_eq!(route.model, "qwen-vl-max");
+    }
+
+    #[test]
+    fn auto_vision_route_uses_bailian_default_vision_preset_without_discovery_cache() {
+        let vision = ModelRouteRequirement::for_kind(JobKind::Vision);
+        let route = auto_route_with(
+            &vision,
+            |provider| (provider.id == "bailian").then(|| "DASHSCOPE_API_KEY".into()),
+            |provider| preset_models_for(provider.id).unwrap_or_default(),
+        )
+        .expect("视觉理解应能直接使用默认视觉模型");
+        assert_eq!(route.provider, "bailian");
+        assert_eq!(route.model, "qwen3-vl-plus");
+        assert_eq!(route.options["call_method"], "chat_completions");
     }
 
     #[test]
